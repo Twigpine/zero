@@ -651,9 +651,17 @@ func (client *remoteSSEClient) failPending(err error) {
 // Some servers return a JSON-RPC version rejection with HTTP 400 instead of a
 // successful transport response. Preserve that error for negotiation. Other
 // HTTP failures retain the existing diagnostics and credential-body policy.
+type initializeHTTPRejection struct{ cause error }
+
+func (err *initializeHTTPRejection) Error() string { return err.cause.Error() }
+func (err *initializeHTTPRejection) Unwrap() error { return err.cause }
+
 func httpRPCStatusError(server Server, response *http.Response, request rpcMessage, keys ...string) error {
-	if request.Method != "initialize" || response.StatusCode != http.StatusBadRequest || sentAIMLAPIServiceKey(server, response.Request) {
+	if request.Method != "initialize" || response.StatusCode != http.StatusBadRequest {
 		return httpStatusError(server, response)
+	}
+	if sentAIMLAPIServiceKey(server, response.Request) {
+		return &initializeHTTPRejection{cause: httpStatusError(server, response)}
 	}
 	const maxErrorBytes = 64 * 1024
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxErrorBytes+1))
@@ -668,7 +676,7 @@ func httpRPCStatusError(server Server, response *http.Response, request rpcMessa
 		rejected = scrubAIMLAPIKeys(rejected, keys...)
 		return fmt.Errorf("MCP %s server %s returned HTTP %d: %w", server.Type, server.Name, response.StatusCode, rejected.Error)
 	}
-	return httpStatusError(server, response)
+	return &initializeHTTPRejection{cause: httpStatusError(server, response)}
 }
 
 func httpStatusError(server Server, response *http.Response) error {
