@@ -13,6 +13,8 @@ import (
 // transports require a separate implementation, not another candidate here.
 var clientProtocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
+const legacyProtocolVersion = "2024-11-05"
+
 var protocolVersionPattern = regexp.MustCompile(`\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b`)
 var supportedVersionLabel = regexp.MustCompile(`(?i)\bsupported(?:[\s_-]+(?:protocol[\s_-]+)?versions?)?\s*(?::|=|\bare\b)\s*`)
 var protocolVersionPrefix = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}\b`)
@@ -21,6 +23,7 @@ var protocolVersionConjunction = regexp.MustCompile(`(?i)^(?:and|or)\s+`)
 func negotiateProtocol(ctx context.Context, request func(context.Context, string, any, any) error) (string, error) {
 	version := clientProtocolVersions[0]
 	tried := map[string]bool{}
+	var firstError error
 	for !tried[version] {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -35,6 +38,11 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 			"clientInfo":      map[string]any{"name": "zero", "version": "dev"},
 		}, &result)
 		if err == nil {
+			// Older servers may omit this field. Keep their existing connection
+			// working by treating the successful reply as accepting our proposal.
+			if result.ProtocolVersion == "" {
+				return version, nil
+			}
 			for _, supported := range clientProtocolVersions {
 				if result.ProtocolVersion == supported {
 					return supported, nil
@@ -42,23 +50,39 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 			}
 			return "", fmt.Errorf("MCP server selected unsupported protocol version %q (client supports %s)", result.ProtocolVersion, strings.Join(clientProtocolVersions, ", "))
 		}
-		var rejected *rpcError
-		if !errors.As(err, &rejected) {
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		advertised, versionError := advertisedProtocolVersions(rejected)
-		if !versionError {
+		if version == legacyProtocolVersion && firstError != nil {
+			return "", firstError
+		}
+		if firstError == nil {
+			firstError = err
+		}
+		var rejected *rpcError
+		var httpRejected *initializeHTTPRejection
+		if !errors.As(err, &rejected) && !errors.As(err, &httpRejected) {
 			return "", err
 		}
 		next := ""
-		for _, candidate := range clientProtocolVersions {
-			if advertised[candidate] && !tried[candidate] {
-				next = candidate
-				break
+		if rejected != nil {
+			advertised, versionError := advertisedProtocolVersions(rejected)
+			if versionError {
+				for _, candidate := range clientProtocolVersions {
+					if advertised[candidate] && !tried[candidate] {
+						next = candidate
+						break
+					}
+				}
 			}
 		}
+		// A legacy server may reject a newer proposal without advertising a
+		// version at all. Try the version main used once before giving up.
+		if next == "" && !tried[legacyProtocolVersion] {
+			next = legacyProtocolVersion
+		}
 		if next == "" {
-			return "", fmt.Errorf("MCP protocol negotiation exhausted mutually supported versions (client supports %s): %w", strings.Join(clientProtocolVersions, ", "), err)
+			return "", fmt.Errorf("MCP protocol negotiation exhausted mutually supported versions (client supports %s): %w", strings.Join(clientProtocolVersions, ", "), firstError)
 		}
 		version = next
 	}
@@ -98,7 +122,7 @@ func advertisedProtocolVersions(rejected *rpcError) (map[string]bool, bool) {
 			for key, item := range typed {
 				normalized := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(key))
 				switch normalized {
-				case "supportedversions", "supportedprotocolversions":
+				case "supported", "supportedversions", "supportedprotocolversions":
 					explicit = true
 					addList(item)
 				case "unsupportedversions", "unsupportedprotocolversions":
