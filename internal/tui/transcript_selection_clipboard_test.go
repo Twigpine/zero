@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 func decodeUTF16LEBase64(t *testing.T, b64 string) string {
@@ -152,4 +153,36 @@ func TestWriteClipboardWSLPrefersPowershellAndFallsBack(t *testing.T) {
 			t.Fatalf("native clipboard got %q, want %q", got, "native text")
 		}
 	})
+}
+
+func TestCopyTranscriptSelectionCmdUsesWSLWriter(t *testing.T) {
+	origIsWSL := isWSLFunc
+	origWriteWSL := writeWSLFunc
+	origWriteAll := clipboardWriteAll
+	t.Cleanup(func() {
+		isWSLFunc = origIsWSL
+		writeWSLFunc = origWriteWSL
+		clipboardWriteAll = origWriteAll
+	})
+
+	isWSLFunc = func() bool { return true }
+	var wslGot string
+	writeWSLFunc = func(text string) error {
+		wslGot = text
+		return nil
+	}
+	clipboardWriteAll = func(string) error {
+		t.Fatal("clipboardWriteAll should not be called when WSL clipboard succeeds")
+		return nil
+	}
+
+	const selection = "文字化けチェック：日本語 🚀"
+	msg := copyTranscriptSelectionCmd(selection)()
+	if wslGot != selection {
+		t.Fatalf("WSL writer got %q, want %q", wslGot, selection)
+	}
+	wantMsg := transcriptCopiedMsg{chars: utf8.RuneCountInString(selection)}
+	if msg != wantMsg {
+		t.Fatalf("copyTranscriptSelectionCmd() = %#v, want %#v", msg, wantMsg)
+	}
 }
