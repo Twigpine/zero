@@ -21,7 +21,7 @@ func TestNegotiateProtocol(t *testing.T) {
 		{name: "latest", selected: "2025-11-25", wantCalls: []string{"2025-11-25"}},
 		{name: "supported counteroffer", selected: "2024-11-05", wantCalls: []string{"2025-11-25"}},
 		{name: "unsupported counteroffer", selected: "2026-07-28", wantCalls: []string{"2025-11-25"}, wantError: "unsupported protocol version"},
-		{name: "missing counteroffer", wantCalls: []string{"2025-11-25"}, wantError: "unsupported protocol version"},
+		{name: "missing counteroffer", wantCalls: []string{"2025-11-25"}},
 		{
 			name: "newest shared version", selected: "2025-06-18",
 			rejection: &rpcError{Code: -32602, Message: "Invalid params", Data: json.RawMessage(`"Unsupported protocol version '2025-11-25'. Supported: 2026-07-28, 2024-11-05, 2025-06-18, 2025-03-26"`)},
@@ -30,6 +30,11 @@ func TestNegotiateProtocol(t *testing.T) {
 		{
 			name: "structured supported list", selected: "2025-03-26",
 			rejection: &rpcError{Code: -32602, Message: "Invalid params", Data: json.RawMessage(`{"supportedVersions":["2025-03-26","2024-11-05"]}`)},
+			wantCalls: []string{"2025-11-25", "2025-03-26"},
+		},
+		{
+			name: "spec supported list", selected: "2025-03-26",
+			rejection: &rpcError{Code: -32602, Message: "Unsupported protocol version", Data: json.RawMessage(`{"supported":["2024-11-05","2025-03-26"],"requested":"2025-11-25"}`)},
 			wantCalls: []string{"2025-11-25", "2025-03-26"},
 		},
 		{
@@ -54,7 +59,7 @@ func TestNegotiateProtocol(t *testing.T) {
 		},
 		{
 			name: "empty supported list", rejection: &rpcError{Code: -32602, Message: "Invalid params", Data: json.RawMessage(`{"supportedVersions":[],"unsupportedVersions":["2025-06-18"]}`)},
-			wantCalls: []string{"2025-11-25"}, wantError: "mutually supported versions",
+			wantCalls: []string{"2025-11-25", "2024-11-05"}, wantError: "Invalid params",
 		},
 		{
 			name: "plaintext supported and unsupported lists", selected: "2024-11-05",
@@ -78,11 +83,11 @@ func TestNegotiateProtocol(t *testing.T) {
 		},
 		{
 			name: "no overlap", rejection: &rpcError{Code: -32602, Message: "Unsupported protocol version 2025-11-25; supported: 2026-07-28"},
-			wantCalls: []string{"2025-11-25"}, wantError: "mutually supported versions",
+			wantCalls: []string{"2025-11-25", "2024-11-05"}, wantError: "Unsupported protocol version",
 		},
 		{
 			name: "ordinary invalid params", rejection: &rpcError{Code: -32602, Message: "Invalid params", Data: json.RawMessage(`{"missing":"clientInfo"}`)},
-			wantCalls: []string{"2025-11-25"}, wantError: "clientInfo",
+			wantCalls: []string{"2025-11-25", "2024-11-05"}, wantError: "clientInfo",
 		},
 		{
 			name: "authentication failure", rejection: errors.New("HTTP 401: unauthorized"),
@@ -108,10 +113,33 @@ func TestNegotiateProtocol(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("error = %v, want %q", err, tc.wantError)
 				}
-			} else if err != nil || version != tc.selected {
-				t.Fatalf("negotiated = %q, %v, want %q", version, err, tc.selected)
+			} else {
+				wantVersion := tc.selected
+				if wantVersion == "" {
+					wantVersion = clientProtocolVersions[0]
+				}
+				if err != nil || version != wantVersion {
+					t.Fatalf("negotiated = %q, %v, want %q", version, err, wantVersion)
+				}
 			}
 		})
+	}
+}
+
+func TestNegotiateProtocolKeepsFirstErrorAfterLegacyRejection(t *testing.T) {
+	first := &rpcError{Code: -32602, Message: "first invalid params"}
+	for _, last := range []error{&rpcError{Code: -32603, Message: "legacy fallback failed"}, errors.New("connection closed")} {
+		var proposals []string
+		_, err := negotiateProtocol(context.Background(), func(_ context.Context, _ string, params any, _ any) error {
+			proposals = append(proposals, params.(map[string]any)["protocolVersion"].(string))
+			if len(proposals) == 1 {
+				return first
+			}
+			return last
+		})
+		if !reflect.DeepEqual(proposals, []string{"2025-11-25", "2024-11-05"}) || !errors.Is(err, first) || errors.Is(err, last) {
+			t.Fatalf("proposals=%v error=%v; want one legacy fallback and the first error", proposals, err)
+		}
 	}
 }
 
