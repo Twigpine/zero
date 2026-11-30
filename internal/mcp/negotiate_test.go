@@ -87,7 +87,11 @@ func TestNegotiateProtocol(t *testing.T) {
 		},
 		{
 			name: "ordinary invalid params", rejection: &rpcError{Code: -32602, Message: "Invalid params", Data: json.RawMessage(`{"missing":"clientInfo"}`)},
-			wantCalls: []string{"2025-11-25", "2024-11-05"}, wantError: "clientInfo",
+			wantCalls: []string{"2025-11-25"}, wantError: "clientInfo",
+		},
+		{
+			name: "RPC authentication failure", rejection: &rpcError{Code: -32001, Message: "Authentication required"},
+			wantCalls: []string{"2025-11-25"}, wantError: "Authentication required",
 		},
 		{
 			name: "authentication failure", rejection: errors.New("HTTP 401: unauthorized"),
@@ -140,6 +144,25 @@ func TestNegotiateProtocolKeepsFirstErrorAfterLegacyRejection(t *testing.T) {
 		if !reflect.DeepEqual(proposals, []string{"2025-11-25", "2024-11-05"}) || !errors.Is(err, first) || errors.Is(err, last) {
 			t.Fatalf("proposals=%v error=%v; want one legacy fallback and the first error", proposals, err)
 		}
+	}
+}
+
+func TestNegotiateProtocolUsesHintsFromTheLegacyAttempt(t *testing.T) {
+	var proposals []string
+	version, err := negotiateProtocol(context.Background(), func(_ context.Context, _ string, params any, target any) error {
+		proposed := params.(map[string]any)["protocolVersion"].(string)
+		proposals = append(proposals, proposed)
+		switch proposed {
+		case "2025-11-25":
+			return &rpcError{Code: -32602, Message: "Invalid params"}
+		case "2024-11-05":
+			return &rpcError{Code: -32602, Message: "Unsupported protocol version", Data: json.RawMessage(`{"supported":["2025-06-18"]}`)}
+		default:
+			return json.Unmarshal([]byte(`{"protocolVersion":"2025-06-18"}`), target)
+		}
+	})
+	if err != nil || version != "2025-06-18" || !reflect.DeepEqual(proposals, []string{"2025-11-25", "2024-11-05", "2025-06-18"}) {
+		t.Fatalf("version=%q proposals=%v error=%v; want the legacy attempt's advertised version", version, proposals, err)
 	}
 }
 
