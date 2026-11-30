@@ -132,12 +132,15 @@ func TestNegotiateProtocol(t *testing.T) {
 
 func TestNegotiateProtocolKeepsFirstErrorAfterLegacyRejection(t *testing.T) {
 	first := &rpcError{Code: -32602, Message: "first invalid params"}
-	for _, last := range []error{&rpcError{Code: -32603, Message: "legacy fallback failed"}, errors.New("connection closed")} {
+	for _, last := range []error{&rpcError{Code: -32603, Message: "legacy fallback failed"}, errors.New("connection closed"), nil} {
 		var proposals []string
-		_, err := negotiateProtocol(context.Background(), func(_ context.Context, _ string, params any, _ any) error {
+		_, err := negotiateProtocol(context.Background(), func(_ context.Context, _ string, params any, target any) error {
 			proposals = append(proposals, params.(map[string]any)["protocolVersion"].(string))
 			if len(proposals) == 1 {
 				return first
+			}
+			if last == nil {
+				return json.Unmarshal([]byte(`{"protocolVersion":"2024-10-07"}`), target)
 			}
 			return last
 		})
