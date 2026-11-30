@@ -48,6 +48,9 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 					return supported, nil
 				}
 			}
+			if firstError != nil {
+				return "", firstError
+			}
 			return "", fmt.Errorf("MCP server selected unsupported protocol version %q (client supports %s)", result.ProtocolVersion, strings.Join(clientProtocolVersions, ", "))
 		}
 		if err := ctx.Err(); err != nil {
