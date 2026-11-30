@@ -53,20 +53,20 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if version == legacyProtocolVersion && firstError != nil {
-			return "", firstError
-		}
 		if firstError == nil {
 			firstError = err
 		}
 		var rejected *rpcError
 		var httpRejected *initializeHTTPRejection
 		if !errors.As(err, &rejected) && !errors.As(err, &httpRejected) {
-			return "", err
+			return "", firstError
 		}
 		next := ""
 		if rejected != nil {
 			advertised, versionError := advertisedProtocolVersions(rejected)
+			if !versionError && unrelatedInitializeRejection(rejected) {
+				return "", firstError
+			}
 			if versionError {
 				for _, candidate := range clientProtocolVersions {
 					if advertised[candidate] && !tried[candidate] {
@@ -82,11 +82,31 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 			next = legacyProtocolVersion
 		}
 		if next == "" {
-			return "", fmt.Errorf("MCP protocol negotiation exhausted mutually supported versions (client supports %s): %w", strings.Join(clientProtocolVersions, ", "), firstError)
+			return "", firstError
 		}
 		version = next
 	}
 	return "", fmt.Errorf("MCP protocol negotiation repeated version %q", version)
+}
+
+// A generic invalid-params rejection may be an older server refusing our
+// version. Explicit missing-field or authentication diagnostics are different:
+// changing the version cannot repair those failures.
+func unrelatedInitializeRejection(rejected *rpcError) bool {
+	message := strings.ToLower(rejected.Message)
+	for _, marker := range []string{"unauthorized", "unauthenticated", "authentication", "authorization", "forbidden", "invalid credential", "invalid api key"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	var detail struct {
+		Missing string `json:"missing"`
+	}
+	if json.Unmarshal(rejected.Data, &detail) == nil {
+		missing := strings.ReplaceAll(strings.ToLower(detail.Missing), "_", "")
+		return missing != "" && missing != "protocolversion" && missing != "version"
+	}
+	return false
 }
 
 // Error data is JSON, so escaped digits and separators must be decoded before
