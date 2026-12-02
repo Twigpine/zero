@@ -19,7 +19,9 @@ import (
 func TestRunCommandAbsolutePathWithEmptyPATH(t *testing.T) {
 	t.Setenv("PATH", "")
 	ctx := context.Background()
-	command := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0")
+	// Start the test binary by its absolute path rather than /bin/sh, which
+	// Android does not have.
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
 	if err := RunCommand(ctx, command); err != nil {
 		t.Fatalf("RunCommand with absolute executable and empty PATH: %v", err)
 	}
