@@ -29,8 +29,14 @@ func TestRunCommandAbsolutePathWithEmptyPATH(t *testing.T) {
 
 func TestPrepareCommandTreeRetainsGroupIdentity(t *testing.T) {
 	attributes := &syscall.SysProcAttr{Setsid: true}
-	command := exec.Command("sh", "-c", "exit 7")
+	// Hold the command until its group is checked: on macOS getpgid fails with
+	// ESRCH for a child that has exited, even before it is reaped.
+	command := exec.Command("sh", "-c", "read _; exit 7")
 	command.SysProcAttr = attributes
+	release, err := command.StdinPipe()
+	if err != nil {
+		t.Fatalf("command stdin: %v", err)
+	}
 	tree, err := prepareCommandTree(command)
 	if err != nil {
 		t.Fatalf("prepare command tree: %v", err)
@@ -53,13 +59,27 @@ func TestPrepareCommandTreeRetainsGroupIdentity(t *testing.T) {
 	if err := command.Start(); err != nil {
 		t.Fatalf("start command: %v", err)
 	}
+	waited := false
+	t.Cleanup(func() {
+		// Release and reap the command even if an assertion below fails.
+		_ = release.Close()
+		if !waited {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+		}
+	})
 	if err := tree.attach(command.Process); err != nil {
 		t.Fatalf("attach command: %v", err)
 	}
 	if pgid, err := syscall.Getpgid(command.Process.Pid); err != nil || pgid != tree.groupID {
 		t.Fatalf("command process group = %d, %v; want %d", pgid, err, tree.groupID)
 	}
-	if err := command.Wait(); err == nil {
+	if err := release.Close(); err != nil {
+		t.Fatalf("release command: %v", err)
+	}
+	err = command.Wait()
+	waited = true
+	if err == nil {
 		t.Fatal("command unexpectedly succeeded")
 	}
 	if err := syscall.Kill(tree.anchor.Process.Pid, 0); err != nil {

@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -197,6 +200,106 @@ func TestRunCommandReportsWriterFailureAfterNonzeroExit(t *testing.T) {
 	}
 	if errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v reports a WaitDelay cutoff that did not happen", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+		t.Fatalf("RunCommand error = %v, want exit code 7", err)
+	}
+	if _, pure := AsPureExitError(err); pure {
+		t.Fatalf("RunCommand error = %v classified as an ordinary exit", err)
+	}
+}
+
+// unreadStdinSize exceeds any pipe buffer, so copying it blocks until the
+// command reads it, closes its end, or WaitDelay closes the pipe.
+const unreadStdinSize = 4 << 20
+
+func TestRunCommandReportsStdinCutoffAfterNonzeroExit(t *testing.T) {
+	switch os.Getenv("ZERO_STDIN_TREE_HELPER") {
+	case "root":
+		// The child inherits stdin and never reads it, so the pipe stays open
+		// and full after this root exits.
+		child := exec.Command(os.Args[0], "-test.run=^TestRunCommandReportsStdinCutoffAfterNonzeroExit$")
+		child.Env = append(os.Environ(),
+			"ZERO_STDIN_TREE_HELPER=child",
+			"ZERO_STDIN_TREE_STOP_FILE="+os.Getenv("ZERO_STDIN_TREE_STOP_FILE"),
+		)
+		child.Stdin = os.Stdin
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		if err := os.WriteFile(os.Getenv("ZERO_STDIN_TREE_PID_FILE"), []byte(strconv.Itoa(child.Process.Pid)), 0o600); err != nil {
+			_ = os.WriteFile(os.Getenv("ZERO_STDIN_TREE_STOP_FILE"), nil, 0o600)
+			_ = child.Wait()
+			os.Exit(3)
+		}
+		os.Exit(7)
+	case "child":
+		waitForCommandTreeStop(os.Getenv("ZERO_STDIN_TREE_STOP_FILE"), 30*time.Second)
+		return
+	}
+
+	root := t.TempDir()
+	pidFile := root + string(os.PathSeparator) + "child.pid"
+	stopFile := root + string(os.PathSeparator) + "stop"
+	child := ownHelperProcess(t, pidFile, stopFile)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandReportsStdinCutoffAfterNonzeroExit$")
+	cmd.Env = append(os.Environ(),
+		"ZERO_STDIN_TREE_HELPER=root",
+		"ZERO_STDIN_TREE_PID_FILE="+pidFile,
+		"ZERO_STDIN_TREE_STOP_FILE="+stopFile,
+	)
+	cmd.Stdin = bytes.NewReader(make([]byte, unreadStdinSize))
+
+	result := runCommandAsync(context.Background(), cmd)
+	child.waitReady(t, 2*time.Second)
+	err := waitForRunCommand(t, result, 10*time.Second)
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay for the cut-off stdin pipe", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+		t.Fatalf("RunCommand error = %v, want exit code 7", err)
+	}
+	if _, pure := AsPureExitError(err); pure {
+		t.Fatalf("RunCommand error = %v classified as an ordinary exit", err)
+	}
+	child.awaitExit(t)
+}
+
+func TestRunCommandIgnoresStdinTheCommandDidNotRead(t *testing.T) {
+	if os.Getenv("ZERO_UNREAD_STDIN_HELPER") == "1" {
+		os.Exit(7)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandIgnoresStdinTheCommandDidNotRead$")
+	cmd.Env = append(os.Environ(), "ZERO_UNREAD_STDIN_HELPER=1")
+	cmd.Stdin = bytes.NewReader(make([]byte, unreadStdinSize))
+	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd), 10*time.Second)
+	// The command closing its end of stdin is a normal exit, as os/exec treats
+	// it, not a cleanup failure.
+	exitErr, pure := AsPureExitError(err)
+	if !pure || exitErr.ExitCode() != 7 {
+		t.Fatalf("RunCommand error = %v, want an ordinary exit with code 7", err)
+	}
+}
+
+func TestRunCommandKeepsStdinReaderFailureShapedLikeBrokenPipe(t *testing.T) {
+	if os.Getenv("ZERO_STDIN_READER_FAILURE_HELPER") == "1" {
+		os.Exit(7)
+	}
+
+	// The caller's reader fails with the same shape os/exec ignores for a
+	// command that closed its stdin, but the failure is the caller's.
+	readerErr := &fs.PathError{Op: "write", Path: "upstream", Err: syscall.EPIPE}
+	reader, writer := io.Pipe()
+	_ = writer.CloseWithError(readerErr)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandKeepsStdinReaderFailureShapedLikeBrokenPipe$")
+	cmd.Env = append(os.Environ(), "ZERO_STDIN_READER_FAILURE_HELPER=1")
+	cmd.Stdin = reader
+	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd), 10*time.Second)
+	if !errors.Is(err, readerErr) {
+		t.Fatalf("RunCommand error = %v, want the stdin reader's error", err)
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {

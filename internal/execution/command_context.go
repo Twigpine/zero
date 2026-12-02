@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // RunCommand runs a context-bound command in a retained process tree and
@@ -76,12 +79,13 @@ func RunCommand(ctx context.Context, command *exec.Cmd) (err error) {
 		// Cmd.Wait intentionally prefers an ExitError over a copying error, so
 		// retain the copy failure and keep result consumers from reconciling it
 		// as an ordinary command exit.
-		if writeErr := drains.writeErr(); writeErr != nil {
-			// The caller's writer rejected output; no pipe was cut off.
-			return errors.Join(waitErr, writeErr, tree.cancel())
+		if callerErr := drains.callerErr(); callerErr != nil {
+			// The caller's writer or stdin reader failed; no pipe was cut off.
+			return errors.Join(waitErr, callerErr, tree.cancel())
 		}
-		// Reading the command's pipe failed, which after a nonzero root exit
-		// means WaitDelay forcibly closed a pipe an inherited handle held open.
+		// Copying through one of the command's pipes failed, which after a
+		// nonzero root exit means WaitDelay forcibly closed a pipe that an
+		// inherited handle held open.
 		return errors.Join(waitErr, exec.ErrWaitDelay, tree.cancel())
 	}
 	if waitErr != nil {
@@ -146,13 +150,20 @@ func (gate *terminationGate) terminate(cancel func() error) (started bool, err e
 	return true, cancel()
 }
 
+// outputDrains observes the goroutines os/exec runs to copy the command's
+// pipes: stdout and stderr out to the caller, and the caller's stdin in.
 type outputDrains struct {
+	stdin  *inputObserver
 	stdout *drainObserver
 	stderr *drainObserver
 }
 
 func observeOutputDrains(command *exec.Cmd) outputDrains {
 	drains := outputDrains{}
+	if _, file := command.Stdin.(*os.File); command.Stdin != nil && !file {
+		drains.stdin = &inputObserver{reader: command.Stdin}
+		command.Stdin = drains.stdin
+	}
 	sharedOutput := sameWriter(command.Stderr, command.Stdout)
 	if !isFile(command.Stdout) && command.Stdout != nil {
 		drains.stdout = &drainObserver{writer: command.Stdout}
@@ -172,20 +183,26 @@ func (drains outputDrains) err() error {
 	if drains.stdout != nil && drains.stdout.err() != nil {
 		return drains.stdout.err()
 	}
-	if drains.stderr != nil {
+	if drains.stderr != nil && drains.stderr.err() != nil {
 		return drains.stderr.err()
+	}
+	if drains.stdin != nil {
+		return drains.stdin.err()
 	}
 	return nil
 }
 
-// writeErr returns a copy failure that did not come from reading the
-// command's output pipe, such as an error returned by the caller's writer.
-func (drains outputDrains) writeErr() error {
-	if drains.stdout != nil && drains.stdout.writeErr() != nil {
-		return drains.stdout.writeErr()
+// callerErr returns a copy failure on the caller's side, from its output
+// writer or its stdin reader, rather than in one of the command's pipes.
+func (drains outputDrains) callerErr() error {
+	if drains.stdout != nil && drains.stdout.callerErr() != nil {
+		return drains.stdout.callerErr()
 	}
-	if drains.stderr != nil {
-		return drains.stderr.writeErr()
+	if drains.stderr != nil && drains.stderr.callerErr() != nil {
+		return drains.stderr.callerErr()
+	}
+	if drains.stdin != nil {
+		return drains.stdin.callerErr()
 	}
 	return nil
 }
@@ -239,9 +256,9 @@ func (observer *drainObserver) err() error {
 	return observer.copyErr
 }
 
-// writeErr returns the copy error when reading the command's pipe did not
-// fail, so the failure came from writing the output.
-func (observer *drainObserver) writeErr() error {
+// callerErr returns the copy error when reading the command's pipe did not
+// fail, so the failure came from the caller's writer.
+func (observer *drainObserver) callerErr() error {
 	observer.mu.Lock()
 	defer observer.mu.Unlock()
 	if observer.sourceFailed {
@@ -264,4 +281,66 @@ func (source *drainSource) Read(data []byte) (int, error) {
 		source.failed = true
 	}
 	return read, err
+}
+
+// inputObserver records an error from os/exec's stdin-copying goroutine.
+// Cmd.Wait drops that error when process exit itself fails, so without it a
+// stdin pipe that WaitDelay cut off would read as an ordinary exit.
+type inputObserver struct {
+	reader       io.Reader
+	mu           sync.Mutex
+	copyErr      error
+	sourceFailed bool
+}
+
+func (observer *inputObserver) Read(data []byte) (int, error) {
+	return observer.reader.Read(data)
+}
+
+// WriteTo is the path os/exec's io.Copy takes to feed the stdin pipe.
+func (observer *inputObserver) WriteTo(writer io.Writer) (int64, error) {
+	source := &drainSource{reader: observer.reader}
+	written, err := io.Copy(writer, source)
+	// Only a failed write into the command's pipe can mean the command closed
+	// its stdin. A caller reader's error is kept whatever its shape.
+	if err != nil && (source.failed || !commandClosedStdin(err)) {
+		observer.mu.Lock()
+		observer.copyErr = err
+		observer.sourceFailed = source.failed
+		observer.mu.Unlock()
+	}
+	return written, err
+}
+
+func (observer *inputObserver) err() error {
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	return observer.copyErr
+}
+
+// callerErr returns the copy error when the caller's stdin reader failed,
+// rather than the write into the command's pipe.
+func (observer *inputObserver) callerErr() error {
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	if observer.sourceFailed {
+		return observer.copyErr
+	}
+	return nil
+}
+
+// commandClosedStdin reports whether a stdin copy failed only because the
+// command closed its end of the pipe. A command need not read all of its
+// input, so os/exec ignores this case, and the checks match its
+// skipStdinCopyError for each supported platform.
+func commandClosedStdin(err error) bool {
+	pathErr, ok := err.(*fs.PathError)
+	if !ok || pathErr.Op != "write" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		const errorBrokenPipe, errorNoData = syscall.Errno(109), syscall.Errno(232)
+		return pathErr.Err == errorBrokenPipe || pathErr.Err == errorNoData
+	}
+	return pathErr.Err == syscall.EPIPE
 }
