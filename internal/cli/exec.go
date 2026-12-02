@@ -10,27 +10,27 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/errhint"
-	"github.com/Gitlawb/zero/internal/execprofile"
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/imageinput"
-	"github.com/Gitlawb/zero/internal/lsp"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/notify"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/providers"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/specmode"
-	"github.com/Gitlawb/zero/internal/streamjson"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/trace"
-	"github.com/Gitlawb/zero/internal/usage"
-	"github.com/Gitlawb/zero/internal/worktrees"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/execprofile"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/imageinput"
+	"github.com/Twigpine/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/notify"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/specmode"
+	"github.com/Twigpine/zero/internal/streamjson"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/usage"
+	"github.com/Twigpine/zero/internal/worktrees"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const (
@@ -254,8 +254,28 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if options.allowEscalation {
 		registry.Register(tools.NewEscalateModelTool())
 	}
+	// RESOLVED BEFORE THE REGISTRY IS COMPOSED, because registration used to read
+	// the raw CLI fields while execution read the resolved mode, and the two
+	// disagreed. `--permission-mode full-auto` resolves to the same effective
+	// mode as `--auto high` and `--full-auto`, but only the latter two were
+	// visible to the eligibility check, so that spelling silently shipped without
+	// Task and swarm tooling: the explicitly selected full-auto agent could not
+	// delegate, and `--list-tools` showed a different set for the same mode.
+	//
+	// Safe to hoist: resolveExecPermissionMode only parses the options it was
+	// given, so --list-tools stays offline.
+	permissionMode, err := resolveExecPermissionMode(options)
+	if err != nil {
+		return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
+	}
+	if options.useSpec {
+		permissionMode = agent.PermissionModeSpecDraft
+	}
+	if options.plan {
+		permissionMode = agent.PermissionModePlan
+	}
 	var specialistRuntime *agentToolRuntime
-	if shouldRegisterExecSpecialistTools(options) {
+	if shouldRegisterExecSpecialistTools(options, permissionMode) {
 		// Specialist tools register before the full config resolve below (so
 		// --list-tools stays offline). swarm.maxTeamSize is not affected by
 		// overrides, so an empty-overrides resolve yields the same value; a resolve
@@ -270,16 +290,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			return writeExecProviderError(stdout, stderr, options.outputFormat, "specialist_error", err.Error())
 		}
 		defer closeSpecialistRuntime(stderr, specialistRuntime)
-	}
-	permissionMode, err := resolveExecPermissionMode(options)
-	if err != nil {
-		return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
-	}
-	if options.useSpec {
-		permissionMode = agent.PermissionModeSpecDraft
-	}
-	if options.plan {
-		permissionMode = agent.PermissionModePlan
 	}
 	var mcpRuntime mcpToolRuntime
 	var mcpSkip trustSkip
@@ -434,6 +444,8 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		}
 		images = nil
 	}
+	// Match the TUI: only images actually sent to the model enter history.
+	attachments := sessions.MessageAttachments{Images: len(images)}
 	runReasoningEffort := options.reasoningEffort
 	if options.useSpec && options.specReasoningEffort != "" {
 		runReasoningEffort = options.specReasoningEffort
@@ -592,20 +604,21 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if writer.err != nil {
 		return exitCrash
 	}
-	// Surface the unsafe-permissions warning whenever the run resolves to unsafe
-	// mode, covering BOTH --skip-permissions-unsafe and --auto high (which also
-	// resolves to PermissionModeUnsafe). Previously only the explicit flag path
-	// warned, so --auto high silently ran without notice.
-	if permissionMode == agent.PermissionModeUnsafe {
-		reason := "--auto high"
-		switch {
-		case options.skipPermissionsUnsafe:
-			reason = "--skip-permissions-unsafe"
-		case strings.EqualFold(strings.TrimSpace(options.permissionMode), "unsafe"),
-			strings.EqualFold(strings.TrimSpace(options.permissionMode), "high"):
-			reason = "--permission-mode unsafe"
-		}
-		writer.warning(fmt.Sprintf("Unsafe permissions are active for this run because %s was passed.", reason))
+	// Surface the warning whenever the run resolves to full-auto, covering BOTH
+	// the explicit flag and --auto high (which also resolves to
+	// PermissionModeFullAuto). Previously only the explicit flag path warned, so
+	// --auto high silently ran without notice.
+	//
+	// The wording names permission prompts specifically. Full-auto skips
+	// approvals; it does not remove the OS sandbox, and a warning that implied
+	// otherwise would misdescribe what is actually happening.
+	if permissionMode == agent.PermissionModeFullAuto {
+		// One bool backs both spellings, so which one was typed is not recoverable
+		// here. Naming both is the only accurate option: reporting "--full-auto"
+		// to someone who passed --skip-permissions-unsafe sends them looking for a
+		// flag they did not use, and a warning is the wrong place to be wrong
+		// about what the user did.
+		writer.warning(fmt.Sprintf("Full-auto is active for this run because %s was passed: prompt-gated tools run without approval.", fullAutoWarningSource(options)))
 		if writer.err != nil {
 			return exitCrash
 		}
@@ -614,10 +627,14 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	sessionRecorder := execSessionRecorder{prepared: preparedSession}
 	// Surface a best-effort session-recording failure once, on every exit path.
 	defer sessionRecorder.warnIfRecordingFailed(stderr)
-	sessionRecorder.append(sessions.EventMessage, map[string]any{
+	userPayload := map[string]any{
 		"role":    "user",
 		"content": prompt,
-	})
+	}
+	if attachments.Images > 0 {
+		userPayload["attachments"] = attachments
+	}
+	sessionRecorder.append(sessions.EventMessage, userPayload)
 
 	// OnAskUser is intentionally left unset: headless runs have no interactive
 	// user, so ask_user degrades to a "proceed with your best assumption" result
@@ -649,6 +666,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// can be combined with the plugin activation's, and emit at most one notice when
 	// project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
+	specialistRuntime.attachLifecycleHooks(hookDispatcher)
 	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip)
 	result, err := agent.Run(runCtx, agentPrompt, provider, agent.Options{
 		MaxTurns:             resolved.MaxTurns,
@@ -706,7 +724,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 				"arguments": call.Arguments,
 			})
 			// Snapshot before-state of files this call will mutate (safe rewind).
-			if checkpoint, ok := sessionRecorder.captureCheckpoint(workspaceRoot, call); ok {
+			if checkpoint, ok := sessionRecorder.captureCheckpoint(workspaceRoot, registry, call); ok {
 				writer.checkpoint(checkpoint)
 			}
 		},
@@ -792,7 +810,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			}
 			return exitInterrupted
 		}
-		sessionRecorder.append(sessions.EventError, map[string]any{"message": err.Error()})
+		sessionRecorder.append(sessions.EventError, sessions.ErrorEventPayload(err))
 		if options.outputFormat == execOutputStreamJSON {
 			writer.errorEvent("provider_error", err.Error(), false)
 			writer.runEnd("error", exitProvider)
@@ -1497,4 +1515,30 @@ func writeTraceSnapshot(snapshot *trace.TurnTrace, dest string, stderr io.Writer
 	}
 	defer file.Close()
 	return trace.WriteNDJSON(file, snapshot)
+}
+
+// fullAutoWarningSource names the flag that put this run into full-auto, for the
+// warning that explains why prompt-gated tools will run without approval.
+//
+// ECHOED, NOT MATCHED. This used to test the typed --permission-mode value
+// against a list of three spellings while resolveExecPermissionMode accepted
+// four, so `--permission-mode full_auto` fell through and the run was told
+// full-auto was active because `--auto high` was passed, which it was not.
+// Keeping alias acceptance and user-facing attribution in two separate tables
+// guarantees they drift again, and a warning explaining why approvals are being
+// skipped is the worst place to be wrong about what the user did.
+//
+// The order matches resolveExecPermissionMode, which consults --permission-mode
+// before --auto and the boolean flags.
+func fullAutoWarningSource(options execOptions) string {
+	if mode := strings.TrimSpace(options.permissionMode); mode != "" {
+		return "--permission-mode " + mode
+	}
+	if options.skipPermissionsUnsafe {
+		// One bool backs both spellings, so naming both is the only accurate
+		// option: pointing someone at a flag they did not type sends them looking
+		// for it.
+		return "--full-auto (or --skip-permissions-unsafe)"
+	}
+	return "--auto high"
 }

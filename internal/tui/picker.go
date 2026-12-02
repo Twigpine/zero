@@ -9,13 +9,13 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/notify"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodelcatalog"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/notify"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodelcatalog"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/providers"
 )
 
 // pickerKind identifies which command a picker selection feeds back into.
@@ -835,15 +835,17 @@ func providerDescriptorByBaseURL(baseURL string) (providercatalog.Descriptor, bo
 	if normalized == "" {
 		return providercatalog.Descriptor{}, false
 	}
-	for _, descriptor := range providercatalog.All() {
+	// Find scans the internal catalog without cloning. This runs on render-adjacent
+	// paths (see modelContextWindow), where the previous All() scan cloned every
+	// descriptor on every call.
+	return providercatalog.Find(func(descriptor providercatalog.Descriptor) bool {
 		if genericProviderCatalogID(descriptor.ID) {
-			continue
+			return false
 		}
-		if normalizeProviderBaseURL(descriptor.DefaultBaseURL) == normalized {
-			return descriptor, true
-		}
-	}
-	return providercatalog.Descriptor{}, false
+		// Includes legacy catalog hosts, so a profile saved against a provider's
+		// earlier default base URL still maps to its catalog entry.
+		return providercatalog.IsCatalogBaseURL(descriptor, normalized)
+	})
 }
 
 func normalizeProviderBaseURL(baseURL string) string {
@@ -1019,8 +1021,7 @@ func (m model) normalizeProfileForProvider(provider providercatalog.Descriptor) 
 }
 
 func profileMatchesProviderBaseURL(profile config.ProviderProfile, provider providercatalog.Descriptor) bool {
-	baseURL := normalizeProviderBaseURL(profile.BaseURL)
-	return baseURL != "" && baseURL == normalizeProviderBaseURL(provider.DefaultBaseURL)
+	return providercatalog.IsCatalogBaseURL(provider, profile.BaseURL)
 }
 
 func (m model) applyModelPickerModelsDiscovered(msg modelPickerModelsDiscoveredMsg) model {

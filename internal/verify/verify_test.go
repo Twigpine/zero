@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/testrunner"
+	"github.com/Twigpine/zero/internal/testrunner"
 )
 
 func TestRunDefaultRunnerTimeoutKillsGrandchildHoldingOutput(t *testing.T) {

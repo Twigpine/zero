@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 type ExecMode string
@@ -109,7 +109,7 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 		if session == nil {
 			return PreparedExec{}, ExecError{"Zero session not found: " + sessionID}
 		}
-		if !IsResumableKind(session.SessionKind) {
+		if !ExecResumable(*session, options.CallingSessionID, options.Tag) {
 			return PreparedExec{}, ExecError{"Zero session is not resumable: " + sessionID}
 		}
 		contextEvents, err := readExecContextEvents(store, session.SessionID)
@@ -151,6 +151,29 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 	return PreparedExec{Mode: ModeNew, Session: session, ContextEvents: []Event{}, Store: store}, nil
 }
 
+// ExecResumable reports whether `zero exec --resume` may continue session when
+// it runs with the given --calling-session-id and --tag. The exec preflight and
+// PrepareExec both ask this, so they cannot disagree.
+//
+// Any kind IsResumableKind accepts is resumable. A child session is hidden from
+// user-facing resume, but the Task tool continues a specialist by resuming the
+// child it created, so refusing every child made Task resume fail every time.
+// A child is resumable only when the resume names the child's recorded parent
+// as its calling session and carries the child's own tag. The Task tool passes
+// both. A plain `zero exec --resume <id>` passes neither and is still refused,
+// and side sessions such as /btw are never children, so they stay out too.
+func ExecResumable(session Metadata, callingSessionID string, tag string) bool {
+	if IsResumableKind(session.SessionKind) {
+		return true
+	}
+	if session.SessionKind != SessionKindChild {
+		return false
+	}
+	parent := strings.TrimSpace(callingSessionID)
+	tag = strings.TrimSpace(tag)
+	return parent != "" && parent == session.ParentSessionID && tag != "" && tag == session.Tag
+}
+
 func readExecContextEvents(store *Store, sessionID string) ([]Event, error) {
 	// The session was picked from its metadata a moment ago. Make sure it is
 	// still there, and held, before reading it to continue: see HoldToContinue.
@@ -182,7 +205,11 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 
 	lines := []string{}
 	for _, event := range events {
-		lines = append(lines, fmt.Sprintf("- #%d %s: %s", event.Sequence, event.Type, summarizePayload(event.Payload)))
+		payload := any(event.Payload)
+		if event.Type == EventMessage {
+			payload = messageContextPayload(event.Payload)
+		}
+		lines = append(lines, fmt.Sprintf("- #%d %s: %s", event.Sequence, event.Type, summarizePayload(payload)))
 	}
 	label := "Continuing"
 	sessionID := prepared.Session.SessionID
@@ -510,6 +537,28 @@ func forkTitle(title string) string {
 		return ""
 	}
 	return title + " (fork)"
+}
+
+// Project attachment counts into readable text before the generic summary walks
+// the payload. Keep other message metadata and non-message events unchanged.
+func messageContextPayload(payload json.RawMessage) any {
+	var message map[string]any
+	if json.Unmarshal(payload, &message) != nil || message["role"] != "user" {
+		return payload
+	}
+	content, ok := message["content"].(string)
+	if !ok {
+		return payload
+	}
+	var fields struct {
+		Attachments MessageAttachments `json:"attachments"`
+	}
+	if json.Unmarshal(payload, &fields) != nil {
+		return payload
+	}
+	message["content"] = fields.Attachments.WithContent(content)
+	delete(message, "attachments")
+	return message
 }
 
 func summarizePayload(payload any) string {

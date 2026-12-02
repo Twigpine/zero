@@ -1,6 +1,6 @@
 {
-  "name": "@gitlawb/zero",
-  "version": "0.9.0",
+  "name": "@twigpine/zero",
+  "version": "0.14.0",
   "description": "Zero — a fast, multi-provider terminal coding agent.",
   "type": "module",
   "module": "bin/zero.js",
@@ -18,6 +18,12 @@
     "agent-browser": "^0.30.1",
     "tuistory": "^0.10.0"
   },
+  "overrides": {
+    "tuistory": {
+      "@hono/node-server": "^2.1.6",
+      "zod": "^4.6.6"
+    }
+  },
   "os": [
     "linux",
     "darwin",
@@ -30,11 +36,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Gitlawb/zero.git"
+    "url": "git+https://github.com/Twigpine/zero.git"
   },
-  "homepage": "https://github.com/Gitlawb/zero#readme",
+  "homepage": "https://zero.twigpine.com",
   "bugs": {
-    "url": "https://github.com/Gitlawb/zero/issues"
+    "url": "https://github.com/Twigpine/zero/issues"
   },
   "license": "MIT"
 }

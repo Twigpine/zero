@@ -12,16 +12,16 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/credstore"
-	"github.com/Gitlawb/zero/internal/doctor"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/oauth"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodelcatalog"
-	"github.com/Gitlawb/zero/internal/providers"
-	"github.com/Gitlawb/zero/internal/redaction"
-	zsearch "github.com/Gitlawb/zero/internal/search"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/credstore"
+	"github.com/Twigpine/zero/internal/doctor"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodelcatalog"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/redaction"
+	zsearch "github.com/Twigpine/zero/internal/search"
 )
 
 const doctorStatusRowID = "doctor/status"
@@ -390,7 +390,8 @@ func sanitizeCardField(value string) string {
 // relativeAge renders an RFC3339 timestamp as a short age ("2h ago"), falling
 // back to the month/day this year and the bare date for sessions older than a
 // month, so deep history reads as a calendar date rather than "400d ago"; ""
-// when the timestamp does not parse, so the card simply omits it.
+// when the timestamp does not parse, so the card simply omits it. Calendar
+// dates are shown in now's location.
 func relativeAge(timestamp string, now time.Time) string {
 	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(timestamp))
 	if err != nil {
@@ -407,7 +408,7 @@ func relativeAge(timestamp string, now time.Time) string {
 	case age <= 30*24*time.Hour:
 		return fmt.Sprintf("%dd ago", int(age.Hours()/24))
 	}
-	parsed, now = parsed.Local(), now.Local()
+	parsed = parsed.In(now.Location())
 	if parsed.Year() == now.Year() {
 		return parsed.Format("Jan _2")
 	}
