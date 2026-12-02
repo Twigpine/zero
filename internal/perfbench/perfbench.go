@@ -427,10 +427,13 @@ func commandError(command []string, err error, stdout string, stderr string) err
 	if message == "" {
 		message = "no output"
 	}
-	if exitErr := new(exec.ExitError); errors.As(err, &exitErr) {
-		return fmt.Errorf("%s exited with %d: %s", FormatCommand(command), exitErr.ExitCode(), message)
+	// Only an ordinary exit is described as one. A joined cleanup failure such
+	// as exec.ErrWaitDelay also contains the exit error, and errors.As would
+	// find it. Wrap the cause either way so callers can still inspect it.
+	if exitErr, pure := execution.AsPureExitError(err); pure {
+		return fmt.Errorf("%s exited with %d: %s: %w", FormatCommand(command), exitErr.ExitCode(), message, err)
 	}
-	return fmt.Errorf("%s failed: %s", FormatCommand(command), message)
+	return fmt.Errorf("%s failed: %s: %w", FormatCommand(command), message, err)
 }
 
 func appendNoColor(env []string) []string {

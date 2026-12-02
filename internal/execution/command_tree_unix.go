@@ -4,9 +4,11 @@ package execution
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -24,10 +26,31 @@ type commandTree struct {
 	closed      bool
 }
 
+// anchorShells are tried in order for the process-group anchor. Android has
+// no /bin/sh and provides its system shell at /system/bin/sh, which also
+// serves a linux binary run under Termux, where GOOS is still linux. Absolute
+// paths keep the anchor independent of PATH, including an empty one.
+var anchorShells = []string{"/bin/sh", "/system/bin/sh"}
+
+// anchorShell returns the first candidate that is an executable regular file.
+func anchorShell(candidates []string) (string, error) {
+	for _, path := range candidates {
+		info, err := os.Stat(path)
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("execution: no shell for the process-group anchor among %s", strings.Join(candidates, ", "))
+}
+
 func prepareCommandTree(command *exec.Cmd) (*commandTree, error) {
+	shell, err := anchorShell(anchorShells)
+	if err != nil {
+		return nil, err
+	}
 	// Keep the group leader alive until cleanup so an exited command cannot
 	// leave a reusable PID as the only identity for its live descendants.
-	anchor := exec.Command("/bin/sh", "-c", "read _")
+	anchor := exec.Command(shell, "-c", "read _")
 	anchor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	anchorInput, err := anchor.StdinPipe()
 	if err != nil {

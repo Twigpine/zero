@@ -2,8 +2,10 @@ package perfbench
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -164,4 +166,28 @@ func equalFloatSlices(left []float64, right []float64) bool {
 		}
 	}
 	return true
+}
+
+func TestCommandErrorKeepsCleanupFailures(t *testing.T) {
+	command := []string{"zero", "--version"}
+	exitErr := &exec.ExitError{}
+
+	cleanup := commandError(command, errors.Join(exitErr, exec.ErrWaitDelay), "ready", "")
+	if !errors.Is(cleanup, exec.ErrWaitDelay) {
+		t.Fatalf("commandError = %v, want exec.ErrWaitDelay kept", cleanup)
+	}
+	if strings.Contains(cleanup.Error(), "exited with") {
+		t.Fatalf("commandError = %q describes a cleanup failure as an ordinary exit", cleanup)
+	}
+
+	waitDelay := commandError(command, exec.ErrWaitDelay, "ready", "")
+	if !errors.Is(waitDelay, exec.ErrWaitDelay) {
+		t.Fatalf("commandError = %v, want exec.ErrWaitDelay kept", waitDelay)
+	}
+
+	ordinary := commandError(command, exitErr, "", "boom")
+	var gotExit *exec.ExitError
+	if !errors.As(ordinary, &gotExit) || !strings.Contains(ordinary.Error(), "exited with -1: boom") {
+		t.Fatalf("commandError = %q, want an ordinary exit that keeps its exit error", ordinary)
+	}
 }

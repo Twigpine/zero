@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,10 +73,13 @@ func TestWatchCancellationPrefersCompletedWait(t *testing.T) {
 	waitComplete := make(chan struct{})
 	close(waitComplete)
 	// Both cases are ready, and select chooses among ready cases at random, so
-	// repeat enough times that an unordered select fails reliably.
+	// repeat enough times that a watcher acting on the context alone fails
+	// reliably. RunCommand records completion before closing waitComplete.
 	for range 100 {
+		gate := &terminationGate{}
+		gate.finish()
 		var calls atomic.Int32
-		result := <-watchCancellation(ctx, waitComplete, func() error {
+		result := <-watchCancellation(ctx, waitComplete, gate, func() error {
 			calls.Add(1)
 			return nil
 		})
@@ -86,13 +90,68 @@ func TestWatchCancellationPrefersCompletedWait(t *testing.T) {
 
 	running := make(chan struct{})
 	var calls atomic.Int32
-	result := <-watchCancellation(ctx, running, func() error {
+	result := <-watchCancellation(ctx, running, &terminationGate{}, func() error {
 		calls.Add(1)
 		return nil
 	})
 	if !result.canceled || calls.Load() != 1 {
 		t.Fatalf("running command was not canceled: canceled = %t, cancel calls = %d", result.canceled, calls.Load())
 	}
+}
+
+func TestTerminationGateMakesCompletionAndTerminationOneDecision(t *testing.T) {
+	t.Run("completion first", func(t *testing.T) {
+		gate := &terminationGate{}
+		if !gate.finish() {
+			t.Fatal("completion recorded first did not win")
+		}
+		var calls atomic.Int32
+		started, err := gate.terminate(func() error {
+			calls.Add(1)
+			return nil
+		})
+		if started || err != nil || calls.Load() != 0 {
+			t.Fatalf("terminated a finished command: started = %t, err = %v, cancel calls = %d", started, err, calls.Load())
+		}
+	})
+
+	t.Run("termination in progress", func(t *testing.T) {
+		gate := &terminationGate{}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseCancel := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseCancel)
+		terminated := make(chan bool, 1)
+		go func() {
+			started, _ := gate.terminate(func() error {
+				close(entered)
+				<-release
+				return nil
+			})
+			terminated <- started
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("termination did not start within 5s")
+		}
+
+		finished := make(chan bool, 1)
+		go func() { finished <- gate.finish() }()
+		select {
+		case won := <-finished:
+			t.Fatalf("finish returned %t while termination was in progress", won)
+		case <-time.After(100 * time.Millisecond):
+		}
+		releaseCancel()
+		if !<-terminated {
+			t.Fatal("termination that claimed the gate did not report starting")
+		}
+		if <-finished {
+			t.Fatal("completion won after termination had started")
+		}
+	})
 }
 
 // taggedWriter has a comparable type whose values may not be comparable.
@@ -151,6 +210,9 @@ func TestRunCommandReportsWriterFailureAfterNonzeroExit(t *testing.T) {
 func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 	switch os.Getenv("ZERO_COMMAND_TREE_HELPER") {
 	case "root":
+		if err := os.WriteFile(os.Getenv("ZERO_COMMAND_TREE_ROOT_PID_FILE"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			os.Exit(4)
+		}
 		child := exec.Command(os.Args[0], "-test.run=^TestRunCommandKillsDescendantAfterRootExit$")
 		child.Env = append(os.Environ(),
 			"ZERO_COMMAND_TREE_HELPER=child",
@@ -166,6 +228,9 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 			_ = child.Wait()
 			os.Exit(3)
 		}
+		// Stay alive until the test holds its own reference to this process,
+		// so it can observe the exit without relying on RunCommand reaping it.
+		waitForCommandTreeStop(os.Getenv("ZERO_COMMAND_TREE_ROOT_EXIT_FILE"), 30*time.Second)
 		return
 	case "child":
 		waitForCommandTreeStop(os.Getenv("ZERO_COMMAND_TREE_STOP_FILE"), 30*time.Second)
@@ -175,7 +240,10 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 	root := t.TempDir()
 	pidFile := root + string(os.PathSeparator) + "child.pid"
 	stopFile := root + string(os.PathSeparator) + "stop"
+	rootPIDFile := root + string(os.PathSeparator) + "root.pid"
+	rootExitFile := root + string(os.PathSeparator) + "root-exit"
 	child := ownHelperProcess(t, pidFile, stopFile)
+	rootProcess := ownHelperProcess(t, rootPIDFile, rootExitFile)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunCommandKillsDescendantAfterRootExit$")
@@ -183,6 +251,8 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 		"ZERO_COMMAND_TREE_HELPER=root",
 		"ZERO_COMMAND_TREE_PID_FILE="+pidFile,
 		"ZERO_COMMAND_TREE_STOP_FILE="+stopFile,
+		"ZERO_COMMAND_TREE_ROOT_PID_FILE="+rootPIDFile,
+		"ZERO_COMMAND_TREE_ROOT_EXIT_FILE="+rootExitFile,
 	)
 	var output bytes.Buffer
 	cmd.Stdout = &output
@@ -190,10 +260,17 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 
 	result := runCommandAsync(ctx, cmd)
 	child.waitReady(t, 2*time.Second)
+	rootProcess.waitReady(t, 2*time.Second)
+	// Let the root exit while the child still holds its output pipes, and see
+	// it gone before cancelling, so cancellation reaches only a descendant.
+	if err := os.WriteFile(rootExitFile, nil, 0o600); err != nil {
+		t.Fatalf("release root process: %v", err)
+	}
+	rootProcess.awaitExit(t)
 	cancel()
 	err := waitForRunCommand(t, result, 4*time.Second)
-	if err == nil {
-		t.Fatal("timed-out command unexpectedly succeeded")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunCommand error = %v, want context.Canceled", err)
 	}
 	child.awaitExit(t)
 }

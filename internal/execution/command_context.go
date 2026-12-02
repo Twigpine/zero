@@ -54,8 +54,10 @@ func RunCommand(ctx context.Context, command *exec.Cmd) (err error) {
 		return errors.Join(fmt.Errorf("execution: attach process tree: %w", err), killErr, waitErr)
 	}
 	waitComplete := make(chan struct{})
-	cancelResult := watchCancellation(ctx, waitComplete, tree.cancel)
+	gate := &terminationGate{}
+	cancelResult := watchCancellation(ctx, waitComplete, gate, tree.cancel)
 	waitErr := command.Wait()
+	gate.finish()
 	close(waitComplete)
 	canceled := <-cancelResult
 	if canceled.canceled {
@@ -93,29 +95,55 @@ type cancellation struct {
 	canceled bool
 }
 
-// watchCancellation runs cancel when ctx ends while the command is still
-// running. A Wait that has already completed takes precedence over a context
-// that ended at the same moment, so a finished command keeps its own result and
-// its surviving descendants.
-func watchCancellation(ctx context.Context, waitComplete <-chan struct{}, cancel func() error) <-chan cancellation {
+// watchCancellation runs cancel through gate when ctx ends while the command
+// is still running. Completion that gate recorded first takes precedence over
+// a context that ended at the same moment, so a finished command keeps its own
+// result and its surviving descendants.
+func watchCancellation(ctx context.Context, waitComplete <-chan struct{}, gate *terminationGate, cancel func() error) <-chan cancellation {
 	result := make(chan cancellation, 1)
 	go func() {
 		select {
 		case <-ctx.Done():
-			// select picks at random among ready cases, so check completion
-			// again before acting on the context.
-			select {
-			case <-waitComplete:
-				result <- cancellation{}
-				return
-			default:
-			}
-			result <- cancellation{err: cancel(), canceled: true}
+			started, err := gate.terminate(cancel)
+			result <- cancellation{err: err, canceled: started}
 		case <-waitComplete:
 			result <- cancellation{}
 		}
 	}()
 	return result
+}
+
+// terminationGate makes recording command completion and starting
+// termination one decision. Whichever claims the gate first wins: a command
+// recorded as finished is never terminated, and a termination that started is
+// always reported as a cancellation.
+type terminationGate struct {
+	mu      sync.Mutex
+	settled bool
+}
+
+// finish records that Wait returned. It waits out a termination already in
+// progress and reports whether completion won.
+func (gate *terminationGate) finish() bool {
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if gate.settled {
+		return false
+	}
+	gate.settled = true
+	return true
+}
+
+// terminate runs cancel unless completion was recorded first. It holds the
+// lock while cancel runs, so finish cannot claim a command mid-termination.
+func (gate *terminationGate) terminate(cancel func() error) (started bool, err error) {
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if gate.settled {
+		return false, nil
+	}
+	gate.settled = true
+	return true, cancel()
 }
 
 type outputDrains struct {

@@ -5,7 +5,10 @@ package execution
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -185,5 +188,51 @@ func TestCommandTreeCancelAfterCloseDoesNotSignal(t *testing.T) {
 	}
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("signal calls after close = %d, want 0", got)
+	}
+}
+
+func TestAnchorShellSkipsUnusableCandidates(t *testing.T) {
+	if !slices.Contains(anchorShells, "/system/bin/sh") {
+		t.Fatalf("anchor shells %v omit the Android system shell", anchorShells)
+	}
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	directory := filepath.Join(dir, "directory")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notExecutable := filepath.Join(dir, "not-executable")
+	if err := os.WriteFile(notExecutable, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shell := filepath.Join(dir, "sh")
+	if err := os.WriteFile(shell, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := anchorShell([]string{missing, directory, notExecutable, shell})
+	if err != nil || got != shell {
+		t.Fatalf("anchorShell = %q, %v; want %q", got, err, shell)
+	}
+	if got, err := anchorShell([]string{missing, notExecutable}); err == nil {
+		t.Fatalf("anchorShell with no usable candidate = %q, want error", got)
+	}
+}
+
+func TestRunCommandWithoutBinShUsesNextShell(t *testing.T) {
+	// Reproduce Android, where /bin/sh is absent and the system shell lives
+	// elsewhere, with an empty PATH so nothing is resolved by name.
+	systemShell, err := anchorShell([]string{"/bin/sh"})
+	if err != nil {
+		t.Skipf("no /bin/sh to stand in for the Android system shell: %v", err)
+	}
+	original := anchorShells
+	anchorShells = []string{filepath.Join(t.TempDir(), "bin", "sh"), systemShell}
+	t.Cleanup(func() { anchorShells = original })
+	t.Setenv("PATH", "")
+
+	command := exec.Command(os.Args[0], "-test.run=^$")
+	if err := RunCommand(context.Background(), command); err != nil {
+		t.Fatalf("RunCommand without /bin/sh: %v", err)
 	}
 }
