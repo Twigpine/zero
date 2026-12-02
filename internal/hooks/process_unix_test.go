@@ -3,6 +3,7 @@
 package hooks
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"strconv"
@@ -37,7 +38,7 @@ func (owner *hookTestProcessOwner) awaitExit(pid int, timeout time.Duration) err
 	deadline := time.Now().Add(timeout)
 	for {
 		err := syscall.Kill(pid, syscall.Signal(0))
-		if errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.ESRCH) || (err == nil && processIsZombie(pid)) {
 			delete(owner.pids, pid)
 			owner.exited[pid] = struct{}{}
 			return nil
@@ -78,4 +79,23 @@ func (owner *hookTestProcessOwner) retainPIDFiles() {
 			}
 		}
 	}
+}
+
+// processIsZombie reports whether pid has exited but has not been reaped.
+// kill(pid, 0) still succeeds for a zombie, so in a Linux container whose init
+// does not reap adopted orphans a terminated descendant would otherwise look
+// alive. Platforms without /proc report false and keep the kill(pid, 0) check.
+func processIsZombie(pid int) bool {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// /proc/<pid>/stat is "pid (comm) state ...". comm may contain spaces or
+	// parentheses, so the state is the first field after the last ')'.
+	end := bytes.LastIndexByte(data, ')')
+	if end < 0 {
+		return false
+	}
+	rest := bytes.TrimSpace(data[end+1:])
+	return len(rest) > 0 && rest[0] == 'Z'
 }

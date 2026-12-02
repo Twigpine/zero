@@ -29,6 +29,7 @@ func TestRunCommandPreservesDetachedChildAfterSuccessfulExit(t *testing.T) {
 		child.Env = append(os.Environ(),
 			"ZERO_SUCCESSFUL_COMMAND_TREE_HELPER=child",
 			"ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE="+os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE"),
+			"ZERO_SUCCESSFUL_COMMAND_TREE_ACK_FILE="+os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_ACK_FILE"),
 		)
 		child.Stdin = nullFile
 		child.Stdout = nullFile
@@ -46,13 +47,16 @@ func TestRunCommandPreservesDetachedChildAfterSuccessfulExit(t *testing.T) {
 		}
 		return
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE"), 30*time.Second)
+		if waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE"), 30*time.Second) {
+			_ = os.WriteFile(os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_ACK_FILE"), nil, 0o600)
+		}
 		return
 	}
 
 	root := t.TempDir()
 	pidFile := filepath.Join(root, "child.pid")
 	stopFile := filepath.Join(root, "stop")
+	ackFile := filepath.Join(root, "ack")
 	child := ownHelperProcess(t, pidFile, stopFile)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -61,13 +65,20 @@ func TestRunCommandPreservesDetachedChildAfterSuccessfulExit(t *testing.T) {
 		"ZERO_SUCCESSFUL_COMMAND_TREE_HELPER=root",
 		"ZERO_SUCCESSFUL_COMMAND_TREE_PID_FILE="+pidFile,
 		"ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE="+stopFile,
+		"ZERO_SUCCESSFUL_COMMAND_TREE_ACK_FILE="+ackFile,
 	)
 	result := runCommandAsync(ctx, command)
 	pid := child.waitReady(t, 2*time.Second)
 	if err := waitForRunCommand(t, result, 4*time.Second); err != nil {
 		t.Fatalf("RunCommand failed: %v", err)
 	}
-	if !child.running() {
-		t.Fatalf("successful RunCommand terminated detached child %d", pid)
+	// A child that cleanup has started terminating can still report
+	// STILL_ACTIVE for a moment, so require it to act after RunCommand returns:
+	// only a surviving child can see the stop request and acknowledge it.
+	if err := os.WriteFile(stopFile, nil, 0o600); err != nil {
+		t.Fatalf("request detached child stop: %v", err)
+	}
+	if !waitForCommandTreeStop(ackFile, 5*time.Second) {
+		t.Fatalf("successful RunCommand terminated detached child %d: no stop acknowledgment", pid)
 	}
 }

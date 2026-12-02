@@ -143,9 +143,10 @@ func TestMeasureFirstOutputCapturesFirstByteTiming(t *testing.T) {
 			if err != nil {
 				t.Fatalf("MeasureFirstOutput returned error: %v", err)
 			}
-			if sample.FirstOutputMs >= 250 {
-				t.Fatalf("first output = %fms, want before delayed exit", sample.FirstOutputMs)
-			}
+			// Process startup latency is not bounded here: a slow runner can take
+			// longer than the helper's delay just to start it. The drain interval
+			// is what fails when the first-output timestamp is taken only after the
+			// process finishes.
 			if sample.ProcessDrainMs < 250 {
 				t.Fatalf("process drain = %fms, want delayed exit time", sample.ProcessDrainMs)
 			}

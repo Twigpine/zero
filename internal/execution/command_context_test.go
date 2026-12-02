@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -18,6 +20,131 @@ func TestRunCommandCanceledBeforePlainCommandStart(t *testing.T) {
 	err := RunCommand(ctx, command)
 	if !errors.Is(err, context.Canceled) || command.Process != nil {
 		t.Fatalf("canceled command must not start: err=%v process=%v", err, command.Process)
+	}
+}
+
+// hiddenDoneContext reports cancellation through Err but never through Done,
+// so RunCommand's own watcher cannot observe it. That fixes the interleaving
+// in which the command's Cancel hook stops the tree and Wait returns before the
+// watcher's select runs.
+type hiddenDoneContext struct{ context.Context }
+
+func (hiddenDoneContext) Done() <-chan struct{} { return nil }
+
+func TestRunCommandReportsCancellationWhenCommandHookWins(t *testing.T) {
+	if os.Getenv("ZERO_HOOK_CANCEL_HELPER") == "root" {
+		if err := os.WriteFile(os.Getenv("ZERO_HOOK_CANCEL_PID_FILE"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			os.Exit(2)
+		}
+		waitForCommandTreeStop(os.Getenv("ZERO_HOOK_CANCEL_STOP_FILE"), 30*time.Second)
+		return
+	}
+
+	root := t.TempDir()
+	pidFile := root + string(os.PathSeparator) + "root.pid"
+	stopFile := root + string(os.PathSeparator) + "stop"
+	rootOwner := ownHelperProcess(t, pidFile, stopFile)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunCommandReportsCancellationWhenCommandHookWins$")
+	cmd.Env = append(os.Environ(),
+		"ZERO_HOOK_CANCEL_HELPER=root",
+		"ZERO_HOOK_CANCEL_PID_FILE="+pidFile,
+		"ZERO_HOOK_CANCEL_STOP_FILE="+stopFile,
+	)
+
+	result := runCommandAsync(hiddenDoneContext{ctx}, cmd)
+	rootOwner.waitReady(t, 2*time.Second)
+	cancel()
+	err := waitForRunCommand(t, result, 4*time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunCommand error = %v, want context.Canceled", err)
+	}
+	if _, pure := AsPureExitError(err); pure {
+		t.Fatalf("RunCommand error = %v classified as an ordinary exit after cancellation", err)
+	}
+	rootOwner.awaitExit(t)
+}
+
+func TestWatchCancellationPrefersCompletedWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	waitComplete := make(chan struct{})
+	close(waitComplete)
+	// Both cases are ready, and select chooses among ready cases at random, so
+	// repeat enough times that an unordered select fails reliably.
+	for range 100 {
+		var calls atomic.Int32
+		result := <-watchCancellation(ctx, waitComplete, func() error {
+			calls.Add(1)
+			return nil
+		})
+		if result.canceled || calls.Load() != 0 {
+			t.Fatalf("completed wait was canceled: canceled = %t, cancel calls = %d", result.canceled, calls.Load())
+		}
+	}
+
+	running := make(chan struct{})
+	var calls atomic.Int32
+	result := <-watchCancellation(ctx, running, func() error {
+		calls.Add(1)
+		return nil
+	})
+	if !result.canceled || calls.Load() != 1 {
+		t.Fatalf("running command was not canceled: canceled = %t, cancel calls = %d", result.canceled, calls.Load())
+	}
+}
+
+// taggedWriter has a comparable type whose values may not be comparable.
+type taggedWriter struct{ tag any }
+
+func (taggedWriter) Write(data []byte) (int, error) { return len(data), nil }
+
+func TestSameWriterRejectsUncomparableValues(t *testing.T) {
+	writer := taggedWriter{tag: []byte("output")}
+	if sameWriter(writer, writer) {
+		t.Fatal("uncomparable writer values reported as the same writer")
+	}
+	if !sameWriter(taggedWriter{tag: "output"}, taggedWriter{tag: "output"}) {
+		t.Fatal("equal comparable writer values not reported as the same writer")
+	}
+	shared := &bytes.Buffer{}
+	if !sameWriter(shared, shared) {
+		t.Fatal("one *bytes.Buffer not reported as the same writer")
+	}
+	if sameWriter(shared, &bytes.Buffer{}) {
+		t.Fatal("distinct *bytes.Buffer values reported as the same writer")
+	}
+}
+
+var errRejectedOutput = errors.New("rejected output")
+
+type rejectingWriter struct{}
+
+func (rejectingWriter) Write([]byte) (int, error) { return 0, errRejectedOutput }
+
+func TestRunCommandReportsWriterFailureAfterNonzeroExit(t *testing.T) {
+	if os.Getenv("ZERO_REJECTED_OUTPUT_HELPER") == "1" {
+		fmt.Println("output")
+		os.Exit(7)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandReportsWriterFailureAfterNonzeroExit$")
+	cmd.Env = append(os.Environ(), "ZERO_REJECTED_OUTPUT_HELPER=1")
+	cmd.Stdout = rejectingWriter{}
+	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd), 4*time.Second)
+	if !errors.Is(err, errRejectedOutput) {
+		t.Fatalf("RunCommand error = %v, want the writer's error", err)
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("RunCommand error = %v reports a WaitDelay cutoff that did not happen", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+		t.Fatalf("RunCommand error = %v, want exit code 7", err)
+	}
+	if _, pure := AsPureExitError(err); pure {
+		t.Fatalf("RunCommand error = %v classified as an ordinary exit", err)
 	}
 }
 

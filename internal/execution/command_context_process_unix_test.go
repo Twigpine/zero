@@ -65,7 +65,7 @@ func (owner *helperProcessOwner) cleanup(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		err := syscall.Kill(owner.pid, syscall.Signal(0))
-		if errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.ESRCH) || (err == nil && helperIsZombie(owner.pid)) {
 			owner.pid = 0
 			owner.exited = true
 			return
@@ -84,7 +84,7 @@ func (owner *helperProcessOwner) awaitExit(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		err := syscall.Kill(owner.pid, syscall.Signal(0))
-		if errors.Is(err, syscall.ESRCH) {
+		if errors.Is(err, syscall.ESRCH) || (err == nil && helperIsZombie(owner.pid)) {
 			owner.pid = 0
 			owner.exited = true
 			return
@@ -97,4 +97,13 @@ func (owner *helperProcessOwner) awaitExit(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// helperIsZombie reports whether a helper has exited but has not been reaped.
+// kill(pid, 0) still succeeds for a zombie, so a container whose init does not
+// reap adopted orphans would otherwise keep a terminated helper looking alive.
+// An unreadable state keeps the kill(pid, 0) result.
+func helperIsZombie(pid int) bool {
+	zombie, ok := processIsZombie(pid)
+	return ok && zombie
 }

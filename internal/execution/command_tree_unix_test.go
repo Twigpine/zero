@@ -116,9 +116,24 @@ func TestCommandTreeCloseWaitsForCancelAndPreventsLaterSignals(t *testing.T) {
 		<-releaseSignal
 		return nil
 	}
+	// Register teardown before cancel can block in the signal callback: release
+	// the callback first, then close the tree, so a failed assertion cannot
+	// strand the cancel goroutine or leave the anchor running.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSignal) }) }
+	t.Cleanup(func() {
+		release()
+		_ = tree.close()
+	})
 	cancelDone := make(chan error, 1)
 	go func() { cancelDone <- tree.cancel() }()
-	<-signalStarted
+	select {
+	case <-signalStarted:
+	case err := <-cancelDone:
+		t.Fatalf("cancel returned without signaling the group: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not signal the group within 5s")
+	}
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- tree.close() }()
@@ -131,7 +146,7 @@ func TestCommandTreeCloseWaitsForCancelAndPreventsLaterSignals(t *testing.T) {
 		t.Fatalf("anchor was released while signal was in flight: %v", err)
 	}
 
-	close(releaseSignal)
+	release()
 	if err := <-cancelDone; err != nil {
 		t.Fatalf("cancel command tree: %v", err)
 	}
