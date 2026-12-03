@@ -157,6 +157,58 @@ func TestWindowsSandboxSetupMarkerValidatesBothNetworkModes(t *testing.T) {
 	}
 }
 
+// The runner appends the sandbox runtime root to every real command profile
+// (permissionProfileWithRuntime), while `zero sandbox setup` never sees one —
+// and for workspaces containing the user cache directory the fallback runtime
+// root is random per process. A marker written by the setup must therefore
+// validate for a command profile that carries the runtime root, and the marker
+// itself must be identical with and without it.
+func TestWindowsSandboxSetupMarkerIgnoresRuntimeRoot(t *testing.T) {
+	home := t.TempDir()
+	base := WindowsSandboxSetupConfig{
+		SandboxHome:    home,
+		CommandCWD:     `C:\workspace`,
+		WorkspaceRoots: []string{`C:\workspace`},
+		PermissionProfile: PermissionProfile{
+			FileSystem: FileSystemPolicy{
+				Kind:       FileSystemRestricted,
+				WriteRoots: []WritableRoot{{Root: `C:\workspace`}},
+			},
+			Network: NetworkPolicy{Mode: NetworkDeny},
+		},
+	}
+	// Set up once, as `zero sandbox setup` would (no runtime root).
+	if _, err := WriteWindowsSandboxSetupMarker(base); err != nil {
+		t.Fatalf("WriteWindowsSandboxSetupMarker: %v", err)
+	}
+	// A real command profile carries the runtime root appended by the runner.
+	runtime := base
+	runtime.PermissionProfile.Runtime = &SandboxRuntime{Root: `C:\workspace\runtime`}
+	runtime.PermissionProfile.FileSystem.WriteRoots = append(
+		append([]WritableRoot(nil), base.PermissionProfile.FileSystem.WriteRoots...),
+		WritableRoot{Root: `C:\workspace\runtime`},
+	)
+	if err := ValidateWindowsSandboxSetupMarker(runtime); err != nil {
+		t.Fatalf("command profile with runtime root must validate against the setup marker, got: %v", err)
+	}
+	// The marker itself must be identical with and without the runtime root.
+	without, err := BuildWindowsSandboxSetupMarker(base)
+	if err != nil {
+		t.Fatalf("BuildWindowsSandboxSetupMarker without runtime: %v", err)
+	}
+	with, err := BuildWindowsSandboxSetupMarker(runtime)
+	if err != nil {
+		t.Fatalf("BuildWindowsSandboxSetupMarker with runtime: %v", err)
+	}
+	if without != with {
+		t.Fatalf("markers differ with runtime root: %+v vs %+v", without, with)
+	}
+	// The caller's profile must be untouched (no mutation through the copy).
+	if got := len(base.PermissionProfile.FileSystem.WriteRoots); got != 1 {
+		t.Fatalf("setup profile write roots = %d, want 1 (marker must not mutate the profile)", got)
+	}
+}
+
 // A pre-v5 marker on disk must be rejected as out of date so the schema bump
 // forces a clean re-setup (old markers had legacy DenyWrite ACEs).
 func TestWindowsSandboxSetupMarkerRejectsOldSchema(t *testing.T) {
