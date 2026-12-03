@@ -31,6 +31,11 @@ type SandboxRuntime struct {
 	Cache string `json:"cache,omitempty"`
 	Data  string `json:"data,omitempty"`
 	Temp  string `json:"temp,omitempty"`
+	// Appended reports whether permissionProfileWithRuntime introduced the
+	// runtime root into the permission profile. It is false when the profile
+	// already granted the runtime root: that explicit grant belongs to the
+	// profile, not to the runtime, and the setup marker must keep it.
+	Appended bool `json:"appended,omitempty"`
 }
 
 func prepareSandboxRuntime(workspaceRoot string) (SandboxRuntime, func(), error) {
@@ -223,6 +228,11 @@ func permissionProfileWithRuntime(profile PermissionProfile, runtimeState Sandbo
 			return profile
 		}
 	}
+	// This entry is introduced by runtime augmentation. Record it on the
+	// runtime state (profile.Runtime points at this same value) so the setup
+	// marker can exclude exactly this entry — and no pre-existing grant that
+	// merely coincides with the runtime root.
+	runtimeState.Appended = true
 	profile.FileSystem.WriteRoots = append(profile.FileSystem.WriteRoots, WritableRoot{Root: runtimeState.Root})
 	return profile
 }

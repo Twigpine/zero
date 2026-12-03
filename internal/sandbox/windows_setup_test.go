@@ -181,13 +181,13 @@ func TestWindowsSandboxSetupMarkerIgnoresRuntimeRoot(t *testing.T) {
 	if _, err := WriteWindowsSandboxSetupMarker(base); err != nil {
 		t.Fatalf("WriteWindowsSandboxSetupMarker: %v", err)
 	}
-	// A real command profile carries the runtime root appended by the runner.
+	// A real command profile carries the runtime root appended by the runner
+	// (through the actual producer, as the runner does it).
 	runtime := base
-	runtime.PermissionProfile.Runtime = &SandboxRuntime{Root: `C:\workspace\runtime`}
-	runtime.PermissionProfile.FileSystem.WriteRoots = append(
-		append([]WritableRoot(nil), base.PermissionProfile.FileSystem.WriteRoots...),
-		WritableRoot{Root: `C:\workspace\runtime`},
-	)
+	runtime.PermissionProfile = permissionProfileWithRuntime(base.PermissionProfile, SandboxRuntime{Root: `C:\workspace\runtime`})
+	if got := len(runtime.PermissionProfile.FileSystem.WriteRoots); got != 2 {
+		t.Fatalf("fixture invalid: producer did not append the runtime root; got %d entries", got)
+	}
 	if err := ValidateWindowsSandboxSetupMarker(runtime); err != nil {
 		t.Fatalf("command profile with runtime root must validate against the setup marker, got: %v", err)
 	}
@@ -206,6 +206,57 @@ func TestWindowsSandboxSetupMarkerIgnoresRuntimeRoot(t *testing.T) {
 	// The caller's profile must be untouched (no mutation through the copy).
 	if got := len(base.PermissionProfile.FileSystem.WriteRoots); got != 1 {
 		t.Fatalf("setup profile write roots = %d, want 1 (marker must not mutate the profile)", got)
+	}
+}
+
+// A pre-existing explicit grant for the runtime directory must stay in the
+// marker: permissionProfileWithRuntime appends nothing when the grant is
+// already there, so stripping it would make validation compute a different
+// ACL plan than the setup wrote (review feedback on #1251).
+func TestWindowsSandboxSetupMarkerPreservesExistingRuntimeGrant(t *testing.T) {
+	const workspace = `C:\workspace`
+	const runtimeRoot = `C:\cache\zero\runtime\v1\explicit`
+
+	setup := WindowsSandboxSetupConfig{
+		SandboxHome:    t.TempDir(),
+		CommandCWD:     workspace,
+		WorkspaceRoots: []string{workspace},
+		PermissionProfile: PermissionProfile{
+			FileSystem: FileSystemPolicy{
+				Kind:       FileSystemRestricted,
+				WriteRoots: []WritableRoot{{Root: workspace}, {Root: runtimeRoot}},
+			},
+			Network: NetworkPolicy{Mode: NetworkDeny},
+		},
+	}
+	// Set up once, as `zero sandbox setup` would (the grant is explicit).
+	if _, err := WriteWindowsSandboxSetupMarker(setup); err != nil {
+		t.Fatalf("WriteWindowsSandboxSetupMarker: %v", err)
+	}
+	// The runner's producer appends nothing: the grant is already there.
+	command := setup
+	command.PermissionProfile = permissionProfileWithRuntime(setup.PermissionProfile, SandboxRuntime{Root: runtimeRoot})
+	if got := len(command.PermissionProfile.FileSystem.WriteRoots); got != 2 {
+		t.Fatalf("fixture invalid: producer appended a root; got %d entries", got)
+	}
+	if err := ValidateWindowsSandboxSetupMarker(command); err != nil {
+		t.Fatalf("pre-existing explicit grant was removed from the command marker: %v", err)
+	}
+	// The marker itself must be identical with and without the runtime root.
+	without, err := BuildWindowsSandboxSetupMarker(setup)
+	if err != nil {
+		t.Fatalf("BuildWindowsSandboxSetupMarker without runtime: %v", err)
+	}
+	with, err := BuildWindowsSandboxSetupMarker(command)
+	if err != nil {
+		t.Fatalf("BuildWindowsSandboxSetupMarker with runtime: %v", err)
+	}
+	if without != with {
+		t.Fatalf("markers differ with pre-existing runtime grant: %+v vs %+v", without, with)
+	}
+	// The setup profile must be untouched (no mutation through the copy).
+	if got := len(setup.PermissionProfile.FileSystem.WriteRoots); got != 2 {
+		t.Fatalf("setup profile write roots = %d, want 2 (marker must not mutate the profile)", got)
 	}
 }
 

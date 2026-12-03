@@ -173,12 +173,15 @@ func WindowsSandboxSetupConfigFromCommand(config WindowsSandboxCommandConfig) Wi
 
 // markerCommandConfig returns the command config used to fingerprint the
 // setup marker: a copy of config whose permission profile no longer contains
-// the sandbox runtime root appended by permissionProfileWithRuntime. The
-// caller's profile is never mutated.
+// the sandbox runtime root appended by permissionProfileWithRuntime. Only an
+// entry known to have been introduced by runtime augmentation is removed
+// (SandboxRuntime.Appended): a pre-existing explicit grant for the same root
+// stays, because the setup profile contains it too. The caller's profile is
+// never mutated.
 func markerCommandConfig(config WindowsSandboxSetupConfig) WindowsSandboxCommandConfig {
 	command := config.commandConfig()
 	runtime := command.PermissionProfile.Runtime
-	if runtime == nil {
+	if runtime == nil || !runtime.Appended {
 		return command
 	}
 	root := windowsCapabilityPathKey(runtime.Root)
