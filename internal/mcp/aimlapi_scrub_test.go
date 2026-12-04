@@ -20,6 +20,18 @@ import (
 // it; a shape pattern would leave it alone.
 const scrubTestKey = "aiml0123456789abcdef0123456789abcd"
 
+func TestAIMLAPIErrorRedactionPreservesInitializeRejection(t *testing.T) {
+	original := &initializeHTTPRejection{cause: fmt.Errorf("HTTP 422: server echoed %s", scrubTestKey)}
+	scrubbed := scrubAIMLAPIKeyError(original, scrubTestKey)
+	var rejected *initializeHTTPRejection
+	if !errors.As(scrubbed, &rejected) {
+		t.Fatalf("sanitized initialize rejection lost its retry classification: %v", scrubbed)
+	}
+	for cause := scrubbed; cause != nil; cause = errors.Unwrap(cause) {
+		assertNoPartOf(t, cause.Error(), scrubTestKey)
+	}
+}
+
 // aimlapiEcho stands in for mcp.aimlapi.com over streamable HTTP. It answers
 // each JSON-RPC request with reply(method, id), as a JSON body or as one SSE
 // event, and records the Authorization header every request carried.
@@ -495,7 +507,7 @@ func TestAIMLAPIMCPScrubsEveryKeySentAcrossRedirectHops(t *testing.T) {
 		{
 			name:     "status body after a hop that dropped the key",
 			location: "https://user@mcp.aimlapi.com/mcp",
-			wantHops: 2,
+			wantHops: 3,
 			second: func(request *http.Request, _ json.RawMessage) (*http.Response, error) {
 				return fakeHTTPResponse(request, http.StatusPaymentRequired, `{"error":"invalid credential `+first+`"}`), nil
 			},
@@ -531,6 +543,9 @@ func TestAIMLAPIMCPScrubsEveryKeySentAcrossRedirectHops(t *testing.T) {
 			// With no key, net/http fills Basic auth from the hop's own userinfo.
 			if tc.hopKey == "" && (strings.Contains(auth[1], first) || strings.Contains(auth[1], second)) {
 				t.Fatalf("redirect hop Authorization = %q, want no automatic key", auth[1])
+			}
+			if tc.hopKey == "" && auth[2] != "Bearer "+second {
+				t.Fatalf("legacy retry Authorization = %q, want the current key on the original endpoint", auth[2])
 			}
 			if err == nil {
 				t.Fatal("initialize succeeded against a failing server")

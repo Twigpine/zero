@@ -238,9 +238,8 @@ func scrubAIMLAPIKeysFromValue(value any, keys []string) (any, bool) {
 // scrubAIMLAPIKeyError returns err with the injected keys removed from its text.
 // An error the keys do not appear in keeps its chain. One they do appear in is
 // replaced by its scrubbed text, because its chain still holds the key (a
-// *url.Error keeps the URL the server chose); the replacement unwraps only to
-// the context sentinel the original matched, so a cancellation still reads as
-// one.
+// *url.Error keeps the URL the server chose). Only a context sentinel or a
+// sanitized initialize-rejection classification survives, never that chain.
 func scrubAIMLAPIKeyError(err error, keys ...string) error {
 	if err == nil || len(keys) == 0 {
 		return err
@@ -255,6 +254,12 @@ func scrubAIMLAPIKeyError(err error, keys ...string) error {
 		if errors.Is(err, sentinel) {
 			replacement.cause = sentinel
 			break
+		}
+	}
+	if replacement.cause == nil {
+		var rejected *initializeHTTPRejection
+		if errors.As(err, &rejected) {
+			replacement.cause = &initializeHTTPRejection{cause: errors.New(scrubbed)}
 		}
 	}
 	return replacement
