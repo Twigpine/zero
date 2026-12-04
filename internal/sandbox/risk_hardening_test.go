@@ -327,3 +327,37 @@ func TestClassifyBenignCommandStaysClean(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyUnparseableGHCommands(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		network bool
+	}{
+		{name: "unparseable gh pr list", command: `if %ERRORLEVEL% == 0 gh pr list`, network: true},
+		{name: "unparseable gh issue view", command: `if %ERRORLEVEL% == 0 gh issue view 5`, network: true},
+		{name: "unparseable gh run watch", command: `if %ERRORLEVEL% == 0 gh run watch`, network: true},
+		{name: "unparseable quoted gh.exe path", command: `if %ERRORLEVEL% == 0 "C:\Program Files\GitHub CLI\gh.exe" pr list`, network: true},
+		{name: "unparseable cmd /c quoted gh api", command: `if %ERRORLEVEL% == 0 cmd /c "gh api /user"`, network: true},
+		{name: "unparseable powershell quoted gh api", command: `if %ERRORLEVEL% == 0 powershell -Command "gh api /user"`, network: true},
+		{name: "unparseable pwsh quoted gh release download", command: `if %ERRORLEVEL% == 0 pwsh -c "gh release download v1"`, network: true},
+		{name: "unparseable echo backtick gh api", command: "if %ERRORLEVEL% == 0 echo `gh api /user`", network: true},
+		{name: "unparseable @gh api", command: `@gh api /user & if 1==1 echo done`, network: true},
+		{name: "unparseable if defined bash gh api", command: `if defined bash gh api /user`, network: true},
+		{name: "unparseable for /f gh api", command: `if %ERRORLEVEL% == 0 for /f %i in ('gh api /user') do echo %i`, network: true},
+		{name: "unparseable FOR /F gh release download", command: `if %ERRORLEVEL% == 0 FOR /F "tokens=*" %i IN ('gh release download v1') DO echo %i`, network: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			risk := classifyCommand(tc.command)
+			if !HasRiskCategory(risk, "unparseable_command") {
+				t.Fatalf("Classify(%q) = categories %v, want unparseable_command", tc.command, risk.Categories)
+			}
+			hasNet := HasRiskCategory(risk, "network")
+			if hasNet != tc.network {
+				t.Fatalf("Classify(%q) network = %v, want %v (risk = %s, categories %v)",
+					tc.command, hasNet, tc.network, risk.Level, risk.Categories)
+			}
+		})
+	}
+}

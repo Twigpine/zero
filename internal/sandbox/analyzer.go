@@ -304,7 +304,7 @@ func commandUsesNetwork(prog string, args []*syntax.Word) bool {
 	case "git":
 		return gitUsesNetwork(words)
 	case "gh":
-		return ghUsesNetwork(words)
+		return ghUsesNetwork(args)
 	default:
 		return false
 	}
@@ -570,14 +570,25 @@ func pythonModuleRunsLocalServer(words []string) bool {
 	return false
 }
 
-func ghUsesNetwork(words []string) bool {
-	first := firstSubcommand(words, nil)
-	if first == "api" {
+func ghUsesNetwork(args []*syntax.Word) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if !isLiteralWord(args[0]) {
 		return true
 	}
-	second := secondSubcommand(words)
-	return (first == "release" && second == "download") ||
-		(first == "repo" && second == "clone")
+	switch wordText(args[0]) {
+	case "help", "version", "completion", "config", "alias":
+		return false
+	case "extension", "ext", "extensions":
+		if len(args) < 2 || !isLiteralWord(args[1]) {
+			return true
+		}
+		sub := wordText(args[1])
+		return sub != "list" && sub != "ls"
+	default:
+		return true
+	}
 }
 
 func secondSubcommand(words []string) string {
