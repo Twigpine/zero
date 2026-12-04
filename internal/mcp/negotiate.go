@@ -64,10 +64,13 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 		if !errors.As(err, &rejected) && !errors.As(err, &httpRejected) {
 			return "", firstError
 		}
+		if httpRejected != nil && httpRejected.unrelated {
+			return "", firstError
+		}
 		next := ""
 		if rejected != nil {
 			advertised, versionError := advertisedProtocolVersions(rejected)
-			if !versionError && unrelatedInitializeRejection(rejected) {
+			if unrelatedInitializeRejection(rejected) {
 				return "", firstError
 			}
 			if versionError {
