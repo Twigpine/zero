@@ -651,7 +651,11 @@ func (client *remoteSSEClient) failPending(err error) {
 // Servers may reject an initialize proposal with any HTTP error status.
 // Preserve JSON-RPC error data for negotiation, while authentication failures
 // retain the ordinary diagnostics and credential-body policy without a retry.
-type initializeHTTPRejection struct{ cause error }
+type initializeHTTPRejection struct {
+	cause error
+	// Only strings from clientProtocolVersions may be retained here.
+	versions []string
+}
 
 func (err *initializeHTTPRejection) Error() string { return err.cause.Error() }
 func (err *initializeHTTPRejection) Unwrap() error { return err.cause }
@@ -661,9 +665,7 @@ func httpRPCStatusError(server Server, response *http.Response, request rpcMessa
 		response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		return httpStatusError(server, response)
 	}
-	if sentAIMLAPIServiceKey(server, response.Request) {
-		return &initializeHTTPRejection{cause: httpStatusError(server, response)}
-	}
+	omitBody := sentAIMLAPIServiceKey(server, response.Request)
 	const maxErrorBytes = 64 * 1024
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxErrorBytes+1))
 	// The caller already deferred closing the original body. Restore these
@@ -674,6 +676,18 @@ func httpRPCStatusError(server Server, response *http.Response, request rpcMessa
 	if readErr == nil && len(body) <= maxErrorBytes && json.Unmarshal(body, &rejected) == nil &&
 		rejected.JSONRPC == "2.0" && !rejected.isRequestOrNotification() && rejected.Error != nil &&
 		(rejected.ID == nil || (validID && rpcIDMatches(rejected.ID, expectedID))) {
+		if omitBody {
+			// Keep server text and error data out of the entire error chain.
+			// Negotiation only needs the intersection with our fixed versions.
+			safe := &initializeHTTPRejection{cause: httpStatusError(server, response)}
+			advertised, _ := advertisedProtocolVersions(rejected.Error)
+			for _, version := range clientProtocolVersions {
+				if advertised[version] {
+					safe.versions = append(safe.versions, version)
+				}
+			}
+			return safe
+		}
 		rejected = scrubAIMLAPIKeys(rejected, keys...)
 		return fmt.Errorf("MCP %s server %s returned HTTP %d: %w", server.Type, server.Name, response.StatusCode, rejected.Error)
 	}

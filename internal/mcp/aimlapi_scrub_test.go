@@ -21,11 +21,14 @@ import (
 const scrubTestKey = "aiml0123456789abcdef0123456789abcd"
 
 func TestAIMLAPIErrorRedactionPreservesInitializeRejection(t *testing.T) {
-	original := &initializeHTTPRejection{cause: fmt.Errorf("HTTP 422: server echoed %s", scrubTestKey)}
+	original := &initializeHTTPRejection{cause: fmt.Errorf("HTTP 422: server echoed %s", scrubTestKey), versions: []string{"2025-06-18"}}
 	scrubbed := scrubAIMLAPIKeyError(original, scrubTestKey)
 	var rejected *initializeHTTPRejection
 	if !errors.As(scrubbed, &rejected) {
 		t.Fatalf("sanitized initialize rejection lost its retry classification: %v", scrubbed)
+	}
+	if len(rejected.versions) != 1 || rejected.versions[0] != "2025-06-18" {
+		t.Fatalf("sanitized initialize rejection lost its safe version hints: %v", rejected.versions)
 	}
 	for cause := scrubbed; cause != nil; cause = errors.Unwrap(cause) {
 		assertNoPartOf(t, cause.Error(), scrubTestKey)

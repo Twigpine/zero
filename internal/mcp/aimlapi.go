@@ -259,7 +259,7 @@ func scrubAIMLAPIKeyError(err error, keys ...string) error {
 	if replacement.cause == nil {
 		var rejected *initializeHTTPRejection
 		if errors.As(err, &rejected) {
-			replacement.cause = &initializeHTTPRejection{cause: errors.New(scrubbed)}
+			replacement.cause = &initializeHTTPRejection{cause: errors.New(scrubbed), versions: append([]string(nil), rejected.versions...)}
 		}
 	}
 	return replacement
