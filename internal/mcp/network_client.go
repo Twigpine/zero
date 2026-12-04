@@ -648,16 +648,17 @@ func (client *remoteSSEClient) failPending(err error) {
 	}
 }
 
-// Some servers return a JSON-RPC version rejection with HTTP 400 instead of a
-// successful transport response. Preserve that error for negotiation. Other
-// HTTP failures retain the existing diagnostics and credential-body policy.
+// Servers may reject an initialize proposal with any HTTP error status.
+// Preserve JSON-RPC error data for negotiation, while authentication failures
+// retain the ordinary diagnostics and credential-body policy without a retry.
 type initializeHTTPRejection struct{ cause error }
 
 func (err *initializeHTTPRejection) Error() string { return err.cause.Error() }
 func (err *initializeHTTPRejection) Unwrap() error { return err.cause }
 
 func httpRPCStatusError(server Server, response *http.Response, request rpcMessage, keys ...string) error {
-	if request.Method != "initialize" || response.StatusCode != http.StatusBadRequest {
+	if request.Method != "initialize" || response.StatusCode < http.StatusBadRequest ||
+		response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		return httpStatusError(server, response)
 	}
 	if sentAIMLAPIServiceKey(server, response.Request) {

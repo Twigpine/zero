@@ -215,6 +215,19 @@ func TestHTTPVersionRejectionRequiresMatchingRPCResponse(t *testing.T) {
 	}
 }
 
+func TestHTTPVersionErrorsAreDecodedOnlyDuringInitialization(t *testing.T) {
+	for _, status := range []int{406, 422, 500} {
+		for _, method := range []string{"initialize", "tools/call"} {
+			response := fakeHTTPResponse(nil, status, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params","data":{"supported":["2024-11-05"]}}}`)
+			err := httpRPCStatusError(Server{Name: "versions", Type: ServerTypeHTTP}, response, rpcMessage{ID: 1, Method: method})
+			var rpc *rpcError
+			if got := errors.As(err, &rpc); got != (method == "initialize") {
+				t.Fatalf("HTTP %d method %s: typed RPC error=%v, error=%v", status, method, got, err)
+			}
+		}
+	}
+}
+
 func TestHTTPVersionRejectionScrubsJSONEncodedServiceKeys(t *testing.T) {
 	const key = "review-fake-injected-service-key"
 	response := fakeHTTPResponse(nil, 400, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params","data":{"detail":"Unsupported protocol version","echo":"\u0072eview-fake-injected-service-key"}}}`)
