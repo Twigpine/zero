@@ -17,6 +17,7 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 	for _, mode := range []string{
 		"counteroffer", "spec_error", "spec_error_400", "no_list", "invalid_params",
 		"must_be", "plain_400", "supported_message", "missing_version", "old_counteroffer", "echo",
+		"validation_422", "spec_error_422", "plain_406", "plain_500",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
@@ -62,13 +63,18 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 					writeHTTPRPCResponse(t, w, message.ID, map[string]any{"protocolVersion": params.Version})
 					return
 				}
-				if mode == "plain_400" {
-					http.Error(w, "legacy server refused the proposal", http.StatusBadRequest)
+				status := map[string]int{"plain_400": 400, "validation_422": 422, "plain_406": 406, "plain_500": 500}[mode]
+				if status != 0 {
+					body := "legacy server refused the proposal"
+					if mode == "validation_422" {
+						body = `{"detail":[{"loc":["body","params","protocolVersion"],"msg":"unsupported value"}]}`
+					}
+					http.Error(w, body, status)
 					return
 				}
 				rejection := map[string]any{"code": -32602, "message": "Unsupported protocol version"}
 				switch mode {
-				case "spec_error", "spec_error_400":
+				case "spec_error", "spec_error_400", "spec_error_422":
 					rejection["data"] = map[string]any{"supported": []string{"2024-11-05"}, "requested": params.Version}
 				case "invalid_params":
 					rejection["message"] = "Invalid params"
@@ -80,6 +86,8 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				if mode == "spec_error_400" {
 					w.WriteHeader(http.StatusBadRequest)
+				} else if mode == "spec_error_422" {
+					w.WriteHeader(http.StatusUnprocessableEntity)
 				}
 				if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": message.ID, "error": rejection}); err != nil {
 					t.Error(err)
@@ -120,25 +128,36 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 
 func TestHTTPProtocolAuthenticationFailureIsNotRetried(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
-		var mu sync.Mutex
-		calls := 0
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, structured := range []bool{false, true} {
+			var mu sync.Mutex
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls++
+				if structured {
+					message := readHTTPRPCMessage(t, r)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": message.ID,
+						"error": map[string]any{"code": -32602, "message": "Unsupported protocol version",
+							"data": map[string]any{"supported": []string{"2024-11-05"}}}})
+				} else {
+					http.Error(w, "authentication refused", status)
+				}
+			}))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			client, err := Connect(ctx, Server{Name: "auth-refusal", Type: ServerTypeHTTP, URL: server.URL})
+			if client != nil {
+				_ = client.Close()
+			}
+			cancel()
+			server.Close()
 			mu.Lock()
-			defer mu.Unlock()
-			calls++
-			http.Error(w, "authentication refused", status)
-		}))
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		client, err := Connect(ctx, Server{Name: "auth-refusal", Type: ServerTypeHTTP, URL: server.URL})
-		if client != nil {
-			_ = client.Close()
+			if err == nil || calls != 1 {
+				t.Errorf("HTTP %d: calls=%d error=%v; want one failed request", status, calls, err)
+			}
+			mu.Unlock()
 		}
-		cancel()
-		server.Close()
-		mu.Lock()
-		if err == nil || calls != 1 {
-			t.Errorf("HTTP %d: calls=%d error=%v; want one failed request", status, calls, err)
-		}
-		mu.Unlock()
 	}
 }
