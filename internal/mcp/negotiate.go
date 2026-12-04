@@ -79,6 +79,14 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 				}
 			}
 		}
+		if next == "" && httpRejected != nil {
+			for _, candidate := range httpRejected.versions {
+				if !tried[candidate] {
+					next = candidate
+					break
+				}
+			}
+		}
 		// A legacy server may reject a newer proposal without advertising a
 		// version at all. Try the version main used once before giving up.
 		if next == "" && !tried[legacyProtocolVersion] {
