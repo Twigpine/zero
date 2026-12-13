@@ -209,7 +209,7 @@ func (client *networkClient) request(ctx context.Context, method string, params 
 	if err != nil {
 		return err
 	}
-	message, err := client.post(ctx, rpcMessage{
+	message, sessionID, err := client.post(ctx, rpcMessage{
 		JSONRPC: "2.0",
 		ID:      id,
 		Method:  method,
@@ -231,6 +231,11 @@ func (client *networkClient) request(ctx context.Context, method string, params 
 		if err := json.Unmarshal(message.Result, target); err != nil {
 			return fmt.Errorf("decode MCP %s result: %w", method, err)
 		}
+	}
+	if method == "initialize" {
+		// A rejected proposal must not assign a session to its retry. Publish
+		// the candidate only after the initialize response has been validated.
+		client.sessionID = sessionID
 	}
 	return nil
 }
@@ -308,7 +313,7 @@ func (client *networkClient) notify(ctx context.Context, method string, params a
 	if err != nil {
 		return err
 	}
-	_, err = client.post(ctx, rpcMessage{
+	_, _, err = client.post(ctx, rpcMessage{
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  rawParams,
@@ -332,10 +337,10 @@ func (client *remoteSSEClient) notify(ctx context.Context, method string, params
 	return err
 }
 
-func (client *networkClient) post(ctx context.Context, message rpcMessage, expectResponse bool) (result rpcMessage, err error) {
+func (client *networkClient) post(ctx context.Context, message rpcMessage, expectResponse bool) (result rpcMessage, sessionID string, err error) {
 	body, err := json.Marshal(message)
 	if err != nil {
-		return rpcMessage{}, err
+		return rpcMessage{}, "", err
 	}
 	ctx, sent := withAIMLAPISentKeys(ctx)
 	// From here an error can quote the server or a URL it chose, a redirect
@@ -344,7 +349,7 @@ func (client *networkClient) post(ctx context.Context, message rpcMessage, expec
 	defer func() { err = scrubAIMLAPIKeyError(err, sent.list()...) }()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.server.URL, bytes.NewReader(body))
 	if err != nil {
-		return rpcMessage{}, fmt.Errorf("create MCP %s request for %s: %w", client.server.Type, client.server.Name, err)
+		return rpcMessage{}, "", fmt.Errorf("create MCP %s request for %s: %w", client.server.Type, client.server.Name, err)
 	}
 	client.applyHeaders(request)
 	if message.Method == "initialize" {
@@ -353,28 +358,25 @@ func (client *networkClient) post(ctx context.Context, message rpcMessage, expec
 
 	response, err := client.client.Do(request)
 	if err != nil {
-		return rpcMessage{}, fmt.Errorf("call MCP %s server %s: %w", client.server.Type, client.server.Name, err)
+		return rpcMessage{}, "", fmt.Errorf("call MCP %s server %s: %w", client.server.Type, client.server.Name, err)
 	}
 	defer closeResponseBody(&err, client.server, response.Body)
 
-	if sessionID := strings.TrimSpace(response.Header.Get("Mcp-Session-Id")); sessionID != "" {
-		client.sessionID = sessionID
-	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return rpcMessage{}, httpRPCStatusError(client.server, response, message, sent.list()...)
+		return rpcMessage{}, "", httpRPCStatusError(client.server, response, message, sent.list()...)
 	}
 	if !expectResponse {
 		_, _ = io.Copy(io.Discard, response.Body)
-		return rpcMessage{}, nil
+		return rpcMessage{}, "", nil
 	}
 	if response.StatusCode == http.StatusNoContent {
-		return rpcMessage{}, fmt.Errorf("MCP %s server %s returned no response body", client.server.Type, client.server.Name)
+		return rpcMessage{}, "", fmt.Errorf("MCP %s server %s returned no response body", client.server.Type, client.server.Name)
 	}
 	decoded, err := client.decodeResponse(response)
 	if err != nil {
-		return rpcMessage{}, err
+		return rpcMessage{}, "", err
 	}
-	return scrubAIMLAPIKeys(decoded, sent.list()...), nil
+	return scrubAIMLAPIKeys(decoded, sent.list()...), strings.TrimSpace(response.Header.Get("Mcp-Session-Id")), nil
 }
 
 func (client *remoteSSEClient) openStream(ctx context.Context) (err error) {

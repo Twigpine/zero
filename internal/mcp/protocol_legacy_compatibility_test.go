@@ -18,16 +18,21 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 		"counteroffer", "spec_error", "spec_error_400", "no_list", "invalid_params",
 		"must_be", "plain_400", "supported_message", "missing_version", "old_counteroffer", "echo",
 		"validation_422", "spec_error_422", "plain_406", "plain_500",
+		"rejected_session_200", "rejected_session_400",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
 			var proposals []string
 			var initialized bool
+			rejectedSession := strings.HasPrefix(mode, "rejected_session_")
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
 				message := readHTTPRPCMessage(t, r)
 				if message.Method != "initialize" {
+					if rejectedSession && r.Header.Get("Mcp-Session-Id") != "accepted-session" {
+						t.Errorf("%s session = %q, want accepted-session", message.Method, r.Header.Get("Mcp-Session-Id"))
+					}
 					if message.Method == "notifications/initialized" {
 						initialized = true
 						w.WriteHeader(http.StatusAccepted)
@@ -45,6 +50,13 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 					return
 				}
 				proposals = append(proposals, params.Version)
+				if rejectedSession {
+					if id := r.Header.Get("Mcp-Session-Id"); id != "" {
+						http.Error(w, "initialize reused a rejected session: "+id, http.StatusNotFound)
+						return
+					}
+					w.Header().Set("Mcp-Session-Id", "rejected-session")
+				}
 				switch mode {
 				case "counteroffer":
 					writeHTTPRPCResponse(t, w, message.ID, map[string]any{"protocolVersion": "2024-11-05"})
@@ -60,6 +72,9 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 					return
 				}
 				if params.Version == "2024-11-05" {
+					if rejectedSession {
+						w.Header().Set("Mcp-Session-Id", "accepted-session")
+					}
 					writeHTTPRPCResponse(t, w, message.ID, map[string]any{"protocolVersion": params.Version})
 					return
 				}
@@ -74,7 +89,7 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 				}
 				rejection := map[string]any{"code": -32602, "message": "Unsupported protocol version"}
 				switch mode {
-				case "spec_error", "spec_error_400", "spec_error_422":
+				case "spec_error", "spec_error_400", "spec_error_422", "rejected_session_200", "rejected_session_400":
 					rejection["data"] = map[string]any{"supported": []string{"2024-11-05"}, "requested": params.Version}
 				case "invalid_params":
 					rejection["message"] = "Invalid params"
@@ -84,7 +99,7 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 					rejection["message"] = "Unsupported protocol version. Supported versions: 2024-11-05"
 				}
 				w.Header().Set("Content-Type", "application/json")
-				if mode == "spec_error_400" {
+				if mode == "spec_error_400" || mode == "rejected_session_400" {
 					w.WriteHeader(http.StatusBadRequest)
 				} else if mode == "spec_error_422" {
 					w.WriteHeader(http.StatusUnprocessableEntity)
@@ -159,5 +174,71 @@ func TestHTTPProtocolAuthenticationFailureIsNotRetried(t *testing.T) {
 			}
 			mu.Unlock()
 		}
+	}
+}
+
+func TestHTTPInitializeSessionRequiresAValidatedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{"accepted", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}`, ""},
+		{"RPC rejection", `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid params"}}`, "failed"},
+		{"wrong response ID", `{"jsonrpc":"2.0","id":2,"result":{}}`, "response id mismatch"},
+		{"server request", `{"jsonrpc":"2.0","id":1,"method":"server/request","result":{}}`, "got method"},
+		{"malformed result", `{"jsonrpc":"2.0","id":1,"result":"not an object"}`, "decode MCP initialize result"},
+		{"invalid JSON", `{`, "decode MCP http response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Mcp-Session-Id", "candidate-session")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client := &networkClient{server: Server{Name: "session-validation", Type: ServerTypeHTTP, URL: server.URL}, client: server.Client(), nextID: 1}
+			var result struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			err := client.request(context.Background(), "initialize", map[string]any{"protocolVersion": "2024-11-05"}, &result)
+			wantSession := "candidate-session"
+			if tc.wantError != "" {
+				wantSession = ""
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("error=%v; want %s", err, tc.wantError)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if client.sessionID != wantSession {
+				t.Fatalf("session=%q; want %q", client.sessionID, wantSession)
+			}
+		})
+	}
+}
+
+func TestHTTPSessionIsNotReplacedByOrdinaryResponses(t *testing.T) {
+	for _, method := range []string{"tools/list", "notifications/initialized"} {
+		t.Run(method, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Mcp-Session-Id", "unexpected-session")
+				writeHTTPRPCResponse(t, w, 1, map[string]any{})
+			}))
+			defer server.Close()
+			client := &networkClient{server: Server{Name: "session-stability", Type: ServerTypeHTTP, URL: server.URL}, client: server.Client(), nextID: 1, sessionID: "accepted-session"}
+			var err error
+			if strings.HasPrefix(method, "notifications/") {
+				err = client.notify(context.Background(), method, map[string]any{})
+			} else {
+				err = client.request(context.Background(), method, map[string]any{}, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if client.sessionID != "accepted-session" {
+				t.Fatalf("%s replaced session with %q", method, client.sessionID)
+			}
+		})
 	}
 }
