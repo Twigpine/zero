@@ -1,6 +1,6 @@
 module github.com/Twigpine/zero
 
-go 1.26.11
+go 1.26.12
 
 require (
 	charm.land/bubbles/v2 v2.1.1
