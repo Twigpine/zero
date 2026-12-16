@@ -171,8 +171,50 @@ func WindowsSandboxSetupConfigFromCommand(config WindowsSandboxCommandConfig) Wi
 	}
 }
 
+// markerCommandConfig returns the command config used to fingerprint the
+// setup marker: a copy of config whose permission profile no longer contains
+// the sandbox runtime root appended by permissionProfileWithRuntime. Only an
+// entry known to have been introduced by runtime augmentation is removed
+// (SandboxRuntime.Appended): a pre-existing explicit grant for the same root
+// stays, because the setup profile contains it too. The caller's profile is
+// never mutated.
+func markerCommandConfig(config WindowsSandboxSetupConfig) WindowsSandboxCommandConfig {
+	command := config.commandConfig()
+	runtime := command.PermissionProfile.Runtime
+	if runtime == nil || !runtime.Appended {
+		return command
+	}
+	root := windowsCapabilityPathKey(runtime.Root)
+	if root == "" {
+		return command
+	}
+	roots := command.PermissionProfile.FileSystem.WriteRoots
+	if n := len(roots); n > 0 && windowsCapabilityPathKey(roots[n-1].Root) == root && !windowsRootMatchesWorkspace(runtime.Root, config.WorkspaceRoots) {
+		// permissionProfileWithRuntime appends the runtime root at the end
+		// of WriteRoots, only when it is not already present. Strip
+		// exactly that appended entry: a root that merely coincides with
+		// the runtime root — e.g. the workspace root itself — must stay,
+		// because the setup profile contains it too.
+		trimmed := make([]WritableRoot, n-1)
+		copy(trimmed, roots[:n-1])
+		command.PermissionProfile.FileSystem.WriteRoots = trimmed
+	}
+	return command
+}
+
 func BuildWindowsSandboxSetupMarker(config WindowsSandboxSetupConfig) (WindowsSandboxSetupMarker, error) {
-	plan, err := BuildWindowsACLPlan(config.commandConfig())
+	// The marker must be computable from the same inputs on both sides:
+	// `zero sandbox setup` writes it from a profile that never carries a
+	// runtime root, while every real command validates it from a profile to
+	// which the runner appended one (permissionProfileWithRuntime). For
+	// workspaces containing the user cache directory the fallback runtime
+	// root is additionally random per process, so no stored marker could
+	// ever match a plan that includes it. The runtime root is therefore
+	// excluded from the marker fingerprint only — the execution ACL plan
+	// still applies its ACLs and the restricted token still carries its
+	// capability SID.
+	markerConfig := markerCommandConfig(config)
+	plan, err := BuildWindowsACLPlan(markerConfig)
 	if err != nil {
 		return WindowsSandboxSetupMarker{}, err
 	}
@@ -183,7 +225,7 @@ func BuildWindowsSandboxSetupMarker(config WindowsSandboxSetupConfig) (WindowsSa
 	// Fingerprint the mode-INDEPENDENT network infrastructure (block filters
 	// scoped to the offline-marker SID), NOT the per-command network mode, so the
 	// marker validates for both allow and deny commands against this one setup.
-	infraPlan, err := BuildWindowsNetworkInfraPlan(config.commandConfig())
+	infraPlan, err := BuildWindowsNetworkInfraPlan(markerConfig)
 	if err != nil {
 		return WindowsSandboxSetupMarker{}, err
 	}
@@ -260,7 +302,7 @@ func ValidateWindowsSandboxSetupMarker(config WindowsSandboxSetupConfig) error {
 		return fmt.Errorf("windows sandbox setup is out of date: schema %d, want %d", actual.SchemaVersion, expected.SchemaVersion)
 	}
 	if actual.ACLPlanHash != expected.ACLPlanHash || actual.ACLPlanEntries != expected.ACLPlanEntries {
-		return errors.New("windows sandbox setup is out of date: permission roots or deny lists changed")
+		return fmt.Errorf("windows sandbox setup is out of date: permission roots or deny lists changed (acl entries %d, want %d; acl plan hash %s, want %s)", actual.ACLPlanEntries, expected.ACLPlanEntries, actual.ACLPlanHash, expected.ACLPlanHash)
 	}
 	// Mode-agnostic: validate the provisioned infrastructure, never the
 	// per-command network mode — so an approved (allow) network command and an
