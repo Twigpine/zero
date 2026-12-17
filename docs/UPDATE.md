@@ -41,6 +41,12 @@ them explicitly; `zero upgrade` is `zero update` with `--apply` implied.
   The archive, checksum and detached `.sha256.sig` require HTTPS on every hop.
   A mirror must serve assets signed by the same key. Missing keys or signatures
   stop the update. A source build without a key needs a rebuild to upgrade.
+- Before replacing any binary or helper, Zero runs the signed candidate with
+  `--version` in its private extraction directory. It must exit successfully
+  within ten seconds and print `zero <checked-version>`. If the temporary
+  directory disallows execution, the update stops. On Linux or macOS, set
+  `TMPDIR` to a trusted, executable directory and retry.
+- Linux and macOS keep the previous main binary for [manual rollback](#standalone-rollback).
 - On Windows, the running executable is renamed aside and cleaned up on the
   next `zero update --apply` or `zero upgrade`, since it can't be overwritten
   while running.
@@ -78,6 +84,20 @@ Endpoint resolution order:
 Installer scripts download the matching release asset for the local platform and
 verify its `.sha256` file. If Zero is already installed, run `zero upgrade`
 instead of reinstalling.
+
+## Standalone rollback
+
+On Linux and macOS, Zero makes a hard link to the running binary in its install
+directory before refreshing helpers and replacing the executable. If the
+filesystem cannot create the link, the update stops. Each upgrade uses a fresh
+name such as `zero.zero-update-<id>.old`. Zero leaves older copies in place.
+The success message shows the previous binary's path, also available as
+`rollbackPath` in the JSON result.
+
+To roll back, verify the saved binary against a trusted copy of the previous
+release, then move it over the installed binary in the same directory. This
+restores only the main executable. Remove unneeded copies after confirming the
+new release works. A failure after the link is created may also leave a copy.
 
 ## Release signing
 
