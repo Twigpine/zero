@@ -93,7 +93,7 @@ func Apply(ctx context.Context, options Options) (ApplyResult, error) {
 			executablePath,
 		)
 	case InstallMethodNpm:
-		if err := applyNpmUpdate(ctx); err != nil {
+		if err := applyNpmUpdate(ctx, checkResult.LatestVersion); err != nil {
 			return ApplyResult{}, err
 		}
 		return ApplyResult{
@@ -134,16 +134,17 @@ func FormatApply(result ApplyResult) string {
 	return strings.Join(lines, "\n")
 }
 
-func applyNpmUpdate(ctx context.Context) error {
+func applyNpmUpdate(ctx context.Context, version string) error {
+	spec := npmPackageName + "@" + version
 	npmPath, err := exec.LookPath("npm")
 	if err != nil {
-		return fmt.Errorf("npm not found on PATH: reinstall with `npm install -g %s@latest`", npmPackageName)
+		return fmt.Errorf("npm not found on PATH: reinstall with `npm install -g %s`", spec)
 	}
-	command := exec.CommandContext(ctx, npmPath, "install", "-g", npmPackageName+"@latest")
+	command := exec.CommandContext(ctx, npmPath, "install", "-g", spec)
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	if err := command.Run(); err != nil {
-		return fmt.Errorf("npm install -g %s@latest: %w", npmPackageName, err)
+		return fmt.Errorf("npm install -g %s: %w", spec, err)
 	}
 	return nil
 }

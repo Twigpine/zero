@@ -355,8 +355,9 @@ See the [update guide](UPDATE.md) for update modes, flags, and platform details.
 overwriting a binary a package manager owns leaves that manager describing a
 version that is no longer there:
 
-- **npm**: runs `npm install -g @twigpine/zero@latest` for you. An install of
-  the old `@gitlawb/zero` package refuses instead and prints the steps in
+- **npm**: runs `npm install -g @twigpine/zero@<version>` for the version
+  returned by the release check. An install of the old `@gitlawb/zero` package
+  refuses instead and prints the steps in
   [Moving from @gitlawb/zero](#moving-from-gitlawbzero): that name gets no
   further releases, so npm would only reinstall the same version.
 - **Homebrew**: refuses, and tells you to run `brew upgrade zero`. Replacing the

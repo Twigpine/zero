@@ -240,7 +240,7 @@ func Format(result Result) string {
 			"Release: " + result.ReleaseURL,
 		}
 		lines = appendAssetLines(lines, result.ReleaseAsset)
-		lines = append(lines, upgradeGuidance(result.ReleaseAsset, result.SourceFlag, result.installMethod))
+		lines = append(lines, upgradeGuidance(result))
 		return strings.Join(lines, "\n")
 	}
 	lines := []string{
@@ -309,8 +309,9 @@ func publishedReleaseTarget(goos, goarch string) string {
 //
 // An asset with no target recorded is the ordinary current-platform check (the
 // target fields are only populated when a target was resolved).
-func upgradeGuidance(asset AssetCheck, sourceFlag string, installMethod InstallMethod) string {
-	target := releaseAssetTarget(asset)
+func upgradeGuidance(result Result) string {
+	sourceFlag, installMethod := result.SourceFlag, result.installMethod
+	target := releaseAssetTarget(result.ReleaseAsset)
 	local := localReleaseTarget()
 	if target != "" && target != local {
 		guidance := "Download and verify the " + target + " release asset and replace the zero binary on that machine."
@@ -348,7 +349,7 @@ func upgradeGuidance(asset AssetCheck, sourceFlag string, installMethod InstallM
 	}
 	if sourceFlag != "" {
 		if installMethod == InstallMethodNpm {
-			return "This npm-managed installation can be updated with `npm install -g " + npmPackageName + "@latest`, which installs the official npm package. The custom `" + sourceFlag + "` source only affects the release check and update gating, not the npm install source."
+			return "This npm-managed installation can be updated with `npm install -g " + npmPackageName + "@" + result.LatestVersion + "`. The custom `" + sourceFlag + "` source selects the version. npm uses its configured registry for the official package."
 		}
 		return "Run `zero upgrade " + sourceFlag + "` to install from the source this check used; a bare `zero upgrade` does not repeat that explicit source flag."
 	}

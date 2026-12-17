@@ -28,9 +28,11 @@ them explicitly; `zero upgrade` is `zero update` with `--apply` implied.
 
 `--apply` installs the update in place:
 
-- npm installs delegate to `npm install -g @twigpine/zero@latest`. An install
-  of the old `@gitlawb/zero` package refuses, without a release check, and
-  prints the steps to switch to `@twigpine/zero` (see
+- npm installs run `npm install -g @twigpine/zero@<version>` with the exact
+  version returned by the check. If that version is unavailable, the upgrade
+  fails without falling back to `latest`. An install of the old `@gitlawb/zero`
+  package refuses before the release check and prints the steps to switch to
+  `@twigpine/zero` (see
   [INSTALL.md](INSTALL.md#moving-from-gitlawbzero)); `--check` prints them
   too.
 - Standalone installs authenticate the versioned checksum using the Ed25519
@@ -44,10 +46,9 @@ them explicitly; `zero upgrade` is `zero update` with `--apply` implied.
   while running.
 - `--target` cannot be combined with `--apply`; it only applies to `--check`,
   since applying always installs onto the current machine.
-- `--repo` and `--endpoint` are ignored when applying to an npm-managed
-  install: that path delegates to `npm install -g @twigpine/zero@latest` and
-  takes its release from the npm registry, not from GitHub. They still apply to
-  `--check` there.
+- On npm installs, `--repo` and `--endpoint` select the release used to
+  determine the version. npm still fetches `@twigpine/zero` from its configured
+  registry.
 - `--json` serializes Zero's final result. For npm-managed installs, npm may
   also write progress output to stdout, so neither
   `zero update --apply --json` nor `zero upgrade --json` is guaranteed to
@@ -58,8 +59,8 @@ Useful flags:
 
 | Flag | Purpose |
 |---|---|
-| `--repo <owner/repo>` | Use another GitHub repository for `--check` and `--apply`/`upgrade`. Ignored by an npm-managed apply. |
-| `--endpoint <url\|owner/repo>` | Use a specific release API URL or repository slug for `--check` and `--apply`/`upgrade`. Ignored by an npm-managed apply. |
+| `--repo <owner/repo>` | Use another GitHub repository for `--check` and `--apply`/`upgrade`. |
+| `--endpoint <url\|owner/repo>` | Use a specific release API URL or repository slug for `--check` and `--apply`/`upgrade`. |
 | `--timeout <duration>` | Override the default release check timeout. |
 | `--target <platform-arch>` | Validate release metadata for another supported target (`--check` only). |
 
