@@ -81,7 +81,7 @@ func Resolve(options ResolveOptions) (ResolvedConfig, error) {
 		if err != nil {
 			return ResolvedConfig{}, err
 		}
-		if err := mergeProjectConfig(&cfg, fileConfig); err != nil {
+		if err := mergeProjectConfig(&cfg, fileConfig, options.TrustProjectProviders); err != nil {
 			return ResolvedConfig{}, err
 		}
 	}
@@ -314,18 +314,24 @@ func mergeConfig(dst *FileConfig, src FileConfig) {
 	}
 }
 
-func mergeProjectConfig(dst *FileConfig, src FileConfig) error {
+func mergeProjectConfig(dst *FileConfig, src FileConfig, trustProviders bool) error {
+	// Even an untrusted project can tighten the user's rate limits.
 	mergeModelRPM(&dst.ModelRPM, src.ModelRPM, true)
-	if activeProvider := strings.TrimSpace(src.ActiveProvider); activeProvider != "" {
-		dst.ActiveProvider = activeProvider
-	}
-	if src.MaxTurns > 0 {
-		dst.MaxTurns = src.MaxTurns
-		dst.maxTurnsSet = true
-	}
-	for _, provider := range src.Providers {
-		if err := mergeProjectProvider(dst, provider); err != nil {
-			return err
+	if trustProviders {
+		if activeProvider := strings.TrimSpace(src.ActiveProvider); activeProvider != "" {
+			dst.ActiveProvider = activeProvider
+		}
+		if src.MaxTurns > 0 {
+			dst.MaxTurns = src.MaxTurns
+			dst.maxTurnsSet = true
+		}
+		if src.Swarm.MaxTeamSize != 0 {
+			dst.Swarm.MaxTeamSize = src.Swarm.MaxTeamSize
+		}
+		for _, provider := range src.Providers {
+			if err := mergeProjectProvider(dst, provider); err != nil {
+				return err
+			}
 		}
 	}
 	if err := mergeProjectMCPConfig(&dst.MCP, src.MCP); err != nil {
@@ -366,9 +372,6 @@ func mergeProjectConfig(dst *FileConfig, src FileConfig) error {
 	if src.Tools.deferThresholdSet {
 		dst.Tools.DeferThreshold = src.Tools.DeferThreshold
 		dst.Tools.deferThresholdSet = true
-	}
-	if src.Swarm.MaxTeamSize != 0 {
-		dst.Swarm.MaxTeamSize = src.Swarm.MaxTeamSize
 	}
 	if inbound := strings.TrimSpace(src.CrossSessionInbound); inboundPolicyRank(inbound) > inboundPolicyRank(dst.CrossSessionInbound) {
 		dst.CrossSessionInbound = inbound

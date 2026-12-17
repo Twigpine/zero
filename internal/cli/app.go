@@ -146,6 +146,14 @@ func defaultAppDeps() appDeps {
 			if err != nil {
 				return config.ResolvedConfig{}, err
 			}
+			if options.ProjectConfigPath != "" {
+				trustRoot := workspaceRoot
+				if overrides.WorktreeSource != "" {
+					trustRoot = overrides.WorktreeSource
+				}
+				excludeProject, _ := resolveTrust(trustRoot)
+				options.TrustProjectProviders = !excludeProject
+			}
 			options.Overrides = overrides
 			return config.Resolve(options)
 		},

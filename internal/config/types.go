@@ -467,6 +467,9 @@ type ResolveOptions struct {
 	ProviderCommand   string
 	Env               map[string]string
 	Overrides         Overrides
+	// TrustProjectProviders permits the project to select or modify providers
+	// and set turn and swarm budgets. Callers must establish workspace trust first.
+	TrustProjectProviders bool
 	// ExcludeProject drops the project config layer (ProjectConfigPath) from MCP
 	// resolution when the workspace is untrusted, so a cloned repo's ./.zero/config.json
 	// cannot spawn stdio MCP servers. It is fail-closed: only a trusted workspace sets
@@ -475,6 +478,9 @@ type ResolveOptions struct {
 }
 
 type Overrides struct {
+	// WorktreeSource is the original launch directory for --worktree. Trust
+	// follows that directory even though the config is read from the worktree.
+	WorktreeSource      string
 	ActiveProvider      string
 	Providers           []ProviderProfile
 	Provider            ProviderProfile

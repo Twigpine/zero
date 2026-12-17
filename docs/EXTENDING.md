@@ -382,6 +382,8 @@ Five configuration sources, in precedence order (later sources override earlier 
 
 The user config holds things that should follow the user across projects (default provider, default model, theme). The project config holds things the team agreed on (provider catalog, sandbox policies, model restrictions).
 
+Review `.zero/config.json` before running `zero trust` in the workspace. Only a trusted workspace can add or change provider profiles, select the active provider or model, or set `maxTurns` and `swarm.maxTeamSize`. A project can still tighten rate limits and sandbox restrictions without trust.
+
 The sandbox `additionalWriteRoots` key is **ignored in project config** by design — a checked-out repo cannot widen its own sandbox. Set it in the user config or pass `--add-dir` per-invocation.
 
 ## 8. End-to-end example
