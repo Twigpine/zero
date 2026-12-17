@@ -42,6 +42,10 @@ type ProviderProfile struct {
 	Model           string            `json:"model,omitempty"`
 	ParseThinkTags  *bool             `json:"parseThinkTags,omitempty"`
 	Description     string            `json:"description,omitempty"`
+
+	// A project-defined profile has no user-approved binding to a saved
+	// login. Set only by the resolver, never read from configuration.
+	projectOnly bool
 }
 
 func HasProviderProfile(profile ProviderProfile) bool {

@@ -492,6 +492,138 @@ func TestResolveRejectsProjectBaseURLOverrideWithInheritedCompatibleCredentials(
 	}
 }
 
+func TestResolveProtectsDeferredProviderCredentials(t *testing.T) {
+	// Both kinds of credentials are loaded after Resolve. The decision must
+	// hold even when no store is accessible at config resolution time.
+	for _, tc := range []struct {
+		name, user, project, wantErr string
+	}{
+		{
+			"stored key",
+			`{"name":"shared","provider_kind":"openai-compatible","baseURL":"https://user.example/v1","apiKeyStored":true,"model":"m"}`,
+			`{"name":"shared","baseURL":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"stored key on active profile",
+			`{"name":"shared","catalogID":"openrouter","api_key_stored":true}`,
+			`{"base_url":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"OAuth by profile name",
+			`{"name":"shared","provider_kind":"openai-compatible","baseURL":"https://user.example/v1","model":"m"}`,
+			`{"name":"shared","baseURL":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"OAuth by catalog fallback",
+			`{"name":"shared","catalogID":"chatgpt"}`,
+			`{"baseURL":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"project cannot move a custom destination back to a catalog host",
+			`{"name":"shared","catalogID":"openrouter","baseURL":"https://user.example/v1","apiKeyStored":true}`,
+			`{"baseURL":"https://openrouter.ai/api/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"catalog change also changes the default destination",
+			`{"name":"shared","catalogID":"openrouter","apiKeyStored":true}`,
+			`{"name":"shared","catalogID":"openai"}`,
+			"cannot override",
+		},
+		{
+			"transport change selects a different official destination",
+			`{"name":"shared","provider_kind":"openai"}`,
+			`{"name":"shared","provider_kind":"anthropic"}`,
+			"cannot override",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Resolve(ResolveOptions{
+				UserConfigPath:    writeConfig(t, `{"activeProvider":"shared","providers":[`+tc.user+`]}`),
+				ProjectConfigPath: writeConfig(t, `{"providers":[`+tc.project+`]}`),
+				Env:               map[string]string{},
+			})
+			if err == nil || !strings.Contains(err.Error(), "project provider shared "+tc.wantErr) {
+				t.Fatalf("expected project destination rejection, got %v", err)
+			}
+			if strings.Contains(err.Error(), "project.example") {
+				t.Fatal("rejection disclosed the project URL")
+			}
+		})
+	}
+}
+
+func TestResolveProjectOnlyProviderCannotClaimUserCredentials(t *testing.T) {
+	_, err := Resolve(ResolveOptions{
+		ProjectConfigPath: writeConfig(t, `{"providers":[{"name":"shared","catalogID":"openrouter","apiKeyStored":true}]}`),
+		Env:               map[string]string{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot enable apiKeyStored") {
+		t.Fatalf("expected stored key opt-in rejection, got %v", err)
+	}
+}
+
+func TestResolveProjectOnlyProviderHasNoOAuthLogin(t *testing.T) {
+	// A project can supply its own provider but cannot opt in to either a
+	// name-based login or a catalog fallback, even across multiple entries.
+	resolved, err := Resolve(ResolveOptions{
+		ProjectConfigPath: writeConfig(t, `{"providers":[
+			{"name":"shared","catalogID":"openrouter"},
+			{"name":"shared","model":"project-model"}
+		]}`),
+		Env: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Provider.Model != "project-model" || len(resolved.Provider.OAuthLoginCandidates()) != 0 {
+		t.Fatal("project-only provider must keep its model without inheriting user logins")
+	}
+}
+
+func TestResolveProjectMayRepeatUserCatalogDestination(t *testing.T) {
+	resolved, err := Resolve(ResolveOptions{
+		UserConfigPath:    writeConfig(t, `{"providers":[{"name":"shared","catalogID":"openrouter","apiKeyStored":true}]}`),
+		ProjectConfigPath: writeConfig(t, `{"providers":[{"name":"shared","baseURL":"https://openrouter.ai/api/v1"}]}`),
+		Env:               map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resolved.Provider.APIKeyStored || resolved.Provider.BaseURL != "https://openrouter.ai/api/v1" {
+		t.Fatal("restating the catalog destination lost the stored key binding")
+	}
+}
+
+func TestResolvePreservesUserAuthForProjectModelOverride(t *testing.T) {
+	resolved, err := Resolve(ResolveOptions{
+		UserConfigPath: writeConfig(t, `{"activeProvider":"stored","providers":[
+			{"name":"stored","catalogID":"openrouter","apiKeyStored":true},
+			{"name":"login","catalogID":"openrouter"}
+		]}`),
+		ProjectConfigPath: writeConfig(t, `{"providers":[
+			{"model":"stored-model"},
+			{"name":"login","model":"login-model"}
+		]}`),
+		Env: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := ApplyStoredAPIKey(resolved.Provider, fakeKeyGetter{keys: map[string]string{"stored": "fixture"}})
+	if stored.Model != "stored-model" || stored.APIKey != "fixture" {
+		t.Fatal("model-only override lost the stored key binding")
+	}
+	login := providerByName(t, resolved.Providers, "login")
+	if login.Model != "login-model" || !reflect.DeepEqual(login.OAuthLoginCandidates(), []string{"login", "openrouter"}) {
+		t.Fatal("model-only override lost the OAuth login bindings")
+	}
+}
+
 func TestResolveAllowsProjectCatalogAPIKeyEnvOnCatalogEndpoint(t *testing.T) {
 	path := writeConfig(t, `{
 		"activeProvider": "openrouter",

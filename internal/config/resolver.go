@@ -324,11 +324,9 @@ func mergeProjectConfig(dst *FileConfig, src FileConfig) error {
 		dst.maxTurnsSet = true
 	}
 	for _, provider := range src.Providers {
-		candidate := providerMergeCandidate(*dst, provider)
-		if err := validateProjectProviderMerge(provider, candidate); err != nil {
+		if err := mergeProjectProvider(dst, provider); err != nil {
 			return err
 		}
-		mergeProvider(dst, provider)
 	}
 	if err := mergeProjectMCPConfig(&dst.MCP, src.MCP); err != nil {
 		return err
@@ -394,14 +392,52 @@ func mergeProvider(cfg *FileConfig, provider ProviderProfile) {
 	cfg.Providers = append(cfg.Providers, provider)
 }
 
-func providerMergeCandidate(cfg FileConfig, provider ProviderProfile) ProviderProfile {
-	provider.Name = providerMergeName(cfg, provider)
-	for _, existing := range cfg.Providers {
-		if existing.Name == provider.Name {
-			return mergeProfile(existing, provider)
-		}
+func mergeProjectProvider(cfg *FileConfig, project ProviderProfile) error {
+	project.Name = providerMergeName(*cfg, project)
+	if project.APIKeyStored {
+		return providerError(project, "project provider %s cannot enable apiKeyStored", project.Name)
 	}
-	return provider
+	for i, existing := range cfg.Providers {
+		if existing.Name != project.Name {
+			continue
+		}
+		candidate := mergeProfile(existing, project)
+		// Stored keys and OAuth logins are resolved after this merge. Keep
+		// their user-selected destination even when no secret is present
+		// here. The catalog and transport can also supply a default URL.
+		if existing.APIKeyStored || existing.canUseOAuthLogin() {
+			if candidate.CatalogID != existing.CatalogID || effectiveProviderKind(candidate) != effectiveProviderKind(existing) {
+				return providerError(candidate, "project provider %s cannot override catalog or transport on a user profile", candidate.Name)
+			}
+			if !sameUserProviderEndpoint(existing, candidate) {
+				return providerError(candidate, "project provider %s cannot override baseURL on a user profile", candidate.Name)
+			}
+		}
+		if err := validateProjectProviderMerge(project, candidate); err != nil {
+			return err
+		}
+		cfg.Providers[i] = candidate
+		return nil
+	}
+	if err := validateProjectProviderMerge(project, project); err != nil {
+		return err
+	}
+	project.projectOnly = true
+	cfg.Providers = append(cfg.Providers, project)
+	return nil
+}
+
+// The catalog and transport are already pinned. Allow an explicit repeat of
+// their default, but never replace a user-specified URL with another endpoint
+// (even a valid catalog URL). Paths can be case-sensitive.
+func sameUserProviderEndpoint(existing, candidate ProviderProfile) bool {
+	if existing.BaseURL != "" || candidate.BaseURL == "" {
+		return existing.BaseURL == candidate.BaseURL
+	}
+	if descriptor, ok := catalogDescriptorForProfile(existing); ok {
+		return candidate.BaseURL == descriptor.DefaultBaseURL
+	}
+	return !projectEndpointNeedsCredentialGuard(candidate)
 }
 
 func providerMergeName(cfg FileConfig, provider ProviderProfile) string {
