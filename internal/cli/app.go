@@ -825,12 +825,13 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
 	})
 	executionRunner.SetPreparer(sandboxEngine)
-	specialistRuntime, err := registerSpecialistTools(registry, workspaceRoot, resolved.Swarm.MaxTeamSize)
+	// The interactive TUI is not worktree-reassigned.
+	trustRoot := workspaceRoot
+	specialistRuntime, err := registerSpecialistTools(registry, workspaceRoot, trustRoot, resolved.Swarm.MaxTeamSize)
 	if err != nil {
 		return writeAppError(stderr, "failed to initialize specialist tools: "+err.Error(), 1)
 	}
 	defer closeSpecialistRuntime(stderr, specialistRuntime)
-	// The TUI has no --worktree reassignment, so trustRoot == workspaceRoot here.
 	// Gate the project MCP layer behind the workspace-trust check (fail-closed): an
 	// untrusted workspace must not spawn its ./.zero/config.json stdio MCP servers.
 	// Keep the store-read error so the notice below can distinguish a fail-closed
@@ -886,9 +887,6 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// collect their hooks + skill roots for the dispatcher and skill tool below.
 	// Done after specialist + MCP registration so plugin tools are part of the
 	// deferral count, and it fails OPEN — a malformed plugin is warned and skipped.
-	// The interactive TUI is not worktree-reassigned, so the trust root is the
-	// launch directory itself.
-	trustRoot := workspaceRoot
 	pluginActivation := activatePlugins(workspaceRoot, registry, deps, stderr, trustRoot, executionRunner)
 	// Ask (not Auto) is the interactive default: in Auto, ToolAdvertised exposes
 	// only PermissionAllow tools, so prompt-gated tools (write_file/edit_file/bash/
@@ -974,7 +972,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// notice when project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip)
+	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
 	startupNotices := []string{sandboxEngine.DegradedNotice()}
@@ -1225,8 +1223,9 @@ func localArtifactsDirFromConfig(workspaceRoot string, cfg config.LocalControlCo
 // their lifetimes (and shutdown) stay paired: registerSpecialistTools brings up
 // both, closeSpecialistRuntime tears down both.
 type agentToolRuntime struct {
-	specialist *specialist.Runtime
-	swarm      *swarm.Swarm
+	specialistSkip trustSkip
+	specialist     *specialist.Runtime
+	swarm          *swarm.Swarm
 	// specialists summarizes the registered specialists (name + description) for
 	// the orchestrator's system-prompt delegation section. Populated alongside the
 	// tools, so it is present exactly when the Task tool is.
@@ -1234,6 +1233,13 @@ type agentToolRuntime struct {
 	// lifecycleHooks is shared with the specialist executor so the hooks
 	// dispatcher (built later in startup) can be attached before any specialist runs.
 	lifecycleHooks *specialist.LifecycleHooks
+}
+
+func (r *agentToolRuntime) trustSkip() trustSkip {
+	if r == nil {
+		return trustSkip{}
+	}
+	return r.specialistSkip
 }
 
 // specialistInfos returns the runtime's specialist summaries, nil-safe so the
@@ -1258,13 +1264,23 @@ func (r *agentToolRuntime) attachLifecycleHooks(dispatcher *hooks.Dispatcher) {
 	}
 }
 
-func registerSpecialistTools(registry *tools.Registry, workspaceRoot string, maxTeamSize int) (*agentToolRuntime, error) {
+func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot string, maxTeamSize int) (*agentToolRuntime, error) {
 	paths, err := specialist.DefaultPaths(workspaceRoot)
 	if err != nil {
 		return nil, err
 	}
+	// Use the same trust decision for the prompt, Task permission checks and
+	// execution. Keep the directory available for explicit profile creation.
+	excludeProject, storeErr := resolveTrust(trustRoot)
+	load := specialist.LoadOptions{Paths: paths, IncludeProject: !excludeProject}
+	var skip trustSkip
+	if excludeProject && paths.ProjectDir != "" {
+		if info, err := os.Stat(paths.ProjectDir); err == nil && info.IsDir() {
+			skip = trustSkip{excludedProjectConfig: true, trustCheckErrored: storeErr}
+		}
+	}
 	lifecycleHooks := &specialist.LifecycleHooks{}
-	executor := specialist.Executor{Paths: paths, LifecycleHooks: lifecycleHooks}
+	executor := specialist.Executor{LoadOptions: load, LifecycleHooks: lifecycleHooks}
 	runtime, err := specialist.RegisterTools(registry, executor)
 	if err != nil {
 		return nil, err
@@ -1286,7 +1302,8 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot string, max
 	return &agentToolRuntime{
 		specialist:     runtime,
 		swarm:          sw,
-		specialists:    specialistSummaries(paths),
+		specialists:    specialistSummaries(load),
+		specialistSkip: skip,
 		lifecycleHooks: lifecycleHooks,
 	}, nil
 }
@@ -1295,8 +1312,8 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot string, max
 // profiles) and returns their name + description for the orchestrator's
 // delegation prompt. A load error yields no summaries (the prompt simply omits
 // the delegation section) rather than failing the run.
-func specialistSummaries(paths specialist.Paths) []agent.SpecialistInfo {
-	result, err := specialist.Load(specialist.LoadOptions{Paths: paths})
+func specialistSummaries(options specialist.LoadOptions) []agent.SpecialistInfo {
+	result, err := specialist.Load(options)
 	if err != nil {
 		return nil
 	}
@@ -1306,9 +1323,13 @@ func specialistSummaries(paths specialist.Paths) []agent.SpecialistInfo {
 		if name == "" {
 			continue
 		}
+		description := strings.TrimSpace(manifest.Metadata.Description)
+		if manifest.UsesProject() {
+			description = "[project .zero/specialists] " + description
+		}
 		summaries = append(summaries, agent.SpecialistInfo{
 			Name:      name,
-			WhenToUse: strings.TrimSpace(manifest.Metadata.Description),
+			WhenToUse: description,
 		})
 	}
 	return summaries

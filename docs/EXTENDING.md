@@ -49,7 +49,7 @@ This file is injected as its own `## User guidelines` section, before the projec
 
 ## 2. Custom specialists
 
-Specialists are Zero's sub-agents. Three scopes, in priority order:
+Specialists are Zero's sub-agents. They can come from three scopes.
 
 | Scope | Path | Shared? |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Specialists are Zero's sub-agents. Three scopes, in priority order:
 | User | `~/.config/zero/specialists/*.md` | no — your machine only |
 | Project | `./.zero/specialists/*.md` | yes — the repo team |
 
-Project overrides user overrides built-in when names collide.
+Review project specialists with `zero specialist list` and `zero specialist show <name>` before enabling delegation with `zero trust`. When names collide, user specialists win, followed by trusted project specialists and then built-ins.
 
 A specialist is a markdown manifest with frontmatter and a system prompt:
 

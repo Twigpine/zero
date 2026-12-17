@@ -3,7 +3,28 @@ package agent
 import (
 	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/specialist"
 )
+
+func TestProjectSpecialistPermissionOrigin(t *testing.T) {
+	for _, location := range []specialist.Location{specialist.LocationProject, specialist.LocationUser, specialist.LocationBuiltin} {
+		tool := specialist.NewTaskTool(specialist.Executor{Load: func(specialist.LoadOptions) (specialist.LoadResult, error) {
+			return specialist.LoadResult{Specialists: []specialist.Manifest{{
+				Metadata: specialist.Metadata{Name: "worker"}, Location: location,
+			}}}, nil
+		}})
+		args := map[string]any{"name": "worker", "prompt": "Review this change"}
+		event, ok := buildPermissionEvent(ToolCall{Name: tool.Name()}, tool, args, false, PermissionModeAsk, Options{}, nil)
+		if !ok || event.Action != PermissionActionPrompt {
+			t.Fatal("expected a delegation prompt")
+		}
+		request := permissionRequestFromEvent(event, args, Options{})
+		if strings.Contains(request.Reason, ".zero/specialists") != (location == specialist.LocationProject) {
+			t.Errorf("%s delegation prompt has wrong origin: %q", location, request.Reason)
+		}
+	}
+}
 
 func TestSpecialistDelegationContext(t *testing.T) {
 	if got := specialistDelegationContext(Options{}); got != "" {
