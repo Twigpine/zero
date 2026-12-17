@@ -19,6 +19,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/imageinput"
+	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -735,7 +736,9 @@ func (client *Client) notify(method string, params any) error {
 }
 
 func mergeProcessEnv(env map[string]string) []string {
-	merged := append([]string{}, os.Environ()...)
+	// Only inherit filtered host values. A server can still receive credentials
+	// supplied explicitly for it, subject to the execution backend's policy.
+	merged := sandbox.ScrubSensitiveEnv(os.Environ())
 	for key, value := range env {
 		merged = append(merged, key+"="+value)
 	}

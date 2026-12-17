@@ -1088,11 +1088,19 @@ func regexpQuoteMeta(value string) string {
 	return replacer.Replace(value)
 }
 
-// ScrubSensitiveEnv removes credential-bearing variables from a child
-// environment. It is exported for callers that exec a host tool OUTSIDE the
-// platform sandbox — notably format-on-write, which runs a project's formatter
-// in-process — so that a formatter doing dynamic configuration evaluation
-// cannot read API keys and tokens out of the inherited environment.
+// ChildEnvironment filters the host environment even when the command is
+// approved to run outside the sandbox. Keep the engine's configured provider
+// variable names for that decision. A nil engine uses the shared rules.
+func (engine *Engine) ChildEnvironment() []string {
+	if engine == nil {
+		return ScrubSensitiveEnv(os.Environ())
+	}
+	return scrubSensitiveEnv(os.Environ(), engine.sensitiveEnvKeys...)
+}
+
+// ScrubSensitiveEnv removes known credential names and common secret-bearing
+// name patterns from a child environment. The result is always non-nil so
+// an empty environment cannot turn back into implicit inheritance.
 func ScrubSensitiveEnv(env []string) []string {
 	return scrubSensitiveEnv(env)
 }
@@ -1181,12 +1189,13 @@ func normalizeSensitiveEnvKeys(keys []string) []string {
 }
 
 func isDynamicSensitiveEnvKey(key string) bool {
-	const (
-		prefix = "ZERO_OAUTH_"
-		suffix = "_CLIENT_SECRET"
-	)
-	key = strings.ToUpper(strings.TrimSpace(key))
-	return strings.HasPrefix(key, prefix) &&
-		strings.HasSuffix(key, suffix) &&
-		len(key) > len(prefix)+len(suffix)
+	// Include file pointers such as DEPLOY_TOKEN_FILE. Match whole components
+	// so innocuous names like MONKEY and TOKEN_COUNT survive.
+	key = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(key)), "_FILE")
+	for _, name := range []string{"SECRET", "TOKEN", "KEY", "PASSWORD", "PASSWD", "CREDENTIALS", "DATABASE_URL", "DB_URL"} {
+		if key == name || strings.HasSuffix(key, "_"+name) {
+			return true
+		}
+	}
+	return key == "PGPASSWORD"
 }

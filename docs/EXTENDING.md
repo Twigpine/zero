@@ -254,7 +254,15 @@ Servers are merged from user and project configs (project wins on conflicts). To
 
 - A wrapper script that sources the secret and execs the real command.
 - A `--header` value produced by command substitution (`"Authorization=Bearer $(print-token)"`) in a private shell config that you keep out of git.
-- A secret manager that injects the env var your MCP server reads on its own (the `command` and `args` then run inside that environment).
+- A secret manager invoked by the server wrapper to fetch a credential scoped to that server.
+
+Zero filters inherited environment variables for stdio MCP servers, hooks, and
+shell commands, including approved commands that run outside the sandbox.
+The filter covers known provider credentials and common names such as
+`*_SECRET`, `*_TOKEN`, `*_KEY`, and `DATABASE_URL`. A secret under an
+unrecognized name can still be inherited. Zero applies each MCP server's
+explicit `env` settings after filtering the host environment. The execution
+backend can further restrict those settings.
 
 Project MCP config remains supported for shared team servers, but a project layer
 that changes an existing server's target (`url`, `command`, or `args`) does not
