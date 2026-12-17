@@ -45,7 +45,7 @@ Tips:
 
 For preferences that follow *you*, not a specific repo (tone, tooling habits, workflow), drop a `ZERO.md` in your user config directory: `~/.config/zero/ZERO.md` on Linux/macOS, `%AppData%\zero\ZERO.md` on Windows — the same directory as `config.json` and your personal specialists. Same format and 8 KiB cap as the project files above, and the same case-insensitive basename match.
 
-This file is injected as its own `## User guidelines` section, before the project's `AGENTS.md`/`ZERO.md`, and is labeled as personal preference in the prompt: project guidelines are the later, more specific instruction and take precedence over it when the two conflict.
+Zero places your `## User guidelines` section after the project guidelines from `AGENTS.md`, `ZERO.md`, and `.zero/AGENTS.md`. If they conflict, the prompt tells the model to follow your guidelines. Tool permissions and confirmation requirements still apply.
 
 ## 2. Custom specialists
 
