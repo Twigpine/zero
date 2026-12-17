@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -78,32 +76,7 @@ func TestApplyStandaloneUpdateReplacesBinary(t *testing.T) {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(checksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	result := Result{
-		LatestVersion: "0.2.0",
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
+	result := signedTestRelease(t, archivePath, checksumText)
 
 	if warnings, err := applyStandaloneUpdate(context.Background(), result, executablePath); err != nil {
 		t.Fatalf("applyStandaloneUpdate returned error: %v", err)
@@ -198,32 +171,7 @@ func TestApplyStandaloneUpdateWarnsWhenHelperRefreshFails(t *testing.T) {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(checksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	result := Result{
-		LatestVersion: "0.2.0",
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
+	result := signedTestRelease(t, archivePath, checksumText)
 
 	warnings, err := applyStandaloneUpdate(context.Background(), result, executablePath)
 	if err != nil {
@@ -292,32 +240,7 @@ func TestApplyStandaloneUpdateFailsWhenHelperRefreshReportsTampering(t *testing.
 	if err != nil {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(checksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	result := Result{
-		LatestVersion: "0.2.0",
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
+	result := signedTestRelease(t, archivePath, checksumText)
 
 	warnings, err := applyStandaloneUpdate(context.Background(), result, executablePath)
 	if !errors.Is(err, ErrTargetPossiblyTampered) {
@@ -360,34 +283,10 @@ func TestApplyStandaloneUpdateRejectsChecksumMismatch(t *testing.T) {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(badChecksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
+	result := signedTestRelease(t, archivePath, badChecksumText)
 
-	result := Result{
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
-
-	if _, err := applyStandaloneUpdate(context.Background(), result, executablePath); err == nil {
-		t.Fatal("expected checksum mismatch error")
+	if _, err := applyStandaloneUpdate(context.Background(), result, executablePath); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got %v", err)
 	}
 
 	data, err := os.ReadFile(executablePath)
@@ -399,11 +298,7 @@ func TestApplyStandaloneUpdateRejectsChecksumMismatch(t *testing.T) {
 	}
 }
 
-// VerifySHA256Checksum hashes whichever file the checksum text names, which
-// isn't necessarily the archive the caller asked to verify. A checksum file
-// that correctly verifies against a DIFFERENT (but real, correctly-hashed)
-// file must still be rejected, not treated as vouching for the requested
-// archive.
+// Even a valid signature for a different target must not authorize this archive.
 func TestVerifyArchiveChecksumRejectsFilenameMismatch(t *testing.T) {
 	dir := t.TempDir()
 
@@ -420,16 +315,12 @@ func TestVerifyArchiveChecksumRejectsFilenameMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
-	checksumPath := filepath.Join(dir, "real.tar.gz.sha256")
-	if err := os.WriteFile(checksumPath, []byte(checksumText), 0o644); err != nil {
-		t.Fatalf("WriteFile checksum: %v", err)
-	}
-
-	err = verifyArchiveChecksum(checksumPath, "real.tar.gz")
+	result := signedTestRelease(t, filepath.Join(dir, "zero-v0.2.0-linux-x64.tar.gz"), checksumText)
+	err = downloadSignedArchive(context.Background(), result.ReleaseAsset, filepath.Join(dir, "zero-v0.2.0-linux-x64.tar.gz"))
 	if err == nil {
 		t.Fatal("expected error when checksum file references a different archive")
 	}
-	if !strings.Contains(err.Error(), decoyName) || !strings.Contains(err.Error(), "real.tar.gz") {
+	if !strings.Contains(err.Error(), decoyName) || !strings.Contains(err.Error(), "zero-v0.2.0-linux-x64.tar.gz") {
 		t.Fatalf("expected error to name both the referenced file and the expected one, got %q", err)
 	}
 }

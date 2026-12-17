@@ -33,9 +33,12 @@ them explicitly; `zero upgrade` is `zero update` with `--apply` implied.
   prints the steps to switch to `@twigpine/zero` (see
   [INSTALL.md](INSTALL.md#moving-from-gitlawbzero)); `--check` prints them
   too.
-- Standalone installs download the release archive, verify its checksum,
-  extract it, and atomically replace the running binary plus any installed
-  optional sandbox helpers.
+- Standalone installs authenticate the versioned checksum using the Ed25519
+  public key embedded in the running binary. Zero checks the archive name and
+  SHA-256 digest before extraction and replacement of the executable or helpers.
+  The archive, checksum and detached `.sha256.sig` require HTTPS on every hop.
+  A mirror must serve assets signed by the same key. Missing keys or signatures
+  stop the update. A source build without a key needs a rebuild to upgrade.
 - On Windows, the running executable is renamed aside and cleaned up on the
   next `zero update --apply` or `zero upgrade`, since it can't be overwritten
   while running.
@@ -74,6 +77,28 @@ Endpoint resolution order:
 Installer scripts download the matching release asset for the local platform and
 verify its `.sha256` file. If Zero is already installed, run `zero upgrade`
 instead of reinstalling.
+
+## Release signing
+
+`--check` reads metadata only. The JSON `verified` field means that the expected
+archive and checksum names are present. Signature and content verification
+happen during standalone `--apply`. Older binaries do not enforce this policy.
+Use a trusted installation channel for the first build with a pinned key.
+
+Before the first signed release, create a dedicated Ed25519 key pair on a
+trusted machine. With OpenSSL 3, use `openssl genpkey -algorithm Ed25519 -out release.pem`
+outside the checkout in a private directory. Restrict access to the key file.
+Set the repository variable `ZERO_RELEASE_PUBLIC_KEY` to the single line from
+`openssl pkey -in release.pem -pubout -outform DER | openssl base64 -A`.
+Use the same value when building a standalone updater from source with
+`go run ./cmd/zero-release build`.
+
+Create the `release-signing` environment, restrict deployments to release tags,
+require reviewer approval and store the PEM as its `ZERO_RELEASE_SIGNING_KEY`
+secret. Review the tag, workflow and build artifacts before approval. The
+signing job recomputes each checksum and signs its exact bytes, including the
+archive name. A replacement key requires a trusted transition for installed
+clients that still pin the previous key.
 
 ## Authentication
 

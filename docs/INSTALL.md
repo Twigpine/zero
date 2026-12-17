@@ -354,8 +354,9 @@ version that is no longer there:
 - **Homebrew**: refuses, and tells you to run `brew upgrade zero`. Replacing the
   keg binary directly would be reverted by the next `brew upgrade` or
   `brew reinstall`.
-- **everything else**: downloads the verified release archive and replaces the
-  binary in place.
+- **Standalone release builds** authenticate the signed checksum, verify the
+  archive and replace the binary in place. Source builds without a pinned
+  release key must be rebuilt. See [release signing](UPDATE.md#release-signing).
 
 Homebrew is detected by the binary living inside a Cellar keg that carries
 Homebrew's own `INSTALL_RECEIPT.json`. The keg shape alone is not enough: a

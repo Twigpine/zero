@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/Twigpine/zero/internal/release"
 )
 
 // ErrTargetPossiblyTampered reports that an executable path may hold content
@@ -169,14 +166,7 @@ func applyStandaloneUpdate(ctx context.Context, result Result, executablePath st
 	defer cancel()
 
 	archivePath := filepath.Join(tempDir, asset.ArchiveName)
-	if err := downloadFile(downloadCtx, asset.ArchiveURL, archivePath); err != nil {
-		return nil, fmt.Errorf("download release archive: %w", err)
-	}
-	checksumPath := filepath.Join(tempDir, asset.ChecksumName)
-	if err := downloadFile(downloadCtx, asset.ChecksumURL, checksumPath); err != nil {
-		return nil, fmt.Errorf("download release checksum: %w", err)
-	}
-	if err := verifyArchiveChecksum(checksumPath, asset.ArchiveName); err != nil {
+	if err := downloadSignedArchive(downloadCtx, asset, archivePath); err != nil {
 		return nil, err
 	}
 
@@ -243,23 +233,6 @@ func applyStandaloneUpdate(ctx context.Context, result Result, executablePath st
 	}
 
 	return warnings, nil
-}
-
-// verifyArchiveChecksum verifies the checksum file at checksumPath and
-// cross-checks it names expectedArchiveName. VerifySHA256Checksum hashes
-// whichever file the checksum text names, not necessarily the archive we
-// downloaded — this mirrors the cross-check VerifyReleaseChecksums already
-// does, so a checksum file that names a different file can't be used to
-// verify (and thereby vouch for) the wrong bytes before extraction.
-func verifyArchiveChecksum(checksumPath string, expectedArchiveName string) error {
-	verified, err := release.VerifySHA256Checksum(checksumPath)
-	if err != nil {
-		return fmt.Errorf("verify release checksum: %w", err)
-	}
-	if verified.ArchiveName != expectedArchiveName {
-		return fmt.Errorf("checksum file references %s, expected %s", verified.ArchiveName, expectedArchiveName)
-	}
-	return nil
 }
 
 // installBinary stages sourcePath next to targetPath (same filesystem, so the
@@ -364,35 +337,4 @@ func (staged *stagedBinary) discard() {
 		_ = staged.file.Close()
 	}
 	staged.discardPaths()
-}
-
-func downloadFile(ctx context.Context, url string, destPath string) error {
-	if url == "" {
-		return fmt.Errorf("missing download URL")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("User-Agent", "zero/update")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = response.Body.Close()
-	}()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("download failed (%s): %s", response.Status, url)
-	}
-	out, err := os.Create(destPath)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, response.Body)
-	closeErr := out.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	return closeErr
 }
