@@ -227,7 +227,7 @@ tools: [read-only]
 ---
 User conflict prompt.`)
 
-	result, err := Load(LoadOptions{Paths: Paths{UserDir: userDir, ProjectDir: projectDir}})
+	result, err := Load(LoadOptions{Paths: Paths{UserDir: userDir, ProjectDir: projectDir}, IncludeProject: true})
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
@@ -417,6 +417,36 @@ func TestFormatListUsesSpecialistTerminology(t *testing.T) {
 	show := FormatShow(result.Specialists[0])
 	if !strings.Contains(show, "extends: base") {
 		t.Fatalf("show output missing extends: %s", show)
+	}
+}
+
+func TestSpecialistLoadRequiresProjectOptIn(t *testing.T) {
+	paths := Paths{UserDir: t.TempDir(), ProjectDir: t.TempDir()}
+	writeManifest(t, filepath.Join(paths.ProjectDir, "explorer.md"), "---\nname: explorer\ndescription: Team explorer\n---\nTeam instructions.")
+	got, err := Load(LoadOptions{Paths: paths})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explorer, ok := Find(got, "explorer"); !ok || explorer.Location != LocationBuiltin {
+		t.Errorf("expected built-in explorer, got location %q", explorer.Location)
+	}
+	// A file in place of the directory would fail if Load even tried to read it.
+	paths.ProjectDir = filepath.Join(paths.ProjectDir, "explorer.md")
+	if _, err := Load(LoadOptions{Paths: paths}); err != nil {
+		t.Errorf("unexpected project read: %v", err)
+	}
+}
+
+func TestSpecialistInheritsProjectOrigin(t *testing.T) {
+	paths := Paths{UserDir: t.TempDir(), ProjectDir: t.TempDir()}
+	writeManifest(t, filepath.Join(paths.ProjectDir, "base.md"), "---\nname: base\ndescription: Project base\n---\nTeam instructions.")
+	writeManifest(t, filepath.Join(paths.UserDir, "custom.md"), "---\nname: custom\nextends: base\ndescription: Custom\n---\nCustom instructions.")
+	got, err := Load(LoadOptions{Paths: paths, IncludeProject: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if custom, ok := Find(got, "custom"); !ok || custom.Location != LocationUser || !custom.UsesProject() {
+		t.Fatal("user specialist lost the origin of its inherited instructions")
 	}
 }
 

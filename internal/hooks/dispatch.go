@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // defaultHookTimeout bounds a single hook command so a hung or slow hook cannot
@@ -112,7 +113,7 @@ func executionCommandRunner(runner *execution.Runner) commandRunner {
 			Request: execution.Request{
 				Origin:           execution.OriginHook,
 				Mode:             execution.ModeCaptured,
-				Command:          execution.Command{Name: command, Args: append([]string(nil), args...), Env: append([]string(nil), env...)},
+				Command:          execution.Command{Name: command, Args: append([]string(nil), args...), Env: env},
 				WorkingDirectory: cwd,
 				WorkspaceRoots:   []string{cwd},
 				Approval:         execution.ApprovalContext{PolicyVersion: execution.PolicyVersion},
@@ -196,10 +197,7 @@ func (dispatcher *Dispatcher) Dispatch(ctx context.Context, input DispatchInput)
 func (dispatcher *Dispatcher) runWithTimeout(ctx context.Context, hook Definition, stdin []byte) commandResult {
 	runCtx, cancel := context.WithTimeout(ctx, dispatcher.timeout)
 	defer cancel()
-	env := os.Environ()
-	if len(dispatcher.env) > 0 {
-		env = append(env, dispatcher.env...)
-	}
+	env := sandbox.ScrubSensitiveEnv(append(os.Environ(), dispatcher.env...))
 	result := dispatcher.run(runCtx, hook.Command, hook.Args, stdin, dispatcher.cwd, env)
 	// A deadline or cancellation that fired while the hook was running is distinct
 	// from a launch failure: the hook DID start, we just never got its verdict.

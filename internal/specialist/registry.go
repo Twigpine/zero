@@ -16,6 +16,6 @@ func RegisterTools(registry *tools.Registry, executor Executor) (*Runtime, error
 	registry.Register(NewTaskTool(toolExecutor))
 	registry.Register(newOutputToolWithManagerFunc(runtime.Manager, executor.SessionStore, executor.LifecycleHooks))
 	registry.Register(newStopToolWithManagerFunc(runtime.Manager, executor.SessionStore, executor.LifecycleHooks))
-	registry.Register(NewGenerateTool(NewStorage(executor.Paths)))
+	registry.Register(NewGenerateTool(NewStorage(executor.LoadOptions.Paths)))
 	return runtime, nil
 }

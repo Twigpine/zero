@@ -202,7 +202,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	}
 
 	commandCtx, cancel := context.WithCancel(context.Background())
-	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine)
+	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		cancel()
 		return errorResult("Error starting exec_command: " + err.Error())

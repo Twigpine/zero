@@ -154,17 +154,9 @@ Bun, pnpm, and yarn, see [docs/INSTALL.md](docs/INSTALL.md#moving-from-gitlawbze
 
 ### Install scripts
 
-Linux/macOS:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.sh | bash
-```
-
-Windows PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.ps1 | iex
-```
+Follow the [Linux and macOS](docs/INSTALL.md#linux-and-macos) or
+[Windows PowerShell](docs/INSTALL.md#windows-powershell) instructions to
+verify the installer before running it and install the matching release.
 
 ### From source
 

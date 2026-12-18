@@ -41,6 +41,14 @@ type Manifest struct {
 	FilePath      string    `json:"filePath"`
 	LastModified  time.Time `json:"lastModified,omitempty"`
 	Warnings      []string  `json:"warnings,omitempty"`
+
+	inheritsProject bool
+}
+
+// UsesProject reports whether the specialist or any of its bases came from
+// the project. A user manifest can inherit a project prompt via extends.
+func (m Manifest) UsesProject() bool {
+	return m.Location == LocationProject || m.inheritsProject
 }
 
 type Summary struct {
@@ -63,6 +71,9 @@ type Paths struct {
 
 type LoadOptions struct {
 	Paths Paths
+	// IncludeProject is opt-in. Runtime callers need workspace trust. The
+	// specialist list/show commands may also inspect files before trust.
+	IncludeProject bool
 }
 
 type LoadResult struct {
@@ -156,12 +167,14 @@ func Load(options LoadOptions) (LoadResult, error) {
 
 	manifests := Builtins()
 	warnings := []string{}
-	projectManifests, projectWarnings, err := loadDirectory(paths.ProjectDir, LocationProject)
-	if err != nil {
-		return LoadResult{}, err
+	if options.IncludeProject {
+		projectManifests, projectWarnings, err := loadDirectory(paths.ProjectDir, LocationProject)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		warnings = append(warnings, projectWarnings...)
+		manifests = append(manifests, projectManifests...)
 	}
-	warnings = append(warnings, projectWarnings...)
-	manifests = append(manifests, projectManifests...)
 	userManifests, userWarnings, err := loadDirectory(paths.UserDir, LocationUser)
 	if err != nil {
 		return LoadResult{}, err
@@ -593,6 +606,7 @@ func resolveManifestExtends(name string, byName map[string]Manifest, cache map[s
 
 func mergeExtends(base Manifest, child Manifest) Manifest {
 	merged := child
+	merged.inheritsProject = base.UsesProject()
 	if merged.Metadata.Description == "" {
 		merged.Metadata.Description = base.Metadata.Description
 	}

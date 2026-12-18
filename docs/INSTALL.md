@@ -5,8 +5,8 @@ blessed one.
 
 | Method | Command | Self-update |
 | --- | --- | --- |
-| Install script (Linux, macOS) | `curl -fsSL https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.sh \| bash` | `zero upgrade` |
-| Install script (Windows) | `irm https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.ps1 \| iex` | `zero upgrade` |
+| Install script (Linux, macOS) | [Verify and run the pinned installer](#linux-and-macos) | `zero upgrade` |
+| Install script (Windows) | [Verify and run the pinned installer](#windows-powershell) | `zero upgrade` |
 | npm | `npm install -g @twigpine/zero` | `zero upgrade` (runs npm) |
 | Release archive | download from [Releases](https://github.com/Twigpine/zero/releases) | `zero upgrade` |
 | mise | `mise use -g ubi:Twigpine/zero` | `mise upgrade` |
@@ -15,8 +15,9 @@ blessed one.
 
 `zero upgrade` follows whatever owns the binary, with one exception it cannot
 detect. It delegates to npm for an npm install, refuses outright for a Homebrew
-keg and names `brew upgrade zero`, and replaces the binary in place for
-everything else — including a mise-managed one, which is the exception.
+keg and names `brew upgrade zero`, and updates signed standalone builds
+in place, including mise-managed ones. Rebuild source installs without
+a pinned release key.
 
 mise is the one case it cannot detect: a mise-managed binary is an ordinary
 standalone install on disk, so `zero upgrade` will replace it and leave mise
@@ -91,73 +92,82 @@ updates lands on a working build. That build prints these steps when `zero`
 exits in a terminal, and `zero upgrade` and `zero update --check` print them
 too.
 
-## Linux And macOS Script
+## Install scripts
 
-Install the latest release:
+Download a script from a release tag, verify its SHA-256 digest against a
+trusted copy of this guide, then install the **same tag**. The examples pin
+[v0.14.0](https://github.com/Twigpine/zero/releases/tag/v0.14.0) at commit
+`8d23195faae77e3caf925965a68c5d5b962c81a9`. For another release, review
+its installer and obtain the matching digest independently before changing
+either value. A checksum supplied alongside an untrusted script cannot
+authenticate it.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.sh | bash
-```
+These checks cover the installer itself. The v0.14.0 scripts check the
+archive checksum, and that release predates signed standalone updates.
+Keep the official download hosts for this version.
 
-From a checkout:
+### Linux and macOS
 
-```bash
-scripts/install.sh
-```
-
-Install a specific version:
-
-```bash
-ZERO_VERSION=0.1.0 scripts/install.sh
-scripts/install.sh --version 0.1.0
-```
-
-Install somewhere else:
+Run in Bash with curl 7.21.0 or newer, tar and either shasum or sha256sum.
 
 ```bash
-ZERO_INSTALL_DIR="$HOME/bin" scripts/install.sh
-scripts/install.sh --install-dir "$HOME/bin"
+(
+  set -eu
+  tag=v0.14.0
+  expected=c6e150aa98821bdd271e3a842dc41f0b52cfda9919d083137e81d44d2b11a2c4
+  tmp="$(mktemp -d)"
+  trap 'rm -f "$tmp/install.sh"; rmdir "$tmp"' EXIT
+  curl --disable --proto '=https' --proto-redir '=https' -fsSL \
+    "https://raw.githubusercontent.com/Twigpine/zero/$tag/scripts/install.sh" \
+    -o "$tmp/install.sh"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum < "$tmp/install.sh")"
+  else
+    actual="$(shasum -a 256 < "$tmp/install.sh")"
+  fi
+  [ "${actual%% *}" = "$expected" ] || { echo "Installer checksum mismatch" >&2; exit 1; }
+  ZERO_GITHUB_BASE_URL=https://github.com ZERO_GITHUB_API=https://api.github.com \
+    bash "$tmp/install.sh" --repo Twigpine/zero --version "$tag"
+)
 ```
 
-Defaults:
+The default destination is `~/.local/bin/zero`. Add `--install-dir "$HOME/bin"`
+to the final command to choose another directory.
 
-- Repository: `Twigpine/zero`
-- Version: latest GitHub release
-- Install path: `~/.local/bin/zero`
-
-Requirements: Bash, `curl` or `wget`, `tar`, and `shasum` or `sha256sum`.
-
-## Windows PowerShell Script
-
-Install the latest release:
+### Windows PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.ps1 | iex
+& {
+  $ErrorActionPreference = 'Stop'
+  $tag = 'v0.14.0'
+  $expected = '8313b06c84c78daff0a5f45823162fc36ca480574d78937d72657ff6e3bb4a2d'
+  $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+  $script = Join-Path $dir.FullName 'install.ps1'
+  try {
+    Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -OutFile $script -Uri `
+      "https://raw.githubusercontent.com/Twigpine/zero/$tag/scripts/install.ps1"
+    if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $expected) {
+      throw 'Installer checksum mismatch'
+    }
+    & $script -Version $tag -Repository Twigpine/zero `
+      -GitHubApi https://api.github.com -GitHubBaseUrl https://github.com
+  } finally {
+    if (Test-Path -LiteralPath $script) { Remove-Item -LiteralPath $script }
+    Remove-Item -LiteralPath $dir.FullName
+  }
+}
 ```
 
-From a checkout:
+The default destination is `%LOCALAPPDATA%\zero\bin\zero.exe`. Pass
+`-InstallDir "$env:USERPROFILE\bin"` to the verified script to change it.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1
-```
+### From a reviewed checkout
 
-Install a specific version:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -Version 0.1.0
-```
-
-Install somewhere else:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/install.ps1 -InstallDir "$env:USERPROFILE\bin"
-```
-
-Defaults:
-
-- Repository: `Twigpine/zero`
-- Version: latest GitHub release
-- Install path: `%LOCALAPPDATA%\zero\bin\zero.exe`
+Run `scripts/install.sh --version v0.14.0` or
+`.\scripts\install.ps1 -Version v0.14.0` to choose a release. Omitting the
+version selects the latest release. The scripts in this checkout require
+HTTPS for both `ZERO_GITHUB_API` and `ZERO_GITHUB_BASE_URL` and check every
+redirect. The Bash script supports curl 7.21.0+ or GNU Wget 1.16+.
 
 ## mise
 
@@ -198,9 +208,7 @@ release archives. Two consequences worth knowing before you pick it:
   then `PATH`, then self-exec of the main binary. Standalone helpers remain
   optional and preferred. See
   [Sandbox Helpers For Source Builds](#sandbox-helpers-for-source-builds).
-- `zero upgrade` treats the result as a standalone install and will replace the
-  binary with a release build rather than rebuilding from source. If you chose
-  `go install` deliberately, rerun it instead.
+- `go install` builds without a pinned release key. Rerun `go install` to upgrade.
 
 macOS and Windows need no extra helper.
 
@@ -347,15 +355,17 @@ See the [update guide](UPDATE.md) for update modes, flags, and platform details.
 overwriting a binary a package manager owns leaves that manager describing a
 version that is no longer there:
 
-- **npm**: runs `npm install -g @twigpine/zero@latest` for you. An install of
-  the old `@gitlawb/zero` package refuses instead and prints the steps in
+- **npm**: runs `npm install -g @twigpine/zero@<version>` for the version
+  returned by the release check. An install of the old `@gitlawb/zero` package
+  refuses instead and prints the steps in
   [Moving from @gitlawb/zero](#moving-from-gitlawbzero): that name gets no
   further releases, so npm would only reinstall the same version.
 - **Homebrew**: refuses, and tells you to run `brew upgrade zero`. Replacing the
   keg binary directly would be reverted by the next `brew upgrade` or
   `brew reinstall`.
-- **everything else**: downloads the verified release archive and replaces the
-  binary in place.
+- **Standalone release builds** authenticate the signed checksum, verify the
+  archive and replace the binary in place. Source builds without a pinned
+  release key must be rebuilt. See [release signing](UPDATE.md#release-signing).
 
 Homebrew is detected by the binary living inside a Cellar keg that carries
 Homebrew's own `INSTALL_RECEIPT.json`. The keg shape alone is not enough: a

@@ -51,7 +51,7 @@ type Executor struct {
 	RunChild              RunChildFunc
 	LaunchBackground      LaunchBackgroundFunc
 	BinaryPath            string
-	Paths                 Paths
+	LoadOptions           LoadOptions
 	SessionStore          *sessions.Store
 	BackgroundManager     *background.Manager
 	BackgroundManagerFunc BackgroundManagerFunc
@@ -507,19 +507,23 @@ func (executor Executor) freshManifest(params TaskParameters) (Manifest, error) 
 	return executor.loadManifest(params.Name)
 }
 
-func (executor Executor) runResume(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
+func (executor Executor) resumeManifest(params TaskParameters) (Manifest, error) {
 	session, err := executor.resumeSession(params.Resume)
 	if err != nil {
-		return ExecResult{}, err
+		return Manifest{}, err
 	}
 	specialistName := strings.TrimSpace(session.AgentName)
 	if specialistName == "" {
-		return ExecResult{}, fmt.Errorf("resume session %q does not identify a specialist", session.SessionID)
+		return Manifest{}, fmt.Errorf("resume session %q does not identify a specialist", session.SessionID)
 	}
 	if requestedName := strings.TrimSpace(params.Name); requestedName != "" && requestedName != specialistName {
-		return ExecResult{}, fmt.Errorf("resume session %q belongs to specialist %q, not %q", session.SessionID, specialistName, requestedName)
+		return Manifest{}, fmt.Errorf("resume session %q belongs to specialist %q, not %q", session.SessionID, specialistName, requestedName)
 	}
-	manifest, err := executor.loadManifest(specialistName)
+	return executor.loadManifest(specialistName)
+}
+
+func (executor Executor) runResume(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
+	manifest, err := executor.resumeManifest(params)
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -790,7 +794,7 @@ func (executor Executor) loadManifest(name string) (Manifest, error) {
 	if load == nil {
 		load = Load
 	}
-	result, err := load(LoadOptions{Paths: executor.Paths})
+	result, err := load(executor.LoadOptions)
 	if err != nil {
 		return Manifest{}, err
 	}
