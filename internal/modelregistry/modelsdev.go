@@ -278,5 +278,10 @@ func RefreshModelsDevCache(ctx context.Context) error {
 		_ = os.Remove(temp.Name())
 		return err
 	}
-	return os.Rename(temp.Name(), path)
+	// On Windows an open reader can prevent replacing the cache.
+	if err := os.Rename(temp.Name(), path); err != nil {
+		_ = os.Remove(temp.Name())
+		return err
+	}
+	return nil
 }
