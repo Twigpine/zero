@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,9 @@ type shellRuntime struct {
 	Executable string
 	Syntax     string
 	Kind       shellKind
+	// PowerShellFailed is set on the cmd.exe fallback when PowerShell is
+	// installed but did not start, so calling it from a command fails too.
+	PowerShellFailed bool
 }
 
 type shellIssue struct {
@@ -47,8 +51,10 @@ const windowsPowerShellFailurePrefix = "$ErrorActionPreference = 'Stop'\n"
 const windowsPowerShellExitSuffix = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
 
 var (
-	hostShellOnce sync.Once
-	hostShell     shellRuntime
+	sandboxShellOnce sync.Once
+	sandboxShell     shellRuntime
+	hostShellOnce    sync.Once
+	hostShell        shellRuntime
 )
 
 // windowsMsysProneNames is the single source of truth for POSIX coreutil and
@@ -82,7 +88,21 @@ var (
 	windowsMsysBinaryPathPattern = regexp.MustCompile(`(?i)(?:\\usr\\bin\\|\\mingw64\\bin\\|msys-2\.0\.dll|cygwin1\.dll)`)
 )
 
+// detectShellRuntime returns the shell for the commands the model runs. They
+// normally run in the sandbox, so on Windows the shell has to start there.
 func detectShellRuntime(goos string) shellRuntime {
+	if goos != runtime.GOOS {
+		return detectShellRuntimeWithLookup(goos, exec.LookPath, os.Getenv)
+	}
+	sandboxShellOnce.Do(func() {
+		sandboxShell = detectShellRuntimeWithProbe(goos, exec.LookPath, os.Getenv, powerShellStartsInSandbox)
+	})
+	return sandboxShell
+}
+
+// detectHostShellRuntime returns the shell for commands that never run in the
+// sandbox: the ones the user types, and all of them when the sandbox is off.
+func detectHostShellRuntime(goos string) shellRuntime {
 	if goos != runtime.GOOS {
 		return detectShellRuntimeWithLookup(goos, exec.LookPath, os.Getenv)
 	}
@@ -98,8 +118,17 @@ func detectShellRuntimeWithLookup(goos string, lookPath func(string) (string, er
 
 func detectShellRuntimeWithProbe(goos string, lookPath func(string) (string, error), getenv func(string) string, usable func(string) bool) shellRuntime {
 	if goos == "windows" {
+		var failed []string
 		for _, candidate := range windowsPowerShellCandidates(getenv) {
-			if path, err := lookPath(candidate); err == nil && strings.TrimSpace(path) != "" && usable(path) {
+			path, err := lookPath(candidate)
+			if err != nil || strings.TrimSpace(path) == "" {
+				continue
+			}
+			// Several candidates usually name the same file.
+			if slices.ContainsFunc(failed, func(other string) bool { return strings.EqualFold(other, path) }) {
+				continue
+			}
+			if usable(path) {
 				return shellRuntime{
 					GOOS:       goos,
 					Executable: path,
@@ -107,17 +136,33 @@ func detectShellRuntimeWithProbe(goos string, lookPath func(string) (string, err
 					Kind:       shellKindPowerShell,
 				}
 			}
+			failed = append(failed, path)
 		}
-		return shellRuntime{GOOS: goos, Executable: "cmd.exe", Syntax: "Windows cmd.exe", Kind: shellKindCmd}
+		return shellRuntime{GOOS: goos, Executable: "cmd.exe", Syntax: "Windows cmd.exe", Kind: shellKindCmd, PowerShellFailed: len(failed) > 0}
 	}
 	return shellRuntime{GOOS: goos, Executable: "/bin/sh", Syntax: "/bin/sh", Kind: shellKindPOSIX}
 }
 
+var powerShellProbeArgs = []string{"-NoLogo", "-NoProfile", "-Command", "exit 0"}
+
 func powerShellExecutableUsable(path string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, path, "-NoLogo", "-NoProfile", "-Command", "exit 0")
-	return command.Run() == nil
+	return exec.CommandContext(ctx, path, powerShellProbeArgs...).Run() == nil
+}
+
+// powerShellStartsInSandbox makes the same check under the sandbox's token,
+// where Windows PowerShell 5.1 can fail although it works for the user.
+func powerShellStartsInSandbox(path string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	starts, err := zeroSandbox.StartsInWindowsSandbox(ctx, path, powerShellProbeArgs...)
+	if err != nil {
+		// Also when it took too long, as a first start after installing can. A
+		// PowerShell that the token stops says so at once.
+		return powerShellExecutableUsable(path)
+	}
+	return starts
 }
 
 func windowsPowerShellCandidates(getenv func(string) string) []string {
@@ -144,11 +189,10 @@ func (shell shellRuntime) arguments(command string) []string {
 	}
 }
 
-// HostShellCommand returns the shell executable and argv used for a command on
-// this host. Keeping this in one place makes agent tools and the user-typed TUI
-// shell escape use the same Windows shell and fallback behavior.
+// HostShellCommand returns the shell executable and argv for a command that
+// runs outside the sandbox on this host.
 func HostShellCommand(command string) (string, []string) {
-	shell := detectShellRuntime(runtime.GOOS)
+	shell := detectHostShellRuntime(runtime.GOOS)
 	return shell.Executable, shell.arguments(command)
 }
 
@@ -156,7 +200,7 @@ func HostShellCommand(command string) (string, []string) {
 // cmd.exe fallback needs a Windows-specific raw command line, while PowerShell
 // and POSIX shells use normal argv handling.
 func NewHostShellCommandContext(ctx context.Context, commandText string) *exec.Cmd {
-	shell := detectShellRuntime(runtime.GOOS)
+	shell := detectHostShellRuntime(runtime.GOOS)
 	command := exec.CommandContext(ctx, shell.Executable, shell.arguments(commandText)...)
 	applyWindowsShellCommandLine(command, commandText, false, shell.Kind == shellKindCmd)
 	return command
@@ -172,7 +216,7 @@ func shellGuidanceForRuntime(shell shellRuntime) string {
 		return guidance + legacyPowerShellChainGuidance(shell)
 	}
 	if shell.GOOS == "windows" {
-		return "Uses " + shell.Syntax + " syntax on Windows because PowerShell was unavailable; prefer cwd/workdir over cd when changing directories. To include | & > < or other metacharacters in an argument value, wrap the value in double quotes (e.g. --jq \".a | b\"); single quotes do not protect metacharacters in cmd.exe. MSYS/Cygwin coreutils on PATH (Git for Windows usr\\bin) are not sandbox-compatible; prefer native Zero file tools."
+		return "Uses " + shell.Syntax + " syntax on Windows because " + shell.powerShellProblem() + "; prefer cwd/workdir over cd when changing directories. To include | & > < or other metacharacters in an argument value, wrap the value in double quotes (e.g. --jq \".a | b\"); single quotes do not protect metacharacters in cmd.exe. MSYS/Cygwin coreutils on PATH (Git for Windows usr\\bin) are not sandbox-compatible; prefer native Zero file tools."
 	}
 	guidance := "Uses " + shell.Syntax + " syntax."
 	if shell.GOOS == "darwin" {
@@ -203,10 +247,38 @@ func hostExecCommandShellGuidance(goos string) string {
 	return shellGuidanceForGOOS(goos)
 }
 
-// HostShellEnvironmentGuidance returns the concise, model-facing shell rule
-// for the current host.
-func HostShellEnvironmentGuidance() string {
+// powerShellProblem says why a Windows host uses cmd.exe.
+func (shell shellRuntime) powerShellProblem() string {
+	if shell.PowerShellFailed {
+		return "the installed PowerShell does not start here, so do not call it from a command either"
+	}
+	return "PowerShell is not installed"
+}
+
+// ShellEnvironmentGuidance returns the concise, model-facing shell rule for the
+// registry's shell tools.
+func ShellEnvironmentGuidance(registry *Registry) string {
+	if registry != nil {
+		if tool, ok := registry.Get(ExecCommandToolName); ok {
+			if command, ok := tool.(execCommandTool); ok {
+				return hostShellEnvironmentGuidanceForRuntime(command.shell)
+			}
+		}
+	}
 	return hostShellEnvironmentGuidanceForRuntime(detectShellRuntime(runtime.GOOS))
+}
+
+// UseHostShell moves the registry's shell tools to the shell this host has
+// outside the sandbox. It is for a run whose configuration turns the sandbox
+// off.
+func UseHostShell(registry *Registry) {
+	for _, name := range []string{ExecCommandToolName, WriteStdinToolName, "bash"} {
+		if tool, ok := registry.Get(name); ok {
+			if shellTool, ok := tool.(interface{ withShell(shellRuntime) Tool }); ok {
+				registry.Register(shellTool.withShell(detectHostShellRuntime(runtime.GOOS)))
+			}
+		}
+	}
 }
 
 func hostShellEnvironmentGuidanceForRuntime(shell shellRuntime) string {
@@ -215,7 +287,7 @@ func hostShellEnvironmentGuidanceForRuntime(shell shellRuntime) string {
 		return guidance + legacyPowerShellChainGuidance(shell)
 	}
 	if shell.GOOS == "windows" {
-		return "Shell syntax: Windows cmd.exe syntax for exec_command/bash tools because PowerShell is unavailable. To put | & > < etc inside an arg value, use double quotes around the value, not single quotes. Do not invoke Git-for-Windows MSYS binaries inside the restricted sandbox; use native Zero tools instead. Prefer the workdir/cwd argument over cd."
+		return "Shell syntax: Windows cmd.exe syntax for exec_command/bash tools because " + shell.powerShellProblem() + ". To put | & > < etc inside an arg value, use double quotes around the value, not single quotes. Do not invoke Git-for-Windows MSYS binaries inside the restricted sandbox; use native Zero tools instead. Prefer the workdir/cwd argument over cd."
 	}
 	return "Shell syntax: /bin/sh syntax for exec_command/bash tools; prefer the workdir/cwd argument instead of cd when changing directories."
 }
@@ -575,12 +647,23 @@ func detectShellOutputIssueForRuntime(output string, shell shellRuntime) *shellI
 	if wslServiceDeniedInOutput(lower) {
 		return windowsMsysSandboxIssue("WSL bash could not connect to the WSL service under Zero's Windows sandbox (Bash/Service/CreateInstance/E_ACCESSDENIED).")
 	}
+	if clrDeniedInOutput(lower) {
+		instead := "Use Windows cmd.exe syntax or Zero's own tools instead of powershell.exe."
+		if shell.Kind == shellKindPowerShell {
+			instead = "This tool already runs PowerShell commands: pass the command itself, without powershell.exe around it."
+		}
+		return &shellIssue{
+			Kind:       "windows_powershell_sandbox",
+			Message:    "Windows PowerShell 5.1 could not start inside Zero's Windows sandbox.",
+			Suggestion: instead + " If the task really needs Windows PowerShell, rerun with sandbox_permissions: \"require_escalated\" and a narrow justification.",
+		}
+	}
 	if shell.Kind == shellKindCmd && (strings.Contains(lower, "the syntax of the command is incorrect") ||
 		strings.Contains(lower, "is not recognized as an internal or external command")) {
 		return &shellIssue{
 			Kind:       "windows_shell_syntax",
 			Message:    "Windows cmd.exe rejected the command syntax.",
-			Suggestion: "Use Windows cmd.exe syntax. Quote args with | using double quotes (e.g. --jq \".a | b\"). Avoid | head; use --jq or PowerShell Select-Object -First N instead. Prefer native tools.",
+			Suggestion: "Use Windows cmd.exe syntax. Quote args with | using double quotes (e.g. --jq \".a | b\"). Avoid | head; use --jq instead. Prefer native tools.",
 		}
 	}
 	return nil
@@ -619,6 +702,12 @@ func msysRuntimeFailedInOutput(lower string) bool {
 func wslServiceDeniedInOutput(lower string) bool {
 	compact := strings.ReplaceAll(lower, "\x00", "")
 	return strings.Contains(compact, "bash/service/") && strings.Contains(compact, "e_accessdenied")
+}
+
+// clrDeniedInOutput matches the error of a Windows PowerShell 5.1 that may not
+// create what it needs at startup. It writes UTF-16LE like the WSL launcher.
+func clrDeniedInOutput(lower string) bool {
+	return strings.Contains(strings.ReplaceAll(lower, "\x00", ""), "starting the clr failed with hresult 80070005")
 }
 
 func appendShellIssueHint(output string, issue shellIssue) string {

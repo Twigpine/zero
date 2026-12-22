@@ -796,6 +796,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	}
 
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
+	matchShellToSandbox(registry, resolved.Sandbox)
 	registerLocalControlTools(registry, workspaceRoot, resolved.LocalControl)
 	// Mid-run model escalation is opt-in on this surface too. The tool is present
 	// only when the operator asked for it with --allow-escalation, and the
@@ -1174,6 +1175,15 @@ func newCoreRegistryScoped(workspaceRoot string, scope tools.PathScope) *tools.R
 	}
 	registerLocalControlTools(registry, workspaceRoot, config.LocalControlConfig{})
 	return registry
+}
+
+// matchShellToSandbox gives the shell tools the user's own shell when the
+// configuration turns the sandbox off. They start out with the shell that works
+// inside the sandbox, and on Windows the two can differ.
+func matchShellToSandbox(registry *tools.Registry, cfg config.SandboxConfig) {
+	if applyConfiguredSandboxPolicy(sandbox.DefaultPolicy(), cfg).Mode == sandbox.ModeDisabled {
+		tools.UseHostShell(registry)
+	}
 }
 
 func registerLocalControlTools(registry *tools.Registry, workspaceRoot string, cfg config.LocalControlConfig) {

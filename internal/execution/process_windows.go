@@ -3,6 +3,7 @@
 package execution
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -37,8 +38,23 @@ func killProcessTree(pid int, killTree, killRoot func(int) error) error {
 	return fmt.Errorf("kill process tree rooted at %d (root process killed directly): %w", pid, treeErr)
 }
 
+// taskkillTimeout is long, because a busy machine can take seconds to start
+// taskkill, and the fallback does not reach the descendants.
+const taskkillTimeout = 10 * time.Second
+
 func runTaskkill(pid int) error {
-	return exec.Command(taskkillPath(), "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	return runWithin(taskkillTimeout, taskkillPath(), "/T", "/F", "/PID", strconv.Itoa(pid))
+}
+
+// runWithin runs a program and kills it when it takes longer than timeout.
+func runWithin(timeout time.Duration, name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := exec.CommandContext(ctx, name, args...).Run()
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("%s did not finish: %w", filepath.Base(name), ctx.Err())
+	}
+	return err
 }
 
 func killRootProcess(pid int) error {
