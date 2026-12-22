@@ -45,7 +45,8 @@ func TestAFailedResumeTakesTheLaunchBackFromTheProcessManager(t *testing.T) {
 			started, err := manager.Start(context.Background(), execution.ProcessStart{
 				Prepared: execution.PreparedCommand{
 					// Stands in for the helper process, which outlives the window.
-					Command:                   exec.Command("cmd.exe", "/c", "pause"),
+					// It must not read its input, which is empty.
+					Command:                   exec.Command("ping", "-n", "31", "127.0.0.1"),
 					ChildLaunchOwnedByAdapter: true,
 					Enforcement:               execution.Enforcement{Notices: []string{notice}},
 					Report:                    CommandPlan{executionReportPath: path}.ExecutionReport,

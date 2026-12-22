@@ -44,8 +44,8 @@ func liveHelperCommand(t *testing.T, reportPath string, publish bool) *exec.Cmd 
 		}
 	}
 	if runtime.GOOS == "windows" {
-		// A child that holds itself open without exiting.
-		return exec.Command("cmd.exe", "/c", "pause")
+		// Stays alive without reading its input, which is empty.
+		return exec.Command("ping", "-n", "31", "127.0.0.1")
 	}
 	return exec.Command("/bin/sh", "-c", "sleep 30")
 }
