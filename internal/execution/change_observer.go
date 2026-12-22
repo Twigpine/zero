@@ -9,12 +9,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
 	maxObservedFiles    = 20_000
 	maxHashedFileBytes  = 1 << 20
 	maxTotalHashedBytes = 32 << 20
+	// snapshotReaders is how many files a snapshot reads at once. Nearly all of
+	// its time goes into opening files, and the first time a virus scanner sees
+	// them each open waits for a scan, so reading one after another can hold up
+	// the first command in a workspace for half a minute.
+	snapshotReaders = 8
 )
 
 type ChangeKind string
@@ -88,11 +95,19 @@ func (observer *ChangeObserver) Changes() []Change {
 	return changes
 }
 
+// fileHasher returns the digest of one file. The buffer is reused between files.
+type fileHasher func(path string, buffer []byte) ([sha256.Size]byte, error)
+
 func snapshotWorkspace(root string) (map[string]fileFingerprint, bool) {
+	return snapshotWorkspaceWith(root, maxObservedFiles, hashObservedFile)
+}
+
+func snapshotWorkspaceWith(root string, maxFiles int, hash fileHasher) (map[string]fileFingerprint, bool) {
 	if root == "" || root == "." {
 		return nil, false
 	}
 	files := make(map[string]fileFingerprint)
+	var pending []pendingHash
 	hashedBytes := int64(0)
 	ok := true
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -119,7 +134,7 @@ func snapshotWorkspace(root string) (map[string]fileFingerprint, bool) {
 		if !entry.Type().IsRegular() {
 			return nil
 		}
-		if len(files) >= maxObservedFiles {
+		if len(files) >= maxFiles {
 			ok = false
 			return fs.SkipAll
 		}
@@ -129,19 +144,59 @@ func snapshotWorkspace(root string) (map[string]fileFingerprint, bool) {
 		}
 		fingerprint := fileFingerprint{Mode: info.Mode(), Size: info.Size(), ModTime: info.ModTime().UnixNano()}
 		if info.Size() <= maxHashedFileBytes && hashedBytes+info.Size() <= maxTotalHashedBytes {
-			if digest, err := hashObservedFile(path); err == nil {
-				fingerprint.Digest = digest
-				fingerprint.Hashed = true
-				hashedBytes += info.Size()
-			}
+			hashedBytes += info.Size()
+			pending = append(pending, pendingHash{key: filepath.ToSlash(relative), path: path})
 		}
 		files[filepath.ToSlash(relative)] = fingerprint
 		return nil
 	})
-	if err != nil {
+	if err != nil || !ok {
+		// An incomplete snapshot is never compared, so its contents are not read.
 		return nil, false
 	}
-	return files, ok
+	hashPending(files, pending, hash)
+	return files, true
+}
+
+// pendingHash is a file whose content still has to be read.
+type pendingHash struct {
+	key  string
+	path string
+	// digest is set by the reader that took the file; hashed reports whether it
+	// could be read.
+	digest [sha256.Size]byte
+	hashed bool
+}
+
+// hashPending reads the pending files side by side and adds their digests to
+// files.
+func hashPending(files map[string]fileFingerprint, pending []pendingHash, hash fileHasher) {
+	var next atomic.Int64
+	var readers sync.WaitGroup
+	for range min(snapshotReaders, len(pending)) {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			buffer := make([]byte, 32<<10)
+			for {
+				index := int(next.Add(1)) - 1
+				if index >= len(pending) {
+					return
+				}
+				item := &pending[index]
+				digest, err := hash(item.path, buffer)
+				item.digest, item.hashed = digest, err == nil
+			}
+		}()
+	}
+	readers.Wait()
+	for _, item := range pending {
+		if item.hashed {
+			fingerprint := files[item.key]
+			fingerprint.Digest, fingerprint.Hashed = item.digest, true
+			files[item.key] = fingerprint
+		}
+	}
 }
 
 func protectedObservationDirectory(name string) bool {
@@ -198,14 +253,16 @@ func changeFromFingerprint(path string, kind ChangeKind, fingerprint fileFingerp
 	return Change{Path: path, Kind: kind, Aggregated: fingerprint.Aggregated, Count: fingerprint.Count}
 }
 
-func hashObservedFile(path string) ([sha256.Size]byte, error) {
+func hashObservedFile(path string, buffer []byte) ([sha256.Size]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return [sha256.Size]byte{}, err
 	}
 	defer file.Close()
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	// The plain reader keeps io.CopyBuffer from skipping the shared buffer in
+	// favour of the file's own WriteTo, which allocates one per file.
+	if _, err := io.CopyBuffer(hash, struct{ io.Reader }{file}, buffer); err != nil {
 		return [sha256.Size]byte{}, err
 	}
 	var digest [sha256.Size]byte
