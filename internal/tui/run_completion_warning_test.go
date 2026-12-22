@@ -2,9 +2,11 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -182,6 +184,96 @@ func TestCancelledRunLeavesTheNextRunItsOwnStartingState(t *testing.T) {
 		}
 		if cancelledRunChecked || countRows(m, warnings[0]) != 0 {
 			t.Error("the cancelled run still checked for files it left behind")
+		}
+	})
+}
+
+// The run has its answer and only looks for files it left behind when it is
+// cancelled. The answer has to stay on the screen, once, whether it was streamed
+// or not.
+func TestCancelDuringTheFinalCheckKeepsTheAnswer(t *testing.T) {
+	for _, streamed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("streamed %v", streamed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sent := make(chan tea.Msg, 100)
+				m := newModel(context.Background(), Options{
+					Cwd: t.TempDir(),
+					Provider: &fakeProvider{events: []zeroruntime.StreamEvent{
+						{Type: zeroruntime.StreamEventText, Content: "the answer"},
+						{Type: zeroruntime.StreamEventDone},
+					}},
+					Registry:           tools.NewRegistry(),
+					SessionStore:       testSessionStore(t),
+					RuntimeMessageSink: func(msg tea.Msg) { sent <- msg },
+					PrepareRunCompletionWarning: func(ctx context.Context) func() string {
+						return func() string {
+							<-ctx.Done()
+							return "left debug.txt behind"
+						}
+					},
+				})
+
+				m, cmd := submitPrompt(t, m, "hello")
+				finished := make(chan tea.Msg, 1)
+				go func() { finished <- execCmd(cmd) }()
+				synctest.Wait()
+				for len(sent) > 0 {
+					msg := <-sent
+					if _, isText := msg.(agentTextMsg); isText && !streamed {
+						continue
+					}
+					updated, _ := m.Update(msg)
+					m = updated.(model)
+				}
+				m.cancelRun()
+				updated, _ := m.Update(<-finished)
+				m = updated.(model)
+
+				var shown []string
+				for _, row := range m.transcript {
+					if row.kind == rowAssistant || row.kind == rowSystem {
+						shown = append(shown, fmt.Sprintf("%s (final %v)", row.text, row.final))
+					}
+				}
+				if want := []string{"the answer (final true)", "Run cancelled. (final false)"}; !slices.Equal(shown, want) {
+					t.Errorf("the transcript shows %q, want %q", shown, want)
+				}
+			})
+		})
+	}
+}
+
+// The clock on the screen runs until the check is done. The time that stays there
+// must not be shorter.
+func TestSettledDurationIncludesTheFinalCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const check = 3 * time.Second
+		m := newModel(context.Background(), Options{
+			Cwd: t.TempDir(),
+			Provider: &fakeProvider{events: []zeroruntime.StreamEvent{
+				{Type: zeroruntime.StreamEventText, Content: "done"},
+				{Type: zeroruntime.StreamEventDone},
+			}},
+			Registry:     tools.NewRegistry(),
+			SessionStore: testSessionStore(t),
+			PrepareRunCompletionWarning: func(context.Context) func() string {
+				return func() string {
+					time.Sleep(check)
+					return ""
+				}
+			},
+		})
+		m, cmd := submitPrompt(t, m, "hello")
+		response := execCmd(cmd)
+		if got := response.(agentResponseMsg).turnElapsed; got != check {
+			t.Errorf("the turn took %v, want %v", got, check)
+		}
+		updated, _ := m.Update(response)
+		m = updated.(model)
+		for _, row := range m.transcript {
+			if row.final && row.turnElapsed != check {
+				t.Errorf("the answer says it took %v, want %v", row.turnElapsed, check)
+			}
 		}
 	})
 }

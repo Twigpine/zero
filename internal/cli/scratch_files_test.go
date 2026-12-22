@@ -215,6 +215,11 @@ func TestScratchFileSnapshotReturnsWhenItsRunIsCancelled(t *testing.T) {
 		}
 	})
 
+	// Long enough that only the cancel can end the wait in time.
+	limit := gitUntrackedTimeout
+	gitUntrackedTimeout = 10 * time.Minute
+	t.Cleanup(func() { gitUntrackedTimeout = limit })
+
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	returned := make(chan struct{})
@@ -228,7 +233,7 @@ func TestScratchFileSnapshotReturnsWhenItsRunIsCancelled(t *testing.T) {
 		}
 		select {
 		case <-returned:
-			t.Skip("git did not reach the filter within its time limit")
+			t.Fatal("SETUP INVALID: git ended without running the filter")
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

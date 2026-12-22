@@ -73,12 +73,15 @@ func scratchFileWarning(ctx context.Context, workspaceRoot string, baseline scra
 		strings.Join(displayPaths, ", ") + ". Review before committing/staging."
 }
 
+// gitUntrackedTimeout limits one look at the untracked files.
+var gitUntrackedTimeout = 5 * time.Second
+
 func gitUntrackedFiles(ctx context.Context, workspaceRoot string) ([]string, bool) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return nil, false
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, gitUntrackedTimeout)
 	defer cancel()
 	// gitsafe keeps the workspace's own git config from running a program, and
 	// --ignore-submodules=dirty keeps git out of submodule work trees.

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -360,7 +361,10 @@ type model struct {
 	// contaminate the new session's log with the old run's events. The
 	// agentResponseMsg handler persists each such run's session events (only) so
 	// the checkpoints stay referenced, then removes the id.
-	flushRunIDs     map[int]string
+	flushRunIDs map[int]string
+	// finishedAnswer is the answer of the active run once it has one and is only
+	// being checked for files it left behind (see agentAnswerMsg).
+	finishedAnswer  []transcriptRow
 	liveUsageCounts map[int]int
 	// swarmSessionMap maps a swarm task id to its member's durable child session
 	// id (carried up by swarm_collect's Meta), so the AGENTS sidebar rows can drill
@@ -768,6 +772,14 @@ func isPeerDelivery(msg tea.Msg) bool {
 type agentRowMsg struct {
 	runID int
 	row   transcriptRow
+}
+
+// agentAnswerMsg carries the final answer of a run, and the notices below it, that
+// is only being checked for files it left behind. The run ends with its
+// agentResponseMsg as always; this one is for a cancel in between.
+type agentAnswerMsg struct {
+	runID int
+	rows  []transcriptRow
 }
 
 // planUpdateMsg carries a snapshot of plan items from the update_plan tool
@@ -2921,6 +2933,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runCancel = nil
 		m.activeRunID = 0
+		m.finishedAnswer = nil
 		m.terminalAutoAttach = nil
 		m.plan.frozenAt = m.now() // freeze the plan clock while idle (no run in flight)
 		// A fully successful turn means the task is done. Weaker models often
@@ -3192,6 +3205,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
+		return m, nil
+	case agentAnswerMsg:
+		if msg.runID == m.activeRunID {
+			m.finishedAnswer = msg.rows
+		}
 		return m, nil
 	case agentRowMsg:
 		if msg.runID != m.activeRunID {
@@ -5910,7 +5928,13 @@ func (m *model) cancelRun() {
 		if row, ok := reasoningTranscriptRow("", m.activeRunID, m.streamingReasoningString()); ok {
 			m.transcript = appendTranscriptRow(m.transcript, row)
 		}
-		if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
+		// A run that already has its answer shows that instead: it holds all of the
+		// streamed text, and also exists when nothing was streamed.
+		if len(m.finishedAnswer) > 0 {
+			for _, row := range m.finishedAnswer {
+				m.transcript = appendTranscriptRow(m.transcript, row)
+			}
+		} else if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
 			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowAssistant, text: text})
 		}
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: "Run cancelled."})
@@ -5937,6 +5961,7 @@ func (m *model) cancelRun() {
 	m.pending = false
 	m.runCancel = nil
 	m.activeRunID = 0
+	m.finishedAnswer = nil
 	m.terminalAutoAttach = nil
 	m.cancelConfirmActive = false // whatever path got here, there's nothing left to confirm cancelling
 	m.plan.frozenAt = m.now()     // freeze the plan clock while idle (no run in flight)
@@ -5997,10 +6022,21 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			// cannot replace the one the next run compares against.
 			completionWarning := m.prepareRunCompletionWarning(runCtx)
 			defer func() {
-				if response, ok := msg.(agentResponseMsg); ok && runCtx.Err() == nil {
-					response.completionWarning = completionWarning()
-					msg = response
+				response, ok := msg.(agentResponseMsg)
+				if !ok || runCtx.Err() != nil {
+					return
 				}
+				m.sendFinishedAnswer(runID, response.rows)
+				response.completionWarning = completionWarning()
+				// The turn stays open during the check, so the time it settles on
+				// has to include it.
+				response.turnElapsed = m.activeTurnElapsed(started)
+				for index := range response.rows {
+					if response.rows[index].final {
+						response.rows[index].turnElapsed = response.turnElapsed
+					}
+				}
+				msg = response
 			}()
 		}
 		// firstTokenElapsed is stamped from the pause-aware turn timer when the
@@ -6613,6 +6649,20 @@ func tuiPermissionEventType(event agent.PermissionEvent) sessions.EventType {
 		return sessions.EventPermissionDecision
 	}
 	return sessions.EventPermission
+}
+
+// sendFinishedAnswer tells the screen about the final answer in rows, if there is
+// one, before the run is over. The rows are copied: the run still changes its own.
+func (m model) sendFinishedAnswer(runID int, rows []transcriptRow) {
+	if m.runtimeMessageSink == nil {
+		return
+	}
+	for index, row := range rows {
+		if row.final {
+			m.runtimeMessageSink(agentAnswerMsg{runID: runID, rows: slices.Clone(rows[index:])})
+			return
+		}
+	}
 }
 
 func (m model) sendAgentRow(runID int, row transcriptRow) {
