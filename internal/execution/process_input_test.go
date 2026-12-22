@@ -57,7 +57,7 @@ func TestCommandAskingForTerminalKeepsItsInputOpen(t *testing.T) {
 	root := t.TempDir()
 	manager := NewProcessManager(ProcessManagerOptions{})
 	t.Cleanup(func() { manager.StopAll() })
-	command := exec.Command(os.Args[0], "-test.run=^TestProcessInputHelper$")
+	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProcessInputHelper$")
 	command.Env = append(os.Environ(), "ZERO_PROCESS_INPUT_HELPER=1")
 	result, err := manager.Start(context.Background(), ProcessStart{
 		Prepared: PreparedCommand{Command: command}, Request: processManagerRequest(root, command), TTY: true,
