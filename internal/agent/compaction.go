@@ -649,6 +649,15 @@ func (state *compactionState) recover(
 	if !isContextLimitError(errorMessage) {
 		return messages, false, nil
 	}
+	toolTokens := estimateToolDefTokens(tools)
+	// The provider accepts less than the assumed window. Compact before this size
+	// is reached again, because a run survives only one such refusal. A rate limit
+	// can read the same ("Too many tokens, please wait") but says nothing about the
+	// window.
+	refused := state.calibratedTokens(estimateTokens(messages) + toolTokens)
+	if refused < state.window && !strings.Contains(strings.ToLower(errorMessage), "rate limit error:") {
+		state.updateWindow(refused)
+	}
 
 	// CHEAP FIRST STAGE (mirrors maybeCompact): a context-limit failure can
 	// often be fixed for free by dropping superseded reads and pruning old
@@ -657,7 +666,6 @@ func (state *compactionState) recover(
 	// prune). The free retry is taken only when the pruned history fits the
 	// window the provider enforces — otherwise a retry would fail the same
 	// way, so fall through to the paid summarizer in this same call.
-	toolTokens := estimateToolDefTokens(tools)
 	prunedAny := false
 	if pruned, reclaimed := pruneSupersededReadResults(messages); reclaimed > 0 {
 		messages, prunedAny = pruned, true
