@@ -19,9 +19,21 @@ func startProcessTransport(command *exec.Cmd, output io.Writer, ttyRequested boo
 		}
 		resetCommandAfterPTYFallback(command, original)
 	}
-	stdin, err := command.StdinPipe()
-	if err != nil {
-		return nil, false, nil, err
+	// Nothing can write to a command without a terminal, so it reads the null
+	// device: a program that reads its input would wait on an open pipe forever.
+	// Closing the pipe is not enough either. Search tools such as rg search
+	// piped input instead of the working directory, and would find nothing.
+	//
+	// A command that asked for a terminal on a platform without one keeps the
+	// open pipe, because some watchers stop as soon as their input ends.
+	var stdin io.WriteCloser
+	command.Stdin = nil
+	if ttyRequested {
+		pipe, err := command.StdinPipe()
+		if err != nil {
+			return nil, false, nil, err
+		}
+		stdin = pipe
 	}
 	command.Stdout = output
 	command.Stderr = output
