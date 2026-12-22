@@ -37,8 +37,8 @@ func TestUnelevatedACLFailureNamesOnlyRealRemedies(t *testing.T) {
 	denied := errors.New("Access is denied.")
 	original := applyWindowsUnelevatedACLPlanFn
 	t.Cleanup(func() { applyWindowsUnelevatedACLPlanFn = original })
-	applyWindowsUnelevatedACLPlanFn = func(WindowsACLPlan) (func() error, error) {
-		return nil, denied
+	applyWindowsUnelevatedACLPlanFn = func(WindowsACLPlan) error {
+		return denied
 	}
 
 	err := ensureWindowsUnelevatedSetup(config)
@@ -93,8 +93,8 @@ func TestUnelevatedACLFailureDoesNotRecordTheMarker(t *testing.T) {
 
 	original := applyWindowsUnelevatedACLPlanFn
 	t.Cleanup(func() { applyWindowsUnelevatedACLPlanFn = original })
-	applyWindowsUnelevatedACLPlanFn = func(WindowsACLPlan) (func() error, error) {
-		return nil, errors.New("Access is denied.")
+	applyWindowsUnelevatedACLPlanFn = func(WindowsACLPlan) error {
+		return errors.New("Access is denied.")
 	}
 
 	if err := ensureWindowsUnelevatedSetup(config); err == nil {

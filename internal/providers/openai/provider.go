@@ -212,10 +212,10 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 		// by the local network) surfaces as a transport error; humanize it the same
 		// way as a proxy's gateway error so the user sees a clear connectivity cause.
 		if humanized, ok := providerio.UpstreamUnreachable(err.Error()); ok {
-			sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact(humanized)})
+			sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact(humanized), NotSent: providerio.NotSent(err)})
 			return
 		}
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
+		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
 		return
 	}
 	defer func() {
@@ -427,11 +427,15 @@ func (provider *Provider) emitHTTPError(ctx context.Context, response *http.Resp
 }
 
 func (provider *Provider) classifiedError(statusCode int, message string) string {
-	return providerio.ClassifiedError(statusCode, message, provider.apiKey, provider.authHeaderValue)
+	return providerio.ClassifiedError(statusCode, message, provider.credentialValues()...)
 }
 
 func (provider *Provider) redact(message string) string {
-	return providerio.Redact(message, provider.apiKey, provider.authHeaderValue)
+	return providerio.Redact(message, provider.credentialValues()...)
+}
+
+func (provider *Provider) credentialValues() []string {
+	return providerio.CredentialValues(provider.apiKey, provider.authHeaderValue, provider.customHeaders)
 }
 
 func sendEvent(ctx context.Context, events chan<- zeroruntime.StreamEvent, event zeroruntime.StreamEvent) {

@@ -51,6 +51,9 @@ type PreparedExec struct {
 	Session       Metadata
 	ContextEvents []Event
 	Store         *Store
+	// ContextWindow is the model's window in tokens, or 0 when it is not known. A
+	// small one gets less of the earlier conversation.
+	ContextWindow int
 }
 
 func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
@@ -201,16 +204,7 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 	if prepared.Mode == ModeNew || len(prepared.ContextEvents) == 0 {
 		return prompt
 	}
-	events := promptContextEvents(prepared.ContextEvents)
-
-	lines := []string{}
-	for _, event := range events {
-		payload := any(event.Payload)
-		if event.Type == EventMessage {
-			payload = messageContextPayload(event.Payload)
-		}
-		lines = append(lines, fmt.Sprintf("- #%d %s: %s", event.Sequence, event.Type, summarizePayload(payload)))
-	}
+	lines := promptContextLines(promptContextEvents(prepared.ContextEvents), prepared.ContextWindow)
 	label := "Continuing"
 	sessionID := prepared.Session.SessionID
 	if prepared.Mode == ModeFork {
@@ -258,7 +252,6 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 // of the context. That is the property #460 added this filter for and it still
 // holds.
 func promptContextEvents(events []Event) []Event {
-	const maxPromptContextEvents = 80
 	// Enough to describe an interrupted turn's work, small enough that the
 	// conversation still dominates the prompt.
 	const maxPromptContextTailEvents = 24
@@ -571,10 +564,7 @@ func summarizePayload(payload any) string {
 		}
 		text = string(data)
 	}
-	if len(text) > 500 {
-		return truncateUTF8(text, 500)
-	}
-	return text
+	return truncateUTF8(text, maxContextLineBytes)
 }
 
 // truncateUTF8 returns the longest prefix of s that is at most n bytes,

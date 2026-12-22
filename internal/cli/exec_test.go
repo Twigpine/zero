@@ -18,6 +18,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -940,9 +941,13 @@ func TestRunExecJSONUnsafeOutputsWarningEvent(t *testing.T) {
 	}
 }
 
-func TestRunExecUsesProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
+func TestRunExecUsesTrustedProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
 	clearProviderEnv(t)
+	setTrustConfigRoot(t)
 	root := t.TempDir()
+	if err := workspacetrust.Trust(root); err != nil {
+		t.Fatal(err)
+	}
 	configDir := filepath.Join(root, ".zero")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		t.Fatal(err)

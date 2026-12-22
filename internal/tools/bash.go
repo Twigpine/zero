@@ -133,7 +133,7 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	if commandEngine == nil && sandboxPermissions == SandboxPermissionsRequireEscalated {
 		meta["sandbox_permissions"] = string(SandboxPermissionsRequireEscalated)
 	}
-	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine)
+	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		meta["exit_code"] = "-1"
 		return Result{
@@ -311,7 +311,8 @@ func shellIssueBlockResult(issue shellIssue) Result {
 // buildBashCommand returns the exec.Cmd and the sandbox plan for running
 // commandText. PowerShell is preferred on Windows, with cmd.exe retained as
 // the fallback. Only cmd.exe needs the raw command-line override.
-func buildBashCommand(ctx context.Context, commandText string, absoluteCwd string, engine *zeroSandbox.Engine) (*exec.Cmd, zeroSandbox.CommandPlan, error) {
+// directEnv preserves the original engine's credential filters on escalation.
+func buildBashCommand(ctx context.Context, commandText string, absoluteCwd string, engine *zeroSandbox.Engine, directEnv func() []string) (*exec.Cmd, zeroSandbox.CommandPlan, error) {
 	hostShell := detectShellRuntime(runtime.GOOS)
 	spec := zeroSandbox.CommandSpec{
 		Name: hostShell.Executable,
@@ -342,9 +343,11 @@ func buildBashCommand(ctx context.Context, commandText string, absoluteCwd strin
 		Name:              spec.Name,
 		Args:              spec.Args,
 		Dir:               spec.Dir,
+		Env:               directEnv(),
 	}
 	command := exec.CommandContext(ctx, spec.Name, spec.Args...)
 	command.Dir = spec.Dir
+	command.Env = plan.Env
 	applyWindowsShellCommandLine(command, commandText, plan.Wrapped, hostShell.Kind == shellKindCmd)
 	return command, plan, nil
 }

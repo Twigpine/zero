@@ -5,6 +5,8 @@ package sandbox
 import (
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 )
 
 func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writer) int {
@@ -115,7 +117,7 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 // applyWindowsUnelevatedACLPlanFn is a seam. The failure branch below builds
 // the guidance an operator acts on, and that text is only correct by
 // inspection until something drives the branch and reads it back.
-var applyWindowsUnelevatedACLPlanFn = applyWindowsACLPlan
+var applyWindowsUnelevatedACLPlanFn = applyMissingWindowsACLs
 
 // ensureWindowsUnelevatedSetup applies the workspace ACL plan from the current
 // (non-elevated) process so the write-restricted token has somewhere its
@@ -127,19 +129,26 @@ var applyWindowsUnelevatedACLPlanFn = applyWindowsACLPlan
 // re-apply; like the elevated setup, grants are left in place (the rollback is
 // deliberately discarded) because they only name synthetic capability SIDs
 // that no other token carries.
+//
+// Commands that start together wait for one of them to do the setup instead of
+// each doing all of it, and the marker keeps every plan they record.
 func ensureWindowsUnelevatedSetup(config WindowsSandboxCommandConfig) error {
-	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
+	_, _, done, err := windowsUnelevatedSetupState(config)
+	if err != nil || done {
+		return err
+	}
+	lock, err := lockWindowsUnelevatedSetup(config.SandboxHome)
 	if err != nil {
 		return err
 	}
-	marker, err := loadWindowsUnelevatedSetupMarker(config.SandboxHome)
-	if err != nil {
+	defer lock.release()
+	// Look again: the command that held the lock may have done this setup, or
+	// have given a shared root the identity this plan has to name.
+	applied, plan, done, err := windowsUnelevatedSetupState(config)
+	if err != nil || done {
 		return err
 	}
-	if marker.contains(applied) {
-		return nil
-	}
-	if _, err := applyWindowsUnelevatedACLPlanFn(plan); err != nil {
+	if err := applyWindowsUnelevatedACLPlanFn(plan); err != nil {
 		// Both remedies below are real. An earlier version offered `--sandbox
 		// forbid`, which is not: SandboxPreferenceForbid is an internal engine
 		// state with no flag behind it, so following that advice produced an
@@ -151,4 +160,33 @@ func ensureWindowsUnelevatedSetup(config WindowsSandboxCommandConfig) error {
 			`or turn the sandbox off in your user config with "sandbox": {"enabled": false}`, err)
 	}
 	return recordWindowsUnelevatedAppliedPlan(config.SandboxHome, applied)
+}
+
+// windowsUnelevatedSetupState returns the plan config needs and whether the
+// marker says it is already applied.
+func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUnelevatedAppliedPlan, WindowsACLPlan, bool, error) {
+	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
+	if err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
+	}
+	marker, err := loadWindowsUnelevatedSetupMarker(config.SandboxHome)
+	if err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
+	}
+	return applied, plan, marker.contains(applied), nil
+}
+
+// lockWindowsUnelevatedSetup waits until no other process is setting up under
+// sandboxHome. Windows drops the lock when its holder exits, so a killed command
+// cannot leave it behind.
+func lockWindowsUnelevatedSetup(sandboxHome string) (runtimeLeaseHandle, error) {
+	path := WindowsUnelevatedSetupMarkerPath(sandboxHome) + ".lock"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return runtimeLeaseHandle{}, fmt.Errorf("create windows unelevated setup lock dir: %w", err)
+	}
+	lock, err := acquireExclusiveRuntimeLease(path)
+	if err != nil {
+		return runtimeLeaseHandle{}, fmt.Errorf("lock windows unelevated setup: %w", err)
+	}
+	return lock, nil
 }

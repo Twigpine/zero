@@ -436,6 +436,40 @@ func TestExecCommandRunnerCapturesExitAndStdin(t *testing.T) {
 	}
 }
 
+func TestHookScrubsInheritedCredentials(t *testing.T) {
+	if os.Getenv("ZERO_HOOK_ENV_HELPER") == "1" {
+		for _, key := range []string{"GH_TOKEN", "CUSTOM_SECRET", "DATABASE_URL"} {
+			if _, ok := os.LookupEnv(key); ok {
+				fmt.Fprintln(os.Stderr, "inherited "+key)
+				os.Exit(1)
+			}
+		}
+		if os.Getenv("ZERO_FIXTURE_SAFE") != "yes" {
+			os.Exit(2)
+		}
+		fmt.Println("environment checked")
+		os.Exit(0)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_FIXTURE_SAFE", "yes")
+	for _, key := range []string{"GH_TOKEN", "CUSTOM_SECRET", "DATABASE_URL"} {
+		t.Setenv(key, "fixture")
+	}
+	for _, runner := range []*execution.Runner{nil, execution.NewRunner(&hookExecutionPreparer{})} {
+		dispatcher := NewDispatcher(DispatcherOptions{
+			Config: beforeToolConfig(Definition{ID: "env", Event: EventBeforeTool, Command: exe, Args: []string{"-test.run=^TestHookScrubsInheritedCredentials$"}, Enabled: true}),
+			Cwd:    t.TempDir(), Env: []string{"ZERO_HOOK_ENV_HELPER=1"}, Execution: runner,
+		})
+		outcome := dispatcher.Dispatch(context.Background(), DispatchInput{Event: EventBeforeTool, ToolName: "bash"})
+		if outcome.Blocked || outcome.Ran != 1 || !strings.Contains(strings.Join(outcome.Messages, " "), "environment checked") {
+			t.Errorf("hook environment check (runner=%v) failed: %s", runner != nil, outcome.Reason)
+		}
+	}
+}
+
 func TestDispatcherRoutesHookThroughTypedExecutionOrigin(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses /bin/sh")

@@ -685,6 +685,11 @@ The sandbox engine can:
 - remember session or persistent grants;
 - support narrow command-prefix approvals.
 
+When Zero inherits `ZERO_SANDBOXED=1` and a nonempty `ZERO_SANDBOX_BACKEND`,
+it warns about possible nesting and disables sandbox-based shell auto-allow.
+Approved commands still follow the configured sandbox policy. If the native
+wrapper fails inside an outer sandbox, Zero does not retry the command directly.
+
 The user-facing TUI and `zero exec` mode both route permission requests through
 callbacks, but the TUI can show interactive modals while headless mode generally
 returns non-interactive fallback behavior unless a protocol/client handles it.

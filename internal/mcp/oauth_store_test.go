@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -346,6 +347,7 @@ func TestTokenStoreStatusReportsPresenceWithoutToken(t *testing.T) {
 }
 
 func TestTokenStoreMigratesLegacyFile(t *testing.T) {
+	t.Setenv("ZERO_OAUTH_STORAGE", "")
 	dir := t.TempDir()
 	legacy := filepath.Join(dir, "mcp-oauth-tokens.json")
 	unified := filepath.Join(dir, "oauth-tokens.json")
@@ -367,13 +369,12 @@ func TestTokenStoreMigratesLegacyFile(t *testing.T) {
 		t.Fatalf("migrated token = %#v", tok)
 	}
 
-	// The unified file keys the token under the mcp: namespace.
-	raw, err := os.ReadFile(unified)
-	if err != nil {
-		t.Fatalf("read unified: %v", err)
+	// Check the namespace through the store. The unified file is encrypted.
+	if _, ok, err := store.store.Load("mcp:demo"); err != nil || !ok {
+		t.Fatalf("missing migrated MCP entry: %v", err)
 	}
-	if !contains(string(raw), "mcp:demo") {
-		t.Fatalf("unified file should key under mcp: namespace:\n%s", raw)
+	if raw, err := os.ReadFile(unified); err != nil || json.Valid(raw) || contains(string(raw), "mcp:demo") {
+		t.Fatalf("expected encrypted unified token file: %v", err)
 	}
 
 	// The legacy file is renamed to a .migrated backup (non-destructive, one-time).

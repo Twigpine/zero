@@ -116,13 +116,13 @@ func validateTokenEndpoint(endpoint string) error {
 	return ValidateEndpointURL(endpoint)
 }
 
-// withoutRedirects returns a shallow copy of client whose redirect policy
+// WithoutRedirects returns a shallow copy of client whose redirect policy
 // refuses to follow ANY redirect. A credential-bearing OAuth POST (token
 // exchange/refresh, device authorization, device-token poll) must never let a
 // 307/308 replay its form body — codes, PKCE verifiers, refresh tokens, client
 // secrets — to a target that was never endpoint-validated. The caller's client
 // is left unmodified.
-func withoutRedirects(client *http.Client) *http.Client {
+func WithoutRedirects(client *http.Client) *http.Client {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -195,7 +195,7 @@ func PostToken(ctx context.Context, client *http.Client, tokenEndpoint string, f
 	}
 	// Refuse redirects so a 307/308 from the token endpoint can't replay this
 	// credential-bearing POST body to another (unvalidated) origin.
-	client = withoutRedirects(client)
+	client = WithoutRedirects(client)
 	if now == nil {
 		now = time.Now
 	}

@@ -118,6 +118,7 @@ type execOptions struct {
 	worktree              bool
 	worktreeName          string
 	worktreeDir           string
+	trustRoot             string
 	skipPermissionsUnsafe bool
 	permissionMode        string
 	// allowEscalation opts the run into mid-run model escalation: it registers
@@ -207,8 +208,13 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 	// trustRoot is the ORIGINAL launch directory, captured before any --worktree
 	// reassignment below, so a worktree of a trusted repo inherits that repo's
-	// trust instead of being seen as a fresh untrusted path.
+	// trust instead of being seen as a fresh untrusted path. A specialist child of
+	// such a run starts in the worktree already, so its parent names the launch
+	// directory for it; the child still looks that directory up in the trust store.
 	trustRoot := workspaceRoot
+	if options.trustRoot != "" {
+		trustRoot = options.trustRoot
+	}
 	if options.worktree {
 		preparedWorktree, err := deps.prepareWorktree(context.Background(), worktrees.Options{
 			Cwd:     workspaceRoot,
@@ -274,18 +280,22 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if options.plan {
 		permissionMode = agent.PermissionModePlan
 	}
+	overrides := config.Overrides{}
+	if trustRoot != workspaceRoot {
+		overrides.WorktreeSource = trustRoot
+	}
 	var specialistRuntime *agentToolRuntime
 	if shouldRegisterExecSpecialistTools(options, permissionMode) {
 		// Specialist tools register before the full config resolve below (so
 		// --list-tools stays offline). swarm.maxTeamSize is not affected by
-		// overrides, so an empty-overrides resolve yields the same value; a resolve
+		// model or turn overrides, so an early resolve yields the same value; a resolve
 		// error falls back to the swarm's built-in default (0 => 8).
 		maxTeamSize := 0
-		if swarmCfg, cfgErr := deps.resolveConfig(workspaceRoot, config.Overrides{}); cfgErr == nil {
+		if swarmCfg, cfgErr := deps.resolveConfig(workspaceRoot, overrides); cfgErr == nil {
 			maxTeamSize = swarmCfg.Swarm.MaxTeamSize
 		}
 		var err error
-		specialistRuntime, err = registerSpecialistTools(registry, workspaceRoot, maxTeamSize)
+		specialistRuntime, err = registerSpecialistTools(registry, workspaceRoot, trustRoot, maxTeamSize)
 		if err != nil {
 			return writeExecProviderError(stdout, stderr, options.outputFormat, "specialist_error", err.Error())
 		}
@@ -309,7 +319,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// helpers below degrade to safe no-op behavior in that case.
 	modelRegistry, _ := modelregistry.DefaultRegistry()
 
-	overrides := config.Overrides{}
 	modelOverride := options.model
 	if options.useSpec && options.specModel != "" {
 		modelOverride = options.specModel
@@ -419,7 +428,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	sessionTitle := execSessionTitle(options, prompt)
 
 	if !config.HasProviderProfile(resolved.Provider) {
-		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY), or add .zero/config.json.")
+		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), or set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). Providers in .zero/config.json require workspace trust (`zero trust`).")
 	}
 	// Activate deferred MCP-tool loading for this run only when the VISIBLE
 	// deferred-eligible count meets the resolved threshold; below threshold this
@@ -559,7 +568,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 
 	preparedSession := sessions.PreparedExec{}
-	agentPrompt := prompt
 	if shouldUseExecSession(options) {
 		preparedSession, err = sessions.PrepareExec(sessions.PrepareExecOptions{
 			SessionID:        options.initSessionID,
@@ -580,7 +588,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		if err != nil {
 			return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 		}
-		agentPrompt = sessions.FormatExecPrompt(prompt, preparedSession)
 	}
 	runID, err := streamjson.CreateRunID(time.Now())
 	if err != nil {
@@ -679,10 +686,13 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip)
-	result, err := agent.Run(runCtx, agentPrompt, provider, agent.Options{
+	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	specialistRuntime.emitUnavailable(stderr)
+	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
+	preparedSession.ContextWindow = contextWindow
+	result, err := agent.Run(runCtx, sessions.FormatExecPrompt(prompt, preparedSession), provider, agent.Options{
 		MaxTurns:             resolved.MaxTurns,
-		ContextWindow:        resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider),
+		ContextWindow:        contextWindow,
 		DeferThreshold:       effectiveDeferThreshold,
 		Specialists:          specialistRuntime.specialistInfos(),
 		Skills:               pluginActivation.skillInfos(deps.skillsDir()),
@@ -728,6 +738,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		DisabledTools:           options.disabledTools,
 		OnText:                  writer.text,
 		OnReasoning:             writer.reasoning,
+		OnNotice:                writer.warning,
 		OnToolCall: func(call agent.ToolCall) {
 			writer.toolCall(call, registry)
 			sessionRecorder.append(sessions.EventToolCall, map[string]any{
@@ -1336,9 +1347,9 @@ func resolveAgentContextWindow(ctx context.Context, registry modelregistry.Regis
 	return modelregistry.AgentContextWindow(0)
 }
 
-// discoveredModelContextWindow queries the provider's live model list for the
-// active model's context window. Returns 0 when the provider isn't catalogued, the
-// credential can't be resolved, discovery fails, or the model reports no window.
+// discoveredModelContextWindow asks the provider, and then the remote catalog, for
+// the active model's context window. Returns 0 when the provider isn't catalogued
+// or neither of them reports a window.
 func discoveredModelContextWindow(ctx context.Context, profile config.ProviderProfile) int {
 	descriptor, ok := providercatalog.Get(strings.TrimSpace(profile.CatalogID))
 	if !ok {
@@ -1356,17 +1367,7 @@ func discoveredModelContextWindow(ctx context.Context, profile config.ProviderPr
 	}
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	models, err := providermodeldiscovery.DiscoverCatalog(dctx, descriptor, authed, providermodeldiscovery.Options{})
-	if err != nil {
-		return 0
-	}
-	target := strings.TrimSpace(profile.Model)
-	for _, model := range models {
-		if strings.EqualFold(strings.TrimSpace(model.ID), target) && model.ContextWindow > 0 {
-			return model.ContextWindow
-		}
-	}
-	return 0
+	return providermodeldiscovery.DiscoverContextWindow(dctx, descriptor, authed, providermodeldiscovery.Options{})
 }
 
 // forwardedReasoningEffort returns the effort to send on the provider request.

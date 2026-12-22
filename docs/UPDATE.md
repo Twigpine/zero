@@ -28,23 +28,33 @@ them explicitly; `zero upgrade` is `zero update` with `--apply` implied.
 
 `--apply` installs the update in place:
 
-- npm installs delegate to `npm install -g @twigpine/zero@latest`. An install
-  of the old `@gitlawb/zero` package refuses, without a release check, and
-  prints the steps to switch to `@twigpine/zero` (see
+- npm installs run `npm install -g @twigpine/zero@<version>` with the exact
+  version returned by the check. If that version is unavailable, the upgrade
+  fails without falling back to `latest`. An install of the old `@gitlawb/zero`
+  package refuses before the release check and prints the steps to switch to
+  `@twigpine/zero` (see
   [INSTALL.md](INSTALL.md#moving-from-gitlawbzero)); `--check` prints them
   too.
-- Standalone installs download the release archive, verify its checksum,
-  extract it, and atomically replace the running binary plus any installed
-  optional sandbox helpers.
+- Standalone installs authenticate the versioned checksum using the Ed25519
+  public key embedded in the running binary. Zero checks the archive name and
+  SHA-256 digest before extraction and replacement of the executable or helpers.
+  The archive, checksum and detached `.sha256.sig` require HTTPS on every hop.
+  A mirror must serve assets signed by the same key. Missing keys or signatures
+  stop the update. A source build without a key needs a rebuild to upgrade.
+- Before replacing any binary or helper, Zero runs the signed candidate with
+  `--version` in its private extraction directory. It must exit successfully
+  within ten seconds and print `zero <checked-version>`. If the temporary
+  directory disallows execution, the update stops. On Linux or macOS, set
+  `TMPDIR` to a trusted, executable directory and retry.
+- Linux and macOS keep the previous main binary for [manual rollback](#standalone-rollback).
 - On Windows, the running executable is renamed aside and cleaned up on the
   next `zero update --apply` or `zero upgrade`, since it can't be overwritten
   while running.
 - `--target` cannot be combined with `--apply`; it only applies to `--check`,
   since applying always installs onto the current machine.
-- `--repo` and `--endpoint` are ignored when applying to an npm-managed
-  install: that path delegates to `npm install -g @twigpine/zero@latest` and
-  takes its release from the npm registry, not from GitHub. They still apply to
-  `--check` there.
+- On npm installs, `--repo` and `--endpoint` select the release used to
+  determine the version. npm still fetches `@twigpine/zero` from its configured
+  registry.
 - `--json` serializes Zero's final result. For npm-managed installs, npm may
   also write progress output to stdout, so neither
   `zero update --apply --json` nor `zero upgrade --json` is guaranteed to
@@ -55,8 +65,8 @@ Useful flags:
 
 | Flag | Purpose |
 |---|---|
-| `--repo <owner/repo>` | Use another GitHub repository for `--check` and `--apply`/`upgrade`. Ignored by an npm-managed apply. |
-| `--endpoint <url\|owner/repo>` | Use a specific release API URL or repository slug for `--check` and `--apply`/`upgrade`. Ignored by an npm-managed apply. |
+| `--repo <owner/repo>` | Use another GitHub repository for `--check` and `--apply`/`upgrade`. |
+| `--endpoint <url\|owner/repo>` | Use a specific release API URL or repository slug for `--check` and `--apply`/`upgrade`. |
 | `--timeout <duration>` | Override the default release check timeout. |
 | `--target <platform-arch>` | Validate release metadata for another supported target (`--check` only). |
 
@@ -74,6 +84,42 @@ Endpoint resolution order:
 Installer scripts download the matching release asset for the local platform and
 verify its `.sha256` file. If Zero is already installed, run `zero upgrade`
 instead of reinstalling.
+
+## Standalone rollback
+
+On Linux and macOS, Zero makes a hard link to the running binary in its install
+directory before refreshing helpers and replacing the executable. If the
+filesystem cannot create the link, the update stops. Each upgrade uses a fresh
+name such as `zero.zero-update-<id>.old`. Zero leaves older copies in place.
+The success message shows the previous binary's path, also available as
+`rollbackPath` in the JSON result.
+
+To roll back, verify the saved binary against a trusted copy of the previous
+release, then move it over the installed binary in the same directory. This
+restores only the main executable. Remove unneeded copies after confirming the
+new release works. A failure after the link is created may also leave a copy.
+
+## Release signing
+
+`--check` reads metadata only. The JSON `verified` field means that the expected
+archive and checksum names are present. Signature and content verification
+happen during standalone `--apply`. Older binaries do not enforce this policy.
+Use a trusted installation channel for the first build with a pinned key.
+
+Before the first signed release, create a dedicated Ed25519 key pair on a
+trusted machine. With OpenSSL 3, use `openssl genpkey -algorithm Ed25519 -out release.pem`
+outside the checkout in a private directory. Restrict access to the key file.
+Set the repository variable `ZERO_RELEASE_PUBLIC_KEY` to the single line from
+`openssl pkey -in release.pem -pubout -outform DER | openssl base64 -A`.
+Use the same value when building a standalone updater from source with
+`go run ./cmd/zero-release build`.
+
+Create the `release-signing` environment, restrict deployments to release tags,
+require reviewer approval and store the PEM as its `ZERO_RELEASE_SIGNING_KEY`
+secret. Review the tag, workflow and build artifacts before approval. The
+signing job recomputes each checksum and signs its exact bytes, including the
+archive name. A replacement key requires a trusted transition for installed
+clients that still pin the previous key.
 
 ## Authentication
 

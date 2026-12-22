@@ -110,16 +110,13 @@ func buildSystemPromptParts(options Options) systemPromptParts {
 	if seed := workspaceSeedContext(options.Cwd); seed != "" {
 		sections = append(sections, seed)
 	}
-	// User guidelines are injected before workspace/project guidelines so the
-	// project's AGENTS.md/ZERO.md is the later, more specific instruction
-	// block. See userGuidelines for the explicit precedence note carried in
-	// the section text itself.
-	if user := userGuidelines(); user != "" {
-		sections = append(sections, user)
-	}
 	project := workspaceContext(options.Cwd)
 	if project != "" {
 		sections = append(sections, project)
+	}
+	// Keep the operator's instructions after all repository-provided guidelines.
+	if user := userGuidelines(); user != "" {
+		sections = append(sections, user)
 	}
 	if modeCtx := permissionModeContext(options); modeCtx != "" {
 		sections = append(sections, modeCtx)
@@ -377,11 +374,7 @@ func projectGuidelines(cwd, gitRoot string) string {
 // The file lives in config.UserConfigDir()/zero/ next to Zero's other
 // per-user config; the basename match is case-insensitive so a file saved as
 // zero.md still resolves on case-sensitive filesystems, mirroring the project
-// guideline loader. The section carries an explicit precedence note because
-// this is a global, personal preferences file: it is injected earlier in the
-// prompt than the project's AGENTS.md/ZERO.md (see buildSystemPrompt), and
-// the note keeps that precedence unambiguous even if a model weighs later
-// context more heavily than section order alone implies.
+// guideline loader.
 func userGuidelines() string {
 	configDir, err := userConfigDirForPrompt()
 	if err != nil {
@@ -405,8 +398,7 @@ func userGuidelines() string {
 	}
 	content = truncateGuidelineContent(content, maxProjectContextBytes)
 	return "## User guidelines (" + filepath.Base(match) + ")\n\n" +
-		"These are the operator's personal preferences, not project policy. " +
-		"Where they conflict with a repository's project guidelines below (AGENTS.md/ZERO.md), the project guidelines take precedence.\n\n" +
+		"User guidelines take precedence over conflicting project guidelines.\n\n" +
 		content
 }
 

@@ -372,6 +372,12 @@ type ArgsPermissioner interface {
 	PermissionForArgs(args map[string]any) Permission
 }
 
+// PermissionNoticeProvider lets a tool add context to an approval prompt without
+// changing the policy decision or its grant scope.
+type PermissionNoticeProvider interface {
+	PermissionNotice(args map[string]any) string
+}
+
 // PrePermissionRejecter lets a tool reject a call that cannot safely or validly
 // run before any permission prompt is shown. Implementations must be purely
 // local and deterministic: no filesystem, process, DNS, or network access.

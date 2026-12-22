@@ -275,6 +275,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 	// doesn't re-run the recursive schema→map conversion for every tool every turn.
 	toolDefCache := map[string]zeroruntime.ToolDefinition{}
 
+	outage := &outageWaiter{options: options}
+
 	result = Result{Messages: copyMessages(messages)}
 	dispatchSessionStart(ctx, options)
 	defer func() {
@@ -437,18 +439,14 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				if retryStreamErr != nil {
 					return collected, retryStreamErr
 				}
-				genSpan := options.Trace.Span(trace.SpanGeneration)
-				collected = zeroruntime.CollectStreamWithOptions(ctx, retryStream, zeroruntime.CollectOptions{
+				collected = outage.collect(ctx, provider, retryRequest, retryStream, zeroruntime.CollectOptions{
 					OnUsage: options.OnUsage,
 				})
-				genSpan.End()
 			}
 			return collected, nil
 		}
 
-		generationSpan := options.Trace.Span(trace.SpanGeneration)
-		collected := zeroruntime.CollectStreamWithOptions(ctx, stream, forwardingOpts)
-		generationSpan.End()
+		collected := outage.collect(ctx, provider, request, stream, forwardingOpts)
 		if collected.Error != "" {
 			updated, stop := recoverStreamError(collected)
 			collected = updated
@@ -520,9 +518,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				}
 				return result, retryErr
 			}
-			stallGenSpan := options.Trace.Span(trace.SpanGeneration)
-			collected = zeroruntime.CollectStreamWithOptions(ctx, retryStream, forwardingOpts)
-			stallGenSpan.End()
+			collected = outage.collect(ctx, provider, retryRequest, retryStream, forwardingOpts)
 		}
 		// Recheck ctx after a retried CollectStream: helpers.go stores
 		// ctx.Err().Error() in collected.Error, and errors.New of that string
@@ -986,6 +982,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					session = newSession
 					_ = session.Prewarm(ctx)
 					provider = sessionProvider{session: session}
+					outage.reached = false
 					options.Model = turnRequestedModel
 					// Service tiers are model capabilities. A successful escalation may
 					// target a model that does not support the tier selected before the
@@ -1077,7 +1074,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		})
 	}
 	finalExposed, _ := partitionToolsCached(registry, permissionMode, options, loaded, toolDefCache)
-	if answer, finalMessages, finishReason := finalAnswerAfterMaxTurns(ctx, provider, planner, messages, finalExposed, options); strings.TrimSpace(answer) != "" {
+	if answer, finalMessages, finishReason := finalAnswerAfterMaxTurns(ctx, provider, planner, messages, finalExposed, options, outage); strings.TrimSpace(answer) != "" {
 		result.FinalAnswer = answer
 		result.FinishReason = finishReason
 		result.Messages = copyMessages(finalMessages)
@@ -1159,7 +1156,7 @@ func recordContextPlanTrace(recorder *trace.Recorder, plan contextPlan) {
 	})
 }
 
-func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *contextPlanner, messages []zeroruntime.Message, toolDefs []zeroruntime.ToolDefinition, options Options) (string, []zeroruntime.Message, string) {
+func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *contextPlanner, messages []zeroruntime.Message, toolDefs []zeroruntime.ToolDefinition, options Options, outage *outageWaiter) (string, []zeroruntime.Message, string) {
 	finalMessages := copyMessages(messages)
 	finalMessages = append(finalMessages, zeroruntime.Message{
 		Role:    zeroruntime.MessageRoleUser,
@@ -1174,15 +1171,13 @@ func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *c
 	if err != nil {
 		return "", messages, ""
 	}
-	finalGenSpan := options.Trace.Span(trace.SpanGeneration)
-	collected := zeroruntime.CollectStreamWithOptions(ctx, stream, zeroruntime.CollectOptions{
+	collected := outage.collect(ctx, provider, plan.Request, stream, zeroruntime.CollectOptions{
 		OnText:          options.OnText,
 		OnReasoning:     options.OnReasoning,
 		OnUsage:         options.OnUsage,
 		OnToolCallStart: options.OnToolCallStart,
 		OnToolCallDelta: options.OnToolCallDelta,
 	})
-	finalGenSpan.End()
 	if ctx.Err() != nil || collected.Error != "" || strings.TrimSpace(collected.Text) == "" {
 		return "", messages, ""
 	}
@@ -3129,6 +3124,11 @@ func buildPermissionEvent(call ToolCall, tool tools.Tool, args map[string]any, p
 	}
 	decisionReason := strings.TrimSpace(reason)
 	reason = userFacingPermissionReason(call.Name, args, reason, safety.Reason)
+	if provider, ok := tool.(tools.PermissionNoticeProvider); ok && action == PermissionActionPrompt {
+		if notice := provider.PermissionNotice(args); notice != "" {
+			reason = strings.TrimSpace(notice + " " + reason)
+		}
+	}
 
 	return PermissionEvent{
 		ToolCallID:        call.ID,
