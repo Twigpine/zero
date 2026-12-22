@@ -142,8 +142,7 @@ type model struct {
 	prState                     PrState
 	prWatcherStop               func()
 	runtimeMessageSink          func(tea.Msg)
-	prepareRunCompletionWarning func()
-	runCompletionWarning        func() string
+	prepareRunCompletionWarning func(context.Context) func() string
 	agentOptions                agent.Options
 	notifier                    *notify.Notifier
 	permissionMode              agent.PermissionMode
@@ -714,6 +713,8 @@ type agentResponseMsg struct {
 	// ttft is time-to-first-token for the turn (0 when nothing streamed — a
 	// tool-only or errored turn). Set only on the success path.
 	ttft time.Duration
+	// completionWarning is the notice about files the run left behind, or "".
+	completionWarning string
 }
 
 // usageModelIDAt is the model in force when usageEvents[index] fired. The
@@ -1131,7 +1132,6 @@ func newModel(ctx context.Context, options Options) model {
 		input:                       input,
 		spinner:                     runSpinner,
 		prepareRunCompletionWarning: options.PrepareRunCompletionWarning,
-		runCompletionWarning:        options.RunCompletionWarning,
 		now:                         time.Now,
 		notifier:                    notifier,
 		altScreen:                   options.AltScreen,
@@ -2984,10 +2984,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				turnElapsed: msg.turnElapsed,
 			})
 		}
-		if m.runCompletionWarning != nil {
-			if notice := strings.TrimSpace(m.runCompletionWarning()); notice != "" {
-				m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
-			}
+		if notice := strings.TrimSpace(msg.completionWarning); notice != "" {
+			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
 		}
 		m.streamingText = nil
 		m.streamingReasoning = nil
@@ -5778,9 +5776,6 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 // turnStartedAt previously dropped the elapsed timer on spec-mode runs.
 func (m model) beginRun(cancel context.CancelFunc) model {
 	m = m.cancelIdleRecap()
-	if m.prepareRunCompletionWarning != nil {
-		m.prepareRunCompletionWarning()
-	}
 	m.runID++
 	m.activeRunID = m.runID
 	m.terminalAutoAttach = nil
@@ -5990,10 +5985,23 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 	}
 	catalog := m.modelCatalog
 
-	return func() tea.Msg {
+	return func() (msg tea.Msg) {
 		started := m.now()
 		if m.turnTimer != nil {
 			m.turnTimer.start(started)
+		}
+		if m.prepareRunCompletionWarning != nil {
+			// Finished before the run starts its hooks, its model request or a tool,
+			// so nothing the run changes can end up in its own starting state. The
+			// state stays with this run: a cancelled run that is still winding down
+			// cannot replace the one the next run compares against.
+			completionWarning := m.prepareRunCompletionWarning(runCtx)
+			defer func() {
+				if response, ok := msg.(agentResponseMsg); ok && runCtx.Err() == nil {
+					response.completionWarning = completionWarning()
+					msg = response
+				}
+			}()
 		}
 		// firstTokenElapsed is stamped from the pause-aware turn timer when the
 		// first reasoning or text token streams, so TTFT and total elapsed use
