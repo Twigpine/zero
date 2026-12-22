@@ -228,7 +228,9 @@ func TestRunWaitsForTheFinalAnswerAfterTheTurnLimit(t *testing.T) {
 func TestRunGivesUpOnALongOutageWithTheOriginalError(t *testing.T) {
 	shrinkOutageWaits(t)
 	outageWaitTotal = 10 * time.Millisecond
-	provider := &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{outageCallTool(), outageNotSent()}}
+	// Later tries can fail in another way, for example while a VPN comes up.
+	later := []zeroruntime.StreamEvent{{Type: zeroruntime.StreamEventError, Error: "provider stream error: connection refused", NotSent: true}}
+	provider := &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{outageCallTool(), outageNotSent(), later}}
 	_, err := Run(context.Background(), "go", provider, Options{Registry: outageRegistry()})
 	if err == nil || err.Error() != outageError {
 		t.Fatalf("err = %v, want %q", err, outageError)

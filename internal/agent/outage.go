@@ -49,20 +49,22 @@ type outageWaiter struct {
 // collect drains stream. If the request behind it was never sent and an earlier
 // one got through, it waits and sends the same request again until it goes
 // through, the context is cancelled, or outageWaitTotal is used up. In the last
-// two cases it returns the last failure; callers check ctx themselves.
+// two cases it returns the failure that started the outage; callers check ctx
+// themselves.
 func (w *outageWaiter) collect(ctx context.Context, provider Provider, request zeroruntime.CompletionRequest, stream <-chan zeroruntime.StreamEvent, opts zeroruntime.CollectOptions) zeroruntime.CollectedStream {
 	collected := w.collectOnce(ctx, stream, opts)
+	first := collected
 	var waited time.Duration
 	for attempt := 1; collected.ErrorNotSent && w.reached; attempt++ {
 		wait := outageWaitFor(attempt)
 		if ctx.Err() != nil || waited+wait > outageWaitTotal {
-			return collected
+			return first
 		}
 		waited += wait
 		w.options.Trace.Counter(trace.CounterReconnectCount, 1)
 		w.notify(fmt.Sprintf("cannot reach the model provider, trying again in %s", wait.Round(time.Second)))
 		if sleepWithContext(ctx, wait) != nil {
-			return collected
+			return first
 		}
 		retryStream, err := streamWithReconnect(ctx, provider, request, reconnectNoticeFor(w.options))
 		if err != nil {

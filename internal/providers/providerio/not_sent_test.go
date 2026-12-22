@@ -55,32 +55,38 @@ func TestNotSentMarksOnlyRequestsThatNeverLeft(t *testing.T) {
 	}
 }
 
-// The first host already has the request when a redirect target cannot be
-// reached, whichever way that second connection fails.
+// The server already has the request when it redirects, so a failure to connect
+// for the second hop is not marked, whichever way it fails. The redirect stays on
+// the same origin because any other is refused before the second connection.
 func TestNotSentIsFalseAfterARedirect(t *testing.T) {
 	shrinkBackoff(t)
 	for name, failure := range map[string]error{
 		"refused":      wrapDialErrno("dial", syscall.ECONNREFUSED),
-		"no such host": &net.DNSError{Err: "no such host", Name: "other.example.com", IsNotFound: true},
+		"no such host": &net.DNSError{Err: "no such host", Name: "api.example.com", IsNotFound: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var paths []string
 			client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-				if r.URL.Host == "origin.example.com" {
+				paths = append(paths, r.URL.Path)
+				if r.URL.Path == "/v1" {
 					return &http.Response{
 						StatusCode: http.StatusTemporaryRedirect,
-						Header:     http.Header{"Location": {"https://other.example.com/v1"}},
+						Header:     http.Header{"Location": {"/moved"}},
 						Body:       http.NoBody,
 						Request:    r,
 					}, nil
 				}
 				return nil, failure
 			})}
-			response, err := SendWithRetry(context.Background(), client, http.MethodPost, "https://origin.example.com/v1", []byte("{}"), nil, 6)
+			response, err := SendWithRetry(context.Background(), client, http.MethodPost, "https://api.example.com/v1", []byte("{}"), nil, 6)
 			if response != nil {
 				_ = response.Body.Close()
 			}
-			if err == nil || NotSent(err) {
-				t.Fatalf("err = %v, NotSent = %v, want an unmarked error", err, NotSent(err))
+			if !errors.Is(err, failure) || NotSent(err) {
+				t.Fatalf("err = %v, NotSent = %v, want the failed connection, unmarked", err, NotSent(err))
+			}
+			if got := strings.Join(paths, " "); got != "/v1 /moved" {
+				t.Fatalf("requests = %q, want each hop once", got)
 			}
 		})
 	}
