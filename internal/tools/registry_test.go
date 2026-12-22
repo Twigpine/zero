@@ -746,3 +746,18 @@ func TestOptionalBuiltinsUseDeferredDiscovery(t *testing.T) {
 		t.Errorf("deferred builtin %s missing from catalog", missing)
 	}
 }
+
+func TestRunWithOptionsScrubsBareProviderKeys(t *testing.T) {
+	body := strings.Repeat("Ab3d", 10)
+	reg := NewRegistry()
+	reg.Register(secretTool{
+		out:     "xai-" + body,
+		display: "gsk_" + body,
+		meta:    map[string]string{"pattern": "hf_" + body},
+	})
+	res := reg.RunWithOptions(t.Context(), "secret_tool", nil, RunOptions{PermissionGranted: true})
+	if res.Status != StatusOK || !res.Redacted || res.Output != "[REDACTED]" ||
+		res.Display.Summary != "[REDACTED]" || res.Meta["pattern"] != "[REDACTED]" {
+		t.Fatal("bare provider keys reached the transcript boundary without redaction")
+	}
+}

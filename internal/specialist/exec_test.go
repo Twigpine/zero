@@ -276,6 +276,32 @@ func TestBuildResumeArgsAutonomyHonorsPermissionMode(t *testing.T) {
 	}
 }
 
+func TestChildArgsCarryTrustRoot(t *testing.T) {
+	manifest := Manifest{Metadata: Metadata{Name: "reviewer"}, ResolvedTools: []string{"read_file"}}
+	for _, root := range []string{"", "/launch"} {
+		executor := Executor{TrustRoot: root}
+		fresh, err := executor.BuildArgs(BuildArgsInput{Manifest: manifest, Prompt: "p", Cwd: "/copy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resume, err := executor.BuildResumeArgs(BuildResumeArgsInput{SessionID: "child_session", Manifest: manifest, Prompt: "p", Cwd: "/copy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, args := range map[string][]string{"fresh": fresh.Args, "resume": resume.Args} {
+			if !containsSequence(args, []string{"--cwd", "/copy"}) {
+				t.Errorf("%s run lost its workspace: %v", name, args)
+			}
+			if root == "" && containsSequence(args, []string{"--trust-root"}) {
+				t.Errorf("%s run names a trust root nobody set: %v", name, args)
+			}
+			if root != "" && !containsSequence(args, []string{"--trust-root", root}) {
+				t.Errorf("%s run lost its trust root: %v", name, args)
+			}
+		}
+	}
+}
+
 func TestBuildArgsSessionTitleFallsBackToNameWithoutDescription(t *testing.T) {
 	executor := Executor{NewSessionID: func() (string, error) { return "child", nil }}
 	manifest := Manifest{

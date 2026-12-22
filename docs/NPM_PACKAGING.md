@@ -155,9 +155,10 @@ registry.
    published"; a lookup that fails any other way is retried and then stops the
    job before anything is published.
 
-`zero update` keeps working unchanged: it detects an npm install by finding a
+`zero update` detects an npm install by finding a
 `package.json` named `@twigpine/zero` next to the running binary — true inside
-a platform payload too — and updates via `npm install -g @twigpine/zero@latest`.
+a platform payload too — and runs `npm install -g @twigpine/zero@<version>`
+with the version selected by the release check.
 
 ## The move from `@gitlawb/zero`
 

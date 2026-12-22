@@ -2,11 +2,13 @@ package providerio
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -75,6 +77,63 @@ const preSendMaxAttempts = 3
 // fails fast. A var so tests can shrink it.
 var preSendBackoffBase = 500 * time.Millisecond
 
+// SameOrigin compares HTTP origins, including the effective port. A redirect
+// to another service on the same host must not inherit provider credentials.
+func SameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || a.Hostname() == "" || !strings.EqualFold(a.Scheme, b.Scheme) ||
+		!strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	var defaultPort string
+	switch strings.ToLower(a.Scheme) {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	default:
+		return false
+	}
+	return cmp.Or(a.Port(), defaultPort) == cmp.Or(b.Port(), defaultPort)
+}
+
+// SameOriginClient returns a shallow copy that stops at a redirect outside
+// the original provider's origin. The caller owns the returned 3xx response.
+func SameOriginClient(client *http.Client) *http.Client {
+	return sameOriginClient(client, nil)
+}
+
+func sameOriginClient(client *http.Client, observe func(blocked bool)) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	guarded := *client
+	previous := guarded.CheckRedirect
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// A 307/308 can resend the entire prompt. Removing known auth headers
+		// alone would also miss arbitrary profile headers.
+		blocked := len(via) == 0 || via[0] == nil || !SameOrigin(via[0].URL, req.URL)
+		var policyErr error
+		if !blocked && previous != nil {
+			// The caller may refuse the hop or rewrite its destination.
+			policyErr = previous(req, via)
+			blocked = !SameOrigin(via[0].URL, req.URL)
+		}
+		if observe != nil {
+			observe(blocked)
+		}
+		if blocked {
+			// Returning a regular error makes net/http include the untrusted
+			// Location in a url.Error, potentially disclosing query parameters.
+			return http.ErrUseLastResponse
+		}
+		if previous == nil && len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return policyErr
+	}
+	return &guarded
+}
+
 // SendWithRetry issues an HTTP request, retrying ONLY the safe-to-replay server
 // responses (429 and 503, see ShouldRetryStatus) up to maxAttempts — backing off
 // between tries and honoring a server Retry-After header and context
@@ -88,7 +147,7 @@ var preSendBackoffBase = 500 * time.Millisecond
 // attempt.
 //
 // It returns the final *http.Response (which the caller inspects for a non-2xx
-// status, exactly as before) or an error for a network failure / context
+// status) or an error for a cross-origin redirect, network failure or context
 // cancellation. Retries exhausted on a retryable status return that response,
 // not an error, so the caller's existing HTTP-error path still runs.
 func SendWithRetry(
@@ -103,33 +162,12 @@ func SendWithRetry(
 	if maxAttempts <= 0 {
 		maxAttempts = defaultMaxRetryAttempts
 	}
-	if client == nil {
-		client = http.DefaultClient
-	}
-	// Redirects are still FOLLOWED, so a redirecting gateway keeps working, but
-	// entering one makes that attempt non-retryable. The hazard is that client.Do
-	// can transmit the original POST to the first host, follow a 307/308, and then
-	// fail the dial to the redirect target: that error is an Op=="dial" error, so
-	// isPreSendTransportError would read it as "nothing was sent" and replay a
-	// completion the first host already received. Observing the redirect rather
-	// than blocking it keeps both properties, since a request that was redirected
-	// is never replayed while redirecting endpoints stay usable. The caller's own
-	// CheckRedirect still runs and still decides whether to proceed.
-	redirected := false
-	callerCheckRedirect := client.CheckRedirect
-	redirectAwareClient := *client
-	redirectAwareClient.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		redirected = true
-		if callerCheckRedirect != nil {
-			return callerCheckRedirect(request, via)
-		}
-		// Mirror net/http's default policy, which a nil CheckRedirect would have
-		// applied: stop after 10 hops.
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
+	// Even a same-origin redirect means the first POST left this host. A
+	// subsequent dial failure must not trigger a second billable request.
+	var redirected, blocked bool
+	redirectAwareClient := sameOriginClient(client, func(crossOrigin bool) {
+		redirected, blocked = true, crossOrigin
+	})
 	// The two retry budgets are fully independent, each with its own counter and
 	// its own backoff ordinal, because they answer different questions: a
 	// dial/DNS/TLS failure is a fast local blip (preSendMaxAttempts, sub-second
@@ -143,7 +181,7 @@ func SendWithRetry(
 	for {
 		// Per attempt: only a redirect entered by THIS attempt can make its own
 		// transport error unsafe to replay.
-		redirected = false
+		redirected, blocked = false, false
 		request, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -187,6 +225,11 @@ func SendWithRetry(
 				}
 			}
 			return nil, err
+		}
+
+		if blocked {
+			_ = response.Body.Close()
+			return nil, errors.New("provider refused cross-origin redirect")
 		}
 
 		// Deliberately NOT guarded on `redirected`, unlike the transport-error

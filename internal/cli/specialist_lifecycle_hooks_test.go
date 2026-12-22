@@ -17,7 +17,9 @@ import (
 
 func TestRegisterSpecialistToolsWiresLifecycleHooksIntoTaskOutput(t *testing.T) {
 	registry := tools.NewRegistry()
-	runtime, err := registerSpecialistTools(registry, t.TempDir(), 0)
+	setTrustConfigRoot(t)
+	repo := t.TempDir()
+	runtime, err := registerSpecialistTools(registry, repo, repo, 0)
 	if err != nil {
 		t.Fatalf("registerSpecialistTools returned error: %v", err)
 	}

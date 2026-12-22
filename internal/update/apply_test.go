@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -60,67 +58,32 @@ func TestApplyStandaloneUpdateReplacesBinary(t *testing.T) {
 		}
 	}
 
-	archiveName := "zero-v0.2.0-linux-x64.tar.gz"
-	archiveDir := t.TempDir()
-	archivePath := filepath.Join(archiveDir, archiveName)
-	writeTestTarGz(t, archivePath, map[string]string{
-		"zero":                            "new-binary",
-		"zero.exe":                        "new-binary-exe",
-		"zero-seccomp":                    "new-helper",
-		"zero-windows-command-runner.exe": "new-helper-exe",
-	})
-	checksum, err := release.SHA256File(archivePath)
-	if err != nil {
-		t.Fatalf("SHA256File: %v", err)
-	}
-	checksumText, err := release.FormatSHA256Checksum(checksum, archiveName)
-	if err != nil {
-		t.Fatalf("FormatSHA256Checksum: %v", err)
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(checksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	result := Result{
-		LatestVersion: "0.2.0",
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
+	wantBinary := versionFixture(t, "0.2.0")
+	asset := candidateRelease(t, binaryName, wantBinary).ReleaseAsset
+	original := currentExecutable
+	currentExecutable = func() (string, error) { return executablePath, nil }
+	t.Cleanup(func() { currentExecutable = original })
+	t.Setenv(EnvUpdateReleaseURL, "")
+	install, err := Apply(context.Background(), Options{
+		CurrentVersion: "0.1.0", GOOS: "linux", GOARCH: "amd64",
+		Fetch: func(context.Context, string) (Release, error) {
+			return Release{TagName: "v0.2.0", Assets: []Asset{
+				{Name: asset.ArchiveName, BrowserDownloadURL: asset.ArchiveURL},
+				{Name: asset.ChecksumName, BrowserDownloadURL: asset.ChecksumURL},
+				{Name: asset.ChecksumName + ".sig", BrowserDownloadURL: asset.SignatureURL},
+			}}, nil
 		},
-	}
-
-	if warnings, err := applyStandaloneUpdate(context.Background(), result, executablePath); err != nil {
-		t.Fatalf("applyStandaloneUpdate returned error: %v", err)
-	} else if len(warnings) != 0 {
-		t.Fatalf("unexpected warnings: %v", warnings)
+	})
+	if err != nil || !install.Applied || len(install.Warnings) != 0 {
+		t.Fatalf("Apply = %+v, %v", install, err)
 	}
 
 	data, err := os.ReadFile(executablePath)
 	if err != nil {
 		t.Fatalf("ReadFile executable: %v", err)
 	}
-	wantBinary := "new-binary"
-	if runtime.GOOS == "windows" {
-		wantBinary = "new-binary-exe"
-	}
 	if string(data) != wantBinary {
-		t.Fatalf("executable content = %q, want %q", data, wantBinary)
+		t.Fatal("executable does not match the candidate")
 	}
 
 	if optionalName != "" {
@@ -137,19 +100,30 @@ func TestApplyStandaloneUpdateReplacesBinary(t *testing.T) {
 		}
 	}
 
-	if entries, err := os.ReadDir(installDir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			// On Windows, replacement leaves a namespaced recovery copy of each
-			// replaced binary for identity-bound cleanup by a later update.
-			windowsRecovery := runtime.GOOS == "windows" && strings.HasSuffix(name, ".old") &&
-				(strings.HasPrefix(name, binaryName+".zero-update-") ||
-					optionalName != "" && strings.HasPrefix(name, optionalName+".zero-update-"))
-			if name == binaryName || (optionalName != "" && name == optionalName) || windowsRecovery {
-				continue
-			}
-			t.Fatalf("unexpected extra file left in install dir: %s", name)
+	if runtime.GOOS != "windows" {
+		if install.RollbackPath == "" || !strings.Contains(FormatApply(install), install.RollbackPath) {
+			t.Fatal("missing rollback path")
 		}
+		if old, err := os.ReadFile(install.RollbackPath); err != nil || string(old) != "old-binary" {
+			t.Fatalf("rollback copy does not contain the original: %v", err)
+		}
+	} else if install.RollbackPath != "" {
+		t.Fatal("Windows recovery copies are temporary")
+	}
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		// Windows tracks temporary recovery copies of both the binary and helpers.
+		windowsRecovery := runtime.GOOS == "windows" && strings.HasSuffix(name, ".old") &&
+			(strings.HasPrefix(name, binaryName+".zero-update-") ||
+				optionalName != "" && strings.HasPrefix(name, optionalName+".zero-update-"))
+		if name == binaryName || name == optionalName || windowsRecovery || name == filepath.Base(install.RollbackPath) {
+			continue
+		}
+		t.Fatalf("unexpected extra file left in install dir: %s", name)
 	}
 }
 
@@ -180,69 +154,23 @@ func TestApplyStandaloneUpdateWarnsWhenHelperRefreshFails(t *testing.T) {
 	// point of the fix. So fail it through the seam instead.
 	stubStageBinaryFailure(t, existingHelperPath, errors.New("staging is unavailable in this test"))
 
-	archiveName := "zero-v0.2.0-linux-x64.tar.gz"
-	archiveDir := t.TempDir()
-	archivePath := filepath.Join(archiveDir, archiveName)
-	writeTestTarGz(t, archivePath, map[string]string{
-		"zero":                            "new-binary",
-		"zero.exe":                        "new-binary-exe",
-		"zero-seccomp":                    "new-helper",
-		"zero-windows-command-runner.exe": "new-helper-exe",
-	})
-	checksum, err := release.SHA256File(archivePath)
-	if err != nil {
-		t.Fatalf("SHA256File: %v", err)
-	}
-	checksumText, err := release.FormatSHA256Checksum(checksum, archiveName)
-	if err != nil {
-		t.Fatalf("FormatSHA256Checksum: %v", err)
-	}
+	wantBinary := versionFixture(t, "0.2.0")
+	result := candidateRelease(t, binaryName, wantBinary)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(checksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	result := Result{
-		LatestVersion: "0.2.0",
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
-
-	warnings, err := applyStandaloneUpdate(context.Background(), result, executablePath)
+	install, err := applyStandaloneUpdate(context.Background(), result, executablePath)
 	if err != nil {
 		t.Fatalf("applyStandaloneUpdate returned error: %v", err)
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], optionalName) {
-		t.Fatalf("expected one warning mentioning %s, got %v", optionalName, warnings)
+	if len(install.warnings) != 1 || !strings.Contains(install.warnings[0], optionalName) {
+		t.Fatalf("expected one warning mentioning %s, got %v", optionalName, install.warnings)
 	}
 
 	data, err := os.ReadFile(executablePath)
 	if err != nil {
 		t.Fatalf("ReadFile executable: %v", err)
 	}
-	wantBinary := "new-binary"
-	if runtime.GOOS == "windows" {
-		wantBinary = "new-binary-exe"
-	}
 	if string(data) != wantBinary {
-		t.Fatalf("main binary should still be updated despite helper failure: got %q, want %q", data, wantBinary)
+		t.Fatal("main binary should still be updated despite helper failure")
 	}
 }
 
@@ -275,59 +203,17 @@ func TestApplyStandaloneUpdateFailsWhenHelperRefreshReportsTampering(t *testing.
 	}
 	stubStageBinaryFailure(t, existingHelperPath, fmt.Errorf("promote: %w", ErrTargetPossiblyTampered))
 
-	archiveName := "zero-v0.2.0-linux-x64.tar.gz"
-	archiveDir := t.TempDir()
-	archivePath := filepath.Join(archiveDir, archiveName)
-	writeTestTarGz(t, archivePath, map[string]string{
-		"zero":                            "new-binary",
-		"zero.exe":                        "new-binary-exe",
-		"zero-seccomp":                    "new-helper",
-		"zero-windows-command-runner.exe": "new-helper-exe",
-	})
-	checksum, err := release.SHA256File(archivePath)
-	if err != nil {
-		t.Fatalf("SHA256File: %v", err)
-	}
-	checksumText, err := release.FormatSHA256Checksum(checksum, archiveName)
-	if err != nil {
-		t.Fatalf("FormatSHA256Checksum: %v", err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(checksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
+	result := candidateRelease(t, binaryName, versionFixture(t, "0.2.0"))
 
-	result := Result{
-		LatestVersion: "0.2.0",
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
-
-	warnings, err := applyStandaloneUpdate(context.Background(), result, executablePath)
+	install, err := applyStandaloneUpdate(context.Background(), result, executablePath)
 	if !errors.Is(err, ErrTargetPossiblyTampered) {
 		t.Fatalf("applyStandaloneUpdate error = %v, want it to wrap ErrTargetPossiblyTampered", err)
 	}
 	if !strings.Contains(err.Error(), optionalName) {
 		t.Fatalf("error = %v, want it to name the helper %q", err, optionalName)
 	}
-	if len(warnings) != 0 {
-		t.Fatalf("tampering must not be reported as a warning: %v", warnings)
+	if len(install.warnings) != 0 {
+		t.Fatalf("tampering must not be reported as a warning: %v", install.warnings)
 	}
 	mainData, readErr := os.ReadFile(executablePath)
 	if readErr != nil {
@@ -360,34 +246,10 @@ func TestApplyStandaloneUpdateRejectsChecksumMismatch(t *testing.T) {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/" + archiveName:
-			http.ServeFile(w, r, archivePath)
-		case "/" + archiveName + ".sha256":
-			_, _ = w.Write([]byte(badChecksumText))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
+	result := signedTestRelease(t, archivePath, badChecksumText)
 
-	result := Result{
-		ReleaseAsset: AssetCheck{
-			Platform:      "linux",
-			Arch:          "x64",
-			ArchiveName:   archiveName,
-			ArchiveURL:    server.URL + "/" + archiveName,
-			ChecksumName:  archiveName + ".sha256",
-			ChecksumURL:   server.URL + "/" + archiveName + ".sha256",
-			ArchiveFound:  true,
-			ChecksumFound: true,
-			Verified:      true,
-		},
-	}
-
-	if _, err := applyStandaloneUpdate(context.Background(), result, executablePath); err == nil {
-		t.Fatal("expected checksum mismatch error")
+	if _, err := applyStandaloneUpdate(context.Background(), result, executablePath); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got %v", err)
 	}
 
 	data, err := os.ReadFile(executablePath)
@@ -399,11 +261,7 @@ func TestApplyStandaloneUpdateRejectsChecksumMismatch(t *testing.T) {
 	}
 }
 
-// VerifySHA256Checksum hashes whichever file the checksum text names, which
-// isn't necessarily the archive the caller asked to verify. A checksum file
-// that correctly verifies against a DIFFERENT (but real, correctly-hashed)
-// file must still be rejected, not treated as vouching for the requested
-// archive.
+// Even a valid signature for a different target must not authorize this archive.
 func TestVerifyArchiveChecksumRejectsFilenameMismatch(t *testing.T) {
 	dir := t.TempDir()
 
@@ -420,16 +278,12 @@ func TestVerifyArchiveChecksumRejectsFilenameMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FormatSHA256Checksum: %v", err)
 	}
-	checksumPath := filepath.Join(dir, "real.tar.gz.sha256")
-	if err := os.WriteFile(checksumPath, []byte(checksumText), 0o644); err != nil {
-		t.Fatalf("WriteFile checksum: %v", err)
-	}
-
-	err = verifyArchiveChecksum(checksumPath, "real.tar.gz")
+	result := signedTestRelease(t, filepath.Join(dir, "zero-v0.2.0-linux-x64.tar.gz"), checksumText)
+	err = downloadSignedArchive(context.Background(), result.ReleaseAsset, filepath.Join(dir, "zero-v0.2.0-linux-x64.tar.gz"))
 	if err == nil {
 		t.Fatal("expected error when checksum file references a different archive")
 	}
-	if !strings.Contains(err.Error(), decoyName) || !strings.Contains(err.Error(), "real.tar.gz") {
+	if !strings.Contains(err.Error(), decoyName) || !strings.Contains(err.Error(), "zero-v0.2.0-linux-x64.tar.gz") {
 		t.Fatalf("expected error to name both the referenced file and the expected one, got %q", err)
 	}
 }

@@ -968,7 +968,7 @@ func (p *CodexProvider) redact(message string) string {
 	if p.inner == nil {
 		return providerio.Redact(message)
 	}
-	return providerio.Redact(message, p.inner.apiKey, p.inner.authHeaderValue)
+	return p.inner.redact(message)
 }
 
 // classifiedError wraps a non-2xx body with the same status-code-aware
@@ -978,5 +978,5 @@ func (p *CodexProvider) classifiedError(statusCode int, message string) string {
 	if p.inner == nil {
 		return providerio.ClassifiedError(statusCode, message)
 	}
-	return providerio.ClassifiedError(statusCode, message, p.inner.apiKey, p.inner.authHeaderValue)
+	return p.inner.classifiedError(statusCode, message)
 }

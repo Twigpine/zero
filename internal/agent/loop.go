@@ -2974,6 +2974,11 @@ func buildPermissionEvent(call ToolCall, tool tools.Tool, args map[string]any, p
 	}
 	decisionReason := strings.TrimSpace(reason)
 	reason = userFacingPermissionReason(call.Name, args, reason, safety.Reason)
+	if provider, ok := tool.(tools.PermissionNoticeProvider); ok && action == PermissionActionPrompt {
+		if notice := provider.PermissionNotice(args); notice != "" {
+			reason = strings.TrimSpace(notice + " " + reason)
+		}
+	}
 
 	return PermissionEvent{
 		ToolCallID:        call.ID,

@@ -353,7 +353,7 @@ func (provider *CodexProvider) dialResponsesWebSocket(ctx context.Context) (*web
 			return nil, err
 		}
 		connection, response, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
-			HTTPClient:      provider.inner.httpClient,
+			HTTPClient:      providerio.SameOriginClient(provider.inner.httpClient),
 			HTTPHeader:      headers,
 			CompressionMode: websocket.CompressionNoContextTakeover,
 		})
