@@ -223,6 +223,10 @@ type StreamEvent struct {
 	// overwriting the other. Always passed through the same redaction already
 	// applied to Error (see provider.redact); never stored unredacted.
 	Cause string
+	// NotSent reports that the failure behind Error proves the request never
+	// reached the provider (no DNS answer, no connection), so sending it again
+	// cannot duplicate billable work. False means unknown, not "it was sent".
+	NotSent bool
 	// FinishReason carries the provider's normalized terminal stop reason when a
 	// response did not end normally (e.g. FinishReasonLength when the output hit
 	// the token cap, or FinishReasonContentFilter when it was filtered). It is

@@ -505,14 +505,16 @@ func (p *CodexProvider) streamResponses(
 		}
 		if humanized, ok := providerio.UpstreamUnreachable(err.Error()); ok {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-				Type:  zeroruntime.StreamEventError,
-				Error: p.redact(humanized),
+				Type:    zeroruntime.StreamEventError,
+				Error:   p.redact(humanized),
+				NotSent: providerio.NotSent(err),
 			})
 			return
 		}
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-			Type:  zeroruntime.StreamEventError,
-			Error: p.redact("provider stream error: " + err.Error()),
+			Type:    zeroruntime.StreamEventError,
+			Error:   p.redact("provider stream error: " + err.Error()),
+			NotSent: providerio.NotSent(err),
 		})
 		return
 	}

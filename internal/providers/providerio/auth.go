@@ -53,7 +53,11 @@ func SendWithAuthRetry(
 			header, value, ok, rerr := resolver(ctx, forceRefresh)
 			queueSpan.End()
 			if rerr != nil {
-				return nil, rerr
+				// The completion was not sent. Mark the failure only when the
+				// token refresh could not connect either: a refresh the server
+				// answered, or may have received, is not an outage and may have
+				// used up a single-use refresh token.
+				return nil, markNotSent(rerr)
 			}
 			if ok {
 				headers = withBearer(base, header, value)
