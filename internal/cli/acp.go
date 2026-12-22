@@ -90,6 +90,7 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 		return nil, err
 	}
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
+	matchShellToSandbox(registry, resolved.Sandbox)
 
 	workspace := &acp.Workspace{
 		Registry: registry, Sandbox: engine,

@@ -59,6 +59,7 @@ type execCommandTool struct {
 	workspaceRoot string
 	scope         PathScope
 	manager       *execSessionManager
+	shell         shellRuntime
 }
 
 func (execCommandTool) outputCategory(args map[string]any) outputCategory {
@@ -78,10 +79,11 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 	if manager == nil {
 		manager = defaultExecSessionManager
 	}
+	shell := detectShellRuntime(runtimeGOOS())
 	return execCommandTool{
 		baseTool: baseTool{
 			name:        ExecCommandToolName,
-			description: execCommandDescription(runtimeGOOS()),
+			description: execCommandDescription(shell),
 			parameters: Schema{
 				Type: "object",
 				Properties: map[string]PropertySchema{
@@ -115,7 +117,14 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
 		scope:         scope,
 		manager:       manager,
+		shell:         shell,
 	}
+}
+
+func (tool execCommandTool) withShell(shell shellRuntime) Tool {
+	tool.shell = shell
+	tool.description = execCommandDescription(shell)
+	return tool
 }
 
 func (tool execCommandTool) Run(ctx context.Context, args map[string]any) Result {
@@ -184,7 +193,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	// unsandboxed) can actually bypass the MSYS guard instead of being
 	// hard-blocked by the same check it was meant to escalate past.
 	commandEngine := commandEngineForSandboxPermissions(engine, sandboxPermissions)
-	if issue := detectShellCommandIssueForRuntime(commandText, detectShellRuntime(runtimeGOOS())); issue != nil && !msysGuardBypassed(issue, commandEngine) {
+	if issue := detectShellCommandIssueForRuntime(commandText, tool.shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
 		return shellIssueBlockResult(*issue)
 	}
 	// tty:true exists exactly to run prompting commands, so the
@@ -202,7 +211,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	}
 
 	commandCtx, cancel := context.WithCancel(context.Background())
-	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
+	command, plan, err := buildBashCommand(commandCtx, tool.shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		cancel()
 		return errorResult("Error starting exec_command: " + err.Error())
@@ -248,6 +257,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 		report: processResult.Report, reportErr: processResult.ReportErr, changes: processResult.Changes,
 		sandboxMeta:     processResult.Metadata,
 		maxOutputTokens: maxOutputTokens,
+		shell:           tool.shell,
 	}, directBudget)
 }
 
@@ -263,6 +273,12 @@ func executionEnforcement(plan zeroSandbox.CommandPlan) execution.Enforcement {
 type writeStdinTool struct {
 	baseTool
 	manager *execSessionManager
+	shell   shellRuntime
+}
+
+func (tool writeStdinTool) withShell(shell shellRuntime) Tool {
+	tool.shell = shell
+	return tool
 }
 
 // UnknownExecSessionError is the result returned when write_stdin targets a
@@ -286,6 +302,7 @@ func NewWriteStdinTool(manager *execSessionManager) Tool {
 		manager = defaultExecSessionManager
 	}
 	return writeStdinTool{
+		shell: detectShellRuntime(runtimeGOOS()),
 		baseTool: baseTool{
 			name:        WriteStdinToolName,
 			description: "Writes characters to an existing unified exec session and returns recent output.",
@@ -390,6 +407,7 @@ func (tool writeStdinTool) RunWithOptions(ctx context.Context, args map[string]a
 		enforcement: processResult.Enforcement, report: processResult.Report, reportErr: processResult.ReportErr,
 		changes: processResult.Changes, sandboxMeta: processResult.Metadata,
 		maxOutputTokens: maxOutputTokens,
+		shell:           tool.shell,
 	})
 }
 
@@ -435,6 +453,7 @@ type execToolResultInput struct {
 	reportErr             error
 	changes               []execution.Change
 	maxOutputTokens       int
+	shell                 shellRuntime
 }
 
 func execToolResult(input execToolResultInput) Result {
@@ -476,7 +495,7 @@ func execToolResultWithBudget(input execToolResultInput, directBudget bool) Resu
 	}
 	body := formatExecCommandOutput(output, input.sessionID, input.exited, input.exitCode, input.interrupted, input.tty)
 	if status == StatusError && input.exited && !input.interrupted {
-		if issue := detectShellOutputIssueForRuntime(output, detectShellRuntime(runtimeGOOS())); issue != nil {
+		if issue := detectShellOutputIssueForRuntime(output, input.shell); issue != nil {
 			meta["shell_issue"] = issue.Kind
 			body = appendShellIssueHint(body, *issue)
 		}
@@ -698,18 +717,18 @@ func runtimeGOOS() string {
 	return runtime.GOOS
 }
 
-// execCommandDescription is exec_command's description as a host running goos
-// would see it. The shell guidance is appended on Windows only.
+// execCommandDescription is exec_command's description for a host with this
+// shell. The shell guidance is appended on Windows only.
 //
-// Taking goos as an argument rather than reading it is what lets the guidance
+// Taking the shell as an argument rather than detecting it is what lets the guidance
 // contract be checked for every platform from any one of them. internal/agent's
 // token ratchet removes exactly this appended text before charging the schemas,
 // so the condition here and hostExecCommandShellGuidance have to agree on all
 // three platforms, not only on whichever one the test happens to run on.
-func execCommandDescription(goos string) string {
+func execCommandDescription(shell shellRuntime) string {
 	description := "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
-	if goos == "windows" {
-		description += "\n\n" + shellGuidanceForGOOS(goos)
+	if shell.GOOS == "windows" {
+		description += "\n\n" + shellGuidanceForRuntime(shell)
 	}
 	return description
 }

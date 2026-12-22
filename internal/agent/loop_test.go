@@ -2706,9 +2706,7 @@ func TestRunAlwaysAllowWithoutSandboxStillAllowsCall(t *testing.T) {
 }
 
 func windowsTestUsesPowerShell() bool {
-	executable, _ := tools.HostShellCommand("")
-	name := strings.ToLower(filepath.Base(executable))
-	return strings.Contains(name, "powershell") || strings.HasPrefix(name, "pwsh")
+	return strings.HasPrefix(tools.ShellEnvironmentGuidance(nil), "Shell syntax: PowerShell")
 }
 
 func containsPermissionDecision(decisions []PermissionDecisionAction, want PermissionDecisionAction) bool {
@@ -3257,6 +3255,20 @@ func TestBuildSystemPromptInjectsHostShellContext(t *testing.T) {
 		}
 	} else if !strings.Contains(prompt, "/bin/sh syntax") {
 		t.Fatalf("expected POSIX shell guidance in prompt, got %q", prompt)
+	}
+}
+
+// With the sandbox off the shell tools use the user's own shell, and the prompt
+// has to name the same one.
+func TestBuildSystemPromptNamesTheShellOfTheTools(t *testing.T) {
+	registry := tools.NewRegistry()
+	for _, tool := range tools.CoreShellToolsScoped(t.TempDir(), nil) {
+		registry.Register(tool)
+	}
+	tools.UseHostShell(registry)
+	prompt := buildSystemPrompt(Options{Cwd: t.TempDir(), Registry: registry})
+	if want := tools.ShellEnvironmentGuidance(registry); !strings.Contains(prompt, want) {
+		t.Fatalf("the prompt does not contain %q", want)
 	}
 }
 

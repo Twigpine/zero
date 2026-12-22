@@ -766,7 +766,7 @@ func TestBashToolBuildsWrappedSandboxExecCommand(t *testing.T) {
 		},
 	})
 
-	command, plan, err := buildBashCommand(context.Background(), "pwd", root, engine, engine.ChildEnvironment)
+	command, plan, err := buildBashCommand(context.Background(), detectShellRuntime(runtime.GOOS), "pwd", root, engine, engine.ChildEnvironment)
 	if err != nil {
 		t.Fatalf("buildBashCommand: %v", err)
 	}
