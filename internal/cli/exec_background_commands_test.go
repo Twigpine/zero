@@ -73,7 +73,11 @@ func TestRunExecStopsItsBackgroundCommandsBeforeItReleasesTheWorktree(t *testing
 	// Found through PATH, because the folder's name can need quotes and every
 	// shell has its own.
 	t.Setenv("PATH", filepath.Dir(os.Args[0])+string(os.PathListSeparator)+os.Getenv("PATH"))
-	command := filepath.Base(os.Args[0]) + " " + holdConnectionArg + " " + listener.Addr().String()
+	name := filepath.Base(os.Args[0])
+	if strings.ContainsAny(name, " \t&()\x27\"") {
+		t.Skipf("the test binary was built as %q, a name that a shell would split", name)
+	}
+	command := name + " " + holdConnectionArg + " " + listener.Addr().String()
 	arguments, err := json.Marshal(map[string]any{"cmd": command, "yield_time_ms": 10})
 	if err != nil {
 		t.Fatal(err)
