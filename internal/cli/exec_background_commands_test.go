@@ -9,12 +9,14 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/worktrees"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -68,7 +70,10 @@ func TestRunExecStopsItsBackgroundCommandsBeforeItReleasesTheWorktree(t *testing
 			connected <- conn
 		}
 	}()
-	command := os.Args[0] + " " + holdConnectionArg + " " + listener.Addr().String()
+	// Found through PATH, because the folder's name can need quotes and every
+	// shell has its own.
+	t.Setenv("PATH", filepath.Dir(os.Args[0])+string(os.PathListSeparator)+os.Getenv("PATH"))
+	command := filepath.Base(os.Args[0]) + " " + holdConnectionArg + " " + listener.Addr().String()
 	arguments, err := json.Marshal(map[string]any{"cmd": command, "yield_time_ms": 10})
 	if err != nil {
 		t.Fatal(err)
@@ -134,5 +139,45 @@ func TestRunExecSaysNothingAboutBackgroundCommandsWithoutOne(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "background command") {
 		t.Fatalf("stderr = %q, want no word about background commands", stderr.String())
+	}
+}
+
+// survivingCommands is an exec_command tool whose commands do not all end when
+// they are told to.
+type survivingCommands struct {
+	tools.Tool
+	tools.ExecSessionController
+	asked, left []int
+}
+
+func (survivingCommands) Name() string { return tools.ExecCommandToolName }
+
+func (tool survivingCommands) StopAllExecSessions() []int { return tool.asked }
+
+func (tool survivingCommands) ExecSessions() []tools.ExecSessionSnapshot {
+	return make([]tools.ExecSessionSnapshot, len(tool.left))
+}
+
+func TestStopExecBackgroundCommandsCountsOnlyCommandsThatEnded(t *testing.T) {
+	const stopped, left = "still running at the end of the run, now stopped: ", "did not stop and may still be running: "
+	for _, test := range []struct {
+		name        string
+		asked, left []int
+		want        string
+	}{
+		{"all ended", []int{1, 2}, nil, "zero: background commands " + stopped + "2\n"},
+		{"one is left", []int{1, 2, 3}, []int{2}, "zero: background commands " + stopped + "2\nzero: background commands that " + left + "1\n"},
+		{"none ended", []int{1}, []int{1}, "zero: background commands that " + left + "1\n"},
+		{"none were running", nil, nil, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := tools.NewRegistry()
+			registry.Register(survivingCommands{asked: test.asked, left: test.left})
+			var stderr bytes.Buffer
+			stopExecBackgroundCommands(&stderr, registry)
+			if stderr.String() != test.want {
+				t.Errorf("stderr = %q, want %q", stderr.String(), test.want)
+			}
+		})
 	}
 }

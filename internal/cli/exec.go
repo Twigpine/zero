@@ -902,8 +902,15 @@ func stopExecBackgroundCommands(stderr io.Writer, registry *tools.Registry) {
 	if !ok {
 		return
 	}
-	if stopped := len(controller.StopAllExecSessions()); stopped > 0 {
+	asked := len(controller.StopAllExecSessions())
+	// Stopping waits a moment for the commands to end. One that has not may still
+	// be writing to the workspace, so it does not count as stopped.
+	left := len(controller.ExecSessions())
+	if stopped := asked - left; stopped > 0 {
 		fmt.Fprintf(stderr, "zero: background commands still running at the end of the run, now stopped: %d\n", stopped)
+	}
+	if left > 0 {
+		fmt.Fprintf(stderr, "zero: background commands that did not stop and may still be running: %d\n", left)
 	}
 }
 
