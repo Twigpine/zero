@@ -337,9 +337,15 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	reqRaw, reqKind := DeriveScope(request.ToolName, request.Args)
 	reqScope := resolveScopeForKind(reqRaw, reqKind, request.WorkspaceRoot)
 	var persistentAllow *Grant
-	if engine.store != nil {
+	// A tool whose name the store does not accept cannot have a saved decision.
+	if engine.store != nil && ValidateToolName(request.ToolName) == nil {
 		match, err := engine.store.Lookup(request.ToolName, reqScope)
-		if err == nil && match.Matched {
+		if err != nil {
+			// The file may hold a deny for this call. Going on without it would
+			// run what the user said should never run.
+			return deny(request, risk, BlockDenied, "", "saved approvals could not be read, and one of them may deny this call: "+err.Error(), false)
+		}
+		if match.Matched {
 			grant := match.Grant
 			if grant.Decision == GrantDeny {
 				decision := deny(request, risk, BlockPersistentDeny, "", "persistent sandbox deny grant matched", true)
