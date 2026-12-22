@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -119,6 +120,12 @@ func TestWindowsGuideRunsUnderDefaultPolicy(t *testing.T) {
 		defer cancel()
 		script := "function Invoke-WebRequest { param([switch]$UseBasicParsing, $MaximumRedirection, $OutFile, $Uri) Copy-Item -LiteralPath $env:FAKE_INSTALLER -Destination $OutFile }\n" + strings.Replace(block, digest, expected, 1)
 		cmd := exec.CommandContext(ctx, requireCommand(t, "powershell.exe"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Restricted", "-Command", script)
+		// CI starts the tests from PowerShell 7, whose module path hides Get-FileHash
+		// from Windows PowerShell. Without the variable it uses its own default.
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+			name, _, _ := strings.Cut(entry, "=")
+			return strings.EqualFold(name, "PSModulePath")
+		})
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
