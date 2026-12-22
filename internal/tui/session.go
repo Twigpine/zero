@@ -270,6 +270,7 @@ func (m model) sessionPrompt(prompt string) string {
 		Mode:          sessions.ModeResume,
 		Session:       m.activeSession,
 		ContextEvents: append([]sessions.Event{}, m.sessionEvents...),
+		ContextWindow: m.modelContextWindow(m.modelName),
 	})
 	if m.activeSession.SessionKind == sessions.SessionKindSide {
 		return btwContextBoundary + "\n\n" + formatted

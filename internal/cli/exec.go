@@ -556,7 +556,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 
 	preparedSession := sessions.PreparedExec{}
-	agentPrompt := prompt
 	if shouldUseExecSession(options) {
 		preparedSession, err = sessions.PrepareExec(sessions.PrepareExecOptions{
 			SessionID:        options.initSessionID,
@@ -577,7 +576,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		if err != nil {
 			return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 		}
-		agentPrompt = sessions.FormatExecPrompt(prompt, preparedSession)
 	}
 	runID, err := streamjson.CreateRunID(time.Now())
 	if err != nil {
@@ -678,9 +676,11 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
 	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
-	result, err := agent.Run(runCtx, agentPrompt, provider, agent.Options{
+	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
+	preparedSession.ContextWindow = contextWindow
+	result, err := agent.Run(runCtx, sessions.FormatExecPrompt(prompt, preparedSession), provider, agent.Options{
 		MaxTurns:             resolved.MaxTurns,
-		ContextWindow:        resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider),
+		ContextWindow:        contextWindow,
 		DeferThreshold:       effectiveDeferThreshold,
 		Specialists:          specialistRuntime.specialistInfos(),
 		Skills:               pluginActivation.skillInfos(deps.skillsDir()),
