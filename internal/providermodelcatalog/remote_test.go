@@ -324,6 +324,7 @@ func TestModelsDevProviderIDMapsZeroAliases(t *testing.T) {
 		"zai-cn":       "zai",
 		"minimaxi-cn":  "minimax",
 		"fireworks":    "fireworks-ai",
+		"kilocode":     "kilo",
 	}
 	for zeroID, want := range tests {
 		provider, ok := providercatalog.Get(zeroID)

@@ -499,7 +499,7 @@ func (m model) usageCostSegment() string {
 // (green <75% → amber ≥75% → red ≥90%). ok is false until a usage event lands or
 // when the model's window is unknown. Shared by the status-line gauge and the
 // sidebar context chip so they grade identically. This is the "you're at X% of
-// context" reading the compaction trigger already reasons about at ~80%.
+// context" reading the compaction trigger already reasons about at 70%.
 func (m model) contextFillPercent() (pct, used, window int, style lipgloss.Style, ok bool) {
 	if m.usageTracker == nil {
 		return 0, 0, 0, lipgloss.Style{}, false

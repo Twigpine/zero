@@ -103,6 +103,56 @@ func TestApplyModelsDevOverrides(t *testing.T) {
 	}
 }
 
+func TestInputLimitFromTheModelsDevSnapshot(t *testing.T) {
+	const snapshot = `{
+		"openai": {"models": {
+			"gpt-4.1": {"limit": {"context": 400000, "input": 272000, "output": 128000}},
+			"gpt-4o": {"limit": {"context": 128000, "output": 16384}}
+		}},
+		"openrouter": {"models": {
+			"openai/gpt-5.2": {"limit": {"context": 400000, "input": 272000, "output": 128000}},
+			"openai/gpt-4o": {"limit": {"context": 128000, "output": 16384}}
+		}}
+	}`
+	cachePath := filepath.Join(t.TempDir(), "modelsdev.json")
+	if err := os.WriteFile(cachePath, []byte(snapshot), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_MODELS_CACHE_PATH", cachePath)
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+	resetModelsDevCacheForTest()
+	t.Cleanup(resetModelsDevCacheForTest)
+	EnableModelsDevOverlay()
+
+	registry, err := DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]ContextLimits{
+		"gpt-4.1": {ContextWindow: 400_000, MaxOutputTokens: 128_000, MaxInputTokens: 272_000},
+		"gpt-4o":  {ContextWindow: 128_000, MaxOutputTokens: 16_384},
+	} {
+		if entry, ok := registry.Get(id); !ok || entry.ContextLimits != want {
+			t.Errorf("%s has limits %+v, want %+v", id, entry.ContextLimits, want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, provider, model string
+		window, want          int
+	}{
+		{"same total", "openrouter", " openai/gpt-5.2 ", 400_000, 272_000},
+		{"the provider reports another total", "openrouter", "openai/gpt-5.2", 1_050_000, 0},
+		{"no input limit", "openrouter", "openai/gpt-4o", 128_000, 0},
+		{"unknown model", "openrouter", "openai/gpt-9", 400_000, 0},
+		{"unknown provider", "elsewhere", "openai/gpt-5.2", 400_000, 0},
+	} {
+		if got := ListedInputLimit(tc.provider, tc.model, tc.window); got != tc.want {
+			t.Errorf("%s: input limit %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestRefreshModelsDevCacheFetchesAndCaches(t *testing.T) {
 	hits := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

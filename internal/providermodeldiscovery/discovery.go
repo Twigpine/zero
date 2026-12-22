@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providercatalog"
 	"github.com/Twigpine/zero/internal/providermodelcatalog"
 	"github.com/Twigpine/zero/internal/providers/openai"
@@ -29,6 +30,7 @@ type Model struct {
 	ID                     string
 	Description            string
 	ContextWindow          int
+	MaxInputTokens         int // 0 when no separate input limit is known
 	ToolCall               bool
 	Reasoning              bool
 	ReasoningEfforts       []string
@@ -43,6 +45,12 @@ type Model struct {
 	Source                 string
 }
 
+// PromptLimit returns the longest prompt the provider accepts for the model, or
+// 0 when its window is not known. See modelregistry.ContextLimits.
+func (model Model) PromptLimit() int {
+	return modelregistry.ContextLimits{ContextWindow: model.ContextWindow, MaxInputTokens: model.MaxInputTokens}.PromptLimit()
+}
+
 type Options struct {
 	HTTPClient           *http.Client
 	ModelsDevURL         string
@@ -55,6 +63,23 @@ type Options struct {
 }
 
 func DiscoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
+	models, err := discoverCatalog(ctx, provider, profile, options)
+	for i := range models {
+		models[i] = withInputLimit(provider, models[i])
+	}
+	return models, err
+}
+
+// withInputLimit fills in the input limit of a model whose source names only the
+// total window, as the live list of OpenRouter does.
+func withInputLimit(provider providercatalog.Descriptor, model Model) Model {
+	if model.MaxInputTokens == 0 {
+		model.MaxInputTokens = modelregistry.ListedInputLimit(providermodelcatalog.ModelsDevProviderID(provider), model.ID, model.ContextWindow)
+	}
+	return model
+}
+
+func discoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
 	catalogModels, catalogErr := fetchCatalogModels(ctx, provider, options)
 	if canProbeProvider(provider, profile, options) {
 		liveModels, liveErr := Discover(ctx, profile, options)
@@ -93,7 +118,7 @@ func canProbeProvider(provider providercatalog.Descriptor, profile config.Provid
 // not answer.
 const contextWindowProbeTimeout = 3 * time.Second
 
-// DiscoverContextWindow returns the context window of the profile's model, or 0
+// DiscoverContextWindow returns the longest prompt the profile's model accepts, or 0
 // when neither the provider nor the remote catalog knows it. The provider is
 // asked first: it is what serves the model, its list is small, and the catalog
 // is a download of several megabytes that every headless run would wait for.
@@ -106,7 +131,7 @@ func discoverContextWindow(ctx context.Context, provider providercatalog.Descrip
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
 		if models, err := Discover(probeCtx, profile, options); err == nil {
-			if window := contextWindowOf(models, profile.Model); window > 0 {
+			if window := contextWindowOf(provider, models, profile.Model); window > 0 {
 				return window
 			}
 		}
@@ -115,14 +140,14 @@ func discoverContextWindow(ctx context.Context, provider providercatalog.Descrip
 	if err != nil {
 		return 0
 	}
-	return contextWindowOf(models, profile.Model)
+	return contextWindowOf(provider, models, profile.Model)
 }
 
-func contextWindowOf(models []Model, id string) int {
+func contextWindowOf(provider providercatalog.Descriptor, models []Model, id string) int {
 	id = strings.TrimSpace(id)
 	for _, model := range models {
 		if strings.EqualFold(strings.TrimSpace(model.ID), id) && model.ContextWindow > 0 {
-			return model.ContextWindow
+			return withInputLimit(provider, model).PromptLimit()
 		}
 	}
 	return 0
@@ -582,6 +607,7 @@ func modelsFromCatalog(models []providermodelcatalog.Model) []Model {
 			ID:                     model.ID,
 			Description:            model.Description,
 			ContextWindow:          model.ContextWindow,
+			MaxInputTokens:         model.MaxInputTokens,
 			ToolCall:               model.ToolCall,
 			Reasoning:              model.Reasoning,
 			ReasoningEfforts:       append([]string{}, model.ReasoningEfforts...),

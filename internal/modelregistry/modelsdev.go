@@ -42,6 +42,7 @@ const (
 type modelsDevModel struct {
 	Limit struct {
 		Context int `json:"context"`
+		Input   int `json:"input"`
 		Output  int `json:"output"`
 	} `json:"limit"`
 	Cost struct {
@@ -119,6 +120,7 @@ func applyModelsDevOverrides(entries []ModelEntry, providers map[string]map[stri
 		}
 		if record.Limit.Context > 0 {
 			entry.ContextLimits.ContextWindow = record.Limit.Context
+			entry.ContextLimits.MaxInputTokens = record.Limit.Input
 		}
 		if record.Limit.Output > 0 {
 			entry.ContextLimits.MaxOutputTokens = record.Limit.Output
@@ -136,6 +138,19 @@ func applyModelsDevOverrides(entries []ModelEntry, providers map[string]map[stri
 		}
 	}
 	return entries
+}
+
+// ListedInputLimit returns the input limit the cached models.dev snapshot has
+// for a model, or 0. It is for models whose provider reports only the total
+// window. The snapshot is trusted when it names the same total: any other
+// number means that it describes a different version or deployment. Nothing is
+// fetched, so without a usable cache the answer is 0.
+func ListedInputLimit(provider string, model string, contextWindow int) int {
+	limit := cachedModelsDevProviders()[provider][strings.TrimSpace(model)].Limit
+	if limit.Context != contextWindow {
+		return 0
+	}
+	return limit.Input
 }
 
 // modelsDevCachePath returns the on-disk cache location. ZERO_MODELS_CACHE_PATH

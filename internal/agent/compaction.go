@@ -28,13 +28,13 @@ import (
 // reconstruction default in internal/sessions/replay.go.
 const defaultCompactionPreserveLast = 6
 
-// compactionTriggerRatio is the fraction of the context window at which
+// CompactionTriggerRatio is the fraction of the context window at which
 // proactive compaction kicks in (top of each turn). NOTE: this is speculative
 // tuning — validate against the per-turn latency/compaction metrics (roadmap 5.2)
 // before trusting it. Measured fixed overhead is ~7.4k tokens (not the ~16k the
 // roadmap assumed), so context fills slower; if data shows 0.7 triggers redundant
 // summarization, raise it back toward 0.8.
-const compactionTriggerRatio = 0.7
+const CompactionTriggerRatio = 0.7
 
 // summaryLabel prefixes the injected summary so it is unmistakable in the
 // transcript (and so tests can assert on it).
@@ -171,7 +171,7 @@ func compactionThreshold(contextWindow int) int {
 	if contextWindow <= 0 {
 		return 0
 	}
-	return int(float64(contextWindow) * compactionTriggerRatio)
+	return int(float64(contextWindow) * CompactionTriggerRatio)
 }
 
 // Compact summarizes the oldest middle of a conversation, keeping the leading
@@ -329,7 +329,8 @@ func safeSuffixBoundary(messages []zeroruntime.Message, systemEnd int, boundary 
 // isContextLimitError reports whether a provider error string looks like a
 // context-window / prompt-too-long error from a common provider. Matching is
 // substring-based and case-insensitive so it tolerates phrasing differences
-// across OpenAI, Anthropic, and Google providers.
+// across providers. TestRunCompactsOnDocumentedContextErrors names the source of
+// the provider-specific texts.
 func isContextLimitError(message string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(message))
 	if lowered == "" {
@@ -346,6 +347,14 @@ func isContextLimitError(message string) bool {
 		"reduce the length of the messages",
 		"exceeds the maximum",
 		"input is too long",
+		"input token length too long",
+		"exceeded model token limit",
+		"exceeds the available context size",
+		"context size has been exceeded",
+		"prompt too long",
+		"maximum prompt length",
+		"range of input length should be",
+		"must be smaller than max_model_seq_len",
 	}
 	for _, needle := range needles {
 		if strings.Contains(lowered, needle) {
