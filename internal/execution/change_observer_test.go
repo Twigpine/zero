@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -44,6 +45,71 @@ func TestChangeObserverReportsCreateModifyAndDelete(t *testing.T) {
 	}
 	if got := observer.Changes(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Changes() = %#v, want %#v", got, want)
+	}
+}
+
+// Only the first 32 MiB of a workspace are hashed. A command that adds or
+// removes a small file moves that limit, and the files next to it must not show
+// up as modified.
+func TestChangeObserverIgnoresFilesAtTheHashLimit(t *testing.T) {
+	const files = maxTotalHashedBytes/maxHashedFileBytes + 4
+	root := t.TempDir()
+	path := func(index int) string { return filepath.Join(root, fmt.Sprintf("big-%02d.bin", index)) }
+	for index := range files {
+		if err := os.WriteFile(path(index), bytes.Repeat([]byte{byte(index)}, maxHashedFileBytes), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	small := filepath.Join(root, "a-small.txt")
+
+	observer := NewChangeObserver(root)
+	if err := os.WriteFile(small, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observer.Changes(), []Change{{Path: "a-small.txt", Kind: ChangeCreated}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after adding a file: Changes() = %+v, want %+v", got, want)
+	}
+
+	observer = NewChangeObserver(root)
+	if err := os.Remove(small); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observer.Changes(), []Change{{Path: "a-small.txt", Kind: ChangeDeleted}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after removing it: Changes() = %+v, want %+v", got, want)
+	}
+
+	// The last file is over the limit both times, so its size and time decide.
+	observer = NewChangeObserver(root)
+	if err := os.WriteFile(path(files-1), []byte("shorter"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := observer.Changes(), []Change{{Path: filepath.Base(path(files - 1)), Kind: ChangeModified}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after rewriting a file over the limit: Changes() = %+v, want %+v", got, want)
+	}
+}
+
+func TestSameFingerprint(t *testing.T) {
+	hashed := fileFingerprint{Mode: 0o644, Size: 3, ModTime: 7, Digest: sha256.Sum256([]byte("one")), Hashed: true}
+	rewritten := hashed
+	rewritten.Digest = sha256.Sum256([]byte("two"))
+	unread := fileFingerprint{Mode: 0o644, Size: 3, ModTime: 7}
+	grown, touched, executable := unread, unread, unread
+	grown.Size, touched.ModTime, executable.Mode = 4, 8, 0o755
+
+	for name, test := range map[string]struct {
+		other fileFingerprint
+		want  bool
+	}{
+		"same":                              {hashed, true},
+		"other content, same size and time": {rewritten, false},
+		"read only once":                    {unread, true},
+		"read only once, other size":        {grown, false},
+		"read only once, other time":        {touched, false},
+		"read only once, other mode":        {executable, false},
+	} {
+		if before, after := sameFingerprint(hashed, test.other), sameFingerprint(test.other, hashed); before != test.want || after != test.want {
+			t.Errorf("%s: got %v and, the other way round, %v, want %v", name, before, after, test.want)
+		}
 	}
 }
 
