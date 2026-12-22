@@ -94,6 +94,7 @@ func New(profile config.ProviderProfile, options Options) (zeroruntime.Provider,
 			CustomHeaders:   providerio.CopyHeaders(profile.CustomHeaders),
 			OAuthResolver:   options.OAuthResolver,
 			MaxTokens:       resolved.maxOutputTokens,
+			MaxTokensListed: resolved.outputLimitListed,
 			HTTPClient:      options.HTTPClient,
 			UserAgent:       options.UserAgent,
 			SessionHeader:   sessionHeader,
@@ -208,6 +209,8 @@ type resolvedProfile struct {
 	apiModel        string
 	baseURL         string
 	maxOutputTokens int
+	// outputLimitListed is set when maxOutputTokens is not from the registry.
+	outputLimitListed bool
 }
 
 // RuntimeMetadata describes the provider identity and concrete API model used
@@ -291,10 +294,33 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		return resolvedProfile{}, err
 	}
 	return resolvedProfile{
-		providerKind: providerKind,
-		apiModel:     model,
-		baseURL:      baseURL,
+		providerKind:      providerKind,
+		apiModel:          model,
+		baseURL:           baseURL,
+		maxOutputTokens:   unregisteredOutputLimit(providerKind, profile.CatalogID, baseURL, model),
+		outputLimitListed: true,
 	}, nil
+}
+
+// unregisteredOutputLimit returns the output limit for a model that the registry
+// does not have, or 0 when it is not known. Only the Messages API needs one. The
+// other request formats may leave the limit out, and the server then applies the
+// model's own.
+func unregisteredOutputLimit(kind config.ProviderKind, catalogID, baseURL, model string) int {
+	switch kind {
+	case config.ProviderKindAnthropic:
+		return modelregistry.ListedOutputLimit("anthropic", model)
+	case config.ProviderKindAnthropicCompat:
+		// The provider's own numbers count only for its own endpoint. Behind any
+		// other URL, a proxy for example, another service may answer.
+		listed := ""
+		if descriptor, ok := providercatalog.Get(catalogID); ok && strings.TrimRight(baseURL, "/") == descriptor.DefaultBaseURL {
+			listed = providermodelcatalog.ModelsDevProviderID(descriptor)
+		}
+		return modelregistry.ListedOutputLimit(listed, model)
+	default:
+		return 0
+	}
 }
 
 // validateModelAllowedForProvider enforces provider-scoped model allowlists at

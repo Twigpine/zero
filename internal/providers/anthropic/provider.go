@@ -18,7 +18,15 @@ import (
 
 const defaultBaseURL = "https://api.anthropic.com"
 const defaultVersion = "2023-06-01"
-const defaultMaxTokens = 4096
+
+// The Messages API rejects a request without max_tokens, and one above the
+// model's own limit. These are sent when that limit is not known. In December
+// 2026 every model on the official endpoint allows at least 64000 output tokens,
+// so half of that is safe there. Nothing is known about other endpoints.
+const (
+	defaultMaxTokens         = 4096
+	defaultOfficialMaxTokens = 32_000
+)
 
 // providerName tags reasoning blocks this adapter produces so only it replays
 // them (a mid-run switch to another provider ignores foreign blocks).
@@ -83,10 +91,14 @@ func resolveThinking(effort string, maxTokens int) (budget int, effectiveMax int
 
 // Options configures an Anthropic Messages API provider.
 type Options struct {
-	APIKey          string
-	BaseURL         string
-	Model           string
-	MaxTokens       int
+	APIKey    string
+	BaseURL   string
+	Model     string
+	MaxTokens int
+	// MaxTokensListed says that MaxTokens comes from a public model list. The
+	// server may allow less, so a request it refuses is sent again with a small
+	// limit.
+	MaxTokensListed bool
 	Version         string
 	Beta            string
 	AuthHeader      string
@@ -112,6 +124,7 @@ type Provider struct {
 	baseURL           string
 	model             string
 	maxTokens         int
+	maxTokensAssumed  bool // not confirmed by the registry
 	version           string
 	beta              string
 	authHeader        string
@@ -131,11 +144,15 @@ func New(options Options) (*Provider, error) {
 	if model == "" {
 		return nil, errors.New("anthropic provider requires a model")
 	}
-	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, defaultMaxTokens, "zero Anthropic provider maxTokens")
+	baseURL, err := providerio.NormalizeBaseURL(options.BaseURL, defaultBaseURL, "Anthropic")
 	if err != nil {
 		return nil, err
 	}
-	baseURL, err := providerio.NormalizeBaseURL(options.BaseURL, defaultBaseURL, "Anthropic")
+	unknownLimit := defaultMaxTokens
+	if baseURL == defaultBaseURL {
+		unknownLimit = defaultOfficialMaxTokens
+	}
+	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, unknownLimit, "zero Anthropic provider maxTokens")
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +165,7 @@ func New(options Options) (*Provider, error) {
 		baseURL:           baseURL,
 		model:             model,
 		maxTokens:         maxTokens,
+		maxTokensAssumed:  options.MaxTokensListed || options.MaxTokens == 0,
 		version:           version,
 		beta:              strings.TrimSpace(options.Beta),
 		authHeader:        strings.TrimSpace(options.AuthHeader),
@@ -179,38 +197,47 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		provider.stream(ctx, body, request.PromptCacheKey, events)
+		provider.stream(ctx, mapped, body, request.PromptCacheKey, events)
 	}()
 	return events, nil
 }
 
-func (provider *Provider) stream(ctx context.Context, body []byte, sessionID string, events chan<- zeroruntime.StreamEvent) {
+func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, body []byte, sessionID string, events chan<- zeroruntime.StreamEvent) {
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
 	// the request, which unblocks the SSE reader goroutine.
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
-	response, err := providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", body,
-		providerio.AuthHeaders{
-			APIKey:            provider.apiKey,
-			DefaultAuthHeader: "x-api-key",
-			AuthHeader:        provider.authHeader,
-			AuthScheme:        provider.authScheme,
-			AuthHeaderValue:   provider.authHeaderValue,
-			CustomHeaders:     provider.customHeaders,
-		},
-		provider.oauthResolver,
-		func(request *http.Request) {
-			provider.sessionHeader.Apply(request, sessionID)
-			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("anthropic-version", provider.version)
-			if provider.beta != "" {
-				request.Header.Set("anthropic-beta", provider.beta)
-			}
-			if provider.userAgent != "" {
-				request.Header.Set("User-Agent", provider.userAgent)
-			}
-		}, 0)
+	send := func(body []byte) (*http.Response, error) {
+		return providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", body,
+			providerio.AuthHeaders{
+				APIKey:            provider.apiKey,
+				DefaultAuthHeader: "x-api-key",
+				AuthHeader:        provider.authHeader,
+				AuthScheme:        provider.authScheme,
+				AuthHeaderValue:   provider.authHeaderValue,
+				CustomHeaders:     provider.customHeaders,
+			},
+			provider.oauthResolver,
+			func(request *http.Request) {
+				provider.sessionHeader.Apply(request, sessionID)
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("anthropic-version", provider.version)
+				if provider.beta != "" {
+					request.Header.Set("anthropic-beta", provider.beta)
+				}
+				if provider.userAgent != "" {
+					request.Header.Set("User-Agent", provider.userAgent)
+				}
+			}, 0)
+	}
+	response, err := send(body)
+	if err == nil && provider.maxTokensAssumed && refusesRequest(response.StatusCode) && mapped.lowerMaxTokens() {
+		if smaller, encodeErr := json.Marshal(mapped); encodeErr == nil {
+			_ = response.Body.Close()
+			response, err = send(smaller)
+		}
+	}
 	if err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
 		return
@@ -249,6 +276,29 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 	if !state.done {
 		provider.emitDone(ctx, state, events)
 	}
+}
+
+// refusesRequest reports whether a server that finds the requested output too
+// large may answer with this status. Nothing was generated then. A self-hosted
+// server returns 400 when input plus output does not fit its window, which can be
+// smaller than the listed one. 402 comes from services that check the balance
+// against the requested output.
+func refusesRequest(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusPaymentRequired
+}
+
+// lowerMaxTokens lowers the limit to the one sent when nothing is known about the
+// model, and reports whether that is lower.
+func (request *messagesRequest) lowerMaxTokens() bool {
+	smallest := defaultMaxTokens
+	if request.Thinking != nil {
+		smallest = max(smallest, request.Thinking.BudgetTokens+minResponseTokens)
+	}
+	if request.MaxTokens <= smallest {
+		return false
+	}
+	request.MaxTokens = smallest
+	return true
 }
 
 func (provider *Provider) emitPayload(ctx context.Context, data string, state *streamState, events chan<- zeroruntime.StreamEvent) bool {

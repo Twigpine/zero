@@ -17,7 +17,6 @@ import (
 )
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com"
-const defaultMaxTokens = 8192
 
 // thinkingBudgetForEffort maps a requested reasoning effort to a Gemini thinking
 // token budget, capped at 24576 (the lowest per-model ceiling among 2.5 models).
@@ -39,9 +38,11 @@ func thinkingBudgetForEffort(effort string) int {
 
 // Options configures a Gemini streamGenerateContent provider.
 type Options struct {
-	APIKey          string
-	BaseURL         string
-	Model           string
+	APIKey  string
+	BaseURL string
+	Model   string
+	// MaxTokens caps the output, thinking included. Zero leaves the cap out of the
+	// request, and the API then uses the model's own output limit.
 	MaxTokens       int
 	AuthHeader      string
 	AuthScheme      string
@@ -81,7 +82,7 @@ func New(options Options) (*Provider, error) {
 	if model == "" {
 		return nil, errors.New("gemini provider requires a model")
 	}
-	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, defaultMaxTokens, "zero Gemini provider maxTokens")
+	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, 0, "zero Gemini provider maxTokens")
 	if err != nil {
 		return nil, err
 	}

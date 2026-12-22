@@ -175,26 +175,30 @@ func cachedModelsDevProviders() map[string]map[string]modelsDevModel {
 	if !modelsDevEnabled.Load() || strings.TrimSpace(os.Getenv("ZERO_DISABLE_MODELS_FETCH")) != "" {
 		return nil
 	}
-	modelsDevOnce.Do(func() {
-		path, err := modelsDevCachePath()
-		if err != nil {
-			return
-		}
-		info, err := os.Stat(path)
-		if err != nil || time.Since(info.ModTime()) > modelsDevMaxAge {
-			return
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return
-		}
-		providers, err := parseModelsDev(data)
-		if err != nil {
-			return
-		}
-		modelsDevCached = providers
-	})
+	modelsDevOnce.Do(func() { modelsDevCached = readModelsDevCache(modelsDevMaxAge) })
 	return modelsDevCached
+}
+
+// readModelsDevCache reads the snapshot from disk. It returns nil when the file
+// is missing, malformed, or older than maxAge.
+func readModelsDevCache(maxAge time.Duration) map[string]map[string]modelsDevModel {
+	path, err := modelsDevCachePath()
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || time.Since(info.ModTime()) > maxAge {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	providers, err := parseModelsDev(data)
+	if err != nil {
+		return nil
+	}
+	return providers
 }
 
 // startModelsDevRefresh starts a background RefreshModelsDevCache. Tests
