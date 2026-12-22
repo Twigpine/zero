@@ -66,6 +66,25 @@ require_https_base() {
   [[ "$2" =~ $pattern ]] || fail "$1 must be an HTTPS base URL without credentials, query or fragment"
 }
 
+# Resolve a Location value against the HTTPS URL that returned it. A value with
+# a scheme of its own must be HTTPS too. Wget folds any dot segments itself.
+resolve_https_redirect() {
+  local base="${1%%[?#]*}" location="$2" scheme='^[A-Za-z][A-Za-z0-9+.-]*:' authority
+  authority="${base#https://}"
+  authority="${authority%%/*}"
+  case "$location" in
+    https://*) echo "$location" ;;
+    //*) echo "https:$location" ;;
+    /*) echo "https://$authority$location" ;;
+    \?*) echo "$base$location" ;;
+    *)
+      [[ ! "$location" =~ $scheme ]] || fail "refusing non-HTTPS redirect"
+      [ "$base" != "https://$authority" ] || base="$base/"
+      echo "${base%/*}/$location"
+      ;;
+  esac
+}
+
 # Wget's --https-only covers recursive retrieval. Disable automatic redirects
 # and check each Location before sending the next request.
 wget_https() {
@@ -77,13 +96,8 @@ wget_https() {
       return 0
     fi
     location="$(printf '%s\n' "$headers" | sed -n 's/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)"
-    case "$location" in
-      https://*) url="$location" ;;
-      //*) url="https:$location" ;;
-      /*) url="${url#https://}"; url="https://${url%%/*}$location" ;;
-      "") fail "HTTPS download failed" ;;
-      *) fail "refusing non-HTTPS redirect" ;;
-    esac
+    [ -n "$location" ] || fail "HTTPS download failed"
+    url="$(resolve_https_redirect "$url" "$location")" || exit 1
   done
   fail "too many HTTPS redirects"
 }

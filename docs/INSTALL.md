@@ -149,14 +149,19 @@ to the final command to choose another directory.
     if ((Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash -ne $expected) {
       throw 'Installer checksum mismatch'
     }
-    & $script -Version $tag -Repository Twigpine/zero `
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script `
+      -Version $tag -Repository Twigpine/zero `
       -GitHubApi https://api.github.com -GitHubBaseUrl https://github.com
+    if ($LASTEXITCODE -ne 0) { throw "Installer failed with exit code $LASTEXITCODE" }
   } finally {
     if (Test-Path -LiteralPath $script) { Remove-Item -LiteralPath $script }
     Remove-Item -LiteralPath $dir.FullName
   }
 }
 ```
+
+Windows blocks `.ps1` files by default. The last step allows this one, after its
+digest matches, in a process of its own and leaves your execution policy alone.
 
 The default destination is `%LOCALAPPDATA%\zero\bin\zero.exe`. Pass
 `-InstallDir "$env:USERPROFILE\bin"` to the verified script to change it.
