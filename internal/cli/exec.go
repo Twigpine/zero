@@ -17,6 +17,7 @@ import (
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/imageinput"
 	"github.com/Twigpine/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/notify"
 	"github.com/Twigpine/zero/internal/providercatalog"
@@ -383,7 +384,10 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 	executionRunner.SetPreparer(sandboxEngine)
 	if permissionMode != agent.PermissionModePlan {
-		mcpRuntime, mcpSkip, err = registerMCPToolsForWorkspace(context.Background(), workspaceRoot, registry, deps, execMCPAutonomy(options), trustRoot, executionRunner)
+		mcpRuntime, mcpSkip, err = registerMCPToolsForWorkspaceWithOptions(context.Background(), workspaceRoot, registry, deps, execMCPAutonomy(options), trustRoot, mcp.RegisterOptions{
+			Execution:   executionRunner,
+			SkipDefault: skipDefaultMCPServer(options, permissionMode, registry, resolved.Tools.DeferThreshold, deps),
+		})
 		if err != nil {
 			return writeExecProviderError(stdout, stderr, options.outputFormat, "mcp_error", err.Error())
 		}
