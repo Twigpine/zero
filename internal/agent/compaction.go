@@ -326,6 +326,12 @@ func safeSuffixBoundary(messages []zeroruntime.Message, systemEnd int, boundary 
 	return boundary
 }
 
+// IsContextLimitError reports whether a run ended because the provider refused a
+// prompt as too long.
+func IsContextLimitError(err error) bool {
+	return err != nil && isContextLimitError(err.Error())
+}
+
 // isContextLimitError reports whether a provider error string looks like a
 // context-window / prompt-too-long error from a common provider. Matching is
 // substring-based and case-insensitive so it tolerates phrasing differences

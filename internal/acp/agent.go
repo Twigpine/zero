@@ -19,6 +19,7 @@ import (
 	"github.com/Twigpine/zero/internal/providercatalog"
 	"github.com/Twigpine/zero/internal/providermodelcatalog"
 	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/providers"
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/sessions"
@@ -35,8 +36,12 @@ import (
 type Deps struct {
 	ResolveConfig  func(workspaceRoot string, overrides config.Overrides) (config.ResolvedConfig, error)
 	DiscoverModels func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
-	NewProvider    func(profile config.ProviderProfile) (zeroruntime.Provider, error)
-	RunAgent       func(ctx context.Context, prompt string, provider zeroruntime.Provider, opts agent.Options) (agent.Result, error)
+	// ContextWindow returns the longest prompt the profile's model accepts. It may
+	// have to ask the provider, so a session asks once for each model it uses. nil
+	// turns compaction off.
+	ContextWindow func(ctx context.Context, profile config.ProviderProfile) int
+	NewProvider   func(profile config.ProviderProfile) (zeroruntime.Provider, error)
+	RunAgent      func(ctx context.Context, prompt string, provider zeroruntime.Provider, opts agent.Options) (agent.Result, error)
 	// BuildWorkspace creates the per-turn scoped tool workspace for a validated
 	// workspace root. Its Close method releases any resources the registry owns
 	// (notably MCP server connections) after the turn completes or is cancelled.
@@ -89,6 +94,8 @@ type Agent struct {
 type turnRecord struct {
 	user      string
 	assistant string
+	// summary marks assistant as the summary of the turns before this one.
+	summary bool
 }
 
 type acpSession struct {
@@ -109,6 +116,12 @@ type acpSession struct {
 	cancel         context.CancelFunc
 	history        []turnRecord
 
+	// window is the context window of windowModel, or 0 before the first turn and
+	// after one that failed. Only the running turn touches them, so turnMu guards
+	// both.
+	window      int
+	windowModel windowModel
+
 	// readOnly marks a session published by session/load for a kind that is
 	// not resumable (a child, side or spec sub-run). Load still replays its
 	// transcript, which is the render-only use a client needs, but a prompt
@@ -116,6 +129,13 @@ type acpSession struct {
 	// other resume path refuses (sessions.IsResumableKind). Set once when the
 	// session is first registered and never changed, so it is read without mu.
 	readOnly bool
+}
+
+// windowModel names what a context window belongs to. The same model ID can have
+// another window at another provider, and the configured provider can change
+// while a session is open.
+type windowModel struct {
+	catalogID, baseURL, model string
 }
 
 // NewAgent builds the ACP server and registers its method handlers on conn.
@@ -555,7 +575,10 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	attachments := sessions.MessageAttachments{Images: len(images)}
 	queue(messageEvent("user", userText, attachments))
 
+	window := a.contextWindow(ctx, sess, resolved.Provider)
 	opts := agent.Options{
+		ContextWindow:  window,
+		Summarizer:     providers.CompactionSummarizerFactory(resolved.Provider, resolved.Preferences.CompactionModel, a.deps.NewProvider),
 		Cwd:            sess.cwd,
 		SessionID:      sess.id,
 		ProviderName:   resolved.Provider.Name,
@@ -591,13 +614,28 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		},
 	}
 
-	agentPrompt := buildPrompt(sess.snapshotHistory(), effectivePrompt)
+	history := sess.snapshotHistory()
+	agentPrompt := turnPrompt(sess.id, history, effectivePrompt, window)
 	result, runErr := a.deps.RunAgent(ctx, agentPrompt, provider, opts)
+	if len(pendingEvents) == 1 && agent.IsContextLimitError(runErr) {
+		// The window was a guess, or the provider takes less than the model could.
+		// Only the request is queued, so no tool has run yet and the turn can start
+		// again with a shorter conversation.
+		if shorter := shortenedPrompt(sess.id, history, effectivePrompt, window); len(shorter) < len(agentPrompt) {
+			result, runErr = a.deps.RunAgent(ctx, shorter, provider, opts)
+		}
+	}
+	if runErr != nil && ctx.Err() != nil {
+		// A cancel that interrupts a compaction comes back as a failed summary.
+		runErr = ctx.Err()
+	}
 	if result.FinalAnswer != "" {
 		queue(messageEvent("assistant", result.FinalAnswer, sessions.MessageAttachments{}))
 	}
 	reason, stopErr := stopReasonFor(result, runErr)
 	if stopErr != nil {
+		// The provider may have been down when it was asked for the window as well.
+		sess.window = 0
 		return "", RPCError(codeInternalError, stopErr.Error())
 	}
 	// ONE BATCH, ONE LOCK. The outcome gate above decides WHETHER the turn is
@@ -624,6 +662,25 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		true,
 	)
 	return reason, nil
+}
+
+// contextWindow returns the context window for a turn on profile. The answer is
+// kept, also when the provider did not know the model, so that only the first
+// turn on a model and one after a failed turn can be held up by the question.
+// The caller holds turnMu.
+func (a *Agent) contextWindow(ctx context.Context, sess *acpSession, profile config.ProviderProfile) int {
+	if a.deps.ContextWindow == nil {
+		return 0
+	}
+	model := windowModel{catalogID: profile.CatalogID, baseURL: profile.BaseURL, model: profile.Model}
+	if sess.window > 0 && sess.windowModel == model {
+		return sess.window
+	}
+	window := a.deps.ContextWindow(ctx, profile)
+	if ctx.Err() == nil {
+		sess.window, sess.windowModel = window, model
+	}
+	return window
 }
 
 func stopReasonFor(result agent.Result, err error) (string, error) {
@@ -1065,7 +1122,7 @@ func (a *Agent) loadHistory(sessionID string, requireHistoryLog bool) ([]turnRec
 				role:    "assistant",
 				content: payload.Summary,
 			})
-			records = append(records, turnRecord{user: pendingUser, assistant: payload.Summary})
+			records = append(records, turnRecord{user: pendingUser, assistant: payload.Summary, summary: true})
 			pendingUser = ""
 			havePending = false
 			continue
@@ -1228,6 +1285,43 @@ func (a *Agent) warnPersistence(note *notifier, action string, message string, e
 	if note != nil && notify {
 		note.text("\n\n[zero warning] " + message + "\n")
 	}
+}
+
+// turnPrompt puts the earlier conversation in front of the request. Both are one
+// message, which a run cannot compact before it took some steps. So once they
+// fill more than half of the window, the conversation is shortened.
+func turnPrompt(sessionID string, history []turnRecord, userText string, window int) string {
+	prompt := buildPrompt(history, userText)
+	if len(history) == 0 || window <= 0 || agent.ApproxTextTokens(prompt) <= window/2 {
+		return prompt
+	}
+	return shortenedPrompt(sessionID, history, userText, window)
+}
+
+// shortenedPrompt shortens the earlier conversation the way zero exec and the TUI
+// shorten the session they continue.
+func shortenedPrompt(sessionID string, history []turnRecord, userText string, window int) string {
+	var events []sessions.Event
+	add := func(eventType sessions.EventType, payload map[string]string) {
+		raw, _ := json.Marshal(payload) // a map of strings always encodes
+		events = append(events, sessions.Event{Sequence: len(events) + 1, Type: eventType, Payload: raw})
+	}
+	for _, turn := range history {
+		if turn.user != "" {
+			add(sessions.EventMessage, map[string]string{"role": "user", "content": turn.user})
+		}
+		if turn.summary {
+			add(sessions.EventCompaction, map[string]string{"summary": turn.assistant})
+		} else if turn.assistant != "" {
+			add(sessions.EventMessage, map[string]string{"role": "assistant", "content": turn.assistant})
+		}
+	}
+	return sessions.FormatExecPrompt(userText, sessions.PreparedExec{
+		Mode:          sessions.ModeResume,
+		Session:       sessions.Metadata{SessionID: sessionID},
+		ContextEvents: events,
+		ContextWindow: window,
+	})
 }
 
 // buildPrompt prepends prior conversation as context, since agent.Run drives a
