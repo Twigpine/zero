@@ -54,6 +54,19 @@ func TestRedactMasksBearerTokenContainingAConfiguredValue(t *testing.T) {
 	}
 }
 
+// The cost of masking grows with the number of values times their occurrences,
+// so a repeated token must be searched for only once.
+func TestRedactSearchesForARepeatedBearerTokenOnce(t *testing.T) {
+	const first, second = "abcdefghijk12345", "zyxwvutsrqp98765"
+	message := strings.Repeat("Bearer "+first+", ", 2000) + "Bearer: " + second
+	if got, want := bearerTokens(message), []string{first, second}; !slices.Equal(got, want) {
+		t.Fatalf("bearerTokens returned %d tokens, want %q", len(got), want)
+	}
+	if got, want := Redact(message), strings.Repeat("Bearer [REDACTED], ", 2000)+"Bearer: [REDACTED]"; got != want {
+		t.Errorf("a repeated token was not masked everywhere: %.200q", got)
+	}
+}
+
 func TestClassifiedErrorCuratesAuthFailure(t *testing.T) {
 	// AUDIT-H7: 401/403 must lead with an actionable instruction,
 	// not the raw upstream dashboard blurb.

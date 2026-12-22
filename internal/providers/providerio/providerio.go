@@ -12,7 +12,6 @@ import (
 	"os"
 	"regexp"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -585,22 +584,34 @@ func credentialHeaderName(name string) bool {
 	return strings.Contains(name, "auth") || strings.Contains(name, "key") || strings.Contains(name, "token")
 }
 
-// Redact removes known API-key and bearer-token forms from provider messages.
-func Redact(message string, secrets ...string) string {
+// bearerTokens returns each distinct token that follows the word "Bearer" in
+// message. A server can repeat one token thousands of times in an error body,
+// and searching for it once is enough to mask every occurrence.
+func bearerTokens(message string) []string {
+	var tokens []string
+	seen := map[string]bool{}
 	words := strings.Fields(message)
-	known := slices.Clone(secrets)
 	for index := 0; index < len(words)-1; index++ {
 		// Only redact the word after "Bearer" when it is actually token-shaped, so the
 		// provider's own help text ("use Bearer authentication", "Bearer token") is no
 		// longer corrupted into "authorization [REDACTED]". (AUDIT-H7)
-		if strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") && looksLikeToken(words[index+1]) {
-			known = append(known, strings.Trim(words[index+1], tokenPunctuation))
+		if !strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") || !looksLikeToken(words[index+1]) {
+			continue
+		}
+		if token := strings.Trim(words[index+1], tokenPunctuation); !seen[token] {
+			seen[token] = true
+			tokens = append(tokens, token)
 		}
 	}
+	return tokens
+}
+
+// Redact removes known API-key and bearer-token forms from provider messages.
+func Redact(message string, secrets ...string) string {
 	// Mask the bearer tokens together with the configured values. Masking the
 	// values first would break up a token that contains a short one, and the
 	// rest of it would no longer look like a token.
-	message = redaction.RedactSecretValues(message, known...)
+	message = redaction.RedactSecretValues(message, append(bearerTokens(message), secrets...)...)
 	return strings.Join(strings.Fields(message), " ")
 }
 
