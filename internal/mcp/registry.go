@@ -137,6 +137,9 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 					cancel() // failed: nothing to keep
 				} else {
 					res.cancel = cancel // keep the context alive; released at Close
+					res.client = newReconnectingClient(serverCtx, res.client, func(ctx context.Context) (ToolClient, error) {
+						return factory(ctx, server)
+					})
 				}
 				results[index] = res
 			case <-time.After(timeout):
