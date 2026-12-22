@@ -30,14 +30,26 @@ const packageRootStamp = "zero-cli-test-package-root"
 var packageHomeEnvNames = []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
 
 // packageClearedEnvNames outrank the directories above, so an inherited value
-// would send a path straight back to the developer's own. They are removed,
-// not pointed at the root: a machine with none of them set is what the tests
-// were written against, and several redirect only the directory their platform
-// starts from. Setting XDG_CONFIG_HOME for everyone would outrank a test that
-// moves HOME on macOS, where the config directory honours it first.
+// would send a path straight back to the developer's own. Some move a whole
+// directory, others a single file or store, and two choose where a credential
+// comes from: ZERO_OAUTH_STORAGE can select the OS keyring, and
+// ZERO_DAEMON_REMOTE_TOKEN is read before the token file.
+//
+// They are removed, not pointed at the root: a machine with none of them set
+// is what the tests were written against, and several redirect only the
+// directory their platform starts from. Setting XDG_CONFIG_HOME for everyone
+// would outrank a test that moves HOME on macOS, where the config directory
+// honours it first. With them gone every path they name falls back to a place
+// under the home directories or the user cache directory, OAuth tokens are kept
+// in a file, no trace is written, and no remote token is found unless a test
+// supplies one.
 var packageClearedEnvNames = []string{
-	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
 	"ZERO_SANDBOX_GRANTS_PATH", "ZERO_WINDOWS_SANDBOX_HOME",
+	"ZERO_OAUTH_TOKENS_PATH", "ZERO_OAUTH_STORAGE", "ZERO_OAUTH_KEYRING_LOCK_PATH",
+	"ZERO_MCP_PERMISSIONS_PATH", "ZERO_MCP_OAUTH_TOKENS_PATH",
+	"ZERO_SKILLS_DIR", "ZERO_MODELS_CACHE_PATH",
+	"ZERO_DAEMON_REMOTE_TOKEN", "ZERO_DAEMON_REMOTE_TOKEN_FILE", "ZERO_TRACE",
 }
 
 // packageUserStateRoot is the throwaway root TestMain put behind every
@@ -58,10 +70,10 @@ var packageUserStateRoot string
 // tests that call it, and there are several hundred that do not.
 //
 // So the process starts out looking like a machine with an empty home and none
-// of the directory overrides above. Zero's overrides for single files and
-// stores, such as ZERO_OAUTH_TOKENS_PATH or ZERO_MODELS_CACHE_PATH, are not
-// touched here. A test that needs its own root still calls isolateCLIUserState
-// or t.Setenv, which override this for that test and restore it afterwards.
+// of the overrides above. Variables that change what Zero does rather than
+// where it keeps its state, such as the provider and its keys, are not touched
+// here. A test that needs its own root still calls isolateCLIUserState or
+// t.Setenv, which override this for that test and restore it afterwards.
 func TestMain(m *testing.M) {
 	// A specialist child is this binary started as "zero exec". go test itself
 	// only passes flags, so the first argument tells the two apart.
@@ -146,8 +158,12 @@ func isLivePackageRoot(path string) bool {
 var (
 	everyPackageHomeEnvName    = []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
 	everyPackageClearedEnvName = []string{
-		"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+		"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
 		"ZERO_SANDBOX_GRANTS_PATH", "ZERO_WINDOWS_SANDBOX_HOME",
+		"ZERO_OAUTH_TOKENS_PATH", "ZERO_OAUTH_STORAGE", "ZERO_OAUTH_KEYRING_LOCK_PATH",
+		"ZERO_MCP_PERMISSIONS_PATH", "ZERO_MCP_OAUTH_TOKENS_PATH",
+		"ZERO_SKILLS_DIR", "ZERO_MODELS_CACHE_PATH",
+		"ZERO_DAEMON_REMOTE_TOKEN", "ZERO_DAEMON_REMOTE_TOKEN_FILE", "ZERO_TRACE",
 	}
 )
 
