@@ -1,13 +1,17 @@
 package execution
 
 import (
+	"errors"
 	"io"
 	"os/exec"
-	"syscall"
 	"time"
 )
 
 const processWaitDelay = 2 * time.Second
+
+// errNoPTY means that there is no terminal to give to a command. The command
+// is untouched and can still be started without one.
+var errNoPTY = errors.New("pty transport is unavailable on this platform")
 
 // processTransport is how Zero talks to a started command and stops it.
 type processTransport struct {
@@ -23,11 +27,15 @@ type processTransportStarter func(*exec.Cmd, io.Writer, bool) (processTransport,
 
 func startProcessTransport(command *exec.Cmd, output io.Writer, ttyRequested bool) (processTransport, error) {
 	if ttyRequested {
-		original := cloneSysProcAttr(command.SysProcAttr)
-		if stdin, cleanup, err := startPTYProcess(command, output); err == nil {
+		stdin, cleanup, err := startPTYProcess(command, output)
+		if err == nil {
 			return processTransport{stdin: stdin, tty: true, kill: KillProcessTree, cleanup: cleanup}, nil
 		}
-		resetCommandAfterPTYFallback(command, original)
+		// A command can only be started once. If the terminal was there and the
+		// command did not start, trying again would only hide the reason.
+		if !errors.Is(err, errNoPTY) {
+			return processTransport{}, err
+		}
 	}
 	// Nothing can write to a command without a terminal, so it reads the null
 	// device: a program that reads its input would wait on an open pipe forever.
@@ -53,21 +61,4 @@ func startProcessTransport(command *exec.Cmd, output io.Writer, ttyRequested boo
 		return processTransport{}, err
 	}
 	return processTransport{stdin: stdin, kill: kill, cleanup: release}, nil
-}
-
-func cloneSysProcAttr(attributes *syscall.SysProcAttr) *syscall.SysProcAttr {
-	if attributes == nil {
-		return nil
-	}
-	cloned := *attributes
-	return &cloned
-}
-
-func resetCommandAfterPTYFallback(command *exec.Cmd, original *syscall.SysProcAttr) {
-	command.Stdin = nil
-	command.Stdout = nil
-	command.Stderr = nil
-	command.SysProcAttr = original
-	command.Cancel = nil
-	command.WaitDelay = 0
 }
