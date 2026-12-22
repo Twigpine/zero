@@ -311,6 +311,9 @@ func worthSendingOverHTTP(event *responsesEvent) bool {
 		return false
 	}
 	detail, status := event.errorDetail()
+	if status == 0 {
+		status = openAIStreamErrorStatusByCode[detail.Code]
+	}
 	return detail.Code == previousResponseNotFoundCode || detail.Code == webSocketConnectionLimitCode ||
 		status == http.StatusUnauthorized || providerio.ShouldRetryStatus(status)
 }

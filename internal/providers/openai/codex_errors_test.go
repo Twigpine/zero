@@ -263,6 +263,7 @@ func TestCodexTurnSessionHandlesRefusedRequests(t *testing.T) {
 		{"connection too old", []string{refusal(400, webSocketConnectionLimitCode)}, "http", 0, 1},
 		{"expired login", []string{refusal(401, "token_expired")}, "http", 0, 1},
 		{"rate limit", []string{refusal(429, "rate_limit_exceeded")}, "http", 0, 1},
+		{"rate limit without a status", []string{`{"type":"error","code":"rate_limit_exceeded","message":"refused"}`}, "http", 0, 1},
 		{"bad request", []string{refusal(400, "unsupported_value")}, "", 400, 0},
 		// The request may have been processed, so it must not be sent twice.
 		{"server error", []string{refusal(500, "server_error")}, "", 500, 0},
