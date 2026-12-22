@@ -236,7 +236,7 @@ func TestStreamCompletionEnablesThinkingWhenEffortRequested(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider, err := New(Options{BaseURL: server.URL + "/", Model: "claude-test", MaxTokens: 64_000})
+	provider, err := New(Options{BaseURL: server.URL + "/", Model: "claude-sonnet-4-5", MaxTokens: 64_000})
 	if err != nil {
 		t.Fatalf("New returned error: %v", err)
 	}

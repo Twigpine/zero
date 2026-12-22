@@ -56,7 +56,7 @@ func TestOutputLimitOfModelsOutsideTheRegistry(t *testing.T) {
 		budget  float64
 	}{
 		{name: "listed", profile: official, model: "claude-opus-5-5", want: 128_000},
-		{name: "listed with effort", profile: official, model: "claude-opus-5-5", effort: "high", want: 128_000, budget: 24_000},
+		{name: "listed with effort", profile: official, model: "claude-opus-5-5", effort: "high", want: 128_000},
 		{name: "not listed", profile: official, model: "claude-opus-9", want: 32_000},
 		{name: "in the registry", profile: official, model: "claude-sonnet-4.5", want: 64_000},
 		{name: "listed behind a proxy", profile: proxy, model: "claude-opus-5-5", want: 32_000},
@@ -100,7 +100,7 @@ func TestRefusedOutputLimitIsLowered(t *testing.T) {
 	}{
 		{name: "listed", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 400, want: []int{32_000, 4_096}},
 		{name: "not enough balance", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 402, want: []int{32_000, 4_096}},
-		{name: "room for the thinking budget", profile: proxy, model: "claude-opus-5-5", effort: "high", allowed: 30_000, status: 400, want: []int{32_000, 28_096}},
+		{name: "room for thinking", profile: proxy, model: "claude-opus-5-5", effort: "high", allowed: 30_000, status: 400, want: []int{32_000, 28_096}},
 		{name: "default of the official endpoint", profile: official, model: "claude-opus-9", allowed: 8_192, status: 400, want: []int{32_000, 4_096}},
 		{name: "small limit refused too", profile: proxy, model: "claude-opus-5-5", allowed: 1_024, status: 400, want: []int{32_000, 4_096}, wantErr: true},
 		{name: "refused for another reason", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 403, want: []int{32_000}, wantErr: true},
