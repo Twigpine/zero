@@ -14,21 +14,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 const (
-	DefaultModelsDevURL   = "https://models.dev/api.json"
 	defaultOpenGatewayURL = "https://api.twigpine.com/v1/models"
 	defaultOpenRouterURL  = "https://openrouter.ai/api/v1/models"
-	modelsDevSource       = "models.dev"
+	ModelsDevSource       = "models.dev"
 	openGatewaySource     = "opengateway"
 	openRouterSource      = "openrouter"
+	// OpenRouter's full catalog is about 1 MB today; keep headroom for growth.
+	catalogSizeLimit = 4 << 20
 )
 
 type FetchOptions struct {
 	HTTPClient     *http.Client
-	ModelsDevURL   string
+	ModelsDevURL   string // empty for the list that modelregistry keeps on disk
 	OpenGatewayURL string
 	OpenRouterURL  string
 }
@@ -49,11 +51,13 @@ func FetchRemote(ctx context.Context, provider providercatalog.Descriptor, optio
 }
 
 func FetchModelsDev(ctx context.Context, providerID string, options FetchOptions) ([]Model, error) {
-	endpoint := strings.TrimSpace(options.ModelsDevURL)
-	if endpoint == "" {
-		endpoint = DefaultModelsDevURL
+	var body []byte
+	var err error
+	if endpoint := strings.TrimSpace(options.ModelsDevURL); endpoint != "" {
+		body, err = fetchJSON(ctx, endpoint, options.HTTPClient)
+	} else {
+		body, err = modelregistry.ModelsDevList(ctx)
 	}
-	body, err := fetchJSON(ctx, endpoint, options.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -91,20 +95,26 @@ func FetchOpenRouter(ctx context.Context, endpoint string, options FetchOptions)
 }
 
 func ParseModelsDevProvider(body []byte, providerID string) ([]Model, error) {
-	var payload map[string]struct {
-		Models map[string]remoteModel `json:"models"`
-	}
+	// The list has more than 300 providers. Only the wanted one is decoded in
+	// full, which saves time and keeps an odd entry elsewhere from failing it.
+	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode models.dev catalog: %w", err)
 	}
 	providerID = strings.TrimSpace(providerID)
-	provider, ok := payload[providerID]
+	entry, ok := payload[providerID]
 	if !ok {
 		return nil, fmt.Errorf("models.dev provider %q not found", providerID)
 	}
+	var provider struct {
+		Models map[string]remoteModel `json:"models"`
+	}
+	if err := json.Unmarshal(entry, &provider); err != nil {
+		return nil, fmt.Errorf("decode models.dev provider %q: %w", providerID, err)
+	}
 	models := make([]Model, 0, len(provider.Models))
 	for key, item := range provider.Models {
-		model := item.toModel(key, modelsDevSource)
+		model := item.toModel(key, ModelsDevSource)
 		if model.ID == "" || !IsCodingModel(model) {
 			continue
 		}
@@ -443,13 +453,15 @@ func fetchJSON(ctx context.Context, endpoint string, client *http.Client) ([]byt
 		return nil, err
 	}
 	defer response.Body.Close()
-	// OpenRouter's full catalog is ~0.5MB today; keep headroom for growth.
-	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(response.Body, catalogSizeLimit+1))
 	if err != nil {
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("model catalog returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+	}
+	if len(body) > catalogSizeLimit {
+		return nil, fmt.Errorf("model catalog is larger than the limit of %d MiB", catalogSizeLimit>>20)
 	}
 	return body, nil
 }

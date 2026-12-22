@@ -3,6 +3,7 @@ package modelregistry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,7 +24,8 @@ import (
 // stays curated. The overlay never adds models (an auto-added entry would lack
 // aliases, match patterns, and provider wiring) and never touches the network
 // on the registry hot path — fetching happens only in the explicit background
-// refresh, cached to disk with a TTL.
+// refresh, cached to disk with a TTL, and in ModelsDevList when there is no
+// usable cache.
 
 const (
 	modelsDevDefaultURL = "https://models.dev/api.json"
@@ -247,10 +249,75 @@ func RefreshModelsDevCache(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) < modelsDevRefreshAfter {
-		return nil
-	}
+	_, err = refreshModelsDev(ctx, path, modelsDevRefreshAfter)
+	return err
+}
 
+// ModelsDevList returns the models.dev document for callers that need more of
+// it than the overlay keeps. It comes from the on-disk cache. Only when there
+// is none, or it is older than modelsDevMaxAge, is the list downloaded first,
+// and an old one is still used when that fails.
+func ModelsDevList(ctx context.Context) ([]byte, error) {
+	if strings.TrimSpace(os.Getenv("ZERO_DISABLE_MODELS_FETCH")) != "" {
+		return nil, errors.New("modelregistry: ZERO_DISABLE_MODELS_FETCH turns the models.dev list off")
+	}
+	path, err := modelsDevCachePath()
+	if err != nil {
+		return nil, err
+	}
+	var refreshErr error
+	if !modelsDevCacheIsFresh(path, modelsDevMaxAge) {
+		var data []byte
+		if data, refreshErr = refreshModelsDev(ctx, path, modelsDevMaxAge); data != nil {
+			return data, nil
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && refreshErr != nil {
+		return nil, refreshErr
+	}
+	return data, err
+}
+
+func modelsDevCacheIsFresh(path string, maxAge time.Duration) bool {
+	info, err := os.Stat(path)
+	return err == nil && time.Since(info.ModTime()) < maxAge
+}
+
+var (
+	// modelsDevTurn is held during a download. Whoever needs the list meanwhile
+	// waits for that copy and does not start a second download.
+	modelsDevTurn = make(chan struct{}, 1)
+	// modelsDevUnsaved keeps a list that could not be written to its cache
+	// path, so that it is not downloaded again. Guarded by modelsDevTurn.
+	modelsDevUnsaved = map[string][]byte{}
+)
+
+// refreshModelsDev downloads the list and saves it, unless another caller has
+// done so by the time it is this one's turn. The list is returned when it was
+// downloaded, also when it could not be saved.
+func refreshModelsDev(ctx context.Context, path string, maxAge time.Duration) ([]byte, error) {
+	select {
+	case modelsDevTurn <- struct{}{}:
+		defer func() { <-modelsDevTurn }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if data := modelsDevUnsaved[path]; data != nil || modelsDevCacheIsFresh(path, maxAge) {
+		return data, nil
+	}
+	data, err := downloadModelsDev(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := saveModelsDev(path, data); err != nil {
+		modelsDevUnsaved[path] = data
+		return data, err
+	}
+	return data, nil
+}
+
+func downloadModelsDev(ctx context.Context) ([]byte, error) {
 	url := strings.TrimSpace(os.Getenv("ZERO_MODELS_URL"))
 	if url == "" {
 		url = modelsDevDefaultURL
@@ -259,27 +326,35 @@ func RefreshModelsDevCache(ctx context.Context) error {
 	defer cancel()
 	request, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request.Header.Set("User-Agent", "zero-models-refresh/0.1")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("modelregistry: models.dev fetch: HTTP %d", response.StatusCode)
+		return nil, fmt.Errorf("modelregistry: models.dev fetch: HTTP %d", response.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, modelsDevFetchLimit+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(data) > modelsDevFetchLimit {
-		return fmt.Errorf("modelregistry: models.dev response is %d bytes, exceeds %d byte limit", len(data), modelsDevFetchLimit)
+		return nil, fmt.Errorf("modelregistry: models.dev response is %d bytes, exceeds %d byte limit", len(data), modelsDevFetchLimit)
 	}
 	// Validate before persisting: a bad body must never clobber a good cache.
 	if _, err := parseModelsDev(data); err != nil {
-		return err
+		return nil, err
+	}
+	return data, nil
+}
+
+// saveModelsDev replaces the cache with data in one step.
+func saveModelsDev(path string, data []byte) error {
+	if strings.TrimSpace(os.Getenv("ZERO_MODELS_CACHE_PATH")) == "" {
+		removeModelsDevLeftovers(filepath.Dir(path))
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -303,4 +378,27 @@ func RefreshModelsDevCache(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// removeModelsDevLeftovers deletes temporary files that a process killed during
+// a save left in dir, or a version that kept them after a failed rename. Another
+// process may be saving right now, so a file has to be a day old. Only names
+// that os.CreateTemp makes in saveModelsDev count. dir has to be Zero's own
+// cache folder: in a folder the user chose, a file such as modelsdev-2026.json
+// may be theirs.
+func removeModelsDevLeftovers(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		random, isTemp := strings.CutPrefix(entry.Name(), "modelsdev-")
+		random, isJSON := strings.CutSuffix(random, ".json")
+		if !isTemp || !isJSON || random == "" || strings.Trim(random, "0123456789") != "" || !entry.Type().IsRegular() {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > modelsDevRefreshAfter {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }

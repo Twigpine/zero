@@ -270,6 +270,40 @@ func TestMergeLiveModelsUsesLiveDefaultsAndReasoningCapability(t *testing.T) {
 	}
 }
 
+// models.dev adds what it knows about a model that the provider lists. It
+// neither removes models nor overrules the window of the provider.
+func TestMergeLiveModelsTrustsTheProvider(t *testing.T) {
+	models := mergeLiveModels(
+		providercatalog.Descriptor{ID: "aimlapi"},
+		[]Model{
+			{ID: "smaller", ContextWindow: 32_768},
+			{ID: "larger", ContextWindow: 500_000},
+			{ID: "same", ContextWindow: 400_000},
+			{ID: "unsaid", ToolCall: true},
+			{ID: "qwen-new"},
+			{ID: "text-embedding-new"},
+			{ID: "unknown-new"},
+		},
+		[]Model{
+			{ID: "smaller", ContextWindow: 400_000, MaxInputTokens: 272_000, ToolCall: true, InputCost: 2},
+			{ID: "larger", ContextWindow: 400_000, MaxInputTokens: 272_000, ToolCall: true},
+			{ID: "same", ContextWindow: 400_000, MaxInputTokens: 272_000, ToolCall: true},
+			{ID: "unsaid", ContextWindow: 400_000, MaxInputTokens: 272_000, Reasoning: true},
+		},
+	)
+	if got, want := strings.Join(modelIDs(models), ","), "smaller,larger,same,unsaid,qwen-new"; got != want {
+		t.Fatalf("models = %s, want %s", got, want)
+	}
+	for index, want := range []int{32_768, 500_000, 272_000, 272_000} {
+		if got := models[index]; got.PromptLimit() != want || !got.ToolCall {
+			t.Errorf("%s: prompt limit %d and tools %v, want %d and true", got.ID, got.PromptLimit(), got.ToolCall, want)
+		}
+	}
+	if models[0].InputCost != 2 {
+		t.Errorf("%s: cost %v, want that of models.dev", models[0].ID, models[0].InputCost)
+	}
+}
+
 func TestMergeLocalModelsKeepsLiveOnlyEntries(t *testing.T) {
 	models := mergeLiveModels(
 		providercatalog.Descriptor{ID: "lmstudio", Local: true},
@@ -398,8 +432,8 @@ func TestDiscoverCatalogOpenGatewayDropsRetiredAndKeepsDefault(t *testing.T) {
 	if !slices.Contains(modelIDs(models), descriptor.DefaultModel) {
 		t.Fatalf("default model %q missing from discovered %v", descriptor.DefaultModel, modelIDs(models))
 	}
-	if strings.Join(paths, ",") != "/catalog/v1/models,/v1/models" {
-		t.Fatalf("requests = %v, want catalog fetch then live probe", paths)
+	if strings.Join(paths, ",") != "/v1/models,/catalog/v1/models" {
+		t.Fatalf("requests = %v, want live probe then catalog fetch", paths)
 	}
 }
 

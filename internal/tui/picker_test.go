@@ -1564,6 +1564,22 @@ func TestEffortPickerDoesNotFallbackWhenLiveModelAdvertisesNoSelectableEfforts(t
 	}
 }
 
+// models.dev lists models without the effort levels Zero looks for, and most
+// live lists do not have them either. Opening /model must not take away the
+// levels that the registry knows.
+func TestEffortPickerKeepsRegistryLevelsWhenTheListNamesNone(t *testing.T) {
+	m := newModel(context.Background(), Options{ModelName: "gpt-5.5"})
+	m.providerProfile = config.ProviderProfile{CatalogID: "test-provider"}
+	want := m.availableReasoningEfforts()
+	m.modelPickerLiveByProvider = map[string][]providermodeldiscovery.Model{
+		"test-provider": {{ID: "gpt-5.5", Reasoning: true, Source: "models.dev"}},
+	}
+
+	if got := m.availableReasoningEfforts(); len(want) == 0 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasoning efforts = %v, want %v as before the list arrived", got, want)
+	}
+}
+
 func TestEffortPickerAutoSelectionKeepsEffortUnset(t *testing.T) {
 	// Picking "auto" on a model without effort controls clears any stale
 	// preference and emits the success status text (handleEffortCommand("auto")).
@@ -1627,6 +1643,12 @@ func TestModelContextWindowResolution(t *testing.T) {
 	m.ollamaContextWindowByModel = map[string]int{"kimi-k2.7-code:cloud": 131072}
 	if got := m.modelContextWindow("kimi-k2.7-code:cloud"); got != 131072 {
 		t.Fatalf("ollama-discovered window should be used for an unregistered model, got %d", got)
+	}
+	// The same tag on Ollama Cloud has a window on models.dev. The answer of the
+	// local server still counts.
+	m.modelPickerLiveByProvider["ollama-cloud"] = []providermodeldiscovery.Model{{ID: "kimi-k2.7-code:cloud", ContextWindow: 262144}}
+	if got := m.modelContextWindow("kimi-k2.7-code:cloud"); got != 131072 {
+		t.Fatalf("window = %d, want the 131072 that the local Ollama server reported", got)
 	}
 }
 
