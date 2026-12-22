@@ -224,6 +224,9 @@ func SendWithRetry(
 					return nil, ctx.Err()
 				}
 			}
+			if !redirected {
+				err = markNotSent(err)
+			}
 			return nil, err
 		}
 
@@ -372,6 +375,37 @@ func isPreSendTransportError(err error) bool {
 		return true
 	}
 	return false
+}
+
+// notSentError marks a transport failure that proves the request never left this
+// host. It keeps the original error's text and chain, so callers that only
+// report the failure are unaffected.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+// NotSent reports whether err proves that the request never reached the server,
+// so sending it again later cannot duplicate billable work. SendWithRetry and
+// SendWithAuthRetry only mark an error once their own short retries are used up;
+// a caller that can afford to wait for the network to come back uses this to
+// tell an outage from a failure that a replay might duplicate.
+//
+// Unlike the short retries it includes NXDOMAIN. A name that does not exist is
+// not worth three quick retries, but a machine that has lost its network gets
+// the same answer for a host that resolved a minute ago, and only the caller
+// knows whether the host has worked before.
+func NotSent(err error) bool {
+	var marked *notSentError
+	return errors.As(err, &marked)
+}
+
+func markNotSent(err error) error {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) || isPreSendTransportError(err) {
+		return &notSentError{err: err}
+	}
+	return err
 }
 
 // connectOpError returns the outermost *net.OpError in err's chain when it comes
