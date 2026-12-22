@@ -706,9 +706,9 @@ func TestDiscoverAnthropicCompatibleModelsFetchesModelsEndpoint(t *testing.T) {
 }
 
 func TestDiscoverOpenAICompatibleModelsRedactsSecretsInErrors(t *testing.T) {
-	const apiKey = "sk-live-secret"
+	const apiKey, gatewayToken, headerKey = "sk-live-secret", "gw-token-1", "hdr-key-2"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "bad key "+apiKey, http.StatusUnauthorized)
+		http.Error(w, "bad key "+apiKey+" "+gatewayToken+" "+headerKey, http.StatusUnauthorized)
 	}))
 	defer server.Close()
 
@@ -717,12 +717,18 @@ func TestDiscoverOpenAICompatibleModelsRedactsSecretsInErrors(t *testing.T) {
 		ProviderKind: config.ProviderKindOpenAICompatible,
 		BaseURL:      server.URL + "/v1",
 		APIKey:       apiKey,
+
+		AuthHeader:      "X-Gateway-Auth",
+		AuthHeaderValue: "Token " + gatewayToken,
+		CustomHeaders:   map[string]string{"X-Api-Key": headerKey},
 	}, Options{HTTPClient: server.Client()})
 	if err == nil {
 		t.Fatal("Discover should return an error for non-2xx status")
 	}
-	if strings.Contains(err.Error(), apiKey) {
-		t.Fatalf("error leaked API key: %v", err)
+	for _, secret := range []string{apiKey, gatewayToken, headerKey} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked %q: %v", secret, err)
+		}
 	}
 	if !strings.Contains(err.Error(), "[REDACTED]") {
 		t.Fatalf("error should contain redacted marker, got: %v", err)

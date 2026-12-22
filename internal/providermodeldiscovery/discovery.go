@@ -718,10 +718,9 @@ func redactDiscoveryError(err error, profile config.ProviderProfile) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s", redaction.RedactString(err.Error(), redaction.Options{ExtraSecretValues: []string{
-		profile.APIKey,
-		profile.AuthHeaderValue,
-	}}))
+	return fmt.Errorf("%s", redaction.RedactString(err.Error(), redaction.Options{
+		ExtraSecretValues: providerio.CredentialValues(profile.APIKey, profile.AuthHeaderValue, profile.CustomHeaders),
+	}))
 }
 
 func displayProviderName(profile config.ProviderProfile) string {
