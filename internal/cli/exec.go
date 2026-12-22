@@ -667,9 +667,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// Kept as a named variable (rather than inlined into Options below) because
 	// the write tools also use it for conflict checks across a run.
 	fileTracker := tools.NewFileTracker()
-	scratchBaseline := scratchFileSnapshot(workspaceRoot)
+	scratchBaseline := scratchFileSnapshot(context.Background(), workspaceRoot)
 	emitScratchWarning := func() {
-		if notice := scratchFileWarning(workspaceRoot, scratchBaseline); notice != "" {
+		if notice := scratchFileWarning(context.Background(), workspaceRoot, scratchBaseline); notice != "" {
 			writer.warning(notice)
 		}
 	}

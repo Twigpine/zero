@@ -46,8 +46,12 @@ type Options struct {
 	DiscoverProviderModels      func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
 	DiscoverOllamaContextWindow func(ctx context.Context, baseURL string, model string) (int, error)
 	RuntimeMessageSink          func(tea.Msg)
-	PrepareRunCompletionWarning func()
-	RunCompletionWarning        func() string
+	// PrepareRunCompletionWarning records the state a run starts from and returns
+	// the check that compares against it when that run has ended; the check
+	// returns the notice to show, or "". Both may run git, so the run's own
+	// command calls them and Update never does. The context is the run's, so
+	// cancelling the run stops them.
+	PrepareRunCompletionWarning func(context.Context) func() string
 	Registry                    *tools.Registry
 	// AwaitToolReadiness gives prompt-critical integration startup a bounded
 	// chance to publish its tools before this turn snapshots the registry. The

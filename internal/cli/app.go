@@ -957,7 +957,6 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	}
 	lastKnownMCPConfig := mcpConfig
 	fileTracker := tools.NewFileTracker()
-	var scratchBaseline scratchFileBaseline
 	sttServerManager := newDictationServerManager(resolved.STT)
 	// Keep STT downloads in the SAME config tree the rest of the TUI uses. Deriving
 	// from userConfigPath (rather than config.UserConfigDir()) matters when the config
@@ -1010,11 +1009,11 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		},
 		ProbeProviderHealth: deps.probeProviderHealth,
 		UserAgent:           userAgent(),
-		PrepareRunCompletionWarning: func() {
-			scratchBaseline = scratchFileSnapshot(workspaceRoot)
-		},
-		RunCompletionWarning: func() string {
-			return scratchFileWarning(workspaceRoot, scratchBaseline)
+		PrepareRunCompletionWarning: func(ctx context.Context) func() string {
+			baseline := scratchFileSnapshot(ctx, workspaceRoot)
+			return func() string {
+				return scratchFileWarning(ctx, workspaceRoot, baseline)
+			}
 		},
 		Registry:           registry,
 		AwaitToolReadiness: awaitToolReadiness,
