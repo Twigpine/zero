@@ -129,6 +129,7 @@ type Provider struct {
 	maxTokens         int
 	maxTokensAssumed  bool // not confirmed by the registry
 	adaptiveThinking  atomic.Bool
+	dropStaleThinking atomic.Bool // the server refused thinking whose history changed
 	version           string
 	beta              string
 	authHeader        string
@@ -215,6 +216,10 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 	defer cancelStream()
 
 	send := func(body []byte) (*http.Response, error) {
+		customHeaders, beta := provider.customHeaders, provider.beta
+		if mapped.Thinking != nil && mapped.Thinking.BlockBinding != nil {
+			customHeaders, beta = withBeta(customHeaders, beta, bindingBeta)
+		}
 		return providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", body,
 			providerio.AuthHeaders{
 				APIKey:            provider.apiKey,
@@ -222,15 +227,15 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 				AuthHeader:        provider.authHeader,
 				AuthScheme:        provider.authScheme,
 				AuthHeaderValue:   provider.authHeaderValue,
-				CustomHeaders:     provider.customHeaders,
+				CustomHeaders:     customHeaders,
 			},
 			provider.oauthResolver,
 			func(request *http.Request) {
 				provider.sessionHeader.Apply(request, sessionID)
 				request.Header.Set("Content-Type", "application/json")
 				request.Header.Set("anthropic-version", provider.version)
-				if provider.beta != "" {
-					request.Header.Set("anthropic-beta", provider.beta)
+				if beta != "" {
+					request.Header.Set(betaHeader, beta)
 				}
 				if provider.userAgent != "" {
 					request.Header.Set("User-Agent", provider.userAgent)
@@ -244,26 +249,42 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 			response, err = send(changed)
 		}
 	}
-	// A server names one problem at a time, in an order of its own. Each of the two
-	// is corrected at most once.
-	typeChanged, lowered := false, false
+	// A server names one problem at a time, in an order of its own. Each one is
+	// corrected at most once.
+	typeChanged, lowered, settingAdded := false, false, false
 	for err == nil {
-		if !typeChanged && mapped.effort != "" && refusesThinkingType(response) {
+		if refusesDropSetting(response) {
+			// Another server took the setting before. A conversation with an unchanged
+			// history does not need it, but one that was just refused without it does.
+			if settingAdded || !mapped.keepStaleThinking() {
+				break
+			}
+			provider.dropStaleThinking.Store(false)
+		} else if !typeChanged && mapped.effort != "" && refusesThinkingType(response) {
 			// The guess from the name was wrong. Keep the answer, so that later
 			// requests are right the first time.
-			adaptive := mapped.Thinking.Type != "adaptive"
+			adaptive, dropsStale := mapped.Thinking.Type != "adaptive", mapped.Thinking.BlockBinding != nil
 			provider.adaptiveThinking.Store(adaptive)
 			provider.setThinking(&mapped, mapped.effort, adaptive)
 			typeChanged = true
 			if lowered {
 				mapped.lowerMaxTokens()
 			}
-		} else if provider.maxTokensAssumed && refusesRequest(response.StatusCode) && mapped.lowerMaxTokens() {
+			if dropsStale {
+				mapped.dropStaleThinking()
+			}
+		} else if !settingAdded && refusesStaleThinking(response) && mapped.dropStaleThinking() {
+			settingAdded = true
+		} else if provider.maxTokensAssumed && refusesRequest(response.StatusCode) && !refusesStaleThinking(response) && mapped.lowerMaxTokens() {
 			lowered = true
 		} else {
 			break
 		}
 		resend()
+	}
+	if err == nil && settingAdded && response.StatusCode == http.StatusOK {
+		// The changed history is sent again with every later request.
+		provider.dropStaleThinking.Store(true)
 	}
 	if err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
@@ -471,6 +492,9 @@ func (provider *Provider) anthropicRequest(request zeroruntime.CompletionRequest
 		mapped.OutputConfig = &outputConfig{Effort: effort}
 	} else {
 		provider.setThinking(&mapped, request.ReasoningEffort, provider.adaptiveThinking.Load())
+	}
+	if provider.dropStaleThinking.Load() {
+		mapped.dropStaleThinking()
 	}
 	// Prompt caching: send the (stable, per-run) system prompt as a cacheable text
 	// block so the system instructions + tool definitions are not re-billed on
