@@ -80,6 +80,9 @@ func TestMain(m *testing.M) {
 	if dir := os.Getenv(recordChildArgsEnv); dir != "" && len(os.Args) > 1 && os.Args[1] == "exec" {
 		os.Exit(recordChildArgs(dir))
 	}
+	if len(os.Args) == 3 && os.Args[1] == holdConnectionArg {
+		os.Exit(holdConnection(os.Args[2]))
+	}
 	os.Exit(runPackageTests(m.Run))
 }
 
