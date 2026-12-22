@@ -140,6 +140,19 @@ func TestRequestQuotingTheSummaryHeadingsDoesNotHideTheState(t *testing.T) {
 	}
 }
 
+// A summary can mention the heading, for example when the work is on this code.
+func TestSummaryMentioningTheRequestHeadingIsNotCutShort(t *testing.T) {
+	prose := "Changed \"" + userRequestLabel + "\" in the help text.\nAll 214 tests pass."
+	content := appendUserRequest(summaryLabel+"\n"+prose, &taskStateSnapshot{Objective: "Reword the help text."}, 100)
+	projected := projectCompactionInput([]zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: content}})
+	if len(projected.messages) != 1 || !strings.Contains(projected.messages[0].Content, prose) {
+		t.Fatalf("the summarizer was not shown the whole earlier summary: %+v", projected.messages)
+	}
+	if strings.Contains(projected.messages[0].Content, "Reword the help text.") {
+		t.Fatalf("the request was summarized again: %s", projected.messages[0].Content)
+	}
+}
+
 func TestClipUserRequestKeepsBothEnds(t *testing.T) {
 	short := "keep me"
 	if got := clipUserRequest(short, 100); got != short {

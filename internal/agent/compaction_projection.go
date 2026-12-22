@@ -44,8 +44,9 @@ func projectCompactionInput(messages []zeroruntime.Message) compactionProjection
 			}
 			trimmed := strings.TrimSpace(content)
 			if strings.HasPrefix(trimmed, summaryLabel) {
-				// The request is carried over separately, see appendUserRequest.
-				trimmed, _, _ = strings.Cut(trimmed, userRequestLabel)
+				// The request is carried over separately, see appendUserRequest. Its
+				// heading is a line of its own; the summary may also mention it.
+				trimmed, _, _ = strings.Cut(trimmed, "\n"+userRequestLabel+"\n")
 				fullSummary := strings.TrimSpace(strings.TrimPrefix(trimmed, summaryLabel))
 				previousSummary = clipHeadTailBytes(fullSummary, compactionPreviousSummaryBytes)
 				truncated = truncated || len(fullSummary) > compactionPreviousSummaryBytes
