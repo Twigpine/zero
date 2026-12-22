@@ -82,7 +82,7 @@ func (observer *ChangeObserver) Changes() []Change {
 			changes = append(changes, changeFromFingerprint(path, ChangeCreated, current))
 			continue
 		}
-		if previous != current {
+		if !sameFingerprint(previous, current) {
 			changes = append(changes, changeFromFingerprint(path, ChangeModified, current))
 		}
 	}
@@ -93,6 +93,17 @@ func (observer *ChangeObserver) Changes() []Change {
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes
+}
+
+// sameFingerprint reports whether a file is unchanged. Which files are hashed
+// depends on how much was read before them, so a new or grown file can push
+// another one over the limit in the second snapshot, or pull one under it. A
+// digest that only one side has says nothing about the file.
+func sameFingerprint(previous, current fileFingerprint) bool {
+	if previous.Hashed != current.Hashed {
+		previous.Digest, previous.Hashed = current.Digest, current.Hashed
+	}
+	return previous == current
 }
 
 // fileHasher returns the digest of one file. The buffer is reused between files.
