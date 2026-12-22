@@ -208,12 +208,18 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
+	return root, s.holdTemporaryRead(root), nil
+}
+
+// holdTemporaryRead grants root, which is already normalized, to one more reader
+// and returns the function that ends that reader's grant.
+func (s *Scope) holdTemporaryRead(root string) func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Genuinely permanent — the workspace root, or a session-scoped grant. It
 	// outlives this reader, so there is nothing to release.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, func() {}, nil
+		return func() {}
 	}
 	// A TEMPORARY write root covering this path is NOT borrowed, and this is the
 	// one place the distinction bites hardest.
@@ -240,7 +246,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	// else while ExtraReadRoots() also read it, and that accessor has since been
 	// removed as belonging to a different change.
 	if s.permanentReadRootCoversLocked(root) {
-		return root, func() {}, nil
+		return func() {}
 	}
 	if s.tempReads == nil {
 		s.tempReads = map[string]int{}
@@ -249,7 +255,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	// match shares — a narrower request must not, which is the whole point below.
 	if _, held := s.tempReads[root]; held {
 		s.tempReads[root]++
-		return root, oncePerHolder(func() { s.releaseTemporaryRead(root) }), nil
+		return oncePerHolder(func() { s.releaseTemporaryRead(root) })
 	}
 	// A NARROWER REQUEST RECORDS ITS OWN ROOT, even under a broader temporary
 	// read that currently covers it.
@@ -266,7 +272,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 		s.tempReads = map[string]int{}
 	}
 	s.tempReads[root] = 1
-	return root, oncePerHolder(func() { s.releaseTemporaryRead(root) }), nil
+	return oncePerHolder(func() { s.releaseTemporaryRead(root) })
 }
 
 func (s *Scope) AddTemporaryWrite(path string) (string, func(), error) {
