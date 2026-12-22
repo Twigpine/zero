@@ -1,6 +1,7 @@
 package modelregistry
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -186,6 +187,75 @@ func TestRefreshModelsDevCacheRejectsOversizedResponse(t *testing.T) {
 	content, err := os.ReadFile(cachePath)
 	if err != nil || string(content) != sampleModelsDev {
 		t.Fatal("oversized fetch must not clobber the existing cache")
+	}
+}
+
+// Force a refresh of an existing path using a valid local response.
+func staleModelsDevRefresh(t *testing.T, cachePath string) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(sampleModelsDev))
+	}))
+	t.Cleanup(server.Close)
+	stale := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(cachePath, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_MODELS_CACHE_PATH", cachePath)
+	t.Setenv("ZERO_MODELS_URL", server.URL)
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+}
+
+func requireFailedRefreshCleanup(t *testing.T, err error) {
+	t.Helper()
+	var rename *os.LinkError
+	if !errors.As(err, &rename) || rename.Op != "rename" {
+		t.Fatalf("expected a rename error, got %v", err)
+	}
+	if _, err := os.Lstat(rename.Old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected refresh temp file %q to be gone, Lstat returned %v", rename.Old, err)
+	}
+}
+
+func TestRefreshModelsDevCacheCleansUpFailedRename(t *testing.T) {
+	// A non-empty directory forces the rename to fail on every platform.
+	cachePath := filepath.Join(t.TempDir(), "modelsdev.json")
+	if err := os.MkdirAll(filepath.Join(cachePath, "occupied"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleModelsDevRefresh(t, cachePath)
+
+	requireFailedRefreshCleanup(t, RefreshModelsDevCache(t.Context()))
+	if _, err := os.Stat(filepath.Join(cachePath, "occupied")); err != nil {
+		t.Fatalf("the refresh disturbed what was at the cache path: %v", err)
+	}
+}
+
+func TestRefreshModelsDevCacheWithOpenReader(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "modelsdev.json")
+	const old = sampleModelsDev + "\n"
+	if err := os.WriteFile(cachePath, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staleModelsDevRefresh(t, cachePath)
+	reader, err := os.Open(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshErr := RefreshModelsDevCache(t.Context())
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Systems that permit replacement with an open reader must publish the
+	// new document. Otherwise the previous cache must survive unchanged.
+	want := sampleModelsDev
+	if refreshErr != nil {
+		requireFailedRefreshCleanup(t, refreshErr)
+		want = old
+	}
+	content, err := os.ReadFile(cachePath)
+	if err != nil || string(content) != want {
+		t.Fatalf("unexpected cache after refresh (refresh error %v, read error %v)", refreshErr, err)
 	}
 }
 
