@@ -4,9 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
-const reconnectedNote = "[zero] The connection to this MCP server was lost earlier, so Zero opened a new one for this call. " +
+const reconnectedNote = "[zero] The connection to this MCP server was lost earlier, so Zero opened a new one. " +
 	"Anything the server kept in memory for the old connection is gone."
 
 // reconnectingClient keeps a server usable for the whole session. A local server
@@ -23,10 +24,14 @@ type reconnectingClient struct {
 	closing context.Context
 	stop    context.CancelFunc
 
-	// turn guards current and release, and lets one call at a time reconnect.
+	// turn guards the three fields below, and lets one call at a time reconnect.
 	turn    turnLock
 	current ToolClient
 	release context.CancelFunc
+	// unannounced is true until a result over current has told the model that
+	// this connection replaced a lost one. Each connection has its own, so a
+	// late answer over an old one cannot use it up.
+	unannounced *atomic.Bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -36,7 +41,7 @@ func newReconnectingClient(session context.Context, current ToolClient, connect 
 	closing, stop := context.WithCancel(context.Background())
 	return &reconnectingClient{
 		connect: connect, session: session, closing: closing, stop: stop,
-		current: current, release: func() {},
+		current: current, release: func() {}, unannounced: new(atomic.Bool),
 	}
 }
 
@@ -59,18 +64,19 @@ func (client *remoteSSEClient) connectionLost() bool {
 	return client.streamErr != nil
 }
 
-// connected returns a client to send the next request with, and whether it had
-// to open a new connection for it.
-func (client *reconnectingClient) connected(ctx context.Context) (ToolClient, bool, error) {
+// connected returns a client to send the next request with, opening a new
+// connection first if the last one was lost. The flag is that connection's
+// unannounced.
+func (client *reconnectingClient) connected(ctx context.Context) (ToolClient, *atomic.Bool, error) {
 	if err := client.turn.lock(ctx); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	defer client.turn.unlock()
 	if client.closing.Err() != nil {
-		return nil, false, errMCPClientClosed
+		return nil, nil, errMCPClientClosed
 	}
 	if !connectionLost(client.current) {
-		return client.current, false, nil
+		return client.current, client.unannounced, nil
 	}
 	// Collects the process that exited and removes what was set up to run it.
 	_ = client.current.Close()
@@ -84,8 +90,9 @@ func (client *reconnectingClient) connected(ctx context.Context) (ToolClient, bo
 	next, err := client.connect(live)
 	callWasFine, stillOpen := callEnded(), closed()
 	if err == nil && callWasFine && stillOpen {
-		client.current, client.release = next, release
-		return next, true, nil
+		client.current, client.release, client.unannounced = next, release, new(atomic.Bool)
+		client.unannounced.Store(true)
+		return client.current, client.unannounced, nil
 	}
 	if err == nil {
 		_ = next.Close()
@@ -94,11 +101,11 @@ func (client *reconnectingClient) connected(ctx context.Context) (ToolClient, bo
 	client.release = func() {}
 	switch {
 	case !stillOpen:
-		return nil, false, errMCPClientClosed
+		return nil, nil, errMCPClientClosed
 	case ctx.Err() != nil:
-		return nil, false, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
-	return nil, false, fmt.Errorf("the connection was lost and opening a new one failed: %w", err)
+	return nil, nil, fmt.Errorf("the connection was lost and opening a new one failed: %w", err)
 }
 
 func (client *reconnectingClient) ListTools(ctx context.Context) ([]RemoteTool, error) {
@@ -110,7 +117,7 @@ func (client *reconnectingClient) ListTools(ctx context.Context) ([]RemoteTool, 
 }
 
 func (client *reconnectingClient) CallTool(ctx context.Context, name string, args map[string]any) (CallToolResult, error) {
-	current, reconnected, err := client.connected(ctx)
+	current, unannounced, err := client.connected(ctx)
 	if err != nil {
 		return CallToolResult{}, err
 	}
@@ -122,7 +129,7 @@ func (client *reconnectingClient) CallTool(ctx context.Context, name string, arg
 		}
 		return CallToolResult{}, err
 	}
-	if reconnected {
+	if unannounced.CompareAndSwap(true, false) {
 		result.Content = append(result.Content, Content{Type: "text", Text: reconnectedNote})
 	}
 	return result, nil

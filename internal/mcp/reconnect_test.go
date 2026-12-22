@@ -251,6 +251,78 @@ func TestConcurrentCallsShareOneReconnect(t *testing.T) {
 	}
 }
 
+// gatedClient holds every call back until the test lets it go, with the given
+// error or without one.
+type gatedClient struct {
+	losableClient
+	arrived chan chan error
+}
+
+func (client *gatedClient) CallTool(context.Context, string, map[string]any) (CallToolResult, error) {
+	answer := make(chan error)
+	client.arrived <- answer
+	if err := <-answer; err != nil {
+		return CallToolResult{}, err
+	}
+	return CallToolResult{Content: []Content{{Type: "text", Text: "ok"}}}, nil
+}
+
+// Which call opened the new connection does not matter. The first result that
+// comes back over it says that the old one is gone, and only that one does.
+func TestFirstResultOverANewConnectionCarriesTheNote(t *testing.T) {
+	lost := &losableClient{}
+	lost.lost.Store(true)
+	second := &gatedClient{arrived: make(chan chan error)}
+	third := &gatedClient{arrived: make(chan chan error)}
+	replacements := []ToolClient{second, third}
+	client := newReconnectingClient(context.Background(), lost, func(context.Context) (ToolClient, error) {
+		next := replacements[0]
+		replacements = replacements[1:]
+		return next, nil
+	})
+	defer client.Close()
+
+	type outcome struct {
+		noted bool
+		err   error
+	}
+	call := func(over *gatedClient) (chan<- error, <-chan outcome) {
+		done := make(chan outcome, 1)
+		go func() {
+			result, err := client.CallTool(context.Background(), "x", nil)
+			done <- outcome{noted: len(result.Content) == 2 && result.Content[1].Text == reconnectedNote, err: err}
+		}()
+		select {
+		case answer := <-over.arrived:
+			return answer, done
+		case <-time.After(10 * time.Second):
+			t.Fatal("the call never reached its connection")
+			return nil, nil
+		}
+	}
+	finish := func(name string, answer chan<- error, done <-chan outcome, failure error, noted bool) {
+		t.Helper()
+		answer <- failure
+		if got := <-done; got.noted != noted || (got.err != nil) != (failure != nil) {
+			t.Fatalf("%s: noted=%v err=%v, want noted=%v", name, got.noted, got.err, noted)
+		}
+	}
+
+	opener, openerDone := call(second)
+	failing, failingDone := call(second)
+	quick, quickDone := call(second)
+	finish("a call that fails", failing, failingDone, errors.New("no such file"), false)
+	finish("the first result", quick, quickDone, nil, true)
+	finish("the call that opened the connection", opener, openerDone, nil, false)
+
+	// An answer that arrives late over one connection leaves the note of the next.
+	late, lateDone := call(second)
+	second.lost.Store(true)
+	next, nextDone := call(third)
+	finish("a late answer over the replaced connection", late, lateDone, nil, false)
+	finish("the first result after it", next, nextDone, nil, true)
+}
+
 // The process of a local server is tied to the context it was started with, so
 // that must not be the context of the call that started it.
 func TestReconnectStopsWithTheCallButOutlivesIt(t *testing.T) {
