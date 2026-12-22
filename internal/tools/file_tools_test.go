@@ -421,6 +421,8 @@ func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "subdir", "a.go"), "package sub\nfunc target() {}\n")
+	writeTestFile(t, filepath.Join(root, "subdir", "a.txt"), "func target() {}\n")
+	writeTestFile(t, filepath.Join(root, "subdir", "deeper", "a.go"), "func target() {}\n")
 
 	result := NewScopedGrepTool(root, nil).Run(context.Background(), map[string]any{
 		"pattern": "func target",
@@ -431,8 +433,8 @@ func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	if result.Status != StatusOK {
 		t.Fatalf("expected ok status, got %s: %s", result.Status, result.Output)
 	}
-	if !strings.Contains(result.Output, "subdir/a.go:2: func target() {}") {
-		t.Fatalf("expected subdir match with non-recursive glob, got %q", result.Output)
+	if result.Output != "subdir/a.go:2: func target() {}" {
+		t.Fatalf("expected only the subdir match with non-recursive glob, got %q", result.Output)
 	}
 }
 
