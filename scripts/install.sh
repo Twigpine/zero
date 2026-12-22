@@ -67,7 +67,8 @@ require_https_base() {
 }
 
 # Resolve a Location value against the HTTPS URL that returned it. A value with
-# a scheme of its own must be HTTPS too. Wget folds any dot segments itself.
+# a scheme of its own must be HTTPS too. Wget folds any dot segments itself, but
+# a base that ends in ".." is a directory, so the next hop goes inside it.
 resolve_https_redirect() {
   local base="${1%%[?#]*}" location="$2" scheme='^[A-Za-z][A-Za-z0-9+.-]*:' authority
   authority="${base#https://}"
@@ -79,7 +80,7 @@ resolve_https_redirect() {
     \?*) echo "$base$location" ;;
     *)
       [[ ! "$location" =~ $scheme ]] || fail "refusing non-HTTPS redirect"
-      [ "$base" != "https://$authority" ] || base="$base/"
+      case "$base" in "https://$authority" | */..) base="$base/" ;; esac
       echo "${base%/*}/$location"
       ;;
   esac

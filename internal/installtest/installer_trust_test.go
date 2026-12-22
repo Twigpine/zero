@@ -27,15 +27,19 @@ func TestInstallerGuidesPinScripts(t *testing.T) {
 
 // useMockWget replaces curl and wget. The mock answers every release download
 // with a redirect to location, serves the archive and its checksum at the target
-// URLs, and refuses any other request.
-func useMockWget(t *testing.T, fixture unixInstallFixture, location, target string) {
+// URLs, and refuses any other request. Each further hop is a URL and the
+// location it redirects to.
+func useMockWget(t *testing.T, fixture unixInstallFixture, location, target string, hops ...[2]string) {
 	t.Helper()
 	expand := func(value, name string) string { return shellQuote(strings.ReplaceAll(value, "NAME", name)) }
 	var routes strings.Builder
+	hops = append(hops, [2]string{releaseURL + "/NAME", location})
 	for _, path := range []string{fixture.archivePath, fixture.checksumPath} {
 		name := filepath.Base(path)
 		fmt.Fprintf(&routes, "  %s) cp %s \"$output\" ;;\n", expand(target, name), shellQuote(path))
-		fmt.Fprintf(&routes, "  %s) printf '  Location: %%s\\n' %s >&2; exit 8 ;;\n", expand(releaseURL+"/NAME", name), expand(location, name))
+		for _, hop := range hops {
+			fmt.Fprintf(&routes, "  %s) printf '  Location: %%s\\n' %s >&2; exit 8 ;;\n", expand(hop[0], name), expand(hop[1], name))
+		}
 	}
 	writeFile(t, filepath.Join(fixture.mockBin, "curl"), []byte("#!/bin/sh\nexit 1\n"), 0o700)
 	writeFile(t, filepath.Join(fixture.mockBin, "wget"), []byte(`#!/bin/sh
@@ -68,6 +72,29 @@ func TestWgetInstallerFollowsHTTPSRedirects(t *testing.T) {
 		t.Run(location, func(t *testing.T) {
 			fixture := newUnixInstallFixture(t)
 			useMockWget(t, fixture, location, target)
+			if _, stderr, err := runUnixInstaller(t, fixture); err != nil {
+				t.Fatalf("redirect was not followed: %v: %s", err, stderr)
+			}
+			if _, err := os.Stat(filepath.Join(fixture.installDir, "zero")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestWgetInstallerFollowsChainedRedirects gives the second hop a relative
+// location, which has to be read against the first hop's target.
+func TestWgetInstallerFollowsChainedRedirects(t *testing.T) {
+	for location, chain := range map[string]struct{ first, target string }{
+		"../files/a?f=NAME": {releaseURL + "/../files/a?f=NAME", releaseURL + "/../files/NAME"},
+		"../files/?f=NAME":  {releaseURL + "/../files/?f=NAME", releaseURL + "/../files/NAME"},
+		"..?f=NAME":         {releaseURL + "/..?f=NAME", releaseURL + "/../NAME"},
+		"files/..?f=NAME":   {releaseURL + "/files/..?f=NAME", releaseURL + "/files/../NAME"},
+		"//cdn.test?f=NAME": {"https://cdn.test?f=NAME", "https://cdn.test/NAME"},
+	} {
+		t.Run(location, func(t *testing.T) {
+			fixture := newUnixInstallFixture(t)
+			useMockWget(t, fixture, location, chain.target, [2]string{chain.first, "NAME"})
 			if _, stderr, err := runUnixInstaller(t, fixture); err != nil {
 				t.Fatalf("redirect was not followed: %v: %s", err, stderr)
 			}
