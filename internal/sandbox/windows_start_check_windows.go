@@ -19,7 +19,8 @@ const windowsStartCheckSID = "S-1-5-21-0-0-0-0"
 // "Starting the CLR failed with HRESULT 80070005", because it creates objects
 // at startup that the token may not create.
 //
-// The error is set only when the check itself could not be made.
+// The error is set when the check gave no answer, also because ctx ended before
+// the program did.
 func StartsInWindowsSandbox(ctx context.Context, path string, args ...string) (bool, error) {
 	token, err := createWindowsRestrictedTokenForCapabilitySIDs([]string{windowsStartCheckSID}, true)
 	if err != nil {
@@ -31,5 +32,9 @@ func StartsInWindowsSandbox(ctx context.Context, path string, args ...string) (b
 	// default one. A sandboxed command gets this process's environment.
 	command.Env = os.Environ()
 	command.SysProcAttr = &syscall.SysProcAttr{Token: syscall.Token(token)}
-	return command.Run() == nil, nil
+	err = command.Run()
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return err == nil, nil
 }

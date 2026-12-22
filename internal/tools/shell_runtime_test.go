@@ -216,10 +216,10 @@ func TestShellToolsRunAndDescribeTheirShell(t *testing.T) {
 func TestDetectShellOutputIssueExplainsPowerShellInTheSandbox(t *testing.T) {
 	// It writes UTF-16LE, and the capture keeps the bytes.
 	output := strings.Join(strings.Split("Starting the CLR failed with HRESULT 80070005.\r\n", ""), "\x00") + "\x00"
-	for _, kind := range []shellKind{shellKindCmd, shellKindPowerShell} {
+	for kind, want := range map[shellKind]string{shellKindCmd: "Use Windows cmd.exe syntax", shellKindPowerShell: "pass the command itself"} {
 		issue := detectShellOutputIssueForRuntime(output, shellRuntime{GOOS: "windows", Kind: kind})
-		if issue == nil || issue.Kind != "windows_powershell_sandbox" || !strings.Contains(issue.Suggestion, "cmd.exe") {
-			t.Errorf("%s: issue = %#v, want the PowerShell hint", kind, issue)
+		if issue == nil || issue.Kind != "windows_powershell_sandbox" || !strings.Contains(issue.Suggestion, want) {
+			t.Errorf("%s: issue = %#v, want the PowerShell hint with %q", kind, issue, want)
 		}
 	}
 	if issue := detectShellOutputIssueForRuntime(output, shellRuntime{GOOS: "linux", Kind: shellKindPOSIX}); issue != nil {

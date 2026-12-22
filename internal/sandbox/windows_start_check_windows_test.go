@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -37,5 +38,18 @@ func TestStartsInWindowsSandbox(t *testing.T) {
 				t.Fatalf("StartsInWindowsSandbox = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// A program that is only slow must not be reported as one that does not start.
+func TestStartsInWindowsSandboxGivesNoAnswerWhenTimeRunsOut(t *testing.T) {
+	ping, err := exec.LookPath("ping.exe")
+	if err != nil {
+		t.Skip(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if starts, err := StartsInWindowsSandbox(ctx, ping, "-n", "30", "127.0.0.1"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartsInWindowsSandbox = %v, %v, want a deadline error", starts, err)
 	}
 }

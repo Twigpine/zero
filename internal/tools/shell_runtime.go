@@ -158,6 +158,8 @@ func powerShellStartsInSandbox(path string) bool {
 	defer cancel()
 	starts, err := zeroSandbox.StartsInWindowsSandbox(ctx, path, powerShellProbeArgs...)
 	if err != nil {
+		// Also when it took too long, as a first start after installing can. A
+		// PowerShell that the token stops says so at once.
 		return powerShellExecutableUsable(path)
 	}
 	return starts
@@ -646,10 +648,14 @@ func detectShellOutputIssueForRuntime(output string, shell shellRuntime) *shellI
 		return windowsMsysSandboxIssue("WSL bash could not connect to the WSL service under Zero's Windows sandbox (Bash/Service/CreateInstance/E_ACCESSDENIED).")
 	}
 	if clrDeniedInOutput(lower) {
+		instead := "Use Windows cmd.exe syntax or Zero's own tools instead of powershell.exe."
+		if shell.Kind == shellKindPowerShell {
+			instead = "This tool already runs PowerShell commands: pass the command itself, without powershell.exe around it, or call pwsh."
+		}
 		return &shellIssue{
 			Kind:       "windows_powershell_sandbox",
 			Message:    "Windows PowerShell 5.1 could not start inside Zero's Windows sandbox.",
-			Suggestion: "Use Windows cmd.exe syntax or Zero's own tools instead of powershell.exe. If the task really needs Windows PowerShell, rerun with sandbox_permissions: \"require_escalated\" and a narrow justification.",
+			Suggestion: instead + " If the task really needs Windows PowerShell, rerun with sandbox_permissions: \"require_escalated\" and a narrow justification.",
 		}
 	}
 	if shell.Kind == shellKindCmd && (strings.Contains(lower, "the syntax of the command is incorrect") ||
