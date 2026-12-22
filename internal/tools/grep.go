@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -192,16 +193,19 @@ func applyDirectSearchBudget(result Result, directBudget bool, hint string) Resu
 	return applyLegacyByteBudgetToResult(result, searchOutputBudgetBytes, hint)
 }
 
-// resolveGrepRoot picks the scope root whose EvalSymlinks-resolved path contains
-// the already-resolved target, so that confineGrepFile computes correct
+// resolveGrepRoot picks the root whose EvalSymlinks-resolved path contains the
+// already-resolved target, so that confineGrepFile computes correct
 // workspace-relative paths even when the target lives in an extra root.
-// Falls back to EvalSymlinks(workspaceRoot) when no scoped root matches.
+// The candidates have to be all the places resolveScopedReadPath accepts, with
+// read-only roots and saved tool output among them. A target outside all of them
+// is an error: a search confined to a root that does not contain the target skips
+// every file and then reports that nothing matches.
 func resolveGrepRoot(workspaceRoot string, scope PathScope, resolvedTarget string) (string, error) {
-	roots, err := scopedRoots(workspaceRoot, scope)
+	roots, err := scopedReadRoots(workspaceRoot, scope)
 	if err != nil {
 		return "", err
 	}
-	for _, root := range roots {
+	for _, root := range append(slices.Clip(roots), workspaceRoot, spillRootPath()) {
 		resolved, err := filepath.EvalSymlinks(root)
 		if err != nil {
 			continue
@@ -214,8 +218,7 @@ func resolveGrepRoot(workspaceRoot string, scope PathScope, resolvedTarget strin
 			return resolved, nil
 		}
 	}
-	// Fall back to the workspace root.
-	return filepath.EvalSymlinks(workspaceRoot)
+	return "", outsideWorkspaceError(resolvedTarget)
 }
 
 // confineGrepFile resolves a candidate file through symlinks and returns its
@@ -254,7 +257,7 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 	}
 
 	if !info.IsDir() {
-		relative, _, ok := confineGrepFile(resolvedRoot, target)
+		relative, resolved, ok := confineGrepFile(resolvedRoot, target)
 		if !ok {
 			return nil
 		}
@@ -263,6 +266,16 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 		}
 		if exclude.fileExcluded(target) {
 			return nil
+		}
+		// The scan skips a file it cannot open. For the one file that was asked for
+		// that would read as "No matches found.". A pipe is left alone, because
+		// opening it here would take the data away from the scan.
+		if info.Mode().IsRegular() {
+			handle, err := os.Open(resolved)
+			if err != nil {
+				return err
+			}
+			_ = handle.Close()
 		}
 		// A single explicit file is matched by its base name so a pattern like
 		// "*.go" applies regardless of how deep the file sits under the workspace.
