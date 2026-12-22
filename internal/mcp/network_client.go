@@ -22,6 +22,9 @@ type networkClient struct {
 	mu        sync.Mutex
 	nextID    int
 	sessionID string
+	// sessionMu lets renewSession replace the session while no other request is
+	// under way. It is taken before mu.
+	sessionMu sync.RWMutex
 }
 
 type remoteSSEClient struct {
@@ -128,7 +131,7 @@ func (client *networkClient) ListTools(ctx context.Context) ([]RemoteTool, error
 	var result struct {
 		Tools []RemoteTool `json:"tools"`
 	}
-	if err := client.request(ctx, "tools/list", map[string]any{}, &result); err != nil {
+	if err := client.requestInSession(ctx, "tools/list", map[string]any{}, &result); err != nil {
 		return nil, err
 	}
 	return result.Tools, nil
@@ -146,7 +149,7 @@ func (client *remoteSSEClient) ListTools(ctx context.Context) ([]RemoteTool, err
 
 func (client *networkClient) CallTool(ctx context.Context, name string, args map[string]any) (CallToolResult, error) {
 	var result CallToolResult
-	if err := client.request(ctx, "tools/call", map[string]any{
+	if err := client.requestInSession(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	}, &result); err != nil {
@@ -645,14 +648,14 @@ func httpStatusError(server Server, response *http.Response) error {
 	if sentAIMLAPIServiceKey(server, response.Request) {
 		// The body is server text that may echo the key Zero injected, whole or
 		// cut by the read limit, so it is left out rather than matched.
-		return fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint)
+		return markSessionLost(fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint), response, "")
 	}
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
 	detail := strings.TrimSpace(string(body))
 	if detail == "" {
-		return fmt.Errorf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint)
+		return markSessionLost(fmt.Errorf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint), response, "")
 	}
-	return fmt.Errorf("MCP %s server %s returned HTTP %d: %s%s", server.Type, server.Name, response.StatusCode, detail, hint)
+	return markSessionLost(fmt.Errorf("MCP %s server %s returned HTTP %d: %s%s", server.Type, server.Name, response.StatusCode, detail, hint), response, detail)
 }
 
 func decodeSSERPCMessage(reader io.Reader) (rpcMessage, error) {

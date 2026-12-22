@@ -256,6 +256,10 @@ Servers are merged from user and project configs (project wins on conflicts). To
 - A `--header` value produced by command substitution (`"Authorization=Bearer $(print-token)"`) in a private shell config that you keep out of git.
 - A secret manager that injects the env var your MCP server reads on its own (the `command` and `args` then run inside that environment).
 
+A tool call that gets no answer within five minutes fails, and the model is told that it may still have taken effect. Set `"toolTimeoutSeconds"` on a server whose tools need longer (up to 86400, one day).
+
+If an `http` server restarts and no longer knows Zero's session, Zero opens a new session and repeats the refused call. `stdio` and `sse` servers are not reconnected: restart Zero after one of them goes away.
+
 Project MCP config remains supported for shared team servers, but a project layer
 that changes an existing server's target (`url`, `command`, or `args`) does not
 inherit user credentials. Clear or replace `headers`, `env`, or `oauth` explicitly,

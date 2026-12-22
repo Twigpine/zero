@@ -522,6 +522,9 @@ type MCPServerConfig struct {
 	Auth     string            `json:"auth,omitempty"`
 	OAuth    *MCPOAuthConfig   `json:"oauth,omitempty"`
 	Disabled bool              `json:"disabled,omitempty"`
+	// ToolTimeoutSeconds is how long one tool call may take. 0 means the
+	// default of five minutes.
+	ToolTimeoutSeconds int `json:"toolTimeoutSeconds,omitempty"`
 	// ProjectConfigured marks servers touched by project config. It is runtime
 	// metadata, not persisted config.
 	ProjectConfigured bool `json:"-"`
@@ -740,6 +743,8 @@ func (server MCPServerConfig) MarshalJSON() ([]byte, error) {
 		Auth     string            `json:"auth,omitempty"`
 		OAuth    *MCPOAuthConfig   `json:"oauth,omitempty"`
 		Disabled *bool             `json:"disabled,omitempty"`
+
+		ToolTimeoutSeconds int `json:"toolTimeoutSeconds,omitempty"`
 	}
 	raw := rawServer{
 		Type:    server.Type,
@@ -750,6 +755,8 @@ func (server MCPServerConfig) MarshalJSON() ([]byte, error) {
 		Headers: server.Headers,
 		Auth:    server.Auth,
 		OAuth:   server.OAuth,
+
+		ToolTimeoutSeconds: server.ToolTimeoutSeconds,
 	}
 	if server.disabledSet || server.Disabled {
 		raw.Disabled = &server.Disabled
@@ -768,6 +775,8 @@ func (server *MCPServerConfig) UnmarshalJSON(data []byte) error {
 		Auth     string            `json:"auth"`
 		OAuth    *MCPOAuthConfig   `json:"oauth"`
 		Disabled *bool             `json:"disabled"`
+
+		ToolTimeoutSeconds int `json:"toolTimeoutSeconds"`
 	}
 
 	var raw rawServer
@@ -782,6 +791,7 @@ func (server *MCPServerConfig) UnmarshalJSON(data []byte) error {
 	server.Headers = raw.Headers
 	server.Auth = raw.Auth
 	server.OAuth = raw.OAuth
+	server.ToolTimeoutSeconds = raw.ToolTimeoutSeconds
 	server.Disabled = false
 	server.disabledSet = false
 	if raw.Disabled != nil {
