@@ -17,13 +17,14 @@ import (
 // CreateProcessAsUser and ResumeThread the child exists, holds the inherited
 // stdin/stdout/stderr handles, and cannot execute a single instruction.
 //
-// Hook and plugin commands reach this through Engine.CommandContext, which uses
-// the default exec.CommandContext cancellation: on timeout or cancel the helper
-// is killed outright. It cannot run its deferred cleanup, cannot reach
-// terminateSuspendedWindowsChild, and cannot resume. Windows does not terminate
-// a child because its parent died, so the suspended process survives holding the
-// pipe write ends, and a parent still reading them waits on a process that will
-// never write and never exit.
+// An MCP server's helper is started directly from Engine.CommandContext, and a
+// cancel or a close that times out kills that one process outright. It cannot
+// run its deferred cleanup, cannot reach terminateSuspendedWindowsChild, and
+// cannot resume. Windows does not terminate a child because its parent died, so
+// the suspended process survives holding the pipe write ends, and a parent still
+// reading them waits on a process that will never write and never exit. Hook and
+// plugin commands go through execution.RunCommand, which kills the whole tree on
+// cancellation, so for them this job is a second owner.
 //
 // A job object with kill-on-close is the only mechanism that survives the
 // helper being terminated rather than unwound: the kernel enforces it. The job

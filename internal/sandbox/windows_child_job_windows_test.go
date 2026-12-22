@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -133,16 +134,47 @@ type suspendedChildRun struct {
 	cancel   context.CancelFunc
 }
 
-// startParkedSuspendedChildRun runs the helper through the REAL captured
-// execution path, the one hook and plugin commands use: execution.Runner over
-// the sandbox Engine, whose CommandContext builds an exec.CommandContext. It
-// returns once the helper has created its child, which is the barrier.
+// suspendedHelperLauncher runs the helper to completion.
+type suspendedHelperLauncher func(ctx context.Context, engine *Engine, workspace string, command execution.Command) execution.CapturedResult
+
+// launchHelperCaptured is the REAL captured execution path, the one hook and
+// plugin commands use: execution.Runner over the sandbox Engine. It kills the
+// helper's whole process tree on cancellation.
+func launchHelperCaptured(ctx context.Context, engine *Engine, workspace string, command execution.Command) execution.CapturedResult {
+	return execution.NewRunner(engine).ExecuteCaptured(ctx, execution.CapturedRequest{Request: execution.Request{
+		Origin:           execution.OriginHook,
+		Mode:             execution.ModeCaptured,
+		Command:          command,
+		WorkingDirectory: workspace,
+		WorkspaceRoots:   []string{workspace},
+		Approval:         execution.ApprovalContext{PolicyVersion: execution.PolicyVersion},
+	}})
+}
+
+// launchHelperDirectly starts the command Engine.CommandContext returns, the way
+// an MCP server is started. Cancellation kills the helper and nothing else.
+//
+// Stdout and Stderr are buffers and there is no WaitDelay, so Run cannot return
+// until both pipes reach EOF.
+func launchHelperDirectly(ctx context.Context, engine *Engine, workspace string, command execution.Command) execution.CapturedResult {
+	var stdout, stderr bytes.Buffer
+	helper, _, err := engine.CommandContext(ctx, CommandSpec{Name: command.Name, Args: command.Args, Dir: workspace, Env: command.Env})
+	if err == nil {
+		helper.Stdout, helper.Stderr = &stdout, &stderr
+		err = helper.Run()
+	}
+	if err != nil {
+		fmt.Fprintf(&stderr, "\n%v", err)
+	}
+	return execution.CapturedResult{Stdout: stdout.String(), Stderr: stderr.String()}
+}
+
+// startParkedSuspendedChildRun runs the helper through launch and returns once
+// the helper has created its child, which is the barrier.
 //
 // The plan is deliberately a direct command. The wrapper is not what this is
-// about: the hang lives in the captured runner, which sets Stdout and Stderr to
-// buffers, so Wait cannot finish until both pipes reach EOF, and sets no
-// WaitDelay.
-func startParkedSuspendedChildRun(t *testing.T, ctx context.Context, cancel context.CancelFunc, mode string) *suspendedChildRun {
+// about: the question is what happens to the child when the helper is killed.
+func startParkedSuspendedChildRun(t *testing.T, ctx context.Context, cancel context.CancelFunc, launch suspendedHelperLauncher, mode string) *suspendedChildRun {
 	t.Helper()
 	workspace := t.TempDir()
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
@@ -152,26 +184,18 @@ func startParkedSuspendedChildRun(t *testing.T, ctx context.Context, cancel cont
 		Policy:        DefaultPolicy(),
 		Backend:       Backend{Name: BackendUnavailable, Message: "test backend unavailable"},
 	})
-	runner := execution.NewRunner(engine)
 
 	run := &suspendedChildRun{done: make(chan struct{}), cancel: cancel}
 	go func() {
 		defer close(run.done)
-		run.result = runner.ExecuteCaptured(ctx, execution.CapturedRequest{Request: execution.Request{
-			Origin: execution.OriginHook,
-			Mode:   execution.ModeCaptured,
-			Command: execution.Command{
-				Name: os.Args[0],
-				Args: []string{"-test.run=TestWindowsSuspendedChildHelperProcess"},
-				Env: append(os.Environ(),
-					suspendedHelperModeEnv+"="+mode,
-					suspendedHelperPIDFileEnv+"="+pidFile,
-				),
-			},
-			WorkingDirectory: workspace,
-			WorkspaceRoots:   []string{workspace},
-			Approval:         execution.ApprovalContext{PolicyVersion: execution.PolicyVersion},
-		}})
+		run.result = launch(ctx, engine, workspace, execution.Command{
+			Name: os.Args[0],
+			Args: []string{"-test.run=TestWindowsSuspendedChildHelperProcess"},
+			Env: append(os.Environ(),
+				suspendedHelperModeEnv+"="+mode,
+				suspendedHelperPIDFileEnv+"="+pidFile,
+			),
+		})
 	}()
 
 	run.childPID = awaitHelperChildPID(t, run, pidFile)
@@ -184,7 +208,7 @@ func startParkedSuspendedChildRun(t *testing.T, ctx context.Context, cancel cont
 		select {
 		case <-run.done:
 		case <-time.After(30 * time.Second):
-			t.Errorf("the captured call never returned, even after the child was killed")
+			t.Errorf("the launcher never returned, even after the child was killed")
 		}
 	})
 	if alive, err := windowsProcessAlive(run.childPID); err != nil || !alive {
@@ -248,18 +272,19 @@ func awaitProcessGone(t *testing.T, pid uint32, within time.Duration) bool {
 // CANCELLATION IN THE CREATE-TO-RESUME WINDOW MUST NOT ORPHAN THE CHILD, AND
 // MUST NOT HANG THE CALLER.
 //
-// Hook and plugin commands reach the sandbox through Engine.CommandContext,
-// which uses the default exec.CommandContext cancellation: on a timeout or a
-// cancel the helper is killed outright, so it never reaches its own cleanup,
-// never reaches terminateSuspendedWindowsChild, and never resumes. Windows does
-// not terminate a child because its parent died. The suspended child then
-// survives holding the inherited pipe write ends, and ExecuteCaptured, which is
-// copying from those pipes with no WaitDelay, waits for an EOF that a process
-// which cannot execute will never send.
+// On a timeout or a cancel the helper is killed outright, so it never reaches its
+// own cleanup, never reaches terminateSuspendedWindowsChild, and never resumes.
+// Windows does not terminate a child because its parent died. The suspended child
+// would then survive holding the inherited pipe write ends, and a caller copying
+// from those pipes would wait for an EOF that a process which cannot execute will
+// never send.
 //
 // Both halves are asserted, because either one alone is the wrong fix: a pipe
 // deadline would release the caller and keep the orphan, and killing the child
 // without the caller returning would still hang the hook.
+//
+// This is the hook and plugin path end to end. Its runner owns the process tree
+// too, so it does not show that the helper's own job works. The next test does.
 func TestCancellingACapturedRunTakesDownTheSuspendedChild(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -273,7 +298,7 @@ func TestCancellingACapturedRunTakesDownTheSuspendedChild(t *testing.T) {
 			if tc.deadline {
 				ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
 			}
-			run := startParkedSuspendedChildRun(t, ctx, cancel, suspendedHelperModeJob)
+			run := startParkedSuspendedChildRun(t, ctx, cancel, launchHelperCaptured, suspendedHelperModeJob)
 			if !tc.deadline {
 				cancel()
 			}
@@ -293,18 +318,35 @@ func TestCancellingACapturedRunTakesDownTheSuspendedChild(t *testing.T) {
 	}
 }
 
+// THE HELPER'S OWN JOB IS ENOUGH. Here the launcher kills only the helper, so the
+// job the helper joined is the one thing left that can take the child down.
+func TestKillingOnlyTheHelperTakesDownTheSuspendedChild(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	run := startParkedSuspendedChildRun(t, ctx, cancel, launchHelperDirectly, suspendedHelperModeJob)
+	cancel()
+
+	if !awaitProcessGone(t, run.childPID, 30*time.Second) {
+		t.Fatal("the suspended child outlived the killed helper, so the helper's job did not own it")
+	}
+	select {
+	case <-run.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the launcher did not return after the helper and its child were gone")
+	}
+}
+
 // THE CONTROL, and the reason the job is the fix rather than a nicety.
 //
 // The same helper WITHOUT the ownership step is what this code did before: the
-// child survives its terminated parent, and the captured call stays blocked on
-// the pipes it holds. Asserting that shape keeps the test above from passing for
-// some unrelated reason, such as the child exiting on its own.
+// child survives its terminated parent, and the launcher stays blocked on the
+// pipes it holds. Asserting that shape keeps the test above from passing for some
+// unrelated reason, such as the child exiting on its own.
 //
 // It cleans up after itself by killing the orphan, which is also what releases
 // the blocked call.
 func TestWithoutTheKillJobACancelledHelperLeavesAnOrphan(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	run := startParkedSuspendedChildRun(t, ctx, cancel, suspendedHelperModeNoJob)
+	run := startParkedSuspendedChildRun(t, ctx, cancel, launchHelperDirectly, suspendedHelperModeNoJob)
 	cancel()
 
 	if awaitProcessGone(t, run.childPID, 5*time.Second) {
@@ -312,11 +354,11 @@ func TestWithoutTheKillJobACancelledHelperLeavesAnOrphan(t *testing.T) {
 	}
 	select {
 	case <-run.done:
-		t.Error("SETUP INVALID: the captured call returned while the orphan still held the pipes, so the hang this pins is not reproduced here")
+		t.Error("SETUP INVALID: the launcher returned while the orphan still held the pipes, so the hang this pins is not reproduced here")
 	case <-time.After(3 * time.Second):
 	}
 	// The cleanup registered by startParkedSuspendedChildRun kills the orphan,
-	// which closes the pipes and lets the captured call return.
+	// which closes the pipes and lets the launcher return.
 }
 
 // A SUCCESSFUL RUN IS STILL A SUCCESSFUL RUN. The job is joined on every command,
