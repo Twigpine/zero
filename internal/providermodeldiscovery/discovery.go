@@ -56,13 +56,7 @@ type Options struct {
 
 func DiscoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
 	catalogModels, catalogErr := fetchCatalogModels(ctx, provider, options)
-	// OpenRouter and OpenGateway publish public live model lists. Probe them even
-	// without credentials so the picker stays current before a key is entered.
-	canProbeProvider := modelDiscoveryAllowed(profile) && (!provider.RequiresAuth ||
-		discoveryHasCredential(profile) ||
-		options.OAuthResolver != nil ||
-		publicLiveCatalogProvider(provider, profile))
-	if canProbeProvider {
+	if canProbeProvider(provider, profile, options) {
 		liveModels, liveErr := Discover(ctx, profile, options)
 		if liveErr == nil {
 			if merged := mergeLiveModels(provider, liveModels, catalogModels); len(merged) > 0 {
@@ -83,6 +77,55 @@ func DiscoverCatalog(ctx context.Context, provider providercatalog.Descriptor, p
 		return nil, catalogErr
 	}
 	return nil, fmt.Errorf("no provider models discovered")
+}
+
+// canProbeProvider reports whether the provider can be asked for its models.
+// OpenRouter and OpenGateway publish public live model lists. They are probed
+// even without credentials so the picker stays current before a key is entered.
+func canProbeProvider(provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) bool {
+	return modelDiscoveryAllowed(profile) && (!provider.RequiresAuth ||
+		discoveryHasCredential(profile) ||
+		options.OAuthResolver != nil ||
+		publicLiveCatalogProvider(provider, profile))
+}
+
+// contextWindowProbeTimeout leaves time for the catalog when the provider does
+// not answer.
+const contextWindowProbeTimeout = 3 * time.Second
+
+// DiscoverContextWindow returns the context window of the profile's model, or 0
+// when neither the provider nor the remote catalog knows it. The provider is
+// asked first: it is what serves the model, its list is small, and the catalog
+// is a download of several megabytes that every headless run would wait for.
+func DiscoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) int {
+	return discoverContextWindow(ctx, provider, profile, options, contextWindowProbeTimeout)
+}
+
+func discoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options, probeTimeout time.Duration) int {
+	if canProbeProvider(provider, profile, options) {
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		if models, err := Discover(probeCtx, profile, options); err == nil {
+			if window := contextWindowOf(models, profile.Model); window > 0 {
+				return window
+			}
+		}
+	}
+	models, err := fetchCatalogModels(ctx, provider, options)
+	if err != nil {
+		return 0
+	}
+	return contextWindowOf(models, profile.Model)
+}
+
+func contextWindowOf(models []Model, id string) int {
+	id = strings.TrimSpace(id)
+	for _, model := range models {
+		if strings.EqualFold(strings.TrimSpace(model.ID), id) && model.ContextWindow > 0 {
+			return model.ContextWindow
+		}
+	}
+	return 0
 }
 
 func publicLiveCatalogProvider(provider providercatalog.Descriptor, profile config.ProviderProfile) bool {
