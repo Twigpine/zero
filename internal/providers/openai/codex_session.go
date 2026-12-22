@@ -262,19 +262,18 @@ func (session *codexTurnSession) streamWebSocket(
 		var responseEvent responsesEvent
 		decodeErr := json.Unmarshal(data, &responseEvent)
 		if decodeErr == nil {
-			if (responseEvent.Code == previousResponseNotFoundCode || responseEvent.Code == webSocketConnectionLimitCode) &&
-				!state.emitted {
+			if !state.emitted && worthSendingOverHTTP(&responseEvent) {
 				session.disableWebSocket(connection)
 				session.forwardHTTP(ctx, runtimeRequest, events)
 				return
 			}
-			if responseEvent.Type == responsesEventIncomplete {
+			switch {
+			case responseEvent.Type == responsesEventIncomplete:
 				session.resetResponseChain(connection)
-				providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-					Type:         zeroruntime.StreamEventDone,
-					FinishReason: zeroruntime.FinishReasonLength,
-				})
-				return
+			case responseEvent.isError():
+				// A response.failed for the same request can still follow. The
+				// next request must not read it as its own answer.
+				session.disableWebSocket(connection)
 			}
 		}
 
@@ -301,6 +300,19 @@ func (session *codexTurnSession) streamWebSocket(
 		}
 		return
 	}
+}
+
+// worthSendingOverHTTP reports whether an error event refuses a request that
+// is worth sending over plain HTTP instead: this connection or its response chain
+// is gone, or the refusal is one the HTTP path recovers from by itself (it
+// refreshes an expired login and waits out a rate limit).
+func worthSendingOverHTTP(event *responsesEvent) bool {
+	if !event.isError() {
+		return false
+	}
+	detail, status := event.errorDetail()
+	return detail.Code == previousResponseNotFoundCode || detail.Code == webSocketConnectionLimitCode ||
+		status == http.StatusUnauthorized || providerio.ShouldRetryStatus(status)
 }
 
 func (session *codexTurnSession) resetResponseChain(connection *websocket.Conn) {
