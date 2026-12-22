@@ -63,6 +63,9 @@ type CompactionOptions struct {
 	// objective is always preserved; mutable fields are admitted only when its
 	// plan projection still matches the transcript.
 	taskState *taskStateSnapshot
+	// userRequestTokens is how much of the user's request, taken from taskState,
+	// to carry over word for word.
+	userRequestTokens int
 }
 
 // CompactionResult is the metadata-bearing result returned by CompactMessages.
@@ -237,9 +240,13 @@ func CompactMessages(messages []zeroruntime.Message, opts CompactionOptions) (Co
 	}
 	summary := summaryResult.SummaryText
 
+	// At most half of what is being removed, so that a history that is mostly one
+	// long request still gets smaller.
+	requestTokens := min(opts.userRequestTokens, estimateTokens(middle)/2)
+	content := appendUserRequest(summaryLabel+"\n"+summary, opts.taskState, requestTokens)
 	// Preserve structured state (active plan + loaded skills) from the elided
 	// middle verbatim, so it is not lost or paraphrased away by the prose summary.
-	content := appendPreservedState(summaryLabel+"\n"+summary, middle, opts.taskState)
+	content = appendPreservedState(content, middle, opts.taskState)
 
 	compacted := make([]zeroruntime.Message, 0, systemEnd+1+(len(messages)-boundary))
 	compacted = append(compacted, messages[:systemEnd]...)
@@ -588,6 +595,8 @@ func (state *compactionState) maybeCompact(
 		PreserveLast: state.preserveLast,
 		Summarize:    state.summarizeClosure(ctx, provider),
 		taskState:    state.task.snapshotForCompaction(messages),
+
+		userRequestTokens: userRequestTokenBudget(state.window),
 	})
 	if err != nil {
 		// Summarizer failed: keep the original history. The reactive path (or a
@@ -663,6 +672,8 @@ func (state *compactionState) recover(
 		PreserveLast: state.preserveLast,
 		Summarize:    state.summarizeClosure(ctx, provider),
 		taskState:    state.task.snapshotForCompaction(messages),
+
+		userRequestTokens: userRequestTokenBudget(state.window),
 	})
 	if compactErr != nil {
 		// A genuine compaction attempt was made (and failed): the budget is spent
