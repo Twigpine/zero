@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -158,7 +159,10 @@ func TestHTTPClientRetriesTheNewSessionOnTheNextCall(t *testing.T) {
 func TestHTTPClientKeepsTheSessionOnOtherErrors(t *testing.T) {
 	for name, refuse := range map[string]func(http.ResponseWriter){
 		"400 about something else": func(w http.ResponseWriter) { http.Error(w, "session_name must be a string", http.StatusBadRequest) },
-		"500":                      func(w http.ResponseWriter) { http.Error(w, "session store crashed", http.StatusInternalServerError) },
+		"400 about an argument": func(w http.ResponseWriter) {
+			http.Error(w, "Invalid tool arguments: session id must be an integer", http.StatusBadRequest)
+		},
+		"500": func(w http.ResponseWriter) { http.Error(w, "session store crashed", http.StatusInternalServerError) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := newSessionServer(t)
@@ -230,8 +234,10 @@ func TestHTTPClientConcurrentCallsShareOneNewSession(t *testing.T) {
 // by strict servers, so calls wait until the new session is complete.
 func TestHTTPClientHoldsCallsWhileTheSessionIsReplaced(t *testing.T) {
 	client := newSessionServer(t).connect(t)
-	replacing := &client.(*networkClient).sessionMu
-	replacing.Lock()
+	replacing := &client.(*networkClient).turn
+	if err := replacing.lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
 		_, err := client.CallTool(context.Background(), "ping", nil)
@@ -239,12 +245,64 @@ func TestHTTPClientHoldsCallsWhileTheSessionIsReplaced(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		replacing.Unlock()
+		replacing.unlock()
 		t.Fatalf("the call went out while the session was being replaced (err = %v)", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	replacing.Unlock()
+	replacing.unlock()
 	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Calls to one server go out one at a time. Stopping a call that is waiting for
+// its turn must not take as long as the call in front of it.
+func TestHTTPClientCancelledCallDoesNotWaitForTheOneInFront(t *testing.T) {
+	inFront, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message rpcMessage
+		_ = json.NewDecoder(r.Body).Decode(&message)
+		if message.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if message.Method == "tools/call" {
+			close(inFront)
+			<-release
+		}
+		id, _ := json.Marshal(message.ID)
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{}}`, id)
+	}))
+	defer server.Close()
+	client, err := Connect(context.Background(), Server{Name: "fake", Type: ServerTypeHTTP, URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := client.CallTool(context.Background(), "slow", nil)
+		first <- err
+	}()
+	<-inFront
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := client.CallTool(ctx, "ping", nil)
+		waiting <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let it reach the lock
+	cancel()
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want the cancellation", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the cancelled call is still waiting for the one in front of it")
+	}
+	close(release)
+	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
 }

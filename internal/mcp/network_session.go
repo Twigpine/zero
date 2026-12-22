@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 const sessionHeader = "Mcp-Session-Id"
@@ -35,7 +36,7 @@ func markSessionLost(err error, response *http.Response, body string) error {
 
 func refusesSession(body string) bool {
 	body = strings.ToLower(body)
-	for _, wording := range []string{"session id", "session-id", "session not found", "session expired", "invalid session", "unknown session"} {
+	for _, wording := range []string{"session not found", "session expired", "expired session", "invalid session", "no valid session", "unknown session"} {
 		if strings.Contains(body, wording) {
 			return true
 		}
@@ -43,60 +44,56 @@ func refusesSession(body string) bool {
 	return false
 }
 
+// turnLock is a mutex whose lock gives up when ctx ends, so a cancelled call does
+// not wait for the answer to somebody else's.
+type turnLock struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (l *turnLock) lock(ctx context.Context) error {
+	l.once.Do(func() { l.held = make(chan struct{}, 1) })
+	select {
+	case l.held <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *turnLock) unlock() { <-l.held }
+
 // requestInSession sends a request. If the server no longer knows this client's
-// session it opens a new one and sends the request once more.
+// session it opens a new one and sends the request once more. No other call goes
+// out in between, so calls that were waiting use the new session.
 func (client *networkClient) requestInSession(ctx context.Context, method string, params any, target any) error {
-	session, err := client.requestWithSession(ctx, method, params, target)
+	if err := client.turn.lock(ctx); err != nil {
+		return err
+	}
+	defer client.turn.unlock()
+	err := client.request(ctx, method, params, target)
 	var lost *sessionLostError
 	if !errors.As(err, &lost) {
 		return err
 	}
-	if renewErr := client.renewSession(ctx, session); renewErr != nil {
+	if renewErr := client.renewSession(ctx); renewErr != nil {
 		return fmt.Errorf("%w (opening a new session failed: %w)", err, renewErr)
 	}
-	_, err = client.requestWithSession(ctx, method, params, target)
-	return err
+	return client.request(ctx, method, params, target)
 }
 
-// requestWithSession sends a request and returns the session it was sent in.
-func (client *networkClient) requestWithSession(ctx context.Context, method string, params any, target any) (string, error) {
-	// Held for the whole request, so that no request goes out while
-	// renewSession is between sessions.
-	client.sessionMu.RLock()
-	defer client.sessionMu.RUnlock()
-	session := client.currentSession()
-	return session, client.request(ctx, method, params, target)
-}
-
-// renewSession replaces the stale session with a new one. When several requests
-// find the same session gone, only the first opens a new one.
-func (client *networkClient) renewSession(ctx context.Context, stale string) error {
-	client.sessionMu.Lock()
-	defer client.sessionMu.Unlock()
-	if client.currentSession() != stale {
-		return nil
-	}
+// renewSession replaces the session with a new one. The caller holds turn.
+func (client *networkClient) renewSession(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, initializeTimeout)
 	defer cancel()
+	stale := client.sessionID
 	// The request that opens a session must not name one.
-	client.setSession("")
+	client.sessionID = ""
 	if err := client.initialize(ctx); err != nil {
 		// Keep the old session, so that the next call is refused the same way
 		// and tries again. A server that is still starting up may be ready then.
-		client.setSession(stale)
+		client.sessionID = stale
 		return err
 	}
 	return nil
-}
-
-func (client *networkClient) currentSession() string {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	return client.sessionID
-}
-
-func (client *networkClient) setSession(session string) {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	client.sessionID = session
 }

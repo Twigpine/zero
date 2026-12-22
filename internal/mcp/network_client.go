@@ -22,9 +22,9 @@ type networkClient struct {
 	mu        sync.Mutex
 	nextID    int
 	sessionID string
-	// sessionMu lets renewSession replace the session while no other request is
-	// under way. It is taken before mu.
-	sessionMu sync.RWMutex
+	// turn is held for a whole call, including opening a new session and sending
+	// the request again, and is taken before mu.
+	turn turnLock
 }
 
 type remoteSSEClient struct {
