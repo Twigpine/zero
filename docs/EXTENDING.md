@@ -45,11 +45,11 @@ Tips:
 
 For preferences that follow *you*, not a specific repo (tone, tooling habits, workflow), drop a `ZERO.md` in your user config directory: `~/.config/zero/ZERO.md` on Linux/macOS, `%AppData%\zero\ZERO.md` on Windows — the same directory as `config.json` and your personal specialists. Same format and 8 KiB cap as the project files above, and the same case-insensitive basename match.
 
-This file is injected as its own `## User guidelines` section, before the project's `AGENTS.md`/`ZERO.md`, and is labeled as personal preference in the prompt: project guidelines are the later, more specific instruction and take precedence over it when the two conflict.
+Zero places your `## User guidelines` section after the project guidelines from `AGENTS.md`, `ZERO.md`, and `.zero/AGENTS.md`. If they conflict, the prompt tells the model to follow your guidelines. Tool permissions and confirmation requirements still apply.
 
 ## 2. Custom specialists
 
-Specialists are Zero's sub-agents. Three scopes, in priority order:
+Specialists are Zero's sub-agents. They can come from three scopes.
 
 | Scope | Path | Shared? |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Specialists are Zero's sub-agents. Three scopes, in priority order:
 | User | `~/.config/zero/specialists/*.md` | no — your machine only |
 | Project | `./.zero/specialists/*.md` | yes — the repo team |
 
-Project overrides user overrides built-in when names collide.
+Review project specialists with `zero specialist list` and `zero specialist show <name>` before enabling delegation with `zero trust`. When names collide, user specialists win, followed by trusted project specialists and then built-ins.
 
 A specialist is a markdown manifest with frontmatter and a system prompt:
 
@@ -254,7 +254,15 @@ Servers are merged from user and project configs (project wins on conflicts). To
 
 - A wrapper script that sources the secret and execs the real command.
 - A `--header` value produced by command substitution (`"Authorization=Bearer $(print-token)"`) in a private shell config that you keep out of git.
-- A secret manager that injects the env var your MCP server reads on its own (the `command` and `args` then run inside that environment).
+- A secret manager invoked by the server wrapper to fetch a credential scoped to that server.
+
+Zero filters inherited environment variables for stdio MCP servers, hooks, and
+shell commands, including approved commands that run outside the sandbox.
+The filter covers known provider credentials and common names such as
+`*_SECRET`, `*_TOKEN`, `*_KEY`, and `DATABASE_URL`. A secret under an
+unrecognized name can still be inherited. Zero applies each MCP server's
+explicit `env` settings after filtering the host environment. The execution
+backend can further restrict those settings.
 
 Project MCP config remains supported for shared team servers, but a project layer
 that changes an existing server's target (`url`, `command`, or `args`) does not
@@ -381,6 +389,8 @@ Five configuration sources, in precedence order (later sources override earlier 
 | CLI flags | `--model`, `--mode`, ... | Highest priority, per-invocation. |
 
 The user config holds things that should follow the user across projects (default provider, default model, theme). The project config holds things the team agreed on (provider catalog, sandbox policies, model restrictions).
+
+Review `.zero/config.json` before running `zero trust` in the workspace. Only a trusted workspace can add or change provider profiles, select the active provider or model, or set `maxTurns` and `swarm.maxTeamSize`. A project can still tighten rate limits and sandbox restrictions without trust.
 
 The sandbox `additionalWriteRoots` key is **ignored in project config** by design — a checked-out repo cannot widen its own sandbox. Set it in the user config or pass `--add-dir` per-invocation.
 

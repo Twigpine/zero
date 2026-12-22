@@ -41,9 +41,9 @@ jobs:
 > provider-neutral: `api-key-env` is the environment variable name the chosen
 > provider reads its key from (for example `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
 > `OPENROUTER_API_KEY`), and `api-key` is the secret value. The action exports
-> that variable only for the ZERO step and never prints it. If your repository
-> already commits a `.zero/config.json` with an active provider, you can omit
-> `provider`.
+> that variable only for the ZERO step and never prints it. Set `provider`
+> unless the runner already selects one. A fresh checkout has no workspace
+> trust, so its `.zero/config.json` cannot select the provider.
 
 ## Inputs
 

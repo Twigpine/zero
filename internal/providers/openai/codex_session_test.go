@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -509,6 +510,31 @@ func TestCodexTurnSessionCloseDoesNotStartPrewarm(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("Close blocked without a prewarm attempt")
+	}
+}
+
+func TestCodexWebSocketRejectsCrossOriginRedirect(t *testing.T) {
+	var redirected atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Store(true)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer target.Close()
+	var authenticated atomic.Bool
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authenticated.Store(r.Header.Get("Authorization") != "")
+		w.Header().Set("Location", target.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	provider := newCodexSessionTestProvider(t, origin)
+	conn, err := provider.dialResponsesWebSocket(t.Context())
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
+	if err == nil || !authenticated.Load() || redirected.Load() {
+		t.Fatalf("want only the authenticated original handshake, got authenticated=%t redirected=%t err=%v", authenticated.Load(), redirected.Load(), err)
 	}
 }
 

@@ -96,7 +96,8 @@ func TestStoreFileMode0600(t *testing.T) {
 // same-user process can predict (a fixed `.tmp` sibling), only to a random name
 // inside the directory the profile denies by name, and nothing is left behind.
 func TestStorePublishesThroughProtectedDirectory(t *testing.T) {
-	s, path := newTestStore(t)
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	s := fileStoreForTest(t, path, "file")
 	if err := os.WriteFile(path+".tmp", []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}

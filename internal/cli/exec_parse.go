@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -306,6 +307,19 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 			index = next
 		case strings.HasPrefix(arg, "--fork="):
 			options.fork = strings.TrimSpace(strings.TrimPrefix(arg, "--fork="))
+		case arg == "--trust-root":
+			_, next, err := nextFlagValue(args, index, arg)
+			if err != nil {
+				return options, false, err
+			}
+			// Untrimmed: this path decides trust, so it has to stay the one given.
+			options.trustRoot = args[next]
+			index = next
+		case strings.HasPrefix(arg, "--trust-root="):
+			if _, err := requiredInlineFlagValue(arg, "--trust-root"); err != nil {
+				return options, false, err
+			}
+			options.trustRoot = strings.TrimPrefix(arg, "--trust-root=")
 		case arg == "--calling-session-id":
 			value, next, err := nextFlagValue(args, index, arg)
 			if err != nil {
@@ -481,6 +495,17 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 	}
 	if options.worktreeDir != "" && !options.worktree {
 		return options, false, execUsageError{"--worktree-dir requires --worktree."}
+	}
+	if options.trustRoot != "" {
+		if !strings.EqualFold(options.tag, specialist.SessionTagSpecialist) {
+			return options, false, execUsageError{"--trust-root is only for specialist child runs (--tag specialist)."}
+		}
+		if options.worktree {
+			return options, false, execUsageError{"--trust-root cannot be combined with --worktree."}
+		}
+		if !filepath.IsAbs(options.trustRoot) {
+			return options, false, execUsageError{"--trust-root requires an absolute path."}
+		}
 	}
 	if options.initSessionID != "" && !sessions.ValidSessionID(options.initSessionID) {
 		return options, false, execUsageError{fmt.Sprintf("invalid --init-session-id %q", options.initSessionID)}

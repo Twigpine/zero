@@ -587,7 +587,7 @@ func TestFormatNpmCustomSourceExplainsInstallSource(t *testing.T) {
 		SourceFlag: "--repo someone/fork", installMethod: InstallMethodNpm,
 	}
 	output := Format(result)
-	if strings.Contains(output, "zero upgrade --repo") || !strings.Contains(output, "npm install -g @twigpine/zero@latest") || !strings.Contains(output, "only affects the release check and update gating") {
+	if strings.Contains(output, "zero upgrade --repo") || !strings.Contains(output, "npm install -g @twigpine/zero@0.2.0") || !strings.Contains(output, "selects the version") {
 		t.Fatalf("npm custom-source guidance is misleading: %q", output)
 	}
 }
@@ -626,7 +626,7 @@ func TestFormatCrossTargetCustomSourceKeepsAccurateGuidance(t *testing.T) {
 		ReleaseAsset: assetCheckForTest(t, "v0.2.0", goos, goarch), UpdateAvailable: true,
 		SourceFlag: "--repo someone/fork",
 	})
-	if strings.Contains(output, "Run `zero upgrade") || !strings.Contains(output, "Download the verified") || !strings.Contains(output, "custom source selected by `--repo someone/fork`") || !strings.Contains(output, "bare `zero upgrade` does not repeat that source") {
+	if strings.Contains(output, "Run `zero upgrade") || !strings.Contains(output, "Download and verify the") || !strings.Contains(output, "custom source selected by `--repo someone/fork`") || !strings.Contains(output, "bare `zero upgrade` does not repeat that source") {
 		t.Fatalf("cross-target custom-source guidance is misleading: %q", output)
 	}
 }
@@ -655,7 +655,7 @@ func TestFormatCrossTargetCheckDoesNotRecommendLocalUpgrade(t *testing.T) {
 		t.Fatalf("a cross-target check must not recommend the local upgrade: %q", output)
 	}
 	target := other.Platform + "-" + other.Arch
-	if !strings.Contains(output, "Download the verified "+target+" release asset") {
+	if !strings.Contains(output, "Download and verify the "+target+" release asset") {
 		t.Fatalf("cross-target check lost its target-specific guidance: %q", output)
 	}
 	if localReleaseTarget() != "" && !strings.Contains(output, "installs onto this machine") {

@@ -132,17 +132,9 @@ npm install -g @twigpine/zero
 
 ### 安装脚本
 
-Linux/macOS：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.sh | bash
-```
-
-Windows PowerShell：
-
-```powershell
-irm https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.ps1 | iex
-```
+请按照 [Linux 和 macOS](docs/INSTALL.md#linux-and-macos) 或
+[Windows PowerShell](docs/INSTALL.md#windows-powershell) 的说明，先验证安装脚本的
+SHA-256 校验值，再运行脚本安装对应的发行版本。
 
 ### 从源码构建
 

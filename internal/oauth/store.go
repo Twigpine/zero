@@ -92,9 +92,8 @@ type StoreOptions struct {
 	FilePath string
 	Env      map[string]string
 	Now      func() time.Time
-	// Storage selects the backend: "" / "file" => a 0600 JSON file (default);
-	// "encrypted-file" => an AES-256-GCM encrypted file; "keyring" => the OS
-	// keyring. When empty it falls back to ZERO_OAUTH_STORAGE.
+	// Storage overrides ZERO_OAUTH_STORAGE. The default is encrypted-file
+	// with migration of legacy JSON. Only explicit "file" writes plaintext.
 	Storage string
 	// Encrypted is a legacy alias for Storage=="encrypted-file" (AES-256-GCM at
 	// rest). Ignored when Storage is set.
@@ -156,10 +155,11 @@ const (
 // cross-process lock, or the OS keyring). When crypter is non-nil the file blob
 // is AES-256-GCM ciphertext at rest.
 type Store struct {
-	blob    blobStore
-	crypter *securefile.Crypter // nil => plaintext blob
-	now     func() time.Time
-	mu      sync.Mutex
+	blob             blobStore
+	crypter          *securefile.Crypter // nil for explicit plaintext and keyring
+	migratePlaintext bool
+	now              func() time.Time
+	mu               sync.Mutex
 }
 
 type storeFile struct {
@@ -219,8 +219,7 @@ func ResolveKeyringLockPath(env map[string]string) (string, error) {
 	return filepath.Join(home, ".zero", "oauth-keyring.lockfile"), nil
 }
 
-// NewStore builds a token store with the configured backend (file by default,
-// or the OS keyring when Storage/ZERO_OAUTH_STORAGE selects it).
+// NewStore builds an encrypted file store unless another backend is selected.
 func NewStore(options StoreOptions) (*Store, error) {
 	now := options.Now
 	if now == nil {
@@ -230,17 +229,14 @@ func NewStore(options StoreOptions) (*Store, error) {
 	if storage == "" {
 		storage = strings.TrimSpace(envValue(options.Env, "ZERO_OAUTH_STORAGE"))
 	}
-	if storage == "" && options.Encrypted {
-		storage = "encrypted-file" // legacy alias
-	}
 	switch storage {
-	case "", "file":
+	case "file":
 		path, err := resolveStoreFilePath(options)
 		if err != nil {
 			return nil, err
 		}
 		return &Store{blob: fileBlob{path: path}, now: now}, nil
-	case "encrypted-file":
+	case "", "encrypted-file":
 		path, err := resolveStoreFilePath(options)
 		if err != nil {
 			return nil, err
@@ -251,16 +247,17 @@ func NewStore(options StoreOptions) (*Store, error) {
 		// the plaintext key name.
 		secretPath := path + ".secret"
 		return &Store{
-			blob:    fileBlob{path: path},
-			crypter: securefile.NewCrypterWithPublicationDir(secretPath, PublicationDir(secretPath)),
-			now:     now,
+			blob:             fileBlob{path: path},
+			crypter:          securefile.NewCrypterWithPublicationDir(secretPath, PublicationDir(secretPath)),
+			migratePlaintext: storage == "" && !options.Encrypted,
+			now:              now,
 		}, nil
 	case "keyring":
 		kr := options.Keyring
 		if kr == nil {
 			osKeyring := keyring.New()
 			if !osKeyring.Available() {
-				return nil, fmt.Errorf("oauth: keyring storage requested but not available on %s; use file storage", runtime.GOOS)
+				return nil, fmt.Errorf("oauth: keyring storage requested but not available on %s; use encrypted-file storage", runtime.GOOS)
 			}
 			kr = osKeyring
 		}
@@ -314,7 +311,7 @@ func (s *Store) Save(key string, token Token) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.blob.withLock(s.now, func() error {
-		state, err := s.readState()
+		state, err := s.readState(true)
 		if err != nil {
 			return err
 		}
@@ -330,7 +327,7 @@ func (s *Store) Load(key string) (Token, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state, err := s.readState()
+	state, err := s.readState(false)
 	if err != nil {
 		return Token{}, false, err
 	}
@@ -347,7 +344,7 @@ func (s *Store) Delete(key string) (bool, error) {
 	defer s.mu.Unlock()
 	var removed bool
 	err := s.blob.withLock(s.now, func() error {
-		state, err := s.readState()
+		state, err := s.readState(true)
 		if err != nil {
 			return err
 		}
@@ -375,7 +372,7 @@ func (s *Store) Reset() error {
 func (s *Store) Status(prefix string) ([]Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state, err := s.readState()
+	state, err := s.readState(false)
 	if err != nil {
 		return nil, err
 	}
@@ -404,13 +401,34 @@ func (s *Store) Status(prefix string) ([]Status, error) {
 	return out, nil
 }
 
-func (s *Store) readState() (storeFile, error) {
+func (s *Store) readState(writeLocked bool) (storeFile, error) {
 	data, ok, err := s.blob.read()
 	if err != nil {
 		return storeFile{}, err
 	}
 	if !ok {
 		return emptyStoreFile(), nil
+	}
+	// Normal reads, including a missing store, need no write lock. A legacy
+	// file must be re-read under the same cross-process lock as Save/Delete.
+	if s.migratePlaintext && json.Valid(data) {
+		if !writeLocked {
+			var state storeFile
+			err := s.blob.withLock(s.now, func() error {
+				var readErr error
+				state, readErr = s.readState(true)
+				return readErr
+			})
+			return state, err
+		}
+		state, err := s.decodeState(data)
+		if err != nil {
+			return storeFile{}, err
+		}
+		if err := s.migrateFile(data); err != nil {
+			return storeFile{}, fmt.Errorf("oauth: migrate plaintext token store: %w", err)
+		}
+		return state, nil
 	}
 	if s.crypter != nil {
 		// Encrypted backend: the blob is AES-256-GCM ciphertext, not JSON.
@@ -419,6 +437,10 @@ func (s *Store) readState() (storeFile, error) {
 			return storeFile{}, fmt.Errorf("oauth: decrypt token store at %s: %w", s.blob.location(), err)
 		}
 	}
+	return s.decodeState(data)
+}
+
+func (s *Store) decodeState(data []byte) (storeFile, error) {
 	var state storeFile
 	if err := json.Unmarshal(data, &state); err != nil {
 		return storeFile{}, fmt.Errorf("oauth: invalid token store at %s: %w", s.blob.location(), err)
@@ -475,7 +497,7 @@ type blobStore interface {
 	location() string
 }
 
-// fileBlob persists the blob as a 0600 JSON file, written atomically and guarded
+// fileBlob persists the blob as a 0600 file, written atomically and guarded
 // by a cross-process lock file. Behavior matches the original file store.
 type fileBlob struct{ path string }
 

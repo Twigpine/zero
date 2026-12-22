@@ -63,6 +63,11 @@ var packageUserStateRoot string
 // touched here. A test that needs its own root still calls isolateCLIUserState
 // or t.Setenv, which override this for that test and restore it afterwards.
 func TestMain(m *testing.M) {
+	// A specialist child is this binary started as "zero exec". go test itself
+	// only passes flags, so the first argument tells the two apart.
+	if dir := os.Getenv(recordChildArgsEnv); dir != "" && len(os.Args) > 1 && os.Args[1] == "exec" {
+		os.Exit(recordChildArgs(dir))
+	}
 	os.Exit(runPackageTests(m.Run))
 }
 

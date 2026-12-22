@@ -36,6 +36,39 @@ func (preparer *mcpExecutionPreparer) PrepareExecution(ctx context.Context, requ
 	return execution.PreparedCommand{Command: command}, nil
 }
 
+func TestStdioClientScrubsInheritedCredentials(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"OPENAI_API_KEY", "NPM_TOKEN", "DATABASE_URL", "CUSTOM_SECRET", "DOCS_TOKEN"} {
+		t.Setenv(key, "ambient")
+	}
+	t.Setenv("ZERO_FIXTURE_SAFE", "yes")
+	server := Server{
+		Name: "docs", Type: ServerTypeStdio, Command: exe,
+		Args: []string{"-test.run=^TestMCPStdioHelperProcess$", "--"},
+		Env:  map[string]string{"ZERO_MCP_STDIO_HELPER": "1", "ZERO_MCP_CHECK_ENV": "1", "DOCS_TOKEN": "scoped"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, runner := range []*execution.Runner{nil, execution.NewRunner(&mcpExecutionPreparer{})} {
+		var client ToolClient
+		if runner == nil {
+			client, err = Connect(ctx, server)
+		} else {
+			client, err = ConnectWithOptions(ctx, server, ConnectOptions{Execution: runner, WorkspaceRoot: t.TempDir()})
+		}
+		if err != nil {
+			t.Errorf("stdio environment check (runner=%v): %v", runner != nil, err)
+			continue
+		}
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestStdioClientListsAndCallsTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -630,6 +663,18 @@ func (closer errorCloser) Close() error {
 func TestMCPStdioHelperProcess(t *testing.T) {
 	if os.Getenv("ZERO_MCP_STDIO_HELPER") != "1" {
 		return
+	}
+	if os.Getenv("ZERO_MCP_CHECK_ENV") == "1" {
+		for _, name := range []string{"OPENAI_API_KEY", "NPM_TOKEN", "DATABASE_URL", "CUSTOM_SECRET"} {
+			if _, ok := os.LookupEnv(name); ok {
+				fmt.Fprintln(os.Stderr, "inherited "+name)
+				os.Exit(1)
+			}
+		}
+		if os.Getenv("DOCS_TOKEN") != "scoped" || os.Getenv("ZERO_FIXTURE_SAFE") != "yes" {
+			fmt.Fprintln(os.Stderr, "missing server override or safe variable")
+			os.Exit(2)
+		}
 	}
 
 	reader := newMessageReader(os.Stdin)

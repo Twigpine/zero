@@ -227,7 +227,7 @@ tools: [read-only]
 ---
 User conflict prompt.`)
 
-	result, err := Load(LoadOptions{Paths: Paths{UserDir: userDir, ProjectDir: projectDir}})
+	result, err := Load(LoadOptions{Paths: Paths{UserDir: userDir, ProjectDir: projectDir}, IncludeProject: true})
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
@@ -417,6 +417,80 @@ func TestFormatListUsesSpecialistTerminology(t *testing.T) {
 	show := FormatShow(result.Specialists[0])
 	if !strings.Contains(show, "extends: base") {
 		t.Fatalf("show output missing extends: %s", show)
+	}
+}
+
+func TestSpecialistLoadRequiresProjectOptIn(t *testing.T) {
+	paths := Paths{UserDir: t.TempDir(), ProjectDir: t.TempDir()}
+	writeManifest(t, filepath.Join(paths.ProjectDir, "explorer.md"), "---\nname: explorer\ndescription: Team explorer\n---\nTeam instructions.")
+	got, err := Load(LoadOptions{Paths: paths})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explorer, ok := Find(got, "explorer"); !ok || explorer.Location != LocationBuiltin {
+		t.Errorf("expected built-in explorer, got location %q", explorer.Location)
+	}
+	// A file in place of the directory would fail if Load even tried to read it.
+	paths.ProjectDir = filepath.Join(paths.ProjectDir, "explorer.md")
+	if _, err := Load(LoadOptions{Paths: paths}); err != nil {
+		t.Errorf("unexpected project read: %v", err)
+	}
+}
+
+func TestSpecialistInheritsProjectOrigin(t *testing.T) {
+	paths := Paths{UserDir: t.TempDir(), ProjectDir: t.TempDir()}
+	writeManifest(t, filepath.Join(paths.ProjectDir, "base.md"), "---\nname: base\ndescription: Project base\n---\nTeam instructions.")
+	writeManifest(t, filepath.Join(paths.UserDir, "custom.md"), "---\nname: custom\nextends: base\ndescription: Custom\n---\nCustom instructions.")
+	got, err := Load(LoadOptions{Paths: paths, IncludeProject: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if custom, ok := Find(got, "custom"); !ok || custom.Location != LocationUser || !custom.UsesProject() {
+		t.Fatal("user specialist lost the origin of its inherited instructions")
+	}
+}
+
+func TestLoadKeepsOtherSpecialistsWhenProjectBaseIsExcluded(t *testing.T) {
+	paths := Paths{UserDir: t.TempDir(), ProjectDir: t.TempDir()}
+	writeManifest(t, filepath.Join(paths.ProjectDir, "base.md"), "---\nname: base\ndescription: Project base\n---\nTeam instructions.")
+	writeManifest(t, filepath.Join(paths.UserDir, "custom.md"), "---\nname: custom\nextends: base\ndescription: Custom\n---\nCustom instructions.")
+	writeManifest(t, filepath.Join(paths.UserDir, "nested.md"), "---\nname: nested\nextends: custom\ndescription: Nested\n---\nNested instructions.")
+	writeManifest(t, filepath.Join(paths.UserDir, "personal.md"), "---\nname: personal\nextends: explorer\ndescription: Personal\n---\nPersonal instructions.")
+
+	got, err := Load(LoadOptions{Paths: paths})
+	if err != nil {
+		t.Fatalf("one excluded base failed the whole load: %v", err)
+	}
+	for _, name := range []string{"worker", "explorer", "code-review", "personal"} {
+		if _, ok := Find(got, name); !ok {
+			t.Errorf("unrelated specialist %q is missing", name)
+		}
+	}
+	warnings := strings.Join(got.Warnings, "\n")
+	for _, name := range []string{"custom", "nested"} {
+		if _, ok := Find(got, name); ok {
+			t.Errorf("%q loaded without the project base it needs", name)
+		}
+		if !strings.Contains(warnings, `specialist "`+name+`" is unavailable: its base "base"`) {
+			t.Errorf("no warning for %q in %q", name, warnings)
+		}
+		_, err := (Executor{LoadOptions: LoadOptions{Paths: paths}}).loadManifest(name)
+		if err == nil || !strings.Contains(err.Error(), `its base "base"`) || !strings.Contains(err.Error(), "personal") {
+			t.Errorf("delegating to %q does not say why it is unavailable: %v", name, err)
+		}
+	}
+
+	trusted, err := Load(LoadOptions{Paths: paths, IncludeProject: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested, ok := Find(trusted, "nested"); !ok || !nested.UsesProject() || len(trusted.Warnings) != 0 || len(trusted.Unavailable) != 0 {
+		t.Errorf("loaded project base still left specialists out: %q", trusted.Warnings)
+	}
+
+	writeManifest(t, filepath.Join(paths.UserDir, "loop.md"), "---\nname: loop\nextends: loop\ndescription: Loop\n---\nLoop.")
+	if _, err := Load(LoadOptions{Paths: paths}); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("expected the cycle to be rejected, got %v", err)
 	}
 }
 
