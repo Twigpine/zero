@@ -382,6 +382,13 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		}
 	}
 	executionRunner.SetPreparer(sandboxEngine)
+	// Before the MCP servers, so that git and the network are waited for at the
+	// same time.
+	var workspaceWork *execWorkspaceWork
+	if !options.listTools {
+		workspaceWork = deps.startExecWorkspaceWork(workspaceRoot)
+		defer workspaceWork.stop()
+	}
 	if permissionMode != agent.PermissionModePlan {
 		mcpRuntime, mcpSkip, err = registerMCPToolsForWorkspace(context.Background(), workspaceRoot, registry, deps, execMCPAutonomy(options), trustRoot, executionRunner)
 		if err != nil {
@@ -543,6 +550,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			runMetadata:        runMetadata,
 			provider:           provider,
 			sandboxEngine:      sandboxEngine,
+			workspaceScan:      workspaceWork.scan,
 			prompt:             prompt,
 			sessionTitle:       sessionTitle,
 			images:             images,
@@ -667,7 +675,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// Kept as a named variable (rather than inlined into Options below) because
 	// the write tools also use it for conflict checks across a run.
 	fileTracker := tools.NewFileTracker()
-	scratchBaseline := scratchFileSnapshot(context.Background(), workspaceRoot)
+	scratchBaseline := workspaceWork.scratchBaseline()
 	emitScratchWarning := func() {
 		if notice := scratchFileWarning(context.Background(), workspaceRoot, scratchBaseline); notice != "" {
 			writer.warning(notice)
@@ -709,6 +717,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		ReasoningEffort: forwardEffort,
 		Trace:           traceRecorder,
 		Cwd:             workspaceRoot,
+		WorkspaceScan:   workspaceWork.scan,
 		Images:          images,
 		Registry:        registry,
 		PermissionMode:  permissionMode,

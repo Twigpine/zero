@@ -3,6 +3,7 @@
 package workspaceindex
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"path"
@@ -24,6 +25,9 @@ type Options struct {
 	// files only; negative values use DefaultMaxDepth.
 	MaxDepth            int
 	MaxBytesPerFileName int
+	// Ignored is a lookup to use instead of asking git again. nil, or one made for
+	// another root, makes Scan do its own.
+	Ignored *Ignored
 }
 
 type Summary struct {
@@ -47,12 +51,20 @@ type File struct {
 	Important bool
 }
 
+// absoluteRoot is the form of root that paths are compared against.
+func absoluteRoot(root string) (string, error) {
+	absolute, err := filepath.Abs(strings.TrimSpace(root))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(absolute), nil
+}
+
 func Scan(root string, options Options) (Summary, error) {
-	cleanRoot, err := filepath.Abs(strings.TrimSpace(root))
+	cleanRoot, err := absoluteRoot(root)
 	if err != nil {
 		return Summary{}, err
 	}
-	cleanRoot = filepath.Clean(cleanRoot)
 
 	maxFiles := options.MaxFiles
 	if maxFiles <= 0 {
@@ -67,7 +79,11 @@ func Scan(root string, options Options) (Summary, error) {
 	// (or when git is unavailable or too old), a fixed list of build/cache directory names
 	// stands in. Both apply to Scan only: ShouldSkipDir is shared with glob, grep,
 	// list_directory and path autocomplete, which must keep seeing these directories.
-	ignored, hasIgnored := gitIgnoredPaths(cleanRoot)
+	lookup := options.Ignored
+	if lookup == nil || lookup.root != cleanRoot {
+		lookup = LookUpIgnored(context.Background(), cleanRoot)
+	}
+	ignored, hasIgnored := lookup.paths, lookup.fromGit
 	skipScanDir := func(rel, name string) bool {
 		if hasIgnored {
 			return ignored[rel]

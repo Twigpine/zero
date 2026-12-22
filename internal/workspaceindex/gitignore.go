@@ -19,6 +19,29 @@ const gitIgnoredPathsTimeout = 5 * time.Second
 // repository gitsafe refuses, without configuring one that names a command.
 var checkRepository = gitsafe.Check
 
+// Ignored is what git ignores below one root, as looked up once by LookUpIgnored.
+type Ignored struct {
+	root  string
+	paths map[string]bool
+	// fromGit is false when git could not answer, and a scan then goes by its
+	// fixed list of build and cache directories.
+	fromGit bool
+}
+
+// LookUpIgnored asks git what it ignores below root. The commands that takes are
+// most of what a scan costs, so a caller that scans one root several times in a
+// row does the lookup here and passes it in Options.Ignored. It never fails:
+// without an answer from git the scans behave as they do outside a repository.
+func LookUpIgnored(ctx context.Context, root string) *Ignored {
+	cleanRoot, err := absoluteRoot(root)
+	if err != nil {
+		// Matches no root, so Scan meets the same error itself.
+		return &Ignored{}
+	}
+	paths, fromGit := gitIgnoredPaths(ctx, cleanRoot)
+	return &Ignored{root: cleanRoot, paths: paths, fromGit: fromGit}
+}
+
 // gitIgnoredPaths asks git which paths under root it considers ignored, honoring every
 // source git itself resolves (nested .gitignore files, .git/info/exclude,
 // core.excludesFile). Returns a set of paths relative to root: whole ignored directories
@@ -40,8 +63,8 @@ var checkRepository = gitsafe.Check
 // collapses a fully ignored directory to a single entry, and lists partially ignored files
 // individually. `-uno` is not usable as a speedup: with it, status reports no ignored
 // entries at all.
-func gitIgnoredPaths(root string) (map[string]bool, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), gitIgnoredPathsTimeout)
+func gitIgnoredPaths(ctx context.Context, root string) (map[string]bool, bool) {
+	ctx, cancel := context.WithTimeout(ctx, gitIgnoredPathsTimeout)
 	defer cancel()
 
 	// Both calls below go through one gitsafe check of the repository's config, so
