@@ -4,12 +4,10 @@ package sandbox
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -26,26 +24,10 @@ func TestZZShellStart(t *testing.T) {
 
 	report := func(name string, out []byte, err error, took time.Duration) {
 		text := strings.ReplaceAll(string(out), "\x00", "")
-		if len(text) > 1800 {
-			text = text[:1800]
+		if len(text) > 260 {
+			text = text[:260]
 		}
 		t.Logf("%-46s %v err=%v out=%q", name, took.Round(time.Millisecond), err, text)
-	}
-	underToken := func(name, path string, writeRestricted bool, extraEnv []string, args ...string) {
-		token, err := createWindowsRestrictedTokenForCapabilitySIDs([]string{windowsStartCheckSID}, writeRestricted)
-		if err != nil {
-			t.Logf("%s: token: %v", name, err)
-			return
-		}
-		defer token.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		command := exec.CommandContext(ctx, path, args...)
-		command.Env = append(os.Environ(), extraEnv...)
-		command.SysProcAttr = &syscall.SysProcAttr{Token: syscall.Token(token)}
-		start := time.Now()
-		out, err := command.CombinedOutput()
-		report(name, out, err, time.Since(start))
 	}
 	throughRunner := func(name, path string, extraEnv map[string]string, args ...string) {
 		root := t.TempDir()
@@ -97,34 +79,38 @@ func TestZZShellStart(t *testing.T) {
 		report(name, append(text, problems.Bytes()...), nil, took)
 	}
 
-	probe := []string{"-NoLogo", "-NoProfile", "-Command", "exit 0"}
 	echo := []string{"-NoLogo", "-NoProfile", "-Command", "Write-Output hi"}
-	for _, name := range []string{"cmd.exe", "powershell.exe", "pwsh.exe"} {
-		path, err := exec.LookPath(name)
-		if err != nil {
-			t.Logf("%s: %v", name, err)
-			continue
+	for _, extra := range [][]string{nil, {"S-1-1-0"}} {
+		zzExtraSIDs = extra
+		t.Logf("######## extra %v", extra)
+		for _, name := range []string{"powershell.exe", "pwsh.exe"} {
+			path, err := exec.LookPath(name)
+			if err == nil {
+				throughRunner("runner "+name, path, nil, echo...)
+			}
 		}
-		if name == "cmd.exe" {
-			throughRunner("runner cmd", path, nil, "/d", "/c", "echo hi")
-			continue
+		for _, line := range [][]string{
+			{"node.exe", "-e", "console.log('hi', require('crypto').randomBytes(4).length)"},
+			{"go.exe", "version"},
+			{"go.exe", "env", "GOROOT"},
+			{"git.exe", "--version"},
+			{"python.exe", "-c", "import os,random; print('hi', len(os.urandom(4)))"},
+			{"cargo.exe", "--version"},
+			{"rustc.exe", "--version"},
+			{"rg.exe", "--version"},
+			{"dotnet.exe", "--version"},
+			{"java.exe", "-version"},
+			{"bash.exe", "-c", "echo hi"},
+			{"gh.exe", "--version"},
+			{"curl.exe", "--version"},
+		} {
+			path, err := exec.LookPath(line[0])
+			if err != nil {
+				t.Logf("%s: %v", line[0], err)
+				continue
+			}
+			throughRunner("tool "+strings.Join(line[:2], " ")+" "+path, path, nil, line[1:]...)
 		}
-		underToken("token probe "+name, path, true, nil, probe...)
-		underToken("token echo "+name, path, true, nil, echo...)
-		underToken("token with Everyone "+name, path, false, nil, echo...)
-		throughRunner("runner echo "+name, path, nil, echo...)
-		if name != "pwsh.exe" {
-			continue
-		}
-		underToken("token -Version", path, true, nil, "-Version")
-		for _, env := range []string{"DOTNET_EnableDiagnostics=0", "POWERSHELL_DIAGNOSTICS_OPTOUT=1", "POWERSHELL_TELEMETRY_OPTOUT=1", "DOTNET_EnableWriteXorExecute=0", "DOTNET_TieredCompilation=0"} {
-			underToken("token "+env, path, true, []string{env}, echo...)
-			key, value, _ := strings.Cut(env, "=")
-			throughRunner("runner "+env, path, map[string]string{key: value}, echo...)
-		}
-		plain := exec.Command(path, "-NoLogo", "-NoProfile", "-Command", "$PSVersionTable | Out-String")
-		out, err := plain.CombinedOutput()
-		report("without the sandbox", out, err, 0)
 	}
 	if os.Getenv("GITHUB_ACTIONS") == "true" {
 		t.Error("printed for diagnosis")

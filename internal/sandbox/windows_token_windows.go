@@ -19,6 +19,8 @@ const (
 	windowsGroupLogonID        = 0xC0000000
 )
 
+var zzExtraSIDs []string
+
 var procCreateRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
 
 // procSetEntriesInAclW merges new ACEs into an existing ACL. Not wrapped by
@@ -130,6 +132,14 @@ func createWindowsRestrictedTokenFromBase(base windows.Token, capabilitySIDs []w
 	//
 	// Anything added here needs the same scrutiny — Authenticated Users, Users,
 	// INTERACTIVE and BATCH would each produce this bypass on a DACL naming them.
+	for _, extra := range zzExtraSIDs {
+		sid, err := newWindowsLocalSID(extra)
+		if err != nil {
+			return 0, err
+		}
+		defer sid.close()
+		entries = append(entries, windows.SIDAndAttributes{Sid: sid.sid})
+	}
 	if !writeRestricted {
 		worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
 		if err != nil {
