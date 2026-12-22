@@ -650,7 +650,7 @@ func detectShellOutputIssueForRuntime(output string, shell shellRuntime) *shellI
 	if clrDeniedInOutput(lower) {
 		instead := "Use Windows cmd.exe syntax or Zero's own tools instead of powershell.exe."
 		if shell.Kind == shellKindPowerShell {
-			instead = "This tool already runs PowerShell commands: pass the command itself, without powershell.exe around it, or call pwsh."
+			instead = "This tool already runs PowerShell commands: pass the command itself, without powershell.exe around it."
 		}
 		return &shellIssue{
 			Kind:       "windows_powershell_sandbox",

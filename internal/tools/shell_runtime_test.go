@@ -121,8 +121,7 @@ func TestDetectShellRuntimeUsesCmdWhenPowerShellDoesNotStart(t *testing.T) {
 }
 
 // Whatever this machine has installed, the shell Zero picks has to start inside
-// the sandbox. PowerShell 7 does; without it, Windows PowerShell 5.1 is what
-// Zero finds.
+// the sandbox, with PowerShell 7 and without it.
 func TestDetectedShellStartsInWindowsSandbox(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows sandbox test")
@@ -148,11 +147,6 @@ func TestDetectedShellStartsInWindowsSandbox(t *testing.T) {
 	}
 	if shell := detectShellRuntimeWithProbe("windows", withoutPowerShell7, os.Getenv, powerShellStartsInSandbox); !starts(shell) {
 		t.Errorf("without PowerShell 7 the shell is %s, which does not start in the sandbox", shell.Executable)
-	}
-	if path, err := exec.LookPath("pwsh.exe"); err == nil {
-		if !starts(shellRuntime{GOOS: "windows", Executable: path, Syntax: "PowerShell", Kind: shellKindPowerShell}) {
-			t.Errorf("%s does not start in the sandbox", path)
-		}
 	}
 }
 
