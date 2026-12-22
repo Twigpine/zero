@@ -1353,9 +1353,9 @@ func resolveAgentContextWindow(ctx context.Context, registry modelregistry.Regis
 	return modelregistry.AgentContextWindow(0)
 }
 
-// discoveredModelContextWindow queries the provider's live model list for the
-// active model's context window. Returns 0 when the provider isn't catalogued, the
-// credential can't be resolved, discovery fails, or the model reports no window.
+// discoveredModelContextWindow asks the provider, and then the remote catalog, for
+// the active model's context window. Returns 0 when the provider isn't catalogued
+// or neither of them reports a window.
 func discoveredModelContextWindow(ctx context.Context, profile config.ProviderProfile) int {
 	descriptor, ok := providercatalog.Get(strings.TrimSpace(profile.CatalogID))
 	if !ok {
@@ -1373,17 +1373,7 @@ func discoveredModelContextWindow(ctx context.Context, profile config.ProviderPr
 	}
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	models, err := providermodeldiscovery.DiscoverCatalog(dctx, descriptor, authed, providermodeldiscovery.Options{})
-	if err != nil {
-		return 0
-	}
-	target := strings.TrimSpace(profile.Model)
-	for _, model := range models {
-		if strings.EqualFold(strings.TrimSpace(model.ID), target) && model.ContextWindow > 0 {
-			return model.ContextWindow
-		}
-	}
-	return 0
+	return providermodeldiscovery.DiscoverContextWindow(dctx, descriptor, authed, providermodeldiscovery.Options{})
 }
 
 // forwardedReasoningEffort returns the effort to send on the provider request.
