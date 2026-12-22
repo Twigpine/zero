@@ -251,6 +251,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 
 	registry := newCoreRegistry(workspaceRoot)
+	// Registered after the worktree release above, so it runs before it: a
+	// command must not keep working in a worktree this run has given back.
+	defer stopExecBackgroundCommands(stderr, registry)
 	executionRunner := execution.NewRunner(nil)
 	// Register the escalate_model tool only when the run opted into mid-run
 	// escalation. It is registered before --list-tools formatting and
@@ -887,6 +890,28 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		return exitCrash
 	}
 	return exitSuccess
+}
+
+// stopExecBackgroundCommands ends the commands a run started and did not wait
+// for, as the TUI does when it quits. Nobody could list or stop them any more:
+// the session ids that name them end with this process. The answer may have
+// mentioned one, a dev server for example, so say that they are gone.
+func stopExecBackgroundCommands(stderr io.Writer, registry *tools.Registry) {
+	tool, _ := registry.Get(tools.ExecCommandToolName)
+	controller, ok := tool.(tools.ExecSessionController)
+	if !ok {
+		return
+	}
+	asked := len(controller.StopAllExecSessions())
+	// Stopping waits a moment for the commands to end. One that has not may still
+	// be writing to the workspace, so it does not count as stopped.
+	left := len(controller.ExecSessions())
+	if stopped := asked - left; stopped > 0 {
+		fmt.Fprintf(stderr, "zero: background commands still running at the end of the run, now stopped: %d\n", stopped)
+	}
+	if left > 0 {
+		fmt.Fprintf(stderr, "zero: background commands that did not stop and may still be running: %d\n", left)
+	}
 }
 
 // deferredEligibleCount returns the number of registered tools that are
