@@ -645,17 +645,21 @@ func (client *remoteSSEClient) failPending(err error) {
 
 func httpStatusError(server Server, response *http.Response) error {
 	hint := aimlapiUnauthorizedHint(server, response.StatusCode)
-	if sentAIMLAPIServiceKey(server, response.Request) {
-		// The body is server text that may echo the key Zero injected, whole or
-		// cut by the read limit, so it is left out rather than matched.
-		return markSessionLost(fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint), response, "")
-	}
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
 	detail := strings.TrimSpace(string(body))
-	if detail == "" {
-		return markSessionLost(fmt.Errorf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint), response, "")
+	var err error
+	switch {
+	case sentAIMLAPIServiceKey(server, response.Request):
+		// The body is server text that may echo the key Zero injected, whole or
+		// cut by the read limit, so it is left out rather than matched. It is only
+		// looked at to tell a refused session.
+		err = fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint)
+	case detail == "":
+		err = fmt.Errorf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint)
+	default:
+		err = fmt.Errorf("MCP %s server %s returned HTTP %d: %s%s", server.Type, server.Name, response.StatusCode, detail, hint)
 	}
-	return markSessionLost(fmt.Errorf("MCP %s server %s returned HTTP %d: %s%s", server.Type, server.Name, response.StatusCode, detail, hint), response, detail)
+	return markSessionLost(err, response, detail)
 }
 
 func decodeSSERPCMessage(reader io.Reader) (rpcMessage, error) {

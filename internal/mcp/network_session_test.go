@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Twigpine/zero/internal/aimlapi"
 	"github.com/Twigpine/zero/internal/tools"
 )
 
@@ -136,6 +137,46 @@ func TestHTTPClientOpensANewSessionAfterAServerRestart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type handlerTransport http.HandlerFunc
+
+func (handle handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	recorder := httptest.NewRecorder()
+	handle(recorder, r)
+	response := recorder.Result()
+	response.Request = r
+	return response, nil
+}
+
+// The server's text stays out of errors when the request carried the AI/ML API
+// key, but it still has to be recognised as a refused session.
+func TestHTTPClientOpensANewSessionWhenTheAnswerIsLeftOut(t *testing.T) {
+	isolateAIMLAPIKeyLookup(t, "aiml-secret")
+	fake := &sessionServer{refuse: func(w http.ResponseWriter) {
+		http.Error(w, "No valid session ID provided for aiml-secret", http.StatusBadRequest)
+	}}
+	server := aimlapiTestServer("aimlapi", aimlapi.MCPServerURL)
+	client := &networkClient{server: server, client: mcpHTTPClient(server, handlerTransport(fake.handle)), nextID: 1}
+	if err := client.initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.restart()
+	fake.brokenInits = 1
+	_, err := client.CallTool(context.Background(), "ping", nil)
+	if err == nil || !strings.Contains(err.Error(), "response body omitted") {
+		t.Fatalf("err = %v, want the refusal without the server's text", err)
+	}
+	if strings.Contains(err.Error(), "aiml-secret") || strings.Contains(err.Error(), "No valid session") {
+		t.Fatalf("the error quotes the server: %v", err)
+	}
+	if _, err := client.CallTool(context.Background(), "ping", nil); err != nil {
+		t.Fatalf("the call did not recover: %v", err)
+	}
+	if fake.inits != 3 || fake.calls != 1 {
+		t.Fatalf("initialize requests = %d, calls = %d, want 3 and 1", fake.inits, fake.calls)
 	}
 }
 
