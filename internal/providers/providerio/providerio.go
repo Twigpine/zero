@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -532,11 +533,14 @@ func ClassifiedError(statusCode int, message string, secrets ...string) string {
 // heuristic in Redact only scrubs an actual token, not ordinary words.
 var tokenShape = regexp.MustCompile(`^[A-Za-z0-9._\-]{16,}$`)
 
+// tokenPunctuation is what a sentence may put around a token.
+const tokenPunctuation = ".,;:\"'`)("
+
 // looksLikeToken reports whether w is credential-shaped: long, token-charset, and
 // either very long or containing a digit (so "Bearer authentication" / "Bearer
 // token" in upstream help text is not mangled, while real keys/JWTs are redacted).
 func looksLikeToken(w string) bool {
-	w = strings.Trim(w, ".,;:\"'`)(")
+	w = strings.Trim(w, tokenPunctuation)
 	if !tokenShape.MatchString(w) {
 		return false
 	}
@@ -583,17 +587,21 @@ func credentialHeaderName(name string) bool {
 
 // Redact removes known API-key and bearer-token forms from provider messages.
 func Redact(message string, secrets ...string) string {
-	message = redaction.RedactSecretValues(message, secrets...)
 	words := strings.Fields(message)
+	known := slices.Clone(secrets)
 	for index := 0; index < len(words)-1; index++ {
 		// Only redact the word after "Bearer" when it is actually token-shaped, so the
 		// provider's own help text ("use Bearer authentication", "Bearer token") is no
 		// longer corrupted into "authorization [REDACTED]". (AUDIT-H7)
 		if strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") && looksLikeToken(words[index+1]) {
-			words[index+1] = "[REDACTED]"
+			known = append(known, strings.Trim(words[index+1], tokenPunctuation))
 		}
 	}
-	return strings.Join(words, " ")
+	// Mask the bearer tokens together with the configured values. Masking the
+	// values first would break up a token that contains a short one, and the
+	// rest of it would no longer look like a token.
+	message = redaction.RedactSecretValues(message, known...)
+	return strings.Join(strings.Fields(message), " ")
 }
 
 // upstreamFailureMarkers are transport-level failures that mean a request never

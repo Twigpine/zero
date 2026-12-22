@@ -26,9 +26,31 @@ func TestRedactDoesNotMangleHelpText(t *testing.T) {
 	if !strings.Contains(got, "[REDACTED]") {
 		t.Errorf("expected [REDACTED] for a real token, got %q", got)
 	}
-	// An explicit secret is always scrubbed.
+	// An explicit secret is always scrubbed, even one with repeated spaces.
 	if got := Redact("key=topsecretvalue", "topsecretvalue"); strings.Contains(got, "topsecretvalue") {
 		t.Errorf("explicit secret not redacted: %q", got)
+	}
+	if got := Redact("key=top  secretvalue", "top  secretvalue"); strings.Contains(got, "secretvalue") {
+		t.Errorf("explicit secret with repeated spaces not redacted: %q", got)
+	}
+}
+
+// An OAuth token is not in the configured set, so only the word "Bearer" gives it
+// away. A configured value that also occurs inside the token, or inside that
+// word, must not stop the token from being recognized.
+func TestRedactMasksBearerTokenContainingAConfiguredValue(t *testing.T) {
+	const token = "abcdefghijk12345"
+	for _, configured := range []string{"1", "abc", "345", "ghijk1", "Bearer", token} {
+		got := Redact("upstream rejected Bearer "+token+", so "+token+" expired, retry later", configured)
+		visible := strings.ReplaceAll(got, "[REDACTED]", "")
+		for _, fragment := range []string{"defgh", "2345", "abcde"} {
+			if strings.Contains(visible, fragment) {
+				t.Errorf("configured %q: token fragment %q survived in %q", configured, fragment, got)
+			}
+		}
+		if !strings.HasPrefix(got, "upstream rejected ") || !strings.HasSuffix(got, "retry later") {
+			t.Errorf("configured %q: ordinary words lost in %q", configured, got)
+		}
 	}
 }
 
