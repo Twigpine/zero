@@ -22,6 +22,10 @@ specialists, which take precedence over built-ins. The delegation prompt and
 Task approval requests identify specialists that use project instructions,
 including through `extends`.
 
+A user specialist that extends a project specialist needs that project to be
+trusted. Until then Zero leaves it out, says so when the run starts, and keeps
+your other specialists available.
+
 ## CLI Management
 
 ```bash

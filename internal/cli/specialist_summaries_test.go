@@ -89,7 +89,8 @@ func TestSpecialistSummariesIncludesBuiltins(t *testing.T) {
 		t.Fatalf("DefaultPaths: %v", err)
 	}
 	descByName := map[string]string{}
-	for _, info := range specialistSummaries(specialist.LoadOptions{Paths: paths}) {
+	infos, _ := specialistSummaries(specialist.LoadOptions{Paths: paths})
+	for _, info := range infos {
 		descByName[info.Name] = info.WhenToUse
 	}
 	for _, name := range []string{"worker", "explorer", "code-review"} {

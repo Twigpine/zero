@@ -44,14 +44,18 @@ type LaunchBackgroundFunc func(binaryPath string, args []string, outputFile stri
 type BackgroundManagerFunc func() (*background.Manager, error)
 
 type Executor struct {
-	NewSessionID          NewSessionIDFunc
-	WritePromptFile       WritePromptFileFunc
-	PromptFileMaxSize     int
-	Load                  LoadFunc
-	RunChild              RunChildFunc
-	LaunchBackground      LaunchBackgroundFunc
-	BinaryPath            string
-	LoadOptions           LoadOptions
+	NewSessionID      NewSessionIDFunc
+	WritePromptFile   WritePromptFileFunc
+	PromptFileMaxSize int
+	Load              LoadFunc
+	RunChild          RunChildFunc
+	LaunchBackground  LaunchBackgroundFunc
+	BinaryPath        string
+	LoadOptions       LoadOptions
+	// TrustRoot is the directory children check workspace trust against when it
+	// is not the workspace they run in, as in a --worktree run. Empty means the
+	// workspace itself.
+	TrustRoot             string
 	SessionStore          *sessions.Store
 	BackgroundManager     *background.Manager
 	BackgroundManagerFunc BackgroundManagerFunc
@@ -400,9 +404,7 @@ func (executor Executor) BuildArgs(input BuildArgsInput) (BuildArgsResult, error
 	} else {
 		args = append(args, "--session-title", name)
 	}
-	if cwd := strings.TrimSpace(input.Cwd); cwd != "" {
-		args = append(args, "--cwd", cwd)
-	}
+	args = executor.appendWorkspaceArgs(args, input.Cwd)
 	return BuildArgsResult{Args: args, SessionID: sessionID, PromptFile: promptFile}, nil
 }
 
@@ -459,10 +461,21 @@ func (executor Executor) BuildResumeArgs(input BuildResumeArgsInput) (BuildArgsR
 	if parentToolUseID := strings.TrimSpace(input.ParentToolUseID); parentToolUseID != "" {
 		args = append(args, "--calling-tool-use-id", parentToolUseID)
 	}
-	if cwd := strings.TrimSpace(input.Cwd); cwd != "" {
+	args = executor.appendWorkspaceArgs(args, input.Cwd)
+	return BuildArgsResult{Args: args, SessionID: sessionID, PromptFile: promptFile}, nil
+}
+
+// appendWorkspaceArgs names the directory a child runs in and, when they differ,
+// the directory its trust check applies to. The child does that check itself, so
+// this passes on where to look and not a verdict.
+func (executor Executor) appendWorkspaceArgs(args []string, cwd string) []string {
+	if cwd = strings.TrimSpace(cwd); cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
-	return BuildArgsResult{Args: args, SessionID: sessionID, PromptFile: promptFile}, nil
+	if executor.TrustRoot != "" {
+		args = append(args, "--trust-root", executor.TrustRoot)
+	}
+	return args
 }
 
 func (executor Executor) runFresh(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
@@ -800,6 +813,11 @@ func (executor Executor) loadManifest(name string) (Manifest, error) {
 	}
 	manifest, ok := Find(result, name)
 	if !ok {
+		for _, dropped := range result.Unavailable {
+			if dropped.Name == name {
+				return Manifest{}, fmt.Errorf("%s. Available: %s", dropped, availableSpecialistList(result))
+			}
+		}
 		// Corrective error: a model that invents a specialist name (e.g.
 		// "validator-runner", "file-writer") otherwise gets an opaque "not found"
 		// and keeps retrying made-up names. List the ACTUALLY-registered ones so it

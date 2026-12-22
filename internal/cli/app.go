@@ -973,6 +973,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
 	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	specialistRuntime.emitUnavailable(stderr)
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
 	startupNotices := []string{sandboxEngine.DegradedNotice()}
@@ -1230,6 +1231,9 @@ type agentToolRuntime struct {
 	// the orchestrator's system-prompt delegation section. Populated alongside the
 	// tools, so it is present exactly when the Task tool is.
 	specialists []agent.SpecialistInfo
+	// unavailable lists the user specialists left out because they extend one
+	// that was not loaded.
+	unavailable []specialist.UnavailableSpecialist
 	// lifecycleHooks is shared with the specialist executor so the hooks
 	// dispatcher (built later in startup) can be attached before any specialist runs.
 	lifecycleHooks *specialist.LifecycleHooks
@@ -1240,6 +1244,17 @@ func (r *agentToolRuntime) trustSkip() trustSkip {
 		return trustSkip{}
 	}
 	return r.specialistSkip
+}
+
+// emitUnavailable writes one stderr line per user specialist that was left out,
+// so a delegate missing from the run is not a silent change.
+func (r *agentToolRuntime) emitUnavailable(stderr io.Writer) {
+	if r == nil {
+		return
+	}
+	for _, dropped := range r.unavailable {
+		_, _ = fmt.Fprintf(stderr, "zero: %s\n", dropped)
+	}
 }
 
 // specialistInfos returns the runtime's specialist summaries, nil-safe so the
@@ -1279,8 +1294,12 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 			skip = trustSkip{excludedProjectConfig: true, trustCheckErrored: storeErr}
 		}
 	}
+	specialists, unavailable := specialistSummaries(load)
 	lifecycleHooks := &specialist.LifecycleHooks{}
 	executor := specialist.Executor{LoadOptions: load, LifecycleHooks: lifecycleHooks}
+	if trustRoot != workspaceRoot {
+		executor.TrustRoot = trustRoot
+	}
 	runtime, err := specialist.RegisterTools(registry, executor)
 	if err != nil {
 		return nil, err
@@ -1302,7 +1321,8 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 	return &agentToolRuntime{
 		specialist:     runtime,
 		swarm:          sw,
-		specialists:    specialistSummaries(load),
+		specialists:    specialists,
+		unavailable:    unavailable,
 		specialistSkip: skip,
 		lifecycleHooks: lifecycleHooks,
 	}, nil
@@ -1310,12 +1330,13 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 
 // specialistSummaries loads the available specialists (built-ins + user/project
 // profiles) and returns their name + description for the orchestrator's
-// delegation prompt. A load error yields no summaries (the prompt simply omits
-// the delegation section) rather than failing the run.
-func specialistSummaries(options specialist.LoadOptions) []agent.SpecialistInfo {
+// delegation prompt, along with the ones that had to be left out. A load error
+// yields no summaries (the prompt simply omits the delegation section) rather
+// than failing the run.
+func specialistSummaries(options specialist.LoadOptions) ([]agent.SpecialistInfo, []specialist.UnavailableSpecialist) {
 	result, err := specialist.Load(options)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	summaries := make([]agent.SpecialistInfo, 0, len(result.Specialists))
 	for _, manifest := range result.Specialists {
@@ -1332,7 +1353,7 @@ func specialistSummaries(options specialist.LoadOptions) []agent.SpecialistInfo 
 			WhenToUse: description,
 		})
 	}
-	return summaries
+	return summaries, result.Unavailable
 }
 
 func shouldRegisterExecSpecialistTools(options execOptions, resolved agent.PermissionMode) bool {
@@ -1715,6 +1736,7 @@ Flags:
       --prompt <prompt>              Provide prompt text as a flag
       --resume [id]                  Resume a session; omit id to use the latest
       --fork <id>                    Fork an existing session into a new session
+      --trust-root <path>            Directory to check workspace trust against in specialist child runs
       --calling-session-id <id>      Parent session id for specialist child runs
       --calling-tool-use-id <id>     Parent tool-call id for specialist child runs
       --tag <tag>                    Attach runtime tag metadata to the exec run

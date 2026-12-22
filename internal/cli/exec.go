@@ -118,6 +118,7 @@ type execOptions struct {
 	worktree              bool
 	worktreeName          string
 	worktreeDir           string
+	trustRoot             string
 	skipPermissionsUnsafe bool
 	permissionMode        string
 	// allowEscalation opts the run into mid-run model escalation: it registers
@@ -207,8 +208,13 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 	// trustRoot is the ORIGINAL launch directory, captured before any --worktree
 	// reassignment below, so a worktree of a trusted repo inherits that repo's
-	// trust instead of being seen as a fresh untrusted path.
+	// trust instead of being seen as a fresh untrusted path. A specialist child of
+	// such a run starts in the worktree already, so its parent names the launch
+	// directory for it; the child still looks that directory up in the trust store.
 	trustRoot := workspaceRoot
+	if options.trustRoot != "" {
+		trustRoot = options.trustRoot
+	}
 	if options.worktree {
 		preparedWorktree, err := deps.prepareWorktree(context.Background(), worktrees.Options{
 			Cwd:     workspaceRoot,
@@ -275,7 +281,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		permissionMode = agent.PermissionModePlan
 	}
 	overrides := config.Overrides{}
-	if options.worktree {
+	if trustRoot != workspaceRoot {
 		overrides.WorktreeSource = trustRoot
 	}
 	var specialistRuntime *agentToolRuntime
@@ -671,6 +677,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
 	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	specialistRuntime.emitUnavailable(stderr)
 	result, err := agent.Run(runCtx, agentPrompt, provider, agent.Options{
 		MaxTurns:             resolved.MaxTurns,
 		ContextWindow:        resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider),
