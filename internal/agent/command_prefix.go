@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/tools"
@@ -219,7 +220,7 @@ func safeRequestedPrefixForSegments(prefix []string, segments [][]string) bool {
 
 func safeShellCommandSegments(command string) ([][]string, bool) {
 	command = strings.TrimSpace(command)
-	if command == "" {
+	if command == "" || !readsAsWritten(command, runtime.GOOS) {
 		return nil, false
 	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
@@ -236,6 +237,37 @@ func safeShellCommandSegments(command string) ([][]string, bool) {
 		return nil, false
 	}
 	return segments, true
+}
+
+// readsAsWritten reports whether the words that the parser finds in command are
+// the words the shell will use. The parser reads POSIX shell and keeps
+// backslashes, so "find . \-delete" would be checked as "\-delete" and run as
+// "-delete".
+//
+// On Windows the command runs in PowerShell or cmd.exe, which split words and
+// commands in more places: "echo \;" ends a command in PowerShell, "a,b" is two
+// arguments there, and "#" starts a comment in PowerShell but not in cmd.exe. So
+// only characters that mean the same in all of them are accepted, plus the
+// backslash in a path.
+func readsAsWritten(command string, goos string) bool {
+	if goos != "windows" {
+		return !strings.Contains(strings.ReplaceAll(command, "\\\n", ""), "\\")
+	}
+	runes := []rune(strings.ReplaceAll(command, "\r\n", "\n"))
+	wordRune := func(index int, extra string) bool {
+		return index >= 0 && index < len(runes) &&
+			(unicode.IsLetter(runes[index]) || unicode.IsDigit(runes[index]) || strings.ContainsRune(extra, runes[index]))
+	}
+	for index, r := range runes {
+		switch {
+		case wordRune(index, " \t\n-_./:=+~&|;"):
+		case r == '\\' && wordRune(index+1, "-_."):
+		case r == '@' && wordRune(index-1, ""):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func collectSafeShellStatement(stmt *syntax.Stmt, segments *[][]string) bool {
@@ -288,6 +320,10 @@ func knownSafeCommandSegment(command []string) bool {
 	if len(command) == 0 {
 		return false
 	}
+	// "./git" is whatever the workspace has under that name.
+	if strings.ContainsAny(command[0], `/\:`) {
+		return false
+	}
 	name := commandName(command[0])
 	if runtime.GOOS == "windows" && tools.MsysProneCommandName(name) {
 		return false
@@ -295,8 +331,10 @@ func knownSafeCommandSegment(command []string) bool {
 	switch name {
 	case "cat", "cd", "cut", "echo", "expr", "false", "grep", "head", "id",
 		"ls", "nl", "paste", "pwd", "rev", "seq", "stat", "tail", "tr",
-		"true", "uname", "uniq", "wc", "which", "whoami":
+		"true", "uname", "wc", "which", "whoami":
 		return true
+	case "uniq":
+		return safeUniqCommand(command[1:])
 	case "base64":
 		return safeBase64Command(command[1:])
 	case "find":
@@ -312,9 +350,31 @@ func knownSafeCommandSegment(command []string) bool {
 	}
 }
 
+// safeUniqCommand refuses a second operand, which is the file uniq writes to.
+// The value of an option such as "-f 1" counts as an operand too.
+func safeUniqCommand(args []string) bool {
+	operands := 0
+	for index, arg := range args {
+		if arg == "--" {
+			operands += len(args) - index - 1
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			operands++
+		}
+	}
+	return operands <= 1
+}
+
+// safeBase64Command accepts the options that only decode or wrap. macOS has an
+// output option that can be joined to others, as in "-Do file".
 func safeBase64Command(args []string) bool {
 	for _, arg := range args {
-		if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") || (strings.HasPrefix(arg, "-o") && arg != "-o") {
+		switch {
+		case !strings.HasPrefix(arg, "-"), strings.HasPrefix(arg, "--wrap="):
+		case arg == "-", arg == "-d", arg == "-D", arg == "-i", arg == "-w", arg == "-b",
+			arg == "--decode", arg == "--ignore-garbage":
+		default:
 			return false
 		}
 	}
@@ -337,7 +397,11 @@ func safeFindCommand(args []string) bool {
 
 func safeRipgrepCommand(args []string) bool {
 	for _, arg := range args {
-		if arg == "--search-zip" || arg == "-z" || arg == "--pre" || arg == "--hostname-bin" ||
+		// Short options can be joined, as in "-nz".
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "z") {
+			return false
+		}
+		if arg == "--search-zip" || arg == "--pre" || arg == "--hostname-bin" ||
 			strings.HasPrefix(arg, "--pre=") || strings.HasPrefix(arg, "--hostname-bin=") {
 			return false
 		}
@@ -347,6 +411,10 @@ func safeRipgrepCommand(args []string) bool {
 
 func safeSedCommand(args []string) bool {
 	if len(args) < 2 || len(args) > 3 || args[0] != "-n" {
+		return false
+	}
+	// "-ewout" after the script is a second script, one that writes a file.
+	if len(args) == 3 && strings.HasPrefix(args[2], "-") {
 		return false
 	}
 	return validSedPrintArg(args[1])
@@ -378,9 +446,6 @@ func safeGitCommand(command []string) bool {
 	if !ok {
 		return false
 	}
-	if gitHasUnsafeGlobalOption(command[1:subIndex]) {
-		return false
-	}
 	args := command[subIndex+1:]
 	switch subcommand {
 	case "status", "log", "diff", "show":
@@ -392,17 +457,14 @@ func safeGitCommand(command []string) bool {
 	}
 }
 
+// gitSubcommand finds the subcommand of a git command whose options before it
+// are all harmless. The rest are refused, because they choose another
+// repository or another configuration, and git runs programs that its
+// configuration names: "git -c core.fsmonitor=./hook status".
 func gitSubcommand(command []string) (int, string, bool) {
 	for index := 1; index < len(command); index++ {
-		arg := command[index]
-		if gitOptionConsumesValue(arg) {
-			index++
-			continue
-		}
-		if gitOptionHasInlineValue(arg) || arg == "--" || strings.HasPrefix(arg, "-") {
-			continue
-		}
-		switch arg {
+		switch arg := command[index]; arg {
+		case "--no-pager", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs":
 		case "status", "log", "diff", "show", "branch":
 			return index, arg, true
 		default:
@@ -410,40 +472,6 @@ func gitSubcommand(command []string) (int, string, bool) {
 		}
 	}
 	return 0, "", false
-}
-
-func gitOptionConsumesValue(arg string) bool {
-	switch arg {
-	case "-C", "-c", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree":
-		return true
-	default:
-		return false
-	}
-}
-
-func gitOptionHasInlineValue(arg string) bool {
-	return strings.HasPrefix(arg, "--config-env=") ||
-		strings.HasPrefix(arg, "--exec-path=") ||
-		strings.HasPrefix(arg, "--git-dir=") ||
-		strings.HasPrefix(arg, "--namespace=") ||
-		strings.HasPrefix(arg, "--super-prefix=") ||
-		strings.HasPrefix(arg, "--work-tree=") ||
-		((strings.HasPrefix(arg, "-C") || strings.HasPrefix(arg, "-c")) && len(arg) > 2)
-}
-
-func gitHasUnsafeGlobalOption(args []string) bool {
-	for index := 0; index < len(args); index++ {
-		arg := args[index]
-		switch {
-		case strings.HasPrefix(arg, "--upload-pack"):
-			return true
-		case arg == "-C" || strings.HasPrefix(arg, "-C"):
-			return true
-		case gitOptionConsumesValue(arg):
-			index++
-		}
-	}
-	return false
 }
 
 func gitArgsReadOnly(args []string) bool {
