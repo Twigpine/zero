@@ -77,6 +77,14 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 	// WSL service: Bash/Service/CreateInstance/E_ACCESSDENIED). Like Schannel,
 	// this has no in-token fix; preflight blocking and output hints live in
 	// internal/tools/shell_runtime.go.
+	//
+	// KNOWN LIMITATION: .NET Framework programs, Windows PowerShell 5.1 among
+	// them, do not start under this token ("Starting the CLR failed with HRESULT
+	// 80070005"). The likely reason is that the runtime creates a private
+	// namespace for Everyone at startup, which needs Everyone in the restricted
+	// list; createWindowsRestrictedTokenFromBase says why it is not there.
+	// PowerShell 7 starts, and internal/tools/shell_runtime.go falls back to
+	// cmd.exe without it.
 	tokenSIDs := windowsRuntimeTokenSIDs(capabilitySIDs, offlineSID, config.PermissionProfile.Network.Mode)
 	// WRITE_RESTRICTED keeps reads unrestricted so sandboxed commands can load
 	// Users-granted executables. It is only used when DenyRead is empty (#612:
