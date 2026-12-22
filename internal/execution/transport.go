@@ -9,13 +9,23 @@ import (
 
 const processWaitDelay = 2 * time.Second
 
-type processTransportStarter func(*exec.Cmd, io.Writer, bool) (io.WriteCloser, bool, func(), error)
+// processTransport is how Zero talks to a started command and stops it.
+type processTransport struct {
+	stdin io.WriteCloser
+	tty   bool
+	// kill ends the command and everything it started.
+	kill func(pid int) error
+	// cleanup releases what the transport holds once the command was reaped.
+	cleanup func()
+}
 
-func startProcessTransport(command *exec.Cmd, output io.Writer, ttyRequested bool) (io.WriteCloser, bool, func(), error) {
+type processTransportStarter func(*exec.Cmd, io.Writer, bool) (processTransport, error)
+
+func startProcessTransport(command *exec.Cmd, output io.Writer, ttyRequested bool) (processTransport, error) {
 	if ttyRequested {
 		original := cloneSysProcAttr(command.SysProcAttr)
 		if stdin, cleanup, err := startPTYProcess(command, output); err == nil {
-			return stdin, true, cleanup, nil
+			return processTransport{stdin: stdin, tty: true, kill: KillProcessTree, cleanup: cleanup}, nil
 		}
 		resetCommandAfterPTYFallback(command, original)
 	}
@@ -31,18 +41,18 @@ func startProcessTransport(command *exec.Cmd, output io.Writer, ttyRequested boo
 	if ttyRequested {
 		pipe, err := command.StdinPipe()
 		if err != nil {
-			return nil, false, nil, err
+			return processTransport{}, err
 		}
 		stdin = pipe
 	}
 	command.Stdout = output
 	command.Stderr = output
-	ConfigureProcessGroup(command)
 	command.WaitDelay = processWaitDelay
-	if err := command.Start(); err != nil {
-		return nil, false, nil, err
+	kill, release, err := startProcessTree(command)
+	if err != nil {
+		return processTransport{}, err
 	}
-	return stdin, false, func() {}, nil
+	return processTransport{stdin: stdin, kill: kill, cleanup: release}, nil
 }
 
 func cloneSysProcAttr(attributes *syscall.SysProcAttr) *syscall.SysProcAttr {

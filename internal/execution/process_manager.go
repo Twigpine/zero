@@ -135,7 +135,7 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 	buffer := newProcessOutputBuffer()
 	request := input.Request
 	observer := NewChangeObserver(request.WorkspaceRoots[0])
-	stdin, tty, transportCleanup, err := manager.startTransport(command, buffer, input.TTY)
+	transport, err := manager.startTransport(command, buffer, input.TTY)
 	if err != nil {
 		manager.mu.Lock()
 		manager.starting--
@@ -145,7 +145,7 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		}
 		return ProcessResult{}, err
 	}
-	if tty {
+	if transport.tty {
 		request.Mode = ModeInteractive
 	} else {
 		request.Mode = ModeCaptured
@@ -158,17 +158,17 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		relativeCwd: input.RelativeCwd,
 		startedAt:   now,
 		lastUsedAt:  now,
-		tty:         tty,
+		tty:         transport.tty,
 		command:     command,
 		request:     request,
 		enforcement: input.Prepared.Enforcement,
 		report:      input.Prepared.Report,
 		cleanup:     input.Prepared.Cleanup,
-		stdin:       stdin,
+		stdin:       transport.stdin,
 		output:      buffer,
 		reaped:      make(chan struct{}),
 		done:        make(chan struct{}),
-		kill:        KillProcessTree,
+		kill:        transport.kill,
 		metadata:    cloneStringMap(input.Metadata),
 	}
 	manager.store(process)
@@ -181,8 +181,8 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 				_, _ = buffer.Write(diagnostic)
 			}
 		}
-		if transportCleanup != nil {
-			transportCleanup()
+		if transport.cleanup != nil {
+			transport.cleanup()
 		}
 		adapterReport, reportErr := AdapterReport{}, error(nil)
 		if process.report != nil {
