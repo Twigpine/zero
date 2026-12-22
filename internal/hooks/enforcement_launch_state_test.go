@@ -89,9 +89,11 @@ func TestTheHookRunnerOnlyDisclosesEnforcementForAChildThatLaunched(t *testing.T
 			wantNotice: true,
 		},
 		{
-			name:         "the child launched and timed out",
-			preparer:     &noticePreparer{build: func() *exec.Cmd { return shellCommand(sleepScript) }},
-			timeout:      150 * time.Millisecond,
+			name:     "the child launched and timed out",
+			preparer: &noticePreparer{build: func() *exec.Cmd { return shellCommand(sleepScript) }},
+			// Long enough for the child to start on a busy machine. If the timeout
+			// comes first, nothing launched and there is nothing to disclose.
+			timeout:      2 * time.Second,
 			wantNotice:   true,
 			wantTimedOut: true,
 		},

@@ -22,9 +22,8 @@ import (
 // runnable. The record has to be unwound on that path, not only on the ones
 // before it was written.
 // AND IT HAS TO SAY SO, RATHER THAN SAY NOTHING. Removing the file leaves the
-// parent reading absence, which is also what a normal cleanup leaves, so a
-// reader that saw the publication during the window keeps its positive through
-// completion. The retraction states the negative instead.
+// parent reading absence, which is also what a normal cleanup leaves. The
+// retraction states the negative instead.
 func TestResumeFailureRetractsTheLaunchReport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.json")
 	report, err := openWindowsExecutionReport(path)
@@ -37,7 +36,7 @@ func TestResumeFailureRetractsTheLaunchReport(t *testing.T) {
 		t.Fatal("SETUP INVALID: the injected resume failure was not reported")
 	}
 	if !keep {
-		t.Fatal("publishThenResume discarded the report after its resume failed, so the parent reads absence and a live reader keeps the launch it already saw")
+		t.Fatal("publishThenResume discarded the report after its resume failed, so the parent reads absence instead of a stated denial")
 	}
 	report.close(keep)
 
@@ -50,7 +49,7 @@ func TestResumeFailureRetractsTheLaunchReport(t *testing.T) {
 		t.Fatalf("decode report %q: %v", data, err)
 	}
 	if decoded.ChildLaunched == nil {
-		t.Fatalf("report = %s, want an explicit childLaunched false; silence does not revoke a launch a live reader already latched", data)
+		t.Fatalf("report = %s, want an explicit childLaunched false", data)
 	}
 	if *decoded.ChildLaunched {
 		t.Fatalf("report = %s, want childLaunched false for a child that executed no instruction", data)

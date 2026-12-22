@@ -189,10 +189,8 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		if transportCleanup != nil {
 			transportCleanup()
 		}
-		adapterReport, reportErr := AdapterReport{}, error(nil)
-		if process.report != nil {
-			adapterReport, reportErr = process.report()
-		}
+		// Before the cleanup, which removes the report file.
+		adapterReport, reportErr := process.finalReport()
 		changes := observer.Changes()
 		if process.cleanup != nil {
 			process.cleanup()
@@ -439,28 +437,35 @@ type managedProcess struct {
 	request     Request
 	enforcement Enforcement
 	ownedLaunch bool
-	// launchObserved latches the adapter's launch transition the first time it is
-	// seen, so a live result can report it. Guarded by mu.
+	// launchObserved is what the last readable report said about the launch, so a
+	// live result can carry it. Guarded by mu.
 	launchObserved bool
-	report         func() (AdapterReport, error)
-	cleanup        func()
-	stdin          io.WriteCloser
-	output         *processOutputBuffer
-	reaped         chan struct{}
-	doneOnce       sync.Once
-	done           chan struct{}
-	kill           func(int) error
-	mu             sync.Mutex
-	exitCode       *int
-	waitErr        error
-	resultReport   AdapterReport
-	reportErr      error
-	changes        []Change
-	metadata       map[string]string
+	// launchMu makes reading the report and recording its answer one step, so a
+	// slow poll cannot write an old answer over a newer one. launchSettled is
+	// guarded by it and ends the live reads.
+	launchMu      sync.Mutex
+	launchSettled bool
+	report        func() (AdapterReport, error)
+	cleanup       func()
+	stdin         io.WriteCloser
+	output        *processOutputBuffer
+	reaped        chan struct{}
+	doneOnce      sync.Once
+	done          chan struct{}
+	kill          func(int) error
+	mu            sync.Mutex
+	exitCode      *int
+	waitErr       error
+	resultReport  AdapterReport
+	reportErr     error
+	changes       []Change
+	metadata      map[string]string
 }
 
-// launchedReportLocked returns the report to hand out, with a latched live
-// launch folded in. Caller holds mu.
+// launchedReportLocked returns the report to hand out, with an observed launch
+// folded in. That covers a live result, and a finished one whose last read
+// failed. A last read that worked has already set launchObserved to its own
+// answer, so a withdrawn launch is not folded back in. Caller holds mu.
 func (process *managedProcess) launchedReportLocked() AdapterReport {
 	report := process.resultReport
 	if report.ChildLaunched == nil && process.launchObserved {
@@ -475,14 +480,6 @@ func (process *managedProcess) markDone(err error, exitCode int, report AdapterR
 	process.waitErr = err
 	process.exitCode = &exitCode
 	process.resultReport = report
-	// The plan's cleanup has already removed the report file by the time this
-	// runs on some orderings, so a terminal read can answer "nothing recorded"
-	// about a child that demonstrably started. A launch we already saw is not
-	// un-seen by that.
-	if report.ChildLaunched == nil && process.launchObserved {
-		launched := true
-		process.resultReport.ChildLaunched = &launched
-	}
 	process.reportErr = reportErr
 	process.changes = append([]Change(nil), changes...)
 	process.mu.Unlock()
@@ -490,7 +487,7 @@ func (process *managedProcess) markDone(err error, exitCode int, report AdapterR
 }
 
 // observeLaunch reads the adapter's launch report while the process is still
-// running, and latches a confirmed launch.
+// running, and records what it says about the launch.
 //
 // THE LAUNCH FACT IS A LIFECYCLE TRANSITION, NOT TERMINAL DATA. The Windows
 // helper publishes childLaunched immediately after CreateProcessAsUser creates
@@ -503,42 +500,55 @@ func (process *managedProcess) markDone(err error, exitCode int, report AdapterR
 // away. The MCP launcher already reads the report while its server is live;
 // this is the same read, in the launcher that was left behind.
 //
-// SILENCE IS NOT A NEGATIVE, BUT AN EXPLICIT NEGATIVE IS. An absent, partial or
-// undecodable report, and a helper that failed before it ever created the child,
-// must all leave the live result exactly as it was: not confirmed, nothing
-// disclosed. Reading absence as false, or surfacing a read error or a denial
-// from here, would let a mid-flight poll rewrite a running command into a setup
-// failure, and absence is the normal state once the plan's cleanup has removed
-// the file.
+// A LAUNCH CAN BE TAKEN BACK, SO IT IS READ AGAIN ON EVERY POLL. The helper
+// publishes before it resumes the suspended child, so there is a window where
+// the fact is readable and the child has executed nothing. If the resume then
+// fails, the helper retracts the record with an explicit false, and if it cannot
+// write that either, it removes the file. See recordLaunch for how both are read.
 //
-// A report that SAYS false is different, and it revokes. The Windows helper
-// publishes the launch before it resumes the suspended child, so there is a
-// window where the fact is readable and the child has still executed nothing; if
-// the resume then fails, the helper retracts the record with an explicit false.
-// Without this, a poll that landed inside that window would hold a launch that
-// never happened, and hold it through completion, since the final read finds the
-// file cleaned away and restores what was latched.
-//
-// Which is why the observation is repeated while the command runs rather than
-// latched once. It costs one small read per poll on a wrapped plan, and every
-// unwrapped plan still does no extra work at all; a fact that can be withdrawn
-// is not one to cache.
+// It costs one small read per poll on a wrapped plan. An unwrapped plan does no
+// extra work.
 func (process *managedProcess) observeLaunch() {
-	if process.report == nil {
+	if process.report == nil || !process.ownedLaunch {
 		return
 	}
-	process.mu.Lock()
-	skip := !process.ownedLaunch
-	process.mu.Unlock()
-	if skip || process.doneClosed() {
+	process.launchMu.Lock()
+	defer process.launchMu.Unlock()
+	if process.launchSettled {
 		return
 	}
 	report, err := process.report()
-	if err != nil || report.ChildLaunched == nil {
+	process.recordLaunch(report, err)
+}
+
+// finalReport takes the last read of the report, once the helper is gone and
+// before the plan's cleanup removes the file. No poll reads the file after it, so
+// the file that the cleanup removed is never mistaken for a withdrawn launch.
+func (process *managedProcess) finalReport() (AdapterReport, error) {
+	if process.report == nil {
+		return AdapterReport{}, nil
+	}
+	process.launchMu.Lock()
+	defer process.launchMu.Unlock()
+	process.launchSettled = true
+	report, err := process.report()
+	process.recordLaunch(report, err)
+	return report, err
+}
+
+// recordLaunch keeps the answer of one report read. Caller holds launchMu.
+//
+// A report with no launch in it counts as no launch, also after one was seen:
+// every read happens before the cleanup, so the only thing that can have removed
+// a published launch is the helper withdrawing it. A read that failed says
+// nothing either way, because the helper may be halfway through writing, and
+// leaves the last answer in place.
+func (process *managedProcess) recordLaunch(report AdapterReport, err error) {
+	if err != nil || !process.ownedLaunch {
 		return
 	}
 	process.mu.Lock()
-	process.launchObserved = *report.ChildLaunched
+	process.launchObserved = report.ChildLaunched != nil && *report.ChildLaunched
 	process.mu.Unlock()
 }
 

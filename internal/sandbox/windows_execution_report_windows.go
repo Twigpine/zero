@@ -66,8 +66,7 @@ func (report *windowsExecutionReport) publish(childLaunched bool) error {
 // close releases the handle. keep is false when nothing worth reading was
 // written, and the file is discarded then, so a truncated or empty report can
 // never be read back as a launch that happened. A retracted report is worth
-// reading: an explicit false is the only answer that outranks a launch a live
-// reader has already seen.
+// reading: it says outright that a launch a live reader may have seen is void.
 func (report *windowsExecutionReport) close(keep bool) {
 	if report == nil || report.file == nil {
 		return
@@ -81,14 +80,11 @@ func (report *windowsExecutionReport) close(keep bool) {
 
 // retract replaces a published launch with an explicit denial of it.
 //
-// REMOVING THE FILE IS NOT ENOUGH, BECAUSE ABSENCE ALREADY MEANS SOMETHING
-// ELSE. The parent reads this report while the command is still running and
-// latches a launch it sees, precisely because the file is expected to be gone
-// by the time the command finishes: a normal cleanup removes it, and the
-// manager restores the launch it observed rather than reading that absence as a
-// child that never started. So a reader that looked during the window between
-// publish and resume keeps its positive no matter what is deleted afterwards.
-// An explicit false is the one answer that outranks it.
+// AN EXPLICIT FALSE IS PREFERRED OVER REMOVING THE FILE, because absence also
+// has an innocent meaning: a normal cleanup removes the report. The parent reads
+// it while the command is still running, so it may already have seen the launch
+// in the window between publish and resume, and a stated denial takes that back
+// without the reader having to work out why the file is gone.
 func (report *windowsExecutionReport) retract() error {
 	if report == nil || report.file == nil {
 		return nil
@@ -121,14 +117,11 @@ func (report *windowsExecutionReport) retract() error {
 // the record, so the report stops saying true about a child that never ran.
 //
 // RETRACTED, NOT DELETED. The publication is readable for as long as the window
-// between it and the resume lasts, and the parent reads it live: a poll landing
-// in that window latches a launch, and that latch outlives the file, because a
-// normal cleanup deletes the report too and the parent must not read that
-// deletion as a child that never started. Deleting on this path would therefore
-// leave the latched positive standing in both the live and the final result. An
-// explicit false is the one answer that revokes it, so the returned flag keeps
-// the file when the retraction was written. If it could not be written the file
-// is discarded after all, which is no worse than before.
+// between it and the resume lasts, and the parent reads it live, so a poll
+// landing in that window has already seen a launch. The returned flag keeps the
+// file when the explicit false was written. If it could not be written, the file
+// is discarded, and the parent's process manager reads its absence before the
+// plan's cleanup as a launch that was withdrawn.
 func publishThenResume(report *windowsExecutionReport, resume func() error) (keep bool, err error) {
 	if err := report.publish(true); err != nil {
 		return false, fmt.Errorf("record sandboxed child launch: %w", err)
