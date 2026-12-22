@@ -144,6 +144,43 @@ func TestStdioClientUsesTypedMCPExecutionOrigin(t *testing.T) {
 	}
 }
 
+func TestWaitOrKill(t *testing.T) {
+	exitErr, denied := errors.New("exit status 3"), errors.New("TerminateProcess: Access is denied.")
+	for _, test := range []struct {
+		name             string
+		exitsFirst       bool
+		waitErr, killErr error
+		want             error
+	}{
+		{name: "clean exit in time", exitsFirst: true},
+		{name: "failed exit in time", exitsFirst: true, waitErr: exitErr, want: exitErr},
+		{name: "killed", waitErr: errors.New("signal: killed")},
+		{name: "clean exit just before the kill", killErr: denied},
+		{name: "failed exit just before the kill", waitErr: exitErr, killErr: denied, want: exitErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			killed := make(chan struct{})
+			timeout := time.Millisecond
+			if test.exitsFirst {
+				timeout = time.Minute
+			}
+			wait := func() error {
+				if !test.exitsFirst {
+					<-killed
+				}
+				return test.waitErr
+			}
+			kill := func() error {
+				close(killed)
+				return test.killErr
+			}
+			if err := waitOrKill(wait, kill, timeout); err != test.want {
+				t.Fatalf("waitOrKill() = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
+
 func TestStdioClientCloseAllowsConcurrentCallers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
