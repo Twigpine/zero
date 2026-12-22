@@ -102,6 +102,7 @@ type responsesRequest struct {
 	Reasoning          *responsesReasoning `json:"reasoning,omitempty"`
 	ServiceTier        string              `json:"service_tier,omitempty"`
 	PromptCacheKey     string              `json:"prompt_cache_key,omitempty"`
+	Include            []string            `json:"include,omitempty"`
 }
 
 // responsesReasoning carries the reasoning controls for the Responses API. The
@@ -116,11 +117,15 @@ type responsesReasoning struct {
 }
 
 // inputItem is one element of the Responses `input` array. The Type field
-// dispatches between message / function_call / function_call_output.
+// dispatches between message / reasoning / function_call / function_call_output.
 type inputItem struct {
 	Type    string        `json:"type"`
 	Role    string        `json:"role,omitempty"`
 	Content []contentItem `json:"content,omitempty"`
+	Phase   string        `json:"phase,omitempty"`
+	// reasoning fields
+	Summary          json.RawMessage `json:"summary,omitempty"`
+	EncryptedContent string          `json:"encrypted_content,omitempty"`
 	// function_call fields
 	ID        string `json:"id,omitempty"`
 	CallID    string `json:"call_id,omitempty"`
@@ -176,6 +181,11 @@ type itemPayload struct {
 	Arguments string `json:"arguments,omitempty"`
 	Input     string `json:"input,omitempty"`
 	Status    string `json:"status,omitempty"`
+	// message fields
+	Phase string `json:"phase,omitempty"`
+	// reasoning fields
+	Summary          json.RawMessage `json:"summary,omitempty"`
+	EncryptedContent string          `json:"encrypted_content,omitempty"`
 }
 
 type responsePayload struct {
@@ -244,55 +254,21 @@ func (builder *toolCallBuilder) forwardInput(ctx context.Context, events chan<- 
 // event has been emitted. It is the Responses-API equivalent of the
 // chat-completions toolState in provider.go.
 type responsesState struct {
-	toolCalls  map[string]*toolCallBuilder
-	toolOrder  []string
-	text       strings.Builder
-	responseID string
-	usage      *usagePayload
-	emitted    bool
-	done       bool
+	toolCalls map[string]*toolCallBuilder
+	toolOrder []string
+	text      strings.Builder
+	// order lists the finished output items; textRecorded is how much of text
+	// it already covers. See codex_replay.go.
+	order        []outputEntry
+	textRecorded int
+	responseID   string
+	usage        *usagePayload
+	emitted      bool
+	done         bool
 }
 
 func newResponsesState() *responsesState {
 	return &responsesState{toolCalls: map[string]*toolCallBuilder{}}
-}
-
-func (state *responsesState) outputInputItems() []inputItem {
-	items := make([]inputItem, 0, len(state.toolOrder)+1)
-	if state.text.Len() > 0 {
-		items = append(items, inputItem{
-			Type:    "message",
-			Role:    "assistant",
-			Content: []contentItem{{Type: "output_text", Text: state.text.String()}},
-		})
-	}
-	for _, key := range state.toolOrder {
-		builder := state.toolCalls[key]
-		if builder == nil || builder.ID == "" || builder.Name == "" {
-			continue
-		}
-		callID := builder.CallID
-		if callID == "" {
-			callID = builder.ID
-		}
-		itemType := "function_call"
-		if builder.Freeform {
-			itemType = "custom_tool_call"
-		}
-		item := inputItem{
-			Type:   itemType,
-			ID:     builder.ID,
-			CallID: callID,
-			Name:   builder.Name,
-		}
-		if builder.Freeform {
-			item.Input = builder.Arguments.String()
-		} else {
-			item.Arguments = builder.Arguments.String()
-		}
-		items = append(items, item)
-	}
-	return items
 }
 
 // buildResponsesRequest converts a runtime CompletionRequest into the
@@ -309,6 +285,7 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 		ParallelToolCalls: true,
 		MaxOutputTokens:   p.inner.maxTokens,
 		PromptCacheKey:    request.PromptCacheKey,
+		Include:           []string{"reasoning.encrypted_content"},
 	}
 	instructions := []string{}
 	customCallIDs := map[string]string{}
@@ -321,7 +298,7 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 		case zeroruntime.MessageRoleUser:
 			req.Input = append(req.Input, p.userInputItem(msg))
 		case zeroruntime.MessageRoleAssistant:
-			items, err := p.assistantInputItems(msg)
+			items, err := assistantInputItems(msg)
 			if err != nil {
 				return nil, err
 			}
@@ -418,16 +395,11 @@ func (p *CodexProvider) userInputItem(msg zeroruntime.Message) inputItem {
 // `message` (text-only) or a `message` followed by one `function_call`
 // per tool call. Tool-call IDs use ToolCall.ID directly — Responses
 // accepts `id` and `call_id` interchangeably, and the runtime already
-// guarantees non-empty IDs at construction time.
-func (p *CodexProvider) assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
-	items := []inputItem{}
-	if msg.Content != "" {
-		items = append(items, inputItem{
-			Type:    "message",
-			Role:    "assistant",
-			Content: []contentItem{{Type: "output_text", Text: msg.Content}},
-		})
-	}
+// guarantees non-empty IDs at construction time. When the turn carries the
+// recorded order of its response, that order is used instead, together with the
+// reasoning items and message phases in it.
+func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
+	calls := make([]inputItem, 0, len(msg.ToolCalls))
 	for _, tc := range msg.ToolCalls {
 		if tc.ID == "" {
 			return nil, errors.New("codex provider: assistant tool call missing id")
@@ -454,9 +426,16 @@ func (p *CodexProvider) assistantInputItems(msg zeroruntime.Message) ([]inputIte
 		} else {
 			item.Arguments = tc.Arguments
 		}
-		items = append(items, item)
+		calls = append(calls, item)
 	}
-	return items, nil
+	if items, ok := orderedInputItems(msg, calls); ok {
+		return items, nil
+	}
+	items := make([]inputItem, 0, len(calls)+1)
+	if msg.Content != "" {
+		items = append(items, assistantTextItem(msg.Content, ""))
+	}
+	return append(items, calls...), nil
 }
 
 // streamResponses sends the prebuilt Responses body, parses the typed SSE
@@ -803,15 +782,27 @@ func (p *CodexProvider) handleToolInputDelta(
 // handleOutputItemDone finalizes a tool call when the item type is
 // function_call. The accumulated arguments and the (possibly late)
 // function name are written to the builder before StreamEventToolCallEnd
-// is emitted. A non-function_call done event (typically the assistant
-// `message` that wraps the text) is a no-op for the runtime.
+// is emitted. A finished reasoning item or assistant `message` produces no
+// event of its own; it is recorded for the next request. Other item types are
+// ignored.
 func (p *CodexProvider) handleOutputItemDone(
 	ctx context.Context,
 	event *responsesEvent,
 	state *responsesState,
 	events chan<- zeroruntime.StreamEvent,
 ) {
-	if event.Item == nil || (event.Item.Type != "function_call" && event.Item.Type != "custom_tool_call") {
+	if event.Item == nil {
+		return
+	}
+	switch event.Item.Type {
+	case "function_call", "custom_tool_call":
+	case "reasoning":
+		state.recordReasoning(event.Item)
+		return
+	case "message":
+		state.recordMessage(event.Item.Phase)
+		return
+	default:
 		return
 	}
 	key := p.toolCallKey(event)
@@ -856,6 +847,9 @@ func (p *CodexProvider) handleOutputItemDone(
 		ToolCallID: key,
 		ToolName:   builder.Name,
 	})
+	if !builder.ended {
+		state.recordCall(key)
+	}
 	builder.ended = true
 	state.emitted = true
 }
@@ -931,7 +925,11 @@ func (p *CodexProvider) handleTerminalResponse(
 		state.done = true
 		return false
 	}
-	providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, ResponseID: event.Response.ID})
+	providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+		Type:            zeroruntime.StreamEventDone,
+		ResponseID:      event.Response.ID,
+		ReasoningBlocks: state.replayBlocks(),
+	})
 	state.done = true
 	return false
 }
