@@ -8,7 +8,7 @@ import (
 )
 
 const reconnectedNote = "[zero] The connection to this MCP server was lost earlier, so Zero opened a new one. " +
-	"Anything the server kept in memory for the old connection is gone."
+	"Anything the server kept in memory for the old connection may be gone."
 
 // reconnectingClient keeps a server usable for the whole session. A local server
 // can exit and an event stream can drop. Neither comes back by itself, so without
