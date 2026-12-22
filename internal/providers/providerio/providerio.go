@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -545,13 +546,44 @@ func looksLikeToken(w string) bool {
 	return strings.ContainsAny(w, "0123456789")
 }
 
-// Redact removes known API-key and bearer-token forms from provider messages.
-func Redact(message string, secrets ...string) string {
-	for _, secret := range secrets {
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
+// minHeaderSecretLength is the shortest custom header value treated as a
+// credential when the header's name does not suggest one. Built-in headers carry
+// values as short as "zero", and masking those would garble ordinary messages.
+const minHeaderSecretLength = 8
+
+// CredentialValues returns the configured values an error must not repeat: the
+// API key, the auth header value and the custom header values. A server may
+// quote only the token of a value such as "Token abc", so the part after the
+// scheme is listed too.
+func CredentialValues(apiKey, authHeaderValue string, customHeaders map[string]string) []string {
+	values := []string{strings.TrimSpace(apiKey)}
+	add := func(value string, credential bool) {
+		value = strings.TrimSpace(value)
+		if credential || len(value) >= minHeaderSecretLength {
+			values = append(values, value)
+		}
+		if fields := strings.Fields(value); len(fields) == 2 && (credential || looksLikeToken(fields[1])) {
+			values = append(values, fields[1])
 		}
 	}
+	add(authHeaderValue, true)
+	for name, value := range customHeaders {
+		add(value, credentialHeaderName(name))
+	}
+	return values
+}
+
+func credentialHeaderName(name string) bool {
+	if redaction.IsSensitiveKey(name, redaction.Options{}) {
+		return true
+	}
+	name = strings.ToLower(name)
+	return strings.Contains(name, "auth") || strings.Contains(name, "key") || strings.Contains(name, "token")
+}
+
+// Redact removes known API-key and bearer-token forms from provider messages.
+func Redact(message string, secrets ...string) string {
+	message = redaction.RedactSecretValues(message, secrets...)
 	words := strings.Fields(message)
 	for index := 0; index < len(words)-1; index++ {
 		// Only redact the word after "Bearer" when it is actually token-shaped, so the

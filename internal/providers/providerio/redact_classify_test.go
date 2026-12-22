@@ -2,6 +2,7 @@ package providerio
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -47,5 +48,31 @@ func TestClassifiedErrorCuratesAuthFailure(t *testing.T) {
 	// 403 also curated.
 	if got := ClassifiedError(http.StatusForbidden, "forbidden"); !strings.Contains(got, "zero setup") {
 		t.Errorf("403 should also be curated, got %q", got)
+	}
+}
+
+func TestCredentialValues(t *testing.T) {
+	values := CredentialValues(" sk-key ", "Token abc", map[string]string{
+		"X-Api-Key":           "k1",
+		"Proxy-Authorization": "Basic dXNlcjpwYXNz",
+		"X-Upstream":          "Bearer 0123456789abcdef",
+		"X-Title":             "Zero Assistant",
+		"X-Integration":       "zero",
+		"X-Client-Secret":     "s1",
+		"X-Auth":              "a1",
+		"X-Token-Id":          "t1",
+		"X-Empty-Token":       " ",
+	})
+	slices.Sort(values)
+	want := []string{
+		"", "0123456789abcdef", "Basic dXNlcjpwYXNz", "Bearer 0123456789abcdef", "Token abc",
+		"Zero Assistant", "a1", "abc", "dXNlcjpwYXNz", "k1", "s1", "sk-key", "t1",
+	}
+	if !slices.Equal(values, want) {
+		t.Fatalf("CredentialValues = %q, want %q", values, want)
+	}
+	const help = "Zero is non-zero exit; run `zero setup`"
+	if got := Redact(help, values...); got != help {
+		t.Errorf("Redact masked ordinary words: %q", got)
 	}
 }

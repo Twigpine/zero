@@ -819,23 +819,10 @@ func redactBaseURL(baseURL string, profile config.ProviderProfile) string {
 }
 
 func redact(message string, profile config.ProviderProfile) string {
-	secrets := providerSecrets(profile)
+	secrets := providerio.CredentialValues(profile.APIKey, profile.AuthHeaderValue, profile.CustomHeaders)
 	return redaction.RedactString(providerio.Redact(message, secrets...), redaction.Options{
 		ExtraSecretValues: secrets,
 	})
-}
-
-func providerSecrets(profile config.ProviderProfile) []string {
-	secrets := []string{profile.APIKey, profile.AuthHeaderValue}
-	if fields := strings.Fields(profile.AuthHeaderValue); len(fields) == 2 {
-		secrets = append(secrets, fields[1])
-	}
-	for _, value := range profile.CustomHeaders {
-		if strings.TrimSpace(value) != "" {
-			secrets = append(secrets, value)
-		}
-	}
-	return secrets
 }
 
 func credentialDetails(profile config.ProviderProfile) map[string]any {
