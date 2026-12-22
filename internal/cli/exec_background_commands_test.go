@@ -22,8 +22,8 @@ import (
 )
 
 // holdConnectionArg makes this test binary the command a run leaves behind (see
-// TestMain). It connects to the test and stays, so the connection closes when
-// the process ends.
+// TestMain). It connects to the test and stays until the test hangs up, so the
+// connection closes when the process ends, and a failed test leaves no process.
 const holdConnectionArg = "--zero-test-hold-connection"
 
 func holdConnection(address string) int {
@@ -33,7 +33,7 @@ func holdConnection(address string) int {
 		return 1
 	}
 	defer conn.Close()
-	time.Sleep(2 * time.Minute)
+	_, _ = io.Copy(io.Discard, conn)
 	return 0
 }
 
@@ -92,6 +92,11 @@ func TestRunExecStopsItsBackgroundCommandsBeforeItReleasesTheWorktree(t *testing
 		return resolved, err
 	}
 	var conn net.Conn
+	t.Cleanup(func() {
+		if conn != nil {
+			conn.Close()
+		}
+	})
 	deps.newProvider = func(config.ProviderProfile) (zeroruntime.Provider, error) {
 		return backgroundCommandProvider{
 			toolCallingExecProvider: toolCallingExecProvider{toolCallID: "c1", toolName: "exec_command", arguments: string(arguments), answer: "the server is running"},
@@ -102,14 +107,18 @@ func TestRunExecStopsItsBackgroundCommandsBeforeItReleasesTheWorktree(t *testing
 	deps.prepareWorktree = func(context.Context, worktrees.Options) (worktrees.Result, error) {
 		return worktrees.Result{Path: cwd, LockAcquired: true}, nil
 	}
-	released, stopped := false, false
+	var stdout, stderr bytes.Buffer
+	const notice = "zero: background commands still running at the end of the run, now stopped: 1\n"
+	released, reported, stopped := false, false, false
 	deps.releaseWorktree = func(context.Context, worktrees.Options, string) error {
 		released = true
+		// The notice is written once the command has ended, so it has to be there
+		// already. The connection then shows that this is true.
+		reported = strings.Contains(stderr.String(), notice)
 		stopped = conn != nil && connectionEnded(conn)
 		return nil
 	}
 
-	var stdout, stderr bytes.Buffer
 	exitCode := runWithDeps([]string{"exec", "--worktree", "--permission-mode", "full-auto", "--no-completion-gate", "start the server"}, &stdout, &stderr, deps)
 	if exitCode != exitSuccess || !strings.Contains(stdout.String(), "the server is running") {
 		t.Fatalf("exit code = %d, stdout = %q, stderr = %q", exitCode, stdout.String(), stderr.String())
@@ -117,16 +126,15 @@ func TestRunExecStopsItsBackgroundCommandsBeforeItReleasesTheWorktree(t *testing
 	if !released {
 		t.Fatal("the worktree was not released")
 	}
+	if !reported {
+		t.Errorf("the checkout was released before the command was reported as stopped: stderr = %q, want %q", stderr.String(), notice)
+	}
 	if !stopped {
 		t.Error("the background command was still running when the checkout was released")
-	}
-	if want := "zero: background commands still running at the end of the run, now stopped: 1\n"; !strings.Contains(stderr.String(), want) {
-		t.Errorf("stderr = %q, want %q", stderr.String(), want)
 	}
 }
 
 func connectionEnded(conn net.Conn) bool {
-	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, err := io.ReadFull(conn, make([]byte, 1))
 	return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
