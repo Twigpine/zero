@@ -264,6 +264,10 @@ unrecognized name can still be inherited. Zero applies each MCP server's
 explicit `env` settings after filtering the host environment. The execution
 backend can further restrict those settings.
 
+A tool call that gets no answer within five minutes fails, and the model is told that it may still have taken effect. Set `"toolTimeoutSeconds"` on a server whose tools need longer (up to 86400, one day).
+
+If an `http` server restarts and no longer knows Zero's session, Zero opens a new session and repeats the refused call. `stdio` and `sse` servers are not reconnected: restart Zero after one of them goes away.
+
 Project MCP config remains supported for shared team servers, but a project layer
 that changes an existing server's target (`url`, `command`, or `args`) does not
 inherit user credentials. Clear or replace `headers`, `env`, or `oauth` explicitly,

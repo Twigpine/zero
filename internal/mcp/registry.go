@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -19,6 +20,12 @@ import (
 // network) cannot delay the first model response. Servers connect concurrently,
 // so total startup cost is the slowest reachable server, not the sum.
 const defaultConnectTimeout = 8 * time.Second
+
+// defaultToolTimeout bounds one MCP tool call when the server's config sets no
+// limit of its own. Without a bound, a server that accepts a call and never
+// answers holds the run until the user interrupts it, and a headless run
+// forever.
+const defaultToolTimeout = 5 * time.Minute
 
 type RegisterOptions struct {
 	PermissionStore *PermissionStore
@@ -318,11 +325,22 @@ func (tool registryTool) MCPServerName() string {
 }
 
 func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Result {
-	result, err := tool.client.CallTool(ctx, tool.remote.Name, args)
+	limit := tool.server.ToolTimeout
+	if limit <= 0 {
+		limit = defaultToolTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	result, err := tool.client.CallTool(callCtx, tool.remote.Name, args)
 	if err != nil {
+		reason := err.Error()
+		if ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			reason = fmt.Sprintf("no answer within %s, so Zero stopped waiting. The call may still take effect on the server; check before calling it again. "+
+				"To wait longer, set \"toolTimeoutSeconds\" for this MCP server in config.json.", limit)
+		}
 		return tools.Result{
 			Status: tools.StatusError,
-			Output: "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + err.Error(),
+			Output: "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + reason,
 			Meta:   tool.meta(),
 		}
 	}
