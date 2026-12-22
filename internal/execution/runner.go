@@ -99,8 +99,10 @@ func (runner *Runner) ExecuteCaptured(ctx context.Context, input CapturedRequest
 	// Observed HERE, from the only thing that knows: exec.Cmd sets Process only
 	// once os.StartProcess has succeeded, so this is false for a missing
 	// executable and for a context cancelled before Start, and true for anything
-	// that ran, including a later timeout or cancellation.
-	launched := prepared.Command.Process != nil
+	// that ran, including a later timeout or cancellation. RunCommand creates a
+	// Windows process suspended, so one it could not contain exists and is killed
+	// without having run anything.
+	launched := prepared.Command.Process != nil && !errors.Is(runErr, errAttachProcessTree)
 	report, reportErr := AdapterReport{}, error(nil)
 	if prepared.Report != nil {
 		report, reportErr = prepared.Report()

@@ -15,6 +15,11 @@ import (
 	"syscall"
 )
 
+// errAttachProcessTree marks a command RunCommand killed because it could not
+// contain it. Only Windows can report it, and there the process is still
+// suspended, so the command never ran.
+var errAttachProcessTree = errors.New("execution: attach process tree")
+
 // RunCommand runs a context-bound command in a retained process tree and
 // prevents inherited output handles from blocking Wait indefinitely.
 func RunCommand(ctx context.Context, command *exec.Cmd) (err error) {
@@ -54,7 +59,7 @@ func RunCommand(ctx context.Context, command *exec.Cmd) (err error) {
 	if err := tree.attach(command.Process); err != nil {
 		killErr := command.Process.Kill()
 		waitErr := command.Wait()
-		return errors.Join(fmt.Errorf("execution: attach process tree: %w", err), killErr, waitErr)
+		return errors.Join(fmt.Errorf("%w: %w", errAttachProcessTree, err), killErr, waitErr)
 	}
 	waitComplete := make(chan struct{})
 	gate := &terminationGate{}
