@@ -108,7 +108,6 @@ func snapshotWorkspaceWith(root string, maxFiles int, hash fileHasher) (map[stri
 	}
 	files := make(map[string]fileFingerprint)
 	var pending []pendingHash
-	hashedBytes := int64(0)
 	ok := true
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -143,9 +142,8 @@ func snapshotWorkspaceWith(root string, maxFiles int, hash fileHasher) (map[stri
 			return nil
 		}
 		fingerprint := fileFingerprint{Mode: info.Mode(), Size: info.Size(), ModTime: info.ModTime().UnixNano()}
-		if info.Size() <= maxHashedFileBytes && hashedBytes+info.Size() <= maxTotalHashedBytes {
-			hashedBytes += info.Size()
-			pending = append(pending, pendingHash{key: filepath.ToSlash(relative), path: path})
+		if info.Size() <= maxHashedFileBytes {
+			pending = append(pending, pendingHash{key: filepath.ToSlash(relative), path: path, size: info.Size()})
 		}
 		files[filepath.ToSlash(relative)] = fingerprint
 		return nil
@@ -158,19 +156,50 @@ func snapshotWorkspaceWith(root string, maxFiles int, hash fileHasher) (map[stri
 	return files, true
 }
 
-// pendingHash is a file whose content still has to be read.
+// pendingHash is a file that is small enough to hash.
 type pendingHash struct {
 	key  string
 	path string
-	// digest is set by the reader that took the file; hashed reports whether it
-	// could be read.
+	size int64
+	// digest and err are set by the reader that took the file, once read is set.
 	digest [sha256.Size]byte
-	hashed bool
+	err    error
+	read   bool
 }
 
-// hashPending reads the pending files side by side and adds their digests to
-// files.
+// hashPending adds the digests of the pending files to files. The first files
+// that can be read are hashed, up to maxTotalHashedBytes. Only reading a file
+// shows that it cannot be read, so the files that take its place are read in
+// another round.
 func hashPending(files map[string]fileFingerprint, pending []pendingHash, hash fileHasher) {
+	for {
+		var chosen, unread []*pendingHash
+		total := int64(0)
+		for index := range pending {
+			item := &pending[index]
+			if item.err != nil || total+item.size > maxTotalHashedBytes {
+				continue
+			}
+			total += item.size
+			chosen = append(chosen, item)
+			if !item.read {
+				unread = append(unread, item)
+			}
+		}
+		if len(unread) == 0 {
+			for _, item := range chosen {
+				fingerprint := files[item.key]
+				fingerprint.Digest, fingerprint.Hashed = item.digest, true
+				files[item.key] = fingerprint
+			}
+			return
+		}
+		readPending(unread, hash)
+	}
+}
+
+// readPending reads the files side by side.
+func readPending(pending []*pendingHash, hash fileHasher) {
 	var next atomic.Int64
 	var readers sync.WaitGroup
 	for range min(snapshotReaders, len(pending)) {
@@ -183,20 +212,13 @@ func hashPending(files map[string]fileFingerprint, pending []pendingHash, hash f
 				if index >= len(pending) {
 					return
 				}
-				item := &pending[index]
-				digest, err := hash(item.path, buffer)
-				item.digest, item.hashed = digest, err == nil
+				item := pending[index]
+				item.digest, item.err = hash(item.path, buffer)
+				item.read = true
 			}
 		}()
 	}
 	readers.Wait()
-	for _, item := range pending {
-		if item.hashed {
-			fingerprint := files[item.key]
-			fingerprint.Digest, fingerprint.Hashed = item.digest, true
-			files[item.key] = fingerprint
-		}
-	}
 }
 
 func protectedObservationDirectory(name string) bool {

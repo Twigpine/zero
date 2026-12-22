@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -164,6 +165,56 @@ func TestSnapshotKeepsFilesItCannotRead(t *testing.T) {
 	for path, fingerprint := range files {
 		if readable := path != "file-004.txt"; fingerprint.Hashed != readable || (!readable && fingerprint.Digest != [sha256.Size]byte{}) {
 			t.Fatalf("%s: hashed=%v digest=%x", path, fingerprint.Hashed, fingerprint.Digest)
+		}
+	}
+}
+
+// Only the first 32 MiB that can be read are hashed. Files that cannot be read
+// must not use that up, or a rewrite of a later file with the same size and time
+// goes unnoticed.
+func TestSnapshotUnreadableFilesLeaveTheHashLimitAlone(t *testing.T) {
+	const fits = maxTotalHashedBytes / maxHashedFileBytes
+	root := t.TempDir()
+	create := func(name string, size int64) {
+		t.Helper()
+		file, err := os.Create(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(file.Truncate(size), file.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two full rounds of files that cannot be read, then one byte more than fits.
+	for index := range 2 * fits {
+		create(fmt.Sprintf("a-locked-%02d.bin", index), maxHashedFileBytes)
+	}
+	for index := range fits {
+		create(fmt.Sprintf("b-open-%02d.bin", index), maxHashedFileBytes)
+	}
+	create("c-last.txt", 1)
+
+	var mu sync.Mutex
+	reads := make(map[string]int)
+	files, ok := snapshotWorkspaceWith(root, maxObservedFiles, func(path string, _ []byte) ([sha256.Size]byte, error) {
+		name := filepath.Base(path)
+		mu.Lock()
+		defer mu.Unlock()
+		reads[name]++
+		if strings.HasPrefix(name, "a-locked") {
+			return [sha256.Size]byte{}, errors.New("in use by another process")
+		}
+		return sha256.Sum256([]byte(name)), nil
+	})
+	if !ok || len(files) != 3*fits+1 {
+		t.Fatalf("snapshot has %d files, ok=%v, want %d", len(files), ok, 3*fits+1)
+	}
+	for name, fingerprint := range files {
+		if want := strings.HasPrefix(name, "b-open"); fingerprint.Hashed != want {
+			t.Errorf("%s: hashed=%v, want %v", name, fingerprint.Hashed, want)
+		}
+		if reads[name] > 1 {
+			t.Errorf("%s was read %d times", name, reads[name])
 		}
 	}
 }
