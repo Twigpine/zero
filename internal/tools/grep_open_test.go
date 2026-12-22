@@ -45,35 +45,99 @@ func TestGrepCostPerFileDoesNotGrowWithFolderDepth(t *testing.T) {
 // The walk lists a regular file, then one of its folders is replaced by a link
 // that leaves the workspace. The open has to notice.
 func TestOpenGrepFileRefusesFolderSwappedForOutsideLink(t *testing.T) {
-	workspace, root := openGrepTestRoot(t)
+	workspace, folders := openGrepTestFolders(t)
 	outside := t.TempDir()
 	writeTestFile(t, filepath.Join(outside, "file.txt"), "outside\n")
 	writeTestFile(t, filepath.Join(workspace, "sub", "file.txt"), "inside\n")
 	listed := filepath.Join(workspace, "sub", "file.txt")
 
-	if got := readGrepFile(t, root, workspace, listed); got != "sub/file.txt: inside\n" {
+	if got := readGrepFile(t, folders, workspace, listed); got != "sub/file.txt: inside\n" {
 		t.Fatalf("before the swap: %q", got)
 	}
 	if err := os.RemoveAll(filepath.Join(workspace, "sub")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(workspace, "sub")); err != nil {
-		t.Skipf("symlinks unsupported: %v", err)
-	}
-	if got := readGrepFile(t, root, workspace, listed); got != "" {
+	linkDirForTool(t, outside, filepath.Join(workspace, "sub"))
+	if got := readGrepFile(t, folders, workspace, listed); got != "" {
 		t.Fatalf("after the swap the search read a file outside the workspace: %q", got)
 	}
 }
 
-// The rooted open refuses some files that opening by path allows, for example
-// below a folder that may be entered but not listed. They are still searched.
+// The walk lists a regular file, then the file or its folder is replaced by a link
+// that stays in the workspace. The search has to treat it like a link that was
+// there from the start: report it under its target, and let the name of the target
+// decide whether it is skipped.
+func TestOpenGrepFileResolvesWhatBecameALink(t *testing.T) {
+	for _, tc := range []struct {
+		name, listed, link, target, want string
+	}{
+		{"file", "top.txt", "top.txt", "real/one.txt", "real/one.txt: one\n"},
+		{"file to a skipped one", "top.txt", "top.txt", "real/two.png", ""},
+		{"file to another folder", "sub/file.txt", "sub/file.txt", "real/one.txt", "real/one.txt: one\n"},
+		{"folder", "sub/one.txt", "sub", "real", "real/one.txt: one\n"},
+		{"folder further up", "sub/deep/one.txt", "sub", "real", "real/deep/one.txt: deep\n"},
+	} {
+		// Once with the folders of the file already open, and once without.
+		for _, entered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s entered %v", tc.name, entered), func(t *testing.T) {
+				workspace, folders := openGrepTestFolders(t)
+				for path, content := range map[string]string{
+					"real/one.txt": "one\n", "real/two.png": "two\n", "real/deep/one.txt": "deep\n",
+					"top.txt": "listed\n", "sub/file.txt": "listed\n", "sub/one.txt": "listed\n", "sub/deep/one.txt": "listed\n",
+				} {
+					writeTestFile(t, filepath.Join(workspace, filepath.FromSlash(path)), content)
+				}
+				listed := filepath.Join(workspace, filepath.FromSlash(tc.listed))
+				if entered {
+					if got := readGrepFile(t, folders, workspace, listed); got != tc.listed+": listed\n" {
+						t.Fatalf("before the swap: %q", got)
+					}
+				}
+				link := filepath.Join(workspace, filepath.FromSlash(tc.link))
+				if err := os.RemoveAll(link); err != nil {
+					t.Fatal(err)
+				}
+				// Relative, because os.Root follows no other link.
+				target, err := filepath.Rel(filepath.Dir(link), filepath.Join(workspace, filepath.FromSlash(tc.target)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, link); err != nil {
+					t.Skipf("symlinks unsupported: %v", err)
+				}
+				if got := readGrepFile(t, folders, workspace, listed); got != tc.want {
+					t.Fatalf("after the swap: %q, want %q", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// The walk leaves a folder and comes back to one above it, and folders with the
+// same name exist more than once.
+func TestOpenGrepFileFollowsTheWalkBetweenFolders(t *testing.T) {
+	workspace, folders := openGrepTestFolders(t)
+	for _, path := range []string{"a/a/f.txt", "a/b/a/f.txt", "a/b/f.txt", "a/f.txt", "b/a/f.txt", "f.txt", "a/a/f.txt"} {
+		writeTestFile(t, filepath.Join(workspace, filepath.FromSlash(path)), path)
+		if got := readGrepFile(t, folders, workspace, filepath.Join(workspace, filepath.FromSlash(path))); got != path+": "+path {
+			t.Fatalf("%s was read as %q", path, got)
+		}
+		if want := strings.Count(path, "/") + 1; len(folders.open) != want {
+			t.Fatalf("%d folders are open at %s, want %d", len(folders.open), path, want)
+		}
+	}
+}
+
+// Going from folder to folder refuses some files that opening by path allows, for
+// example below a folder that may be entered but not listed. They are still
+// searched.
 func TestOpenGrepFileFallsBackToThePath(t *testing.T) {
-	workspace, root := openGrepTestRoot(t)
+	workspace, folders := openGrepTestFolders(t)
 	writeTestFile(t, filepath.Join(workspace, "sub", "file.txt"), "inside\n")
-	if err := root.Close(); err != nil {
+	if err := folders.open[0].root.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := readGrepFile(t, root, workspace, filepath.Join(workspace, "sub", "file.txt")); got != "sub/file.txt: inside\n" {
+	if got := readGrepFile(t, folders, workspace, filepath.Join(workspace, "sub", "file.txt")); got != "sub/file.txt: inside\n" {
 		t.Fatalf("got %q, want the file opened by its path", got)
 	}
 }
@@ -95,25 +159,25 @@ func TestGrepReportsLinkInsideWorkspaceUnderItsTarget(t *testing.T) {
 	}
 }
 
-func openGrepTestRoot(t *testing.T) (string, *os.Root) {
+func openGrepTestFolders(t *testing.T) (string, *grepFolders) {
 	t.Helper()
 	workspace, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := os.OpenRoot(workspace)
-	if err != nil {
-		t.Fatal(err)
+	folders := newGrepFolders(workspace)
+	if folders.open[0].root == nil {
+		t.Fatal("the workspace could not be opened")
 	}
-	t.Cleanup(func() { _ = root.Close() })
-	return workspace, root
+	t.Cleanup(folders.close)
+	return workspace, folders
 }
 
 // readGrepFile returns "path: content" for a file the search would read, and ""
 // for one it leaves out.
-func readGrepFile(t *testing.T, root *os.Root, workspace string, file string) string {
+func readGrepFile(t *testing.T, folders *grepFolders, workspace string, file string) string {
 	t.Helper()
-	handle, relative, _, ok := openGrepFile(root, workspace, file)
+	handle, relative, _, ok := openGrepFile(folders, workspace, file)
 	if !ok {
 		return ""
 	}

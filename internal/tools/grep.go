@@ -343,13 +343,10 @@ func exactGrepLineMatcher(compiled *regexp.Regexp) grepLineMatcher {
 }
 
 func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, globMatcher *regexp.Regexp, exclude readExcluder, absolutePaths bool, matcher grepLineMatcher, emit func(grepMatch) bool) error {
-	// Without this handle (nil on error) every file is resolved by path instead.
-	root, err := os.OpenRoot(resolvedRoot)
-	if err == nil {
-		defer root.Close()
-	}
-	err = walkGrepFiles(ctx, resolvedRoot, target, globMatcher, exclude, func(file string, regular bool) error {
-		opener := root
+	folders := newGrepFolders(resolvedRoot)
+	defer folders.close()
+	err := walkGrepFiles(ctx, resolvedRoot, target, globMatcher, exclude, func(file string, regular bool) error {
+		opener := folders
 		if !regular {
 			opener = nil
 		}
@@ -361,29 +358,124 @@ func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, gl
 	return err
 }
 
+// grepFolders holds the folders from the root of a search down to the one the
+// walk is in, so that a file is opened by its name in an open folder. Resolving
+// every folder above every file again took most of the time of a search on
+// Windows.
+//
+// Each step down is checked to be the listed folder or file itself and not a link
+// that took its place, so what is opened is always at its resolved path.
+type grepFolders struct {
+	// open starts with the root, and each entry is a folder in the one before it.
+	open []grepFolder
+}
+
+// grepFolder has no root when the folder could not be opened. The files in it are
+// then opened by path.
+type grepFolder struct {
+	name string // in the folder before it
+	root *os.Root
+}
+
+func newGrepFolders(resolvedRoot string) *grepFolders {
+	root, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		root = nil
+	}
+	return &grepFolders{open: []grepFolder{{root: root}}}
+}
+
+func (folders *grepFolders) close() {
+	folders.keep(0)
+}
+
+// keep closes every folder after the first count.
+func (folders *grepFolders) keep(count int) {
+	for _, folder := range folders.open[count:] {
+		if folder.root != nil {
+			_ = folder.root.Close()
+		}
+	}
+	folders.open = folders.open[:count]
+}
+
+// openFile opens a regular file that the walk listed. inRoot is its path relative
+// to the root. It returns nil for a file that has to be opened by path: one that
+// is a link by now, or that an open folder does not give access to, which needs
+// read permission on every folder above the file.
+func (folders *grepFolders) openFile(inRoot string) *os.File {
+	names := strings.Split(inRoot, string(filepath.Separator))
+	last := len(names) - 1
+	depth := 0
+	for depth < last && depth+1 < len(folders.open) && folders.open[depth+1].name == names[depth] {
+		depth++
+	}
+	folders.keep(depth + 1)
+	for ; depth < last; depth++ {
+		folders.open = append(folders.open, grepFolder{names[depth], openListedFolder(folders.open[depth].root, names[depth])})
+	}
+	return openListedFile(folders.open[last].root, names[last])
+}
+
+// openListedFolder opens a folder by its name in parent, or returns nil. A Root
+// follows a link that stays below it, so the opened folder is compared with what
+// the name stands for.
+func openListedFolder(parent *os.Root, name string) *os.Root {
+	if parent == nil {
+		return nil
+	}
+	folder, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil
+	}
+	if opened, err := folder.Stat("."); err != nil || !isListedEntry(parent, name, opened) {
+		_ = folder.Close()
+		return nil
+	}
+	return folder
+}
+
+// openListedFile is openListedFolder for a file.
+func openListedFile(parent *os.Root, name string) *os.File {
+	if parent == nil {
+		return nil
+	}
+	file, err := parent.Open(name)
+	if err != nil {
+		return nil
+	}
+	if opened, err := file.Stat(); err != nil || !isListedEntry(parent, name, opened) {
+		_ = file.Close()
+		return nil
+	}
+	return file
+}
+
+// isListedEntry reports whether name in parent is the opened file or folder
+// itself. Lstat describes a link and not its target, so a link never is.
+func isListedEntry(parent *os.Root, name string, opened os.FileInfo) bool {
+	listed, err := parent.Lstat(name)
+	return err == nil && os.SameFile(listed, opened)
+}
+
 // openGrepFile opens a candidate and returns it with its clean, slash-separated
 // path relative to the root and its absolute symlink-resolved path. ok is false
 // when the file is skipped, unreadable or outside the root.
 //
-// A caller passes root only for a regular file the walk listed. The walk starts
-// at a resolved folder and never descends into a link, so the path of such a file
-// is already its resolved path. root enforces the boundary while it opens the
-// file, also when a folder is swapped for a link during the search, so there is
-// no need to resolve every folder above every file again. On Windows that took
-// most of the time of a search.
-func openGrepFile(root *os.Root, resolvedRoot string, file string) (handle *os.File, relative string, resolvedPath string, ok bool) {
-	if root != nil {
+// A caller passes folders only for a regular file the walk listed. The walk
+// starts at a resolved folder and never descends into a link, so the path of such
+// a file is already its resolved path unless something changed since. folders
+// notices that, and the file is then resolved by path like a link.
+func openGrepFile(folders *grepFolders, resolvedRoot string, file string) (handle *os.File, relative string, resolvedPath string, ok bool) {
+	if folders != nil {
 		if inRoot, err := filepath.Rel(resolvedRoot, file); err == nil {
 			relative = filepath.ToSlash(inRoot)
 			if shouldSkipWorkspaceFile(relative) {
 				return nil, "", "", false
 			}
-			if handle, err := root.Open(inRoot); err == nil {
+			if handle := folders.openFile(inRoot); handle != nil {
 				return handle, relative, file, true
 			}
-			// root is stricter than opening by path: it needs read permission on
-			// the folders in between and refuses every Windows reparse point. The
-			// path below decides about those files as it does for links.
 		}
 	}
 
@@ -400,8 +492,8 @@ func openGrepFile(root *os.Root, resolvedRoot string, file string) (handle *os.F
 	return handle, relative, resolvedPath, true
 }
 
-func scanGrepFile(ctx context.Context, root *os.Root, resolvedRoot string, absolutePaths bool, file string, matcher grepLineMatcher, emit func(grepMatch) bool) error {
-	handle, fileLabel, resolvedPath, ok := openGrepFile(root, resolvedRoot, file)
+func scanGrepFile(ctx context.Context, folders *grepFolders, resolvedRoot string, absolutePaths bool, file string, matcher grepLineMatcher, emit func(grepMatch) bool) error {
+	handle, fileLabel, resolvedPath, ok := openGrepFile(folders, resolvedRoot, file)
 	if !ok {
 		return nil
 	}
