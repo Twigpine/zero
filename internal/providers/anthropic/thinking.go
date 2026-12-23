@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/providers/providerio"
 )
 
 // versionPattern finds the version in ids such as claude-opus-4-5-20251101,
@@ -101,15 +103,93 @@ func (provider *Provider) setThinking(request *messagesRequest, effort string, a
 // budget. Errors about other parts of the thinking, such as a changed signature,
 // or about the level stay errors. The body can still be read afterwards.
 func refusesThinkingType(response *http.Response) bool {
-	if response.StatusCode != http.StatusBadRequest {
-		return false
-	}
-	body, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
-	_ = response.Body.Close()
-	response.Body = io.NopCloser(bytes.NewReader(body))
-	message := strings.ToLower(string(body))
+	message := badRequestMessage(response)
 	return strings.Contains(message, "thinking.type") ||
 		(strings.Contains(message, "adaptive") && strings.Contains(message, "thinking")) ||
 		strings.Contains(message, "not support the effort parameter") ||
 		(strings.Contains(message, "output_config") && strings.Contains(message, "extra inputs"))
+}
+
+// refusesStaleThinking reports whether the server refused the request because the
+// system prompt, the tools or a message before a replayed thinking block is not
+// what it was when the model wrote the block. Zero causes that when it loads a
+// tool, prunes an old tool result or compacts the conversation. Only this
+// sentence of the error is documented as stable.
+func refusesStaleThinking(response *http.Response) bool {
+	return strings.Contains(badRequestMessage(response), "the block is bound to a different conversation")
+}
+
+// refusesDropSetting reports whether the server refused the request because it
+// does not know the setting of dropStaleThinking or its beta value. That can
+// happen after another one has taken it, for example behind a gateway.
+func refusesDropSetting(response *http.Response) bool {
+	message := badRequestMessage(response)
+	return (strings.Contains(message, "block_binding") || strings.Contains(message, bindingBeta)) && !refusesStaleThinking(response)
+}
+
+// badRequestMessage returns the body of a 400 answer in lower case, or "" for any
+// other answer. The body can still be read afterwards.
+func badRequestMessage(response *http.Response) string {
+	if response.StatusCode != http.StatusBadRequest {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
+	_ = response.Body.Close()
+	response.Body = io.NopCloser(bytes.NewReader(body))
+	return strings.ToLower(string(body))
+}
+
+const (
+	betaHeader = "anthropic-beta"
+	// bindingBeta allows thinking.block_binding. A server that does not know a beta
+	// may refuse the request, so it only goes to one that refused stale thinking.
+	bindingBeta = "thinking-binding-controls-2026-08-01"
+)
+
+// dropStaleThinking asks the server to leave out the thinking blocks whose history
+// changed instead of refusing the request. The server knows which ones these are,
+// so all other blocks stay. It reports whether that was not asked for already.
+func (request *messagesRequest) dropStaleThinking() bool {
+	if request.Thinking == nil {
+		// The setting needs a type. A model that makes this check thinks this way
+		// without being asked.
+		request.Thinking = &thinkingConfig{Type: "adaptive"}
+	}
+	if request.Thinking.BlockBinding != nil {
+		return false
+	}
+	request.Thinking.BlockBinding = &blockBinding{PrefixMismatch: "drop_block"}
+	return true
+}
+
+// keepStaleThinking undoes dropStaleThinking. It reports whether there was
+// something to undo.
+func (request *messagesRequest) keepStaleThinking() bool {
+	if request.Thinking == nil || request.Thinking.BlockBinding == nil {
+		return false
+	}
+	request.Thinking.BlockBinding = nil
+	if request.Thinking.Type == "adaptive" && request.OutputConfig == nil {
+		request.Thinking = nil // without an effort it was only there for the setting
+	}
+	return true
+}
+
+// withBeta adds a value to the beta header. A configured header replaces the one
+// the provider sets, so its values are moved there and kept.
+func withBeta(customHeaders map[string]string, beta, value string) (map[string]string, string) {
+	customHeaders = providerio.CopyHeaders(customHeaders)
+	for name, configured := range customHeaders {
+		if strings.EqualFold(strings.TrimSpace(name), betaHeader) {
+			beta = strings.TrimSpace(configured)
+			delete(customHeaders, name)
+		}
+	}
+	switch {
+	case beta == "":
+		beta = value
+	case !strings.Contains(beta, value):
+		beta += "," + value
+	}
+	return customHeaders, beta
 }

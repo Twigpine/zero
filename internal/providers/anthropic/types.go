@@ -24,8 +24,15 @@ type messagesRequest struct {
 // thinkingConfig requests extended thinking: "enabled" with a token budget, or
 // "adaptive" with output_config.effort. See expectsAdaptiveThinking.
 type thinkingConfig struct {
-	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens,omitempty"`
+	Type         string        `json:"type"`
+	BudgetTokens int           `json:"budget_tokens,omitempty"`
+	BlockBinding *blockBinding `json:"block_binding,omitempty"`
+}
+
+// blockBinding says what the server does with a replayed thinking block when the
+// history before it has changed. It needs bindingBeta.
+type blockBinding struct {
+	PrefixMismatch string `json:"prefix_mismatch_behavior"`
 }
 
 type outputConfig struct {
