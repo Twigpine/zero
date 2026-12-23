@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/testutil"
 )
 
 func runGitForScratchTest(t *testing.T, dir string, args ...string) {
@@ -15,6 +17,7 @@ func runGitForScratchTest(t *testing.T, dir string, args ...string) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
+	testutil.ClearGitLocation(t)
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",

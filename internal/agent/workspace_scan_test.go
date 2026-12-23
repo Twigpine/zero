@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/testutil"
+	"github.com/Twigpine/zero/internal/workspaceindex"
 )
 
 func scanWorkspace(t *testing.T) string {
@@ -17,6 +21,7 @@ func scanWorkspace(t *testing.T) string {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	testutil.ClearGitLocation(t)
 	if output, err := exec.Command("git", "-C", root, "init").CombinedOutput(); err != nil {
 		t.Skipf("git init: %v: %s", err, output)
 	}
@@ -88,5 +93,18 @@ func TestSystemPromptIsTheSameWithAnEarlierScan(t *testing.T) {
 	defer scan.Stop()
 	if early, late := buildSystemPrompt(Options{Cwd: root, WorkspaceScan: scan}), buildSystemPrompt(Options{Cwd: root}); early != late {
 		t.Errorf("prompts differ\nwith an earlier scan:\n%s\nwithout:\n%s", early, late)
+	}
+}
+
+func TestBothWalksEndWithTheScan(t *testing.T) {
+	root := scanWorkspace(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	ignored := workspaceindex.LookUpIgnored(ctx, root)
+	cancel()
+	if seed := workspaceSeedContext(root, ignored); seed != "" {
+		t.Errorf("the workspace was walked for the seed after the scan was stopped:\n%s", seed)
+	}
+	if repoMap := repoMapContext(root, ignored); repoMap != "" {
+		t.Errorf("the workspace was walked for the repo map after the scan was stopped:\n%s", repoMap)
 	}
 }

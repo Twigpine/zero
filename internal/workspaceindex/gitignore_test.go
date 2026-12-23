@@ -2,6 +2,7 @@ package workspaceindex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/gitsafe"
+	"github.com/Twigpine/zero/internal/testutil"
 )
 
 // isolateGitConfig keeps the git child processes away from the developer's real global and
@@ -19,6 +21,7 @@ import (
 // XDG_CONFIG_HOME cover older git and macOS/Windows home resolution.
 func isolateGitConfig(t *testing.T) {
 	t.Helper()
+	testutil.ClearGitLocation(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -451,5 +454,38 @@ func TestScanUsesAnEarlierLookupOfTheSameRoot(t *testing.T) {
 	}
 	if want := []string{".gitignore", "skipped/x.py"}; !reflect.DeepEqual(pathsOf(got.Files), want) {
 		t.Errorf("Files=%v want %v: the lookup of another root was used", pathsOf(got.Files), want)
+	}
+}
+
+// doneAfter is a context that ends after its error was looked at a few times.
+type doneAfter struct {
+	context.Context
+	looks int
+}
+
+func (ctx *doneAfter) Err() error {
+	if ctx.looks--; ctx.looks < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// The file limit does not end the walk of a tree of directories without files.
+func TestScanEndsWithTheContextOfItsLookup(t *testing.T) {
+	root := t.TempDir()
+	for i := range 20 {
+		if err := os.Mkdir(filepath.Join(root, fmt.Sprintf("dir%02d", i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ignored := LookUpIgnored(t.Context(), root)
+	ignored.ctx = &doneAfter{Context: t.Context(), looks: 5}
+
+	got, err := Scan(root, Options{MaxDepth: DefaultMaxDepth, Ignored: ignored})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Scan returned %v, want %v", err, context.Canceled)
+	}
+	if got.DirectoryCount >= 5 {
+		t.Errorf("the walk went on through %d of 20 directories", got.DirectoryCount)
 	}
 }

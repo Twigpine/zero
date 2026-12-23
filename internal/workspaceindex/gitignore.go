@@ -21,6 +21,8 @@ var checkRepository = gitsafe.Check
 
 // Ignored is what git ignores below one root, as looked up once by LookUpIgnored.
 type Ignored struct {
+	// ctx is the one the lookup was made with. It ends the scans as well.
+	ctx   context.Context
 	root  string
 	paths map[string]bool
 	// fromGit is false when git could not answer, and a scan then goes by its
@@ -32,6 +34,9 @@ type Ignored struct {
 // most of what a scan costs, so a caller that scans one root several times in a
 // row does the lookup here and passes it in Options.Ignored. It never fails:
 // without an answer from git the scans behave as they do outside a repository.
+//
+// ctx covers the scans too: once it is done, a Scan that uses the lookup stops
+// and returns its error.
 func LookUpIgnored(ctx context.Context, root string) *Ignored {
 	cleanRoot, err := absoluteRoot(root)
 	if err != nil {
@@ -39,7 +44,7 @@ func LookUpIgnored(ctx context.Context, root string) *Ignored {
 		return &Ignored{}
 	}
 	paths, fromGit := gitIgnoredPaths(ctx, cleanRoot)
-	return &Ignored{root: cleanRoot, paths: paths, fromGit: fromGit}
+	return &Ignored{ctx: ctx, root: cleanRoot, paths: paths, fromGit: fromGit}
 }
 
 // gitIgnoredPaths asks git which paths under root it considers ignored, honoring every

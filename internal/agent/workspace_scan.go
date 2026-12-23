@@ -31,9 +31,6 @@ func StartWorkspaceScan(cwd string) *WorkspaceScan {
 			return
 		}
 		ignored := workspaceindex.LookUpIgnored(ctx, scan.cwd)
-		if ctx.Err() != nil {
-			return
-		}
 		var walks sync.WaitGroup
 		walks.Go(func() { scan.seed = workspaceSeedContext(scan.cwd, ignored) })
 		walks.Go(func() { scan.repoMap = repoMapContext(scan.cwd, ignored) })
@@ -42,8 +39,9 @@ func StartWorkspaceScan(cwd string) *WorkspaceScan {
 	return scan
 }
 
-// Stop ends a scan nobody will use and waits until its git process is gone, so
-// that the workspace can be removed. It does nothing to a finished scan.
+// Stop ends a scan nobody will use, git and the walks through the workspace
+// alike, and waits until they are gone, so that the workspace can be removed. It
+// does nothing to a finished scan.
 func (scan *WorkspaceScan) Stop() {
 	scan.cancel()
 	<-scan.done

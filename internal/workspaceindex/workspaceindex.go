@@ -96,6 +96,9 @@ func Scan(root string, options Options) (Summary, error) {
 	maxDepthSeen := 0
 	truncated := false
 	walkErr := filepath.WalkDir(cleanRoot, func(current string, entry fs.DirEntry, walkErr error) error {
+		if err := lookup.ctx.Err(); err != nil {
+			return err
+		}
 		if handled, err := HandleWalkError(cleanRoot, current, entry, walkErr, &truncated); handled {
 			return err
 		}
