@@ -334,6 +334,14 @@ func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
 	if onlyReads(sub, sub) {
 		t.Error("a folder that is itself a repository is not noticed")
 	}
+	// The same with a HEAD that is a link to a branch without a commit.
+	if err := os.Remove(filepath.Join(sub, "HEAD")); err != nil {
+		t.Fatal(err)
+	}
+	linkDirForTool(t, filepath.Join(sub, "refs", "heads", "none"), filepath.Join(sub, "HEAD"))
+	if onlyReads(sub, sub) {
+		t.Error("a folder that is itself a repository is not noticed when its HEAD leads nowhere")
+	}
 }
 
 func TestOnlyReadsFollowsALinkedCheckout(t *testing.T) {

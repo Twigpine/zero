@@ -432,8 +432,9 @@ func repositoryFolder(dir string) (string, bool) {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return "", false
 		}
-		// git also takes a folder that is itself laid out like a .git folder.
-		if _, err := os.Stat(filepath.Join(dir, "HEAD")); !errors.Is(err, fs.ErrNotExist) {
+		// git also takes a folder that is itself laid out like a .git folder. There HEAD
+		// can be a link to a branch that does not exist yet.
+		if _, err := os.Lstat(filepath.Join(dir, "HEAD")); !errors.Is(err, fs.ErrNotExist) {
 			return "", false
 		}
 		parent := filepath.Dir(dir)
