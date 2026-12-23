@@ -218,6 +218,8 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 func compileSearchGlob(workspaceRoot string, folder string, displayFolder string, pattern string, exclude readExcluder) (*regexp.Regexp, error) {
 	const hint = "Name the folder to search and use a pattern relative to it"
 	slashed := filepath.ToSlash(pattern)
+	// Asked first, because filepath.Rel drops such an ending.
+	namesFolder := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
 	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(pattern) {
 		relative, err := filepath.Rel(folder, pattern)
 		if (err != nil || !filepath.IsLocal(relative)) && !filepath.IsAbs(displayFolder) {
@@ -235,7 +237,7 @@ func compileSearchGlob(workspaceRoot string, folder string, displayFolder string
 		return nil, fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
 	}
 	last := names[len(names)-1]
-	if last == "" || last == "." {
+	if namesFolder || last == "." {
 		return nil, fmt.Errorf("the pattern %s names a folder and not the files in it. %s", pattern, hint)
 	}
 	// "a//b" and "a/./b" are other spellings of "a/b", which is what the walk reports.

@@ -244,6 +244,27 @@ func TestGrepExplainsRequestedFileItDoesNotSearch(t *testing.T) {
 	}
 }
 
+// A single file is compared with the glob by its name, also when the glob is an
+// absolute path.
+func TestGrepMatchesRequestedFileWithAbsoluteGlob(t *testing.T) {
+	workspace, _ := searchPathWorkspace(t)
+	file := filepath.Join(workspace, "real", "sub", "one.txt")
+	for _, path := range []string{"real/sub/one.txt", file} {
+		for _, glob := range []string{"*.txt", file, filepath.Join(filepath.Dir(file), "*.txt")} {
+			for mode, want := range map[string]string{
+				"content":            "real/sub/one.txt:1: needle",
+				"files_with_matches": "real/sub/one.txt",
+				"count":              "1 matches found",
+			} {
+				got := NewGrepTool(workspace).Run(context.Background(), map[string]any{"pattern": "needle", "path": path, "glob": glob, "output_mode": mode})
+				if got.Status != StatusOK || !strings.HasPrefix(got.Output, want) {
+					t.Errorf("%s with glob %s, %s = %s %q, want %q", path, glob, mode, got.Status, got.Output, want)
+				}
+			}
+		}
+	}
+}
+
 // The pattern of glob and the file filter of grep are compared with paths below
 // the searched folder.
 func TestSearchGlobReachesFilesOrExplains(t *testing.T) {
@@ -280,6 +301,9 @@ func TestSearchGlobReachesFilesOrExplains(t *testing.T) {
 		{".", "real/", "", hint},
 		{".", "./", "", hint},
 		{".", filepath.ToSlash(alias) + "/", "", hint},
+		{".", filepath.ToSlash(alias) + "/real/", "", hint},
+		{".", filepath.ToSlash(alias) + "/real/.", "", hint},
+		{".", filepath.ToSlash(alias) + "/top.txt/", "", hint},
 		{".", "**/*.png", "", " leaves out files with this name or extension"},
 		// These say where to look and are answered as before.
 		{".", "real/*.txt", "", ""},
