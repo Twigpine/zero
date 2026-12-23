@@ -11,20 +11,30 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
+// promptRecordingProvider calls the named tool first, if there is one, and then
+// answers.
 type promptRecordingProvider struct {
-	requests []zeroruntime.CompletionRequest
+	tool, arguments string
+	requests        []zeroruntime.CompletionRequest
 }
 
 func (provider *promptRecordingProvider) StreamCompletion(_ context.Context, request zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
 	provider.requests = append(provider.requests, request)
-	events := make(chan zeroruntime.StreamEvent, 2)
-	events <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventText, Content: "done"}
+	events := make(chan zeroruntime.StreamEvent, 4)
+	if provider.tool != "" && len(provider.requests) == 1 {
+		events <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "call", ToolName: provider.tool}
+		events <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: "call", ArgumentsFragment: provider.arguments}
+		events <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: "call"}
+	} else {
+		events <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventText, Content: "done"}
+	}
 	events <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone}
 	close(events)
 	return events, nil
@@ -87,7 +97,7 @@ func TestExecDoesItsWorkspaceWorkWhileMCPServersConnect(t *testing.T) {
 		provider func() (zeroruntime.Provider, func() []zeroruntime.CompletionRequest)
 	}{
 		{"run", []string{"exec", "hello"}, func() (zeroruntime.Provider, func() []zeroruntime.CompletionRequest) {
-			provider := &promptRecordingProvider{}
+			provider := &promptRecordingProvider{tool: "write_file", arguments: `{"path":"new.go","content":"x"}`}
 			return provider, func() []zeroruntime.CompletionRequest { return provider.requests }
 		}},
 		{"spec draft", []string{"exec", "--use-spec", "hello"}, func() (zeroruntime.Provider, func() []zeroruntime.CompletionRequest) {
@@ -138,6 +148,48 @@ func TestExecDoesItsWorkspaceWorkWhileMCPServersConnect(t *testing.T) {
 			warning := stderr.String()
 			if !strings.Contains(warning, "_debug_late.py") || strings.Contains(warning, "_debug_early.py") {
 				t.Errorf("want a warning about _debug_late.py only, got: %s", warning)
+			}
+		})
+	}
+}
+
+// Looking for files the run left behind takes a second git status, and the end of
+// the run waits for it. A run that only read files has none to look for.
+func TestExecLooksForScratchFilesOnlyWhenItCanHaveLeftSome(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		provider promptRecordingProvider
+		hooks    []hooks.Definition
+		want     bool
+	}{
+		{name: "answer only"},
+		{name: "reads a file", provider: promptRecordingProvider{tool: "read_file", arguments: `{"path":"early.go"}`}},
+		{name: "writes a file", provider: promptRecordingProvider{tool: "write_file", arguments: `{"path":"new.go","content":"x"}`}, want: true},
+		{name: "calls an unknown tool", provider: promptRecordingProvider{tool: "no_such_tool", arguments: `{}`}, want: true},
+		{name: "has a hook", hooks: []hooks.Definition{{ID: "after", Event: hooks.EventAfterTool, Matcher: "other", Command: "true", Enabled: true}}, want: true},
+		{name: "has a disabled hook", hooks: []hooks.Definition{{ID: "after", Event: hooks.EventAfterTool, Matcher: "other", Command: "true"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			configRoot := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", configRoot)
+			writeUserHooks(t, configRoot, true, test.hooks...)
+			root := t.TempDir()
+			runGitForScratchTest(t, root, "init")
+			writeWorkspaceFile(t, root, "early.go")
+
+			// The file stands for whatever a second git status would find.
+			started := make(chan *execWorkspaceWork, 1)
+			var stdout, stderr bytes.Buffer
+			code := runWithDeps([]string{"exec", "hello"}, &stdout, &stderr, execWorkspaceWorkDeps(t, root, &test.provider, started, func() error {
+				(<-started).scratchBaseline()
+				writeWorkspaceFile(t, root, "_debug_late.py")
+				return nil
+			}))
+			if code != exitSuccess {
+				t.Fatalf("exit code %d: %s", code, stderr.String())
+			}
+			if got := strings.Contains(stderr.String(), "_debug_late.py"); got != test.want {
+				t.Errorf("looked for scratch files: %v, want %v; stderr: %s", got, test.want, stderr.String())
 			}
 		})
 	}
