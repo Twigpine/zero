@@ -701,8 +701,20 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// A turn with tool calls is progress: update guard counters before
 		// executing so the empty-turn counter resets and plan-tracking signals
 		// stay current.
-		guards.observeTurn(collected)
-		for _, call := range collected.ToolCalls {
+		//
+		// The last call of an answer that was cut off is not run. It can be
+		// incomplete even when its arguments parse: a server may close the JSON
+		// itself, and a raw patch can end between two files. It counts as a call
+		// here, but a plan in it was never set.
+		complete, observed := collected.ToolCalls, collected
+		if cutOff {
+			last := len(complete) - 1
+			complete = complete[:last]
+			observed.ToolCalls = append([]ToolCall(nil), collected.ToolCalls...)
+			observed.ToolCalls[last].Name = ""
+		}
+		guards.observeTurn(observed)
+		for _, call := range complete {
 			if call.Name == planToolName {
 				task.observe(taskStateEvent{kind: taskStateEventPlan, arguments: call.Arguments})
 			}
@@ -803,13 +815,6 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					toolResultsWithImages = append(toolResultsWithImages, sibling)
 				}
 			}
-		}
-		// The last call of an answer that was cut off is not run. It can be
-		// incomplete even when its arguments parse: a server may close the JSON
-		// itself, and a raw patch can end between two files.
-		complete := collected.ToolCalls
-		if cutOff {
-			complete = complete[:len(complete)-1]
 		}
 		for index, call := range collected.ToolCalls {
 			// When this call starts a consecutive run of >= 2 auto-allowed read-only

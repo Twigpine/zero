@@ -189,3 +189,43 @@ func TestCutOffCallsAfterCompleteOnesDoNotStopTheRun(t *testing.T) {
 		t.Fatalf("%d of %d files written, final answer %q", len(files), len(answers), result.FinalAnswer)
 	}
 }
+
+// The model reads that its new plan was not set, so the run must not decide by it
+// whether the work is done.
+func TestCutOffPlanDoesNotDecideAboutCompletion(t *testing.T) {
+	plan := func(status string) ToolCall {
+		return ToolCall{Name: planToolName, Arguments: `{"plan":[{"content":"write it","status":"` + status + `"}]}`}
+	}
+	for name, tc := range map[string]struct {
+		before, cut ToolCall
+		askedAgain  bool
+	}{
+		"open plan was cut off":     {before: plan("completed"), cut: plan("pending")},
+		"finished plan was cut off": {before: plan("pending"), cut: plan("completed"), askedAgain: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			registry := tools.NewRegistry()
+			registry.Register(tools.NewUpdatePlanTool())
+			answers := [][]zeroruntime.StreamEvent{cutOffAnswer(tc.before, tc.cut)}
+			for range 10 {
+				answers = append(answers, []zeroruntime.StreamEvent{
+					{Type: zeroruntime.StreamEventText, Content: "All done."},
+					{Type: zeroruntime.StreamEventDone},
+				})
+			}
+			provider := &mockProvider{turns: answers}
+			_, err := Run(context.Background(), "write it", provider, Options{
+				Registry:                registry,
+				PermissionMode:          PermissionModeFullAuto,
+				MaxTurns:                11,
+				RequireCompletionSignal: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if askedAgain := len(provider.requests) > 2; askedAgain != tc.askedAgain {
+				t.Errorf("asked again after \"All done.\": %v, want %v", askedAgain, tc.askedAgain)
+			}
+		})
+	}
+}

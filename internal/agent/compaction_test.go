@@ -799,6 +799,7 @@ func TestRecoverRemembersOnlyAWindowRefusal(t *testing.T) {
 	for message, want := range map[string]int{
 		"provider request error: prompt is too long":                          estimateTokens(messages),
 		"rate limit error: Too many tokens, please wait before trying again.": 10_000,
+		"provider request error: Request exceeds the maximum size":            10_000,
 	} {
 		state := newCompactionState(Options{ContextWindow: 10_000}, nil)
 		if _, _, err := state.recover(context.Background(), &mockProvider{}, messages, nil, message); err != nil {

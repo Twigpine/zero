@@ -651,11 +651,13 @@ func (state *compactionState) recover(
 	}
 	toolTokens := estimateToolDefTokens(tools)
 	// The provider accepts less than the assumed window. Compact before this size
-	// is reached again, because a run survives only one such refusal. A rate limit
-	// can read the same ("Too many tokens, please wait") but says nothing about the
-	// window.
+	// is reached again, because a run survives only one such refusal. Two others can
+	// read the same but say nothing about the window: a rate limit ("Too many tokens,
+	// please wait") and a limit in bytes ("Request exceeds the maximum size"), which
+	// images reach with few tokens.
 	refused := state.calibratedTokens(estimateTokens(messages) + toolTokens)
-	if refused < state.window && !strings.Contains(strings.ToLower(errorMessage), "rate limit error:") {
+	lowered := strings.ToLower(errorMessage)
+	if refused < state.window && !strings.Contains(lowered, "rate limit error:") && !strings.Contains(lowered, "maximum size") {
 		state.updateWindow(refused)
 	}
 
