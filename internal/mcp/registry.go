@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,12 @@ type RegisterOptions struct {
 	ConnectTimeout time.Duration
 	Execution      *execution.Runner
 	WorkspaceRoot  string
+	// SkipDefault reports whether a built-in server may be left unconnected
+	// because the run can neither show nor call its tools. It gets a tool as the
+	// server would register it and the prefix that all its tool names share. It
+	// is only asked about a server the user did not configure, and only while no
+	// approval for any server is stored.
+	SkipDefault func(example tools.Tool, namePrefix string) bool
 }
 
 // SkippedServer records an MCP server that was not registered because it could
@@ -84,6 +91,12 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 	servers, err := NormalizeConfig(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if options.SkipDefault != nil {
+		servers = slices.DeleteFunc(servers, func(server Server) bool {
+			return server.UnconfiguredDefault && !mayHoldApprovals(options.PermissionStore) &&
+				options.SkipDefault(newRegistryTool(server, RemoteTool{Name: "example"}, nil, options), registryToolNamePrefix(server.Name))
+		})
 	}
 	runtime := &Runtime{}
 	if len(servers) == 0 {
@@ -423,12 +436,15 @@ func (tool registryTool) meta() map[string]string {
 }
 
 func registryToolName(serverName string, toolName string) string {
-	serverPart := sanitizeToolNamePart(serverName)
 	toolPart := sanitizeToolNamePart(toolName)
 	if toolPart == "" {
 		toolPart = "tool"
 	}
-	return "mcp_" + serverPart + "_" + toolPart
+	return registryToolNamePrefix(serverName) + toolPart
+}
+
+func registryToolNamePrefix(serverName string) string {
+	return "mcp_" + sanitizeToolNamePart(serverName) + "_"
 }
 
 func sanitizeToolNamePart(value string) string {
@@ -453,6 +469,16 @@ func isPersistentlyApproved(store *PermissionStore, server Server, toolName stri
 		RequestedAutonomy: autonomy,
 	})
 	return err == nil && approved
+}
+
+// mayHoldApprovals reports whether the store holds any approval. A store that
+// cannot be read counts as holding one.
+func mayHoldApprovals(store *PermissionStore) bool {
+	if store == nil {
+		return false
+	}
+	grants, err := store.List()
+	return err != nil || len(grants) > 0
 }
 
 // appendServerNote joins a [zero] note to output, choosing "returned" or

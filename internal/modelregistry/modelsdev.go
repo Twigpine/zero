@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,12 +65,26 @@ type modelsDevProvider struct {
 	Models map[string]modelsDevModel `json:"models"`
 }
 
+// DecodeModelList decodes a list of models that Zero did not write. A value of an
+// unexpected type, such as a number for a name, is left out and everything around
+// it is kept, so that one odd entry does not cost all the others. An answer that
+// is not JSON, or something else as a whole, is an error.
+func DecodeModelList(data []byte, list any) error {
+	err := json.Unmarshal(data, list)
+	var odd *json.UnmarshalTypeError
+	if errors.As(err, &odd) && odd.Type != reflect.TypeOf(list).Elem() {
+		// Unmarshal has gone on after it and only reports the first one.
+		return nil
+	}
+	return err
+}
+
 // parseModelsDev decodes an api.json document into provider-slug -> api-model
 // -> record. api.json is a top-level object keyed by provider id. It checks a
 // download as a whole. Lookups in the saved copy go through openModelsDev.
 func parseModelsDev(data []byte) (map[string]map[string]modelsDevModel, error) {
 	var doc map[string]modelsDevProvider
-	if err := json.Unmarshal(data, &doc); err != nil {
+	if err := DecodeModelList(data, &doc); err != nil {
 		return nil, fmt.Errorf("modelregistry: parse models.dev: %w", err)
 	}
 	providers := make(map[string]map[string]modelsDevModel, len(doc))
@@ -116,7 +131,7 @@ func (snapshot modelsDevSnapshot) model(slug, id string) (modelsDevModel, bool) 
 		return modelsDevModel{}, false
 	}
 	var record modelsDevModel
-	if raw, ok := models()[id]; !ok || json.Unmarshal(raw, &record) != nil {
+	if raw, ok := models()[id]; !ok || DecodeModelList(raw, &record) != nil {
 		return modelsDevModel{}, false
 	}
 	return record, true
