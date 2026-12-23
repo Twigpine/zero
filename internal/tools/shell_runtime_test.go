@@ -160,11 +160,11 @@ func TestShellToolsRunAndDescribeTheirShell(t *testing.T) {
 		tool, _ := registry.Get(name)
 		switch tool := tool.(type) {
 		case execCommandTool:
-			return tool.shell
+			return tool.shell()
 		case writeStdinTool:
-			return tool.shell
+			return tool.shell()
 		case bashTool:
-			return tool.shell
+			return tool.shell()
 		}
 		t.Fatalf("%s is not a shell tool: %T", name, tool)
 		return shellRuntime{}
@@ -179,7 +179,9 @@ func TestShellToolsRunAndDescribeTheirShell(t *testing.T) {
 	missing := shellRuntime{GOOS: "windows", Executable: filepath.Join(t.TempDir(), "no-such-shell"), Syntax: "no-such-shell", Kind: shellKindCmd}
 	for _, name := range names {
 		tool, _ := registry.Get(name)
-		registry.Register(tool.(interface{ withShell(shellRuntime) Tool }).withShell(missing))
+		registry.Register(tool.(interface {
+			withShell(func() shellRuntime) Tool
+		}).withShell(func() shellRuntime { return missing }))
 	}
 	for name, argument := range map[string]string{ExecCommandToolName: "cmd", "bash": "command"} {
 		tool, _ := registry.Get(name)
@@ -201,7 +203,7 @@ func TestShellToolsRunAndDescribeTheirShell(t *testing.T) {
 
 	UseHostShell(registry)
 	for _, name := range names {
-		if got, want := shellOf(name), detectHostShellRuntime(runtime.GOOS); got != want {
+		if got, want := shellOf(name), hostShell(); got != want {
 			t.Errorf("%s has shell %#v without the sandbox, want the user's own %#v", name, got, want)
 		}
 	}
