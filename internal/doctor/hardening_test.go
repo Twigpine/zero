@@ -175,8 +175,17 @@ func TestDoctorNamesTheFoldersTheWindowsSandboxLeavesOpen(t *testing.T) {
 	if got := run("windows", `{"schemaVersion":1,"protected":["C:\\a"]}`); got != nil {
 		t.Errorf("with no open folder: %+v", got)
 	}
-	if got := run("windows", "{"); got != nil {
-		t.Errorf("with a broken result: %+v", got)
+	for _, broken := range []string{"{", `{"schemaVersion":99,"open":["C:\\a"]}`} {
+		if got := run("windows", broken); got == nil || got.Status != StatusWarn || !strings.Contains(got.Message, "cannot be read") {
+			t.Errorf("with the result %s: %+v, want a warning", broken, got)
+		}
+	}
+	if err := os.Remove(filepath.Join(home, "windows-shared-folders.json")); err != nil {
+		t.Fatal(err)
+	}
+	report := Run(Options{Now: fixedDoctorClock("2026-06-12T10:08:00Z"), Runtime: "go", GOOS: "windows", LookupExecutable: stubLookup()})
+	if got := report.Check("sandbox.shared_folders"); got != nil {
+		t.Errorf("before the first search: %+v", got)
 	}
 	if got := run("windows", `{"schemaVersion":1,"incomplete":true}`); got == nil || !strings.Contains(got.Message, "ended early") {
 		t.Errorf("with a search that ended early: %+v", got)

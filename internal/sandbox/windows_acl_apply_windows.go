@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"unsafe"
@@ -182,6 +183,10 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 	if err != nil {
 		return fail(fmt.Errorf("read windows DACL for %s: %w", path, err))
 	}
+	// The entries name each identity only by its address. Nothing else would keep it in
+	// memory until the list is made.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
 	knownDACL := oldDACL
 	if knownDACL == nil {
 		// Without a list everyone may do everything. A new list with only our
@@ -190,7 +195,7 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 			return fail(fmt.Errorf("build windows ACL for %s: %w", path, err))
 		}
 	}
-	baseDACL, accessEntries, err := prepareWindowsACLPathGroupEntries(group.Entries, isDir, knownDACL)
+	baseDACL, accessEntries, err := prepareWindowsACLPathGroupEntries(group.Entries, isDir, knownDACL, &pinner)
 	if err != nil {
 		return fail(err)
 	}
@@ -242,12 +247,15 @@ func windowsMissingDACL(isDir bool) (*windows.ACL, error) {
 	if !isDir {
 		grants = grants[:1]
 	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
 	entries := make([]windows.EXPLICIT_ACCESS, 0, len(grants))
 	for _, grant := range grants {
 		sid, err := windows.CreateWellKnownSid(grant.sid)
 		if err != nil {
 			return nil, err
 		}
+		pinner.Pin(sid)
 		entries = append(entries, windows.EXPLICIT_ACCESS{
 			AccessPermissions: windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff, // FILE_ALL_ACCESS
 			AccessMode:        windows.GRANT_ACCESS,
@@ -334,7 +342,8 @@ func windowsACLGroupRequiresExistingTarget(group windowsACLPathGroup) bool {
 	return false
 }
 
-func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, oldDACL *windows.ACL) (*windows.ACL, []windows.EXPLICIT_ACCESS, error) {
+// The caller unpins when it no longer uses the entries.
+func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, oldDACL *windows.ACL, pinner *runtime.Pinner) (*windows.ACL, []windows.EXPLICIT_ACCESS, error) {
 	baseDACL := oldDACL
 	var out []windows.EXPLICIT_ACCESS
 	for _, entry := range entries {
@@ -378,6 +387,7 @@ func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, ol
 		if isDir && !entry.NoInherit {
 			inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 		}
+		pinner.Pin(sid)
 		out = append(out, windows.EXPLICIT_ACCESS{
 			AccessPermissions: permissions,
 			AccessMode:        accessMode,

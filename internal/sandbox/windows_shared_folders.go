@@ -24,11 +24,18 @@ const (
 type WindowsSharedFolders struct {
 	SchemaVersion int       `json:"schemaVersion"`
 	CheckedAt     time.Time `json:"checkedAt"`
+	// Identity is the one that the deny entries name. Another user has another, and a
+	// folder that is closed for one is open for the other.
+	Identity string `json:"identity,omitempty"`
 	// Protected are the folders on which Zero put a deny entry.
 	Protected []string `json:"protected,omitempty"`
 	// Open are the folders that a sandboxed command can still write to.
 	Open []string `json:"open,omitempty"`
-	// Incomplete says that the look took too long and ended early.
+	// Pending are the open folders that no command has begun to close. The one that
+	// found them ended before that, and the next goes on with them.
+	Pending []string `json:"pending,omitempty"`
+	// Incomplete says that the look took too long and ended early, or that the result
+	// cannot be read.
 	Incomplete bool `json:"incomplete,omitempty"`
 }
 
@@ -37,7 +44,7 @@ func windowsSharedFoldersPath(sandboxHome string) string {
 }
 
 // LoadWindowsSharedFolders returns the last result. It reports false when there
-// is none, or none that this version can read.
+// is none, or none that this version can read, which is Incomplete then.
 func LoadWindowsSharedFolders(sandboxHome string) (WindowsSharedFolders, bool, error) {
 	if strings.TrimSpace(sandboxHome) == "" {
 		return WindowsSharedFolders{}, false, errors.New("windows sandbox home is required")
@@ -51,7 +58,7 @@ func LoadWindowsSharedFolders(sandboxHome string) (WindowsSharedFolders, bool, e
 	}
 	var folders WindowsSharedFolders
 	if json.Unmarshal(content, &folders) != nil || folders.SchemaVersion != windowsSharedFoldersSchemaVersion {
-		return WindowsSharedFolders{}, false, nil
+		return WindowsSharedFolders{Incomplete: true}, false, nil
 	}
 	return folders, true, nil
 }

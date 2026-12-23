@@ -144,10 +144,10 @@ func windowsSharedFoldersCheck(goos string) *Check {
 		if more := len(folders.Open) - shown; more > 0 {
 			names += fmt.Sprintf(" and %d more", more)
 		}
-		problems = append(problems, "Every account on this computer can write to some folders, so sandboxed commands can too: "+names+".")
+		problems = append(problems, "Every account on this computer can write to some folders, or to files in them, so sandboxed commands can too: "+names+".")
 	}
 	if folders.Incomplete {
-		problems = append(problems, "The last search for folders that every account can write to ended early, so there can be more.")
+		problems = append(problems, "The last search for folders that every account can write to ended early, or its result cannot be read, so there can be more.")
 	}
 	if len(problems) == 0 {
 		return nil
