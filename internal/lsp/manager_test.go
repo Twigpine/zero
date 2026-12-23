@@ -1023,3 +1023,66 @@ func TestSessionForEvictsDeadSession(t *testing.T) {
 		t.Fatal("should return a fresh session, not the dead one")
 	}
 }
+
+// Every edit asks for diagnostics. A server that is not installed is searched on
+// PATH once, not after every edit, and is found when it was installed meanwhile.
+func TestManagerRemembersAMissingServer(t *testing.T) {
+	now := time.Unix(1000, 0)
+	installed := false
+	searches := map[string]int{}
+	stub := stubStarter([][]Diagnostic{{{Severity: SeverityError, Message: "boom"}}}, false)
+	m := fastManager(func(ctx context.Context, command []string, root string) (lspServer, error) {
+		searches[command[0]]++
+		if !installed {
+			return nil, &exec.Error{Name: command[0], Err: exec.ErrNotFound}
+		}
+		return stub(ctx, command, root)
+	})
+	defer m.Shutdown(context.Background())
+	m.missing.now = func() time.Time { return now }
+	check := func(path string, wantSearches, wantDiagnostics int) {
+		t.Helper()
+		diags, err := m.Check(context.Background(), path, "text")
+		command, _ := ServerFor(path)
+		if err != nil || len(diags) != wantDiagnostics || searches[command[0]] != wantSearches {
+			t.Fatalf("Check(%s) = %d diagnostics, %v after %d searches for %s, want %d diagnostics after %d",
+				path, len(diags), err, searches[command[0]], command[0], wantDiagnostics, wantSearches)
+		}
+	}
+
+	if !m.CanCheck("main.go") || m.CanCheck("notes.txt") {
+		t.Fatal("CanCheck must allow a first search, and none for a file type without a server")
+	}
+	check("main.go", 1, 0)
+	installed = true
+	now = now.Add(missingServerMemory - time.Second)
+	check("other.go", 1, 0)
+	if m.CanCheck("main.go") {
+		t.Fatal("CanCheck = true for a server that was missing a moment ago")
+	}
+	check("main.py", 1, 1) // another server is not affected
+	now = now.Add(time.Second)
+	check("main.go", 2, 1)
+
+	// A server that runs is used, whatever another manager found on PATH.
+	m.missing.add("gopls")
+	check("main.go", 2, 1)
+}
+
+// A navigation call is an explicit question, so it always looks for the server.
+func TestManagerNavigateAlwaysSearchesTheServer(t *testing.T) {
+	searches := 0
+	m := fastManager(func(context.Context, []string, string) (lspServer, error) {
+		searches++
+		return nil, exec.ErrNotFound
+	})
+	if _, err := m.Check(context.Background(), "main.go", "package main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := m.Navigate(context.Background(), NavRequest{Op: NavDefinition, Path: "main.go", Line: 1}); ok || err != nil {
+		t.Fatalf("Navigate without a server = %t, %v", ok, err)
+	}
+	if searches != 2 {
+		t.Fatalf("searched %d times, want 2: once for the check and once for the navigation", searches)
+	}
+}

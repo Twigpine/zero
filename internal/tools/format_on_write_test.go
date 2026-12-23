@@ -265,7 +265,7 @@ func TestWriteFileUsesVerifiedBytesAfterFormatterFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { runFormatOnWriteCommand = priorRunner })
 
-	result := NewScopedWriteFileTool(root, nil).Run(context.Background(), map[string]any{
+	result := runForFileDiffs(NewScopedWriteFileTool(root, nil), map[string]any{
 		"path": "a.go", "content": "requested\n",
 	})
 	if result.Status != StatusOK {
@@ -293,7 +293,7 @@ func TestEditFileUsesVerifiedBytesAfterFormatterFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { runFormatOnWriteCommand = priorRunner })
 
-	result := NewScopedEditFileTool(root, nil).Run(context.Background(), map[string]any{
+	result := runForFileDiffs(NewScopedEditFileTool(root, nil), map[string]any{
 		"path": "a.go", "old_string": "before", "new_string": "requested",
 	})
 	if result.Status != StatusOK {
@@ -317,7 +317,7 @@ func TestWriteFileOmitsRichDiffWhenFormatterFinalReadFails(t *testing.T) {
 		readFormattedFile = priorReader
 	})
 
-	result := NewScopedWriteFileTool(root, nil).Run(context.Background(), map[string]any{
+	result := runForFileDiffs(NewScopedWriteFileTool(root, nil), map[string]any{
 		"path": "a.go", "content": "requested\n",
 	})
 	if result.Status != StatusOK || len(result.ChangedFiles) != 1 || len(result.FileDiffs) != 0 {
@@ -345,7 +345,7 @@ func TestEditFileOmitsPreviewWhenFormatterFinalReadFails(t *testing.T) {
 		readFormattedFile = priorReader
 	})
 
-	result := NewScopedEditFileTool(root, nil).Run(context.Background(), map[string]any{
+	result := runForFileDiffs(NewScopedEditFileTool(root, nil), map[string]any{
 		"path": "a.go", "old_string": "before", "new_string": "requested",
 	})
 	if result.Status != StatusOK || len(result.ChangedFiles) != 1 || len(result.FileDiffs) != 0 {
@@ -387,7 +387,7 @@ func TestWriteFileOmitsRichEvidenceWhenFormatterReplacesTargetWithOutOfRootSymli
 	diagnosticsCalled := false
 	result := NewScopedWriteFileTool(root, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{
 		"path": "a.go", "content": "package requested\n",
-	}, RunOptions{FileTracker: tracker, Diagnostics: func(context.Context, string) string {
+	}, RunOptions{FileTracker: tracker, FileDiffs: true, Diagnostics: func(context.Context, string) string {
 		diagnosticsCalled = true
 		return "must not run"
 	}})
@@ -442,7 +442,7 @@ func TestEditFileOmitsRichEvidenceWhenFormatterReplacesTargetWithOutOfRootSymlin
 	diagnosticsCalled := false
 	result := NewScopedEditFileTool(root, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{
 		"path": "a.go", "old_string": "before", "new_string": "requested",
-	}, RunOptions{FileTracker: tracker, Diagnostics: func(context.Context, string) string {
+	}, RunOptions{FileTracker: tracker, FileDiffs: true, Diagnostics: func(context.Context, string) string {
 		diagnosticsCalled = true
 		return "must not run"
 	}})
@@ -476,7 +476,7 @@ func TestWriteFileAcceptsInRootAtomicFormatterReplacement(t *testing.T) {
 
 	result := NewScopedWriteFileTool(root, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{
 		"path": "a.go", "content": "package requested\n",
-	}, RunOptions{FileTracker: tracker})
+	}, RunOptions{FileTracker: tracker, FileDiffs: true})
 	if result.Status != StatusOK || len(result.FileDiffs) != 1 || result.FileDiffs[0].NewText != formatted {
 		t.Fatalf("atomic formatter write = status=%s diffs=%#v output=%q", result.Status, result.FileDiffs, result.Output)
 	}
@@ -518,7 +518,7 @@ func TestEditFileAcceptsInRootAtomicFormatterReplacement(t *testing.T) {
 
 	result := NewScopedEditFileTool(root, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{
 		"path": "a.go", "old_string": "before", "new_string": "requested",
-	}, RunOptions{FileTracker: tracker})
+	}, RunOptions{FileTracker: tracker, FileDiffs: true})
 	if result.Status != StatusOK || len(result.FileDiffs) != 1 || result.FileDiffs[0].NewText != formatted {
 		t.Fatalf("atomic formatter edit = status=%s diffs=%#v output=%q", result.Status, result.FileDiffs, result.Output)
 	}
