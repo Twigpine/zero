@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -22,7 +23,7 @@ type bashTool struct {
 	baseTool
 	workspaceRoot string
 	scope         PathScope
-	shell         shellRuntime
+	shell         func() shellRuntime
 }
 
 func (bashTool) outputCategory(args map[string]any) outputCategory {
@@ -39,20 +40,15 @@ func NewBashTool(workspaceRoot string) Tool {
 }
 
 func NewScopedBashTool(workspaceRoot string, scope PathScope) Tool {
-	return newBashToolForShell(workspaceRoot, scope, detectShellRuntime(runtime.GOOS))
-}
-
-func newBashToolForShell(workspaceRoot string, scope PathScope, shell shellRuntime) Tool {
-	shellGuidance := shellGuidanceForRuntime(shell)
 	return bashTool{
 		baseTool: baseTool{
 			name:        "bash",
-			description: "Execute a shell command inside the workspace (or an explicitly granted extra directory) after permission is granted. " + shellGuidance,
+			description: "Execute a shell command inside the workspace (or an explicitly granted extra directory) after permission is granted. ",
 			deferred:    true,
 			parameters: Schema{
 				Type: "object",
 				Properties: map[string]PropertySchema{
-					"command":             {Type: "string", Description: "Shell command to execute using the host shell. " + shellGuidance},
+					"command":             {Type: "string", Description: "Shell command to execute using the host shell. "},
 					"cwd":                 {Type: "string", Description: "Directory to run the command in. Relative paths stay in the workspace; use an absolute path to run in a granted extra directory. Defaults to workspace root. Prefer cwd over cd when changing directories.", Default: "."},
 					"timeout_ms":          {Type: "integer", Description: "Command timeout in milliseconds.", Default: defaultBashTimeoutMS, Minimum: intPtr(1), Maximum: intPtr(maxBashTimeoutMS)},
 					"sandbox_permissions": {Type: "string", Enum: []string{string(SandboxPermissionsUseDefault), string(SandboxPermissionsWithAdditionalPermissions), string(SandboxPermissionsRequireEscalated)}, Description: sandboxPermissionsDescription, Default: string(SandboxPermissionsUseDefault)},
@@ -75,12 +71,28 @@ func newBashToolForShell(workspaceRoot string, scope PathScope, shell shellRunti
 		},
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
 		scope:         scope,
-		shell:         shell,
+		shell:         sandboxShell,
 	}
 }
 
-func (tool bashTool) withShell(shell shellRuntime) Tool {
-	return newBashToolForShell(tool.workspaceRoot, tool.scope, shell)
+func (tool bashTool) withShell(shell func() shellRuntime) Tool {
+	tool.shell = shell
+	return tool
+}
+
+// Description names the shell, so it waits until the shell is known.
+func (tool bashTool) Description() string {
+	return tool.description + shellGuidanceForRuntime(tool.shell())
+}
+
+// Parameters names the shell too, in the command argument.
+func (tool bashTool) Parameters() Schema {
+	schema := tool.parameters
+	schema.Properties = maps.Clone(schema.Properties)
+	command := schema.Properties["command"]
+	command.Description += shellGuidanceForRuntime(tool.shell())
+	schema.Properties["command"] = command
+	return schema
 }
 
 func (tool bashTool) Run(ctx context.Context, args map[string]any) Result {
@@ -117,7 +129,8 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	// unsandboxed) can actually bypass the MSYS guard instead of being
 	// hard-blocked by the same check it was meant to escalate past.
 	commandEngine := commandEngineForSandboxPermissions(engine, sandboxPermissions)
-	if issue := detectShellCommandIssueForRuntime(commandText, tool.shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
+	shell := tool.shell()
+	if issue := detectShellCommandIssueForRuntime(commandText, shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
 		return shellIssueBlockResult(*issue)
 	}
 
@@ -143,7 +156,7 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	if commandEngine == nil && sandboxPermissions == SandboxPermissionsRequireEscalated {
 		meta["sandbox_permissions"] = string(SandboxPermissionsRequireEscalated)
 	}
-	command, plan, err := buildBashCommand(commandCtx, tool.shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
+	command, plan, err := buildBashCommand(commandCtx, shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		meta["exit_code"] = "-1"
 		return Result{
@@ -207,7 +220,7 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 		outText, errText, truncated := prepareBashOutput(stdoutText, stdout.total, stderrText, stderrTotal, meta, directBudget)
 		result := Result{
 			Status:    StatusError,
-			Output:    formatBashOutputWithShellHint(tool.shell, outText, errText, exitCode, meta),
+			Output:    formatBashOutputWithShellHint(shell, outText, errText, exitCode, meta),
 			Truncated: truncated,
 			Meta:      meta,
 		}

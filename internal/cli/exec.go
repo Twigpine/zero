@@ -361,6 +361,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		registry.Register(tool)
 	}
 	matchShellToSandbox(registry, resolved.Sandbox)
+	// Before the MCP servers and git, so that they are all waited for at the same
+	// time.
+	defer tools.StartShellCheck(registry)()
 	sandboxEngine, err := buildExecSandboxEngine(workspaceRoot, resolved, deps, execScope)
 	if err != nil {
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "sandbox_error", err.Error())

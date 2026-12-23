@@ -801,6 +801,8 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
 	matchShellToSandbox(registry, resolved.Sandbox)
+	waitForShell := tools.StartShellCheck(registry)
+	defer waitForShell()
 	registerLocalControlTools(registry, workspaceRoot, resolved.LocalControl)
 	// Mid-run model escalation is opt-in on this surface too. The tool is present
 	// only when the operator asked for it with --allow-escalation, and the
@@ -982,6 +984,9 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// describes the sandbox they actually get.
 	startupNotices := []string{sandboxEngine.DegradedNotice()}
 	modelRPM := zeroruntime.NewModelRPMLimiter(resolved.ModelRPM)
+	// PowerShell changes the mode of the console it shares with this process, so
+	// the check has to be over before the UI sets its own.
+	waitForShell()
 	return deps.runTUI(context.Background(), tui.Options{
 		ModelRPM:             modelRPM,
 		Cwd:                  workspaceRoot,
