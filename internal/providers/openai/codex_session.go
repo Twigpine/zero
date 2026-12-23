@@ -261,8 +261,12 @@ func (session *codexTurnSession) streamWebSocket(
 
 		var responseEvent responsesEvent
 		decodeErr := json.Unmarshal(data, &responseEvent)
-		if decodeErr == nil {
-			if !state.emitted && worthSendingOverHTTP(&responseEvent) {
+		if decodeErr != nil || responseEvent.Type == "" {
+			// This ends the turn, but the rest of the answer can still follow. The
+			// next request must not read it as its own answer.
+			session.disableWebSocket(connection)
+		} else {
+			if !state.emitted && session.provider.worthSendingOverHTTP(&responseEvent, state) {
 				session.disableWebSocket(connection)
 				session.forwardHTTP(ctx, runtimeRequest, events)
 				return
@@ -302,20 +306,21 @@ func (session *codexTurnSession) streamWebSocket(
 	}
 }
 
-// worthSendingOverHTTP reports whether an error event refuses a request that
+// worthSendingOverHTTP reports whether an event refuses a request that
 // is worth sending over plain HTTP instead: this connection or its response chain
 // is gone, or the refusal is one the HTTP path recovers from by itself (it
-// refreshes an expired login and waits out a rate limit).
-func worthSendingOverHTTP(event *responsesEvent) bool {
-	if !event.isError() {
+// refreshes an expired login and waits out a rate limit). A failed response with
+// usage or with a finished item is not a refusal, because the server worked on it.
+func (provider *CodexProvider) worthSendingOverHTTP(event *responsesEvent, state *responsesState) bool {
+	if !event.isError() && (event.Type != responsesEventFailed || event.Response == nil || event.Response.Usage != nil || state.itemDone) {
 		return false
 	}
 	detail, status := event.errorDetail()
 	if status == 0 {
-		status = openAIStreamErrorStatusByCode[detail.Code]
+		status = provider.inner.streamErrorStatus(detail.Code, detail.Type)
 	}
 	return detail.Code == previousResponseNotFoundCode || detail.Code == webSocketConnectionLimitCode ||
-		status == http.StatusUnauthorized || providerio.ShouldRetryStatus(status)
+		status == http.StatusUnauthorized || provider.inner.refused(status, detail.Code, detail.Type)
 }
 
 func (session *codexTurnSession) resetResponseChain(connection *websocket.Conn) {

@@ -38,6 +38,7 @@ package openai
 // to the rest of the openai-compatible surface.
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -47,6 +48,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/oauth"
 	"github.com/Twigpine/zero/internal/providers/providerio"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -185,9 +187,12 @@ func (event *responsesEvent) isError() bool {
 	return event.Type == responsesEventError || event.Type == responsesEventResponseError
 }
 
-// errorDetail returns what an error event reports, and the HTTP status it names
-// (0 when it names none).
+// errorDetail returns what an error event or a failed response reports, and the HTTP
+// status it names (0 when it names none).
 func (event *responsesEvent) errorDetail() (detail errorPayload, status int) {
+	if event.Response != nil && event.Response.Error != nil {
+		return *event.Response.Error, 0
+	}
 	detail = errorPayload{Code: event.Code, Message: event.Message}
 	// A missing field does not decode and leaves the value as it is.
 	_ = json.Unmarshal(event.Error, &detail)
@@ -307,7 +312,14 @@ type responsesState struct {
 	responseID   string
 	usage        *usagePayload
 	emitted      bool
-	done         bool
+	// itemDone is set with the first finished output item, also when nothing of it is
+	// shown. The server has worked on the request then.
+	itemDone bool
+	done     bool
+	// refusal is the error of a request that was refused before any output. It is
+	// only kept here, instead of being passed on, when holdRefusal is set.
+	holdRefusal bool
+	refusal     *zeroruntime.StreamEvent
 }
 
 func newResponsesState() *responsesState {
@@ -488,12 +500,15 @@ func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
 // uses the shared providerio plumbing for auth (including the 401
 // OAuth-refresh retry), the SSE scanner (with the idle watchdog), and
 // the upstream-unreachable humanizer. Returns when the stream is
-// exhausted, an error event is emitted, or ctx is cancelled.
+// exhausted, an error event is emitted, or ctx is cancelled. The result is the
+// error of a request that the server refused inside the stream, see
+// providerio.RetryRefused.
 func (p *CodexProvider) streamResponses(
 	ctx context.Context,
 	body []byte,
+	attempts int,
 	events chan<- zeroruntime.StreamEvent,
-) {
+) *zeroruntime.StreamEvent {
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
@@ -515,7 +530,7 @@ func (p *CodexProvider) streamResponses(
 			// branded User-Agent. It also runs on the 401-refresh retry, so
 			// per-request state (account id, fresh token) is re-derivable.
 			p.injectCodexHeaders(request)
-		}, 0)
+		}, attempts)
 	if err != nil {
 		// Surface ctx errors verbatim so caller-driven cancels are not
 		// mislabeled as upstream outages (same posture as the openai
@@ -525,7 +540,14 @@ func (p *CodexProvider) streamResponses(
 				Type:  zeroruntime.StreamEventError,
 				Error: p.redact("provider stream error: " + ctxErr.Error()),
 			})
-			return
+			return nil
+		}
+		if errors.Is(err, oauth.ErrGrantRefused) || errors.Is(err, oauth.ErrNoRefreshToken) {
+			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+				Type:  zeroruntime.StreamEventError,
+				Error: p.classifiedError(http.StatusUnauthorized, err.Error()),
+			})
+			return nil
 		}
 		if humanized, ok := providerio.UpstreamUnreachable(err.Error()); ok {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
@@ -533,14 +555,14 @@ func (p *CodexProvider) streamResponses(
 				Error:   p.redact(humanized),
 				NotSent: providerio.NotSent(err),
 			})
-			return
+			return nil
 		}
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:    zeroruntime.StreamEventError,
 			Error:   p.redact("provider stream error: " + err.Error()),
 			NotSent: providerio.NotSent(err),
 		})
-		return
+		return nil
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -548,10 +570,11 @@ func (p *CodexProvider) streamResponses(
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		p.emitResponsesHTTPError(ctx, response, events)
-		return
+		return nil
 	}
 
 	state := newResponsesState()
+	state.holdRefusal = true
 	err = providerio.ScanSSEDataWithContext(streamCtx, cancelStream, response.Body, inner.streamIdleTimeout, func(data string) bool {
 		return p.emitResponsesEvent(ctx, data, state, events)
 	})
@@ -560,14 +583,14 @@ func (p *CodexProvider) streamResponses(
 			Type:  zeroruntime.StreamEventError,
 			Error: p.redact("provider stream error: " + providerio.StreamTimeoutMessage(err, inner.streamIdleTimeout)),
 		})
-		return
+		return nil
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
 			Error: p.redact("provider stream error: " + err.Error()),
 		})
-		return
+		return nil
 	}
 	if !state.done {
 		// The Codex backend closed the stream without any terminal event (e.g. it
@@ -578,6 +601,7 @@ func (p *CodexProvider) streamResponses(
 			FinishReason: zeroruntime.FinishReasonLength,
 		})
 	}
+	return state.refusal
 }
 
 // emitResponsesHTTPError maps a non-2xx Codex response into a single
@@ -647,19 +671,20 @@ func (p *CodexProvider) emitProviderError(
 		message = "no error detail"
 	}
 	if status == 0 {
-		status = openAIStreamErrorStatusByCode[detail.Code]
+		status = p.inner.streamErrorStatus(detail.Code, detail.Type)
 	}
-	classifyAs := status
-	if classifyAs == 0 {
-		classifyAs = http.StatusInternalServerError
-	}
-	providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+	event := zeroruntime.StreamEvent{
 		Type:       zeroruntime.StreamEventError,
-		Error:      p.classifiedError(classifyAs, message),
+		Error:      p.classifiedError(cmp.Or(status, http.StatusInternalServerError), message),
 		StatusCode: status,
 		Cause:      p.redact(message),
-	})
+	}
 	state.done = true
+	if state.holdRefusal && !state.emitted && !state.itemDone && p.inner.refused(status, detail.Code, detail.Type) {
+		state.refusal = &event
+		return
+	}
+	providerio.SendEvent(ctx, events, event)
 }
 
 // emitResponsesEvent decodes one Responses SSE data payload and converts
@@ -865,6 +890,7 @@ func (p *CodexProvider) handleOutputItemDone(
 	if event.Item == nil {
 		return
 	}
+	state.itemDone = true
 	switch event.Item.Type {
 	case "function_call", "custom_tool_call":
 	case "reasoning":
@@ -957,6 +983,7 @@ func (p *CodexProvider) handleTerminalResponse(
 	state.usage = event.Response.Usage
 	state.responseID = event.Response.ID
 	if event.Response.Usage != nil {
+		state.emitted = true
 		usage := zeroruntime.Usage{
 			InputTokens:  event.Response.Usage.InputTokens,
 			OutputTokens: event.Response.Usage.OutputTokens,
@@ -1045,10 +1072,19 @@ func (p *CodexProvider) redact(message string) string {
 
 // classifiedError wraps a non-2xx body with the same status-code-aware
 // prefix the openai provider uses ("auth error: ", "rate limit error: ",
-// "provider error: ", "provider request error: ").
+// "provider error: ", "provider request error: "). There is no API key to check
+// here, unless the profile sets a credential of its own, so a refused login names the
+// command that signs in again.
 func (p *CodexProvider) classifiedError(statusCode int, message string) string {
 	if p.inner == nil {
 		return providerio.ClassifiedError(statusCode, message)
+	}
+	if (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) && p.inner.authHeaderValue == "" {
+		text := "auth error: ChatGPT did not accept your sign-in. Run `zero auth chatgpt` to sign in again, then retry."
+		if detail := p.redact(message); detail != "" {
+			text += " (provider said: " + detail + ")"
+		}
+		return text
 	}
 	return p.inner.classifiedError(statusCode, message)
 }
