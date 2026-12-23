@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -467,16 +468,12 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// model (resolved.Provider.Model), not the override. Without an explicit
 	// --model the override model is empty, so checking it here would silently
 	// skip the advisory even though the run uses a concrete effective model.
-	if runReasoningEffort != "" {
-		if notice := reasoningEffortNotice(modelRegistry, resolved.Provider.Model, runReasoningEffort); notice != "" {
-			if _, err := fmt.Fprintln(stderr, notice); err != nil {
-				return exitCrash
-			}
+	forwardEffort, notice := execReasoningEffort(modelRegistry, resolved.Provider, runReasoningEffort)
+	if notice != "" {
+		if _, err := fmt.Fprintln(stderr, notice); err != nil {
+			return exitCrash
 		}
 	}
-	// Effort to forward on the provider request, gated to the resolved model's
-	// supported levels (empty for non-reasoning models).
-	forwardEffort := forwardedReasoningEffort(modelRegistry, resolved.Provider.Model, runReasoningEffort)
 
 	provider, err := buildProvider(resolved, deps)
 	if err != nil {
@@ -1402,50 +1399,32 @@ func discoveredModelContextWindow(ctx context.Context, profile config.ProviderPr
 	return providermodeldiscovery.DiscoverContextWindow(dctx, descriptor, authed, providermodeldiscovery.Options{})
 }
 
-// forwardedReasoningEffort returns the effort to send on the provider request.
-// It mirrors reasoningEffortNotice: a known model that does not support reasoning
-// yields "" (matching the "ignoring" advisory, so the request never carries an
-// unsupported parameter); a known reasoning model yields its effective level; an
-// unknown model (e.g. a custom OpenAI-compatible endpoint) forwards the requested
-// value as-is, since no support claim can be made for it.
-func forwardedReasoningEffort(registry modelregistry.Registry, modelID string, requested string) string {
-	requested = strings.TrimSpace(requested)
-	if requested == "" {
-		return ""
+// execReasoningEffort returns the effort level to send for a run, and a notice
+// when that is not the requested one. A model that is known not to have the level
+// gets its default instead when the registry has one, otherwise the nearest level,
+// or none when it has no levels. That way a level never ends a run that works
+// without it. For a model that nobody knows, the level is sent as it is.
+func execReasoningEffort(registry modelregistry.Registry, profile config.ProviderProfile, requested string) (effort string, notice string) {
+	want := modelregistry.ReasoningEffort(strings.ToLower(strings.TrimSpace(requested)))
+	model := strings.TrimSpace(profile.Model)
+	if want == "" {
+		return "", ""
 	}
-	entry, ok := registry.Get(strings.TrimSpace(modelID))
-	if !ok {
-		return requested
+	if want == modelregistry.ReasoningEffortNone {
+		return "", fmt.Sprintf("reasoning effort \"none\" sends no level, so %s uses its own default", model)
 	}
-	effective := modelregistry.EffectiveReasoningEffort(entry, modelregistry.ReasoningEffort(strings.ToLower(requested)))
-	if effective == modelregistry.ReasoningEffortNone {
-		return ""
+	levels, known := providermodeldiscovery.ReasoningEfforts(registry, profile, model, nil)
+	if !known || slices.Contains(levels, want) {
+		return string(want), ""
 	}
-	return string(effective)
-}
-
-// reasoningEffortNotice resolves the requested --reasoning-effort against the
-// selected model's supported efforts via EffectiveReasoningEffort and returns a
-// short advisory when the requested value is unsupported (and was coerced to the
-// model default).
-func reasoningEffortNotice(registry modelregistry.Registry, modelID string, requested string) string {
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return ""
+	if len(levels) == 0 {
+		return "", fmt.Sprintf("%s does not support reasoning effort; ignoring --reasoning-effort %s", model, want)
 	}
-	entry, ok := registry.Get(trimmed)
-	if !ok {
-		return ""
+	use := modelregistry.NearestReasoningEffort(levels, want)
+	if entry, ok := registry.Get(model); ok {
+		use = modelregistry.EffectiveReasoningEffort(entry, want)
 	}
-	want := modelregistry.ReasoningEffort(strings.TrimSpace(strings.ToLower(requested)))
-	effective := modelregistry.EffectiveReasoningEffort(entry, want)
-	if effective == modelregistry.ReasoningEffortNone {
-		return fmt.Sprintf("%s does not support reasoning effort; ignoring --reasoning-effort %s", entry.ID, requested)
-	}
-	if want != "" && effective != want {
-		return fmt.Sprintf("reasoning effort %q is not supported by %s; using %s instead", requested, entry.ID, effective)
-	}
-	return ""
+	return string(use), fmt.Sprintf("reasoning effort %q is not supported by %s; using %s instead", want, model, use)
 }
 
 func resolveExecRunMetadata(profile config.ProviderProfile) (execRunMetadata, error) {

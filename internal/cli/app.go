@@ -1733,7 +1733,8 @@ Flags:
       --disabled-tools <tools>       Hide these comma or space separated tools
       --list-tools                   List model-visible tools and exit
       --profile <profile>            Accept legacy model profile selection
-  -r, --reasoning-effort <effort>    Accept legacy reasoning effort selection
+  -r, --reasoning-effort <effort>    Set the reasoning effort (none, minimal, low, medium, high,
+                                    xhigh, max, ultra)
   -C, --cwd <path>                   Set the workspace directory
   -w, --worktree [name]              Run from an isolated git worktree
       --worktree-dir <path>          Base directory for created worktrees

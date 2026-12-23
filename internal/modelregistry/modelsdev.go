@@ -53,6 +53,9 @@ type modelsDevModel struct {
 		CacheRead  float64 `json:"cache_read"`
 		CacheWrite float64 `json:"cache_write"`
 	} `json:"cost"`
+	// Kept raw, so that an odd entry cannot make the whole document unreadable.
+	Reasoning        json.RawMessage `json:"reasoning"`
+	ReasoningOptions json.RawMessage `json:"reasoning_options"`
 }
 
 // modelsDevProvider matches one provider object in api.json.
