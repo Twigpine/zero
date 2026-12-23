@@ -47,7 +47,21 @@ func (shell shellRuntime) onlyReads(command string, workspaceRoot string, dir st
 	if shell.Kind == shellKindCmd && folderHasProgram(dir, names) {
 		return false
 	}
-	return !slices.Contains(names, "git") || repositoryNamesNoProgram(dir)
+	return !slices.Contains(names, "git") || !hasGitConfigOfUser(workspaceRoot) && repositoryNamesNoProgram(dir)
+}
+
+// hasGitConfigOfUser reports whether the workspace has the files that git reads as the
+// user's own config in the sandbox, where the workspace is the home folder. They can
+// come with the repository and name any program.
+func hasGitConfigOfUser(workspaceRoot string) bool {
+	return slices.ContainsFunc(gitConfigsOfHome(workspaceRoot), func(file string) bool {
+		_, err := os.Lstat(file)
+		return !errors.Is(err, fs.ErrNotExist)
+	})
+}
+
+func gitConfigsOfHome(home string) []string {
+	return []string{filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git", "config")}
 }
 
 // callCapabilities returns the capabilities of one shell call. A command that is
@@ -113,7 +127,7 @@ func environmentOnlyReads(names []string, workspaceRoot string, dir string, env 
 
 func harmlessGitVariable(key string) bool {
 	switch key {
-	case "GIT_ASKPASS", "GIT_EDITOR", "GIT_OPTIONAL_LOCKS", "GIT_PAGER", "GIT_SEQUENCE_EDITOR",
+	case "GIT_ASKPASS", "GIT_CONFIG_NOSYSTEM", "GIT_EDITOR", "GIT_OPTIONAL_LOCKS", "GIT_PAGER", "GIT_SEQUENCE_EDITOR",
 		"GIT_SSH", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT":
 		return true
 	}
@@ -162,6 +176,10 @@ var harmlessGitOptions = regexp.MustCompile(`^(-[0-9]+|-[abcgimpqrstuvwzEFPRW]+|
 		"no-ext-diff|no-textconv|check|quiet|exit-code|short|branch|porcelain|long|verbose|column|no-column|null",
 	}, "|") + `)(=.*)?)$`)
 
+// gitSignatureFormat finds the parts of a format that ask about signatures, which
+// another program checks. A sign or a space can stand after the percent sign.
+var gitSignatureFormat = regexp.MustCompile(`%[-+ ]?(G|\(\*?signature)`)
+
 // gitWordsOnlyRead reports whether a git command from the list of safe commands has
 // only harmless options and cannot compare the inside of submodules.
 func gitWordsOnlyRead(words []string, env []string) bool {
@@ -169,8 +187,9 @@ func gitWordsOnlyRead(words []string, env []string) bool {
 	if !ok {
 		return false
 	}
-	// These have no patches, and the list of safe commands names all options of branch.
-	if subcommand != "status" && subcommand != "branch" && userComparesSubmodules(env) {
+	// Only branch cannot show patches, and the list of safe commands names all its
+	// options.
+	if subcommand != "branch" && userComparesSubmodules(env) {
 		return false
 	}
 	for _, word := range words[index+1:] {
@@ -183,16 +202,15 @@ func gitWordsOnlyRead(words []string, env []string) bool {
 		if subcommand != "branch" && !harmlessGitOptions.MatchString(word) {
 			return false
 		}
-		// These ask about signatures, which another program checks.
-		if strings.Contains(word, "%G") || strings.Contains(word, "%(signature") {
+		if gitSignatureFormat.MatchString(word) {
 			return false
 		}
 	}
 	return true
 }
 
-// userComparesSubmodules reports whether the user's own git config can turn on
-// diff.submodule=diff. An older commit can name a repository in the workspace as a
+// userComparesSubmodules reports whether the git config of the user or the machine can
+// turn on diff.submodule=diff. An older commit can name a repository in the workspace as a
 // submodule that neither the index nor .git knows, and git then runs in that
 // folder, under its config. Included files are not read.
 func userComparesSubmodules(env []string) bool {
@@ -205,13 +223,16 @@ func userComparesSubmodules(env []string) bool {
 		values[key] = value
 	}
 	var files []string
+	if skip := strings.ToLower(values["GIT_CONFIG_NOSYSTEM"]); skip != "1" && skip != "true" {
+		files = gitConfigsOfMachine(values)
+	}
 	if folder := values["XDG_CONFIG_HOME"]; folder != "" {
 		files = append(files, filepath.Join(folder, "git", "config"))
 	}
 	// Without HOME git looks for the other two on Windows.
 	for _, home := range []string{values["HOME"], values["HOMEDRIVE"] + values["HOMEPATH"], values["USERPROFILE"]} {
 		if home != "" {
-			files = append(files, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git", "config"))
+			files = append(files, gitConfigsOfHome(home)...)
 		}
 	}
 	for _, file := range files {
@@ -225,6 +246,25 @@ func userComparesSubmodules(env []string) bool {
 		}
 	}
 	return false
+}
+
+// gitConfigsOfMachine returns where the config for all users of a machine can be. Linux
+// and macOS have it in /etc and older versions on Windows in ProgramData. Others have
+// it next to the folder of the git in PATH, one level up from "cmd" or "bin" and two
+// from "mingw64\bin".
+func gitConfigsOfMachine(env map[string]string) []string {
+	files := []string{"/etc/gitconfig"}
+	if runtime.GOOS == "windows" {
+		files = []string{filepath.Join(env["PROGRAMDATA"], "Git", "config")}
+	}
+	for _, folder := range filepath.SplitList(env["PATH"]) {
+		for _, name := range []string{"git", "git.exe"} {
+			if _, err := os.Stat(filepath.Join(folder, name)); err == nil {
+				return append(files, filepath.Join(folder, "..", "etc", "gitconfig"), filepath.Join(folder, "..", "..", "etc", "gitconfig"))
+			}
+		}
+	}
+	return files
 }
 
 // harmlessGitConfig are the keys that git itself, the tools around it and people

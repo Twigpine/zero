@@ -29,6 +29,9 @@ func putFile(t *testing.T, content string, parts ...string) {
 	}
 }
 
+// Git and the check then leave out the config for all users of this machine.
+const noMachineConfig = "GIT_CONFIG_NOSYSTEM=1"
+
 const plainGitConfig = "# what git, an editor and a server that runs tests write\n[core]\n\trepositoryformatversion = 0\n" +
 	"\tfileMode = false\r\n\tbare = false\r\n\tlogallrefupdates = true\n\tsymlinks = false\n\tignorecase = true\n" +
 	"[remote \"origin\"]\n\turl = https://example.com/include/command.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n" +
@@ -51,7 +54,7 @@ func newTestRepository(t *testing.T, dir string, config string) {
 func TestOnlyReadsLooksAtTheWords(t *testing.T) {
 	root := t.TempDir()
 	newTestRepository(t, root, plainGitConfig)
-	env := []string{"PATH=" + t.TempDir()}
+	env := []string{"PATH=" + t.TempDir(), noMachineConfig}
 	accepted := []string{
 		"git status", "git status --short", "git --no-pager log --oneline -5", "git diff HEAD~1 -- go.mod",
 		"git status && git diff --stat", "git log -3 | rg fix", "rg -n needle internal", "echo ok",
@@ -84,7 +87,8 @@ func TestOnlyReadsLooksAtTheWords(t *testing.T) {
 		}
 	}
 	// On Windows a percent sign is refused before the options are looked at.
-	for format, want := range map[string]bool{"%h %s": true, "%h %G?": false, "%GS": false, "%(refname)": true, "%(signature)": false} {
+	for format, want := range map[string]bool{"%h %s": true, "%h %G?": false, "%GS": false, "%+GS": false, "%-G?": false, "% GK": false,
+		"%(refname)": true, "%(signature)": false, "%(*signature:key)": false} {
 		for _, subcommand := range []string{"log", "branch"} {
 			if got := gitWordsOnlyRead([]string{"git", subcommand, "--format=" + format}, env); got != want {
 				t.Errorf("git %s with the format %q only reads: %v, want %v", subcommand, format, got, want)
@@ -100,7 +104,7 @@ func TestOnlyReadsKnowsCmd(t *testing.T) {
 		t.Skip("needs the Windows reading of a command")
 	}
 	root := t.TempDir()
-	env := []string{"PATH=" + t.TempDir()}
+	env := []string{"PATH=" + t.TempDir(), noMachineConfig}
 	powerShell, cmd := onlyReadsShells()[0], onlyReadsShells()[1]
 	for _, command := range []string{"rg needle . ; echo --pre=hook", "rg needle .\necho --pre=hook"} {
 		if !powerShell.onlyReads(command, root, root, env) {
@@ -129,6 +133,13 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 		putFile(t, parts[0], append([]string{folder}, parts[1:]...)...)
 		return folder
 	}
+	// A git with a config for all users of the machine. It returns the folder for PATH.
+	installedGit := func(config string, program ...string) string {
+		folder := t.TempDir()
+		putFile(t, config, folder, program[0], "etc", "gitconfig")
+		putFile(t, "", append([]string{folder}, program...)...)
+		return filepath.Dir(filepath.Join(append([]string{folder}, program...)...))
+	}
 	for _, testCase := range []struct {
 		command string
 		env     []string
@@ -142,12 +153,16 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 		{"rg needle", []string{safePath, "GIT_DIR=other"}, true},
 		{"rg needle", []string{safePath, "RIPGREP_CONFIG_PATH=rgrc"}, false},
 		{"git status", []string{safePath, "RIPGREP_CONFIG_PATH=rgrc"}, true},
-		{"git diff", []string{safePath, "HOME=" + home("[user]\n\tname = A\n[filter \"lfs\"]\n\tprocess = git-lfs\n", ".gitconfig")}, true},
+		{"git diff", []string{safePath, noMachineConfig, "HOME=" + home("[user]\n\tname = A\n[filter \"lfs\"]\n\tprocess = git-lfs\n", ".gitconfig")}, true},
 		{"git diff", []string{safePath, "HOME=" + home("[diff]\n\tSubmodule = diff\n", ".gitconfig")}, false},
 		{"git show", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".config", "git", "config")}, false},
 		{"git log -p", []string{safePath, "XDG_CONFIG_HOME=" + home("[includeIf \"gitdir:/\"]\n\tpath = more\n", "git", "config")}, false},
 		{"git diff", []string{safePath, "USERPROFILE=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, false},
-		{"git status", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, true},
+		{"git status -v", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, false},
+		{"git branch", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, true},
+		{"git diff", []string{noMachineConfig, "PATH=" + installedGit("[diff]\n\tsubmodule = diff\n", "git", "cmd", "git.exe")}, true},
+		{"git diff", []string{"PATH=" + installedGit("[diff]\n\tsubmodule = diff\n", "git", "cmd", "git.exe")}, false},
+		{"git diff", []string{"GIT_CONFIG_NOSYSTEM=0", "PATH=" + installedGit("[include]\n\tpath = more\n", "git", "mingw64", "bin", "git")}, false},
 		{"git status", []string{"PATH="}, false},
 		{"git status", []string{list(safePath, "tools")}, false},
 		{"git status", []string{list(safePath, ".")}, false},
@@ -164,10 +179,34 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 			t.Errorf("onlyReads(%q) with %q = %v, want %v", testCase.command, testCase.env, got, testCase.want)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		env := []string{safePath, "ProgramData=" + home("[diff]\n\tsubmodule = diff\n", "Git", "config")}
+		if onlyReadsShells()[0].onlyReads("git diff", root, root, env) {
+			t.Error("the config in ProgramData is not looked at")
+		}
+	}
+}
+
+// The workspace is the home folder of a command in the sandbox.
+func TestOnlyReadsLooksAtTheWorkspaceAsHome(t *testing.T) {
+	env := []string{"PATH=" + t.TempDir(), "HOME=" + t.TempDir(), noMachineConfig}
+	for _, name := range []string{".gitconfig", ".config/git/config"} {
+		root := t.TempDir()
+		newTestRepository(t, root, plainGitConfig)
+		putFile(t, "[core]\n\tfsmonitor = ./hook\n", root, filepath.FromSlash(name))
+		for _, command := range []string{"git status", "git log", "git diff", "git branch"} {
+			if onlyReadsShells()[0].onlyReads(command, root, root, env) {
+				t.Errorf("%s is taken as a command that only reads with %s in the workspace", command, name)
+			}
+		}
+		if !onlyReadsShells()[0].onlyReads("rg needle", root, root, env) {
+			t.Errorf("rg does not read %s", name)
+		}
+	}
 }
 
 func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
-	env := []string{"PATH=" + t.TempDir()}
+	env := []string{"PATH=" + t.TempDir(), noMachineConfig}
 	onlyReads := func(root string, dir string) bool {
 		return onlyReadsShells()[0].onlyReads("git status", root, dir, env)
 	}
@@ -276,7 +315,7 @@ func TestOnlyReadsFollowsALinkedCheckout(t *testing.T) {
 	putFile(t, "ref: refs/heads/other\n", gitDir, "HEAD")
 	putFile(t, "../..\n", gitDir, "commondir")
 	putFile(t, "gitdir: "+filepath.ToSlash(gitDir)+"\n", linked, ".git")
-	env := []string{"PATH=" + t.TempDir()}
+	env := []string{"PATH=" + t.TempDir(), noMachineConfig}
 	if !onlyReadsShells()[0].onlyReads("git status", linked, linked, env) {
 		t.Fatal("git status in a linked checkout is not taken as a command that only reads")
 	}
@@ -305,6 +344,11 @@ func TestShellToolsCompareTheWorkspaceOnlyWhenACommandMayWrite(t *testing.T) {
 		systemPrograms = filepath.Join(os.Getenv("SystemRoot"), "System32")
 	}
 	t.Setenv("PATH", programs+string(filepath.ListSeparator)+systemPrograms)
+	// The git config of this machine and its user is not part of the test.
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for name, value := range map[string]string{"HOME": t.TempDir(), "USERPROFILE": t.TempDir(), "XDG_CONFIG_HOME": "", "HOMEDRIVE": "", "HOMEPATH": ""} {
+		t.Setenv(name, value)
+	}
 
 	for name, build := range map[string]func(root string) Tool{
 		"exec_command": func(root string) Tool { return NewScopedExecCommandTool(root, nil, newExecSessionManager()) },
