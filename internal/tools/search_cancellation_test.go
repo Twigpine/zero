@@ -154,10 +154,7 @@ func TestGrepScanStopsMidFileOnCancelledContext(t *testing.T) {
 
 func TestScanGlobStopsMidWalkOnCancelledContext(t *testing.T) {
 	root := buildLargeSearchTree(t, 50)
-	matcher, err := compileGlob("**/*.txt")
-	if err != nil {
-		t.Fatalf("compileGlob: %v", err)
-	}
+	matcher := regexp.MustCompile(`\.txt$`)
 
 	const allowed = 5
 	ctx := &countingCancelContext{Context: context.Background(), remaining: allowed}
