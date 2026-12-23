@@ -2,8 +2,12 @@ package providermodelcatalog
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -124,6 +128,55 @@ func TestFetchJSON(t *testing.T) {
 	defer bad.Close()
 	if _, err := fetchJSON(context.Background(), bad.URL, bad.Client()); err == nil {
 		t.Fatal("expected an error for a 500 response")
+	}
+}
+
+func TestFetchJSONNamesTheLimitOfATooLargeCatalog(t *testing.T) {
+	size := catalogSizeLimit
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("{}" + strings.Repeat(" ", size-2)))
+	}))
+	defer srv.Close()
+
+	if body, err := fetchJSON(context.Background(), srv.URL, srv.Client()); err != nil || len(body) != size {
+		t.Fatalf("a catalog at the limit gave %d bytes and error %v", len(body), err)
+	}
+	size++
+	if _, err := fetchJSON(context.Background(), srv.URL, srv.Client()); err == nil || !strings.Contains(err.Error(), "larger than the limit of 4 MiB") {
+		t.Fatalf("error = %v, want one that names the limit", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (send roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return send(request)
+}
+
+// models.dev is larger than what a provider's own list may be, and Zero has it
+// on disk already.
+func TestFetchModelsDevUsesTheListOnDisk(t *testing.T) {
+	list := `{"groq":{"models":{"coder-1":{"tool_call":true,"limit":{"context":131072}}}},
+		"other":{"models":{"coder-2":{"tags":"not a list"}}},"padding":{"name":"` +
+		strings.Repeat("x", catalogSizeLimit) + `"}}`
+	path := filepath.Join(t.TempDir(), "modelsdev.json")
+	if err := os.WriteFile(path, []byte(list), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_MODELS_CACHE_PATH", path)
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+	requests := 0
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(list))}, nil
+	})}
+
+	models, err := FetchModelsDev(context.Background(), "groq", FetchOptions{HTTPClient: client})
+	if err != nil || len(models) != 1 || models[0].ID != "coder-1" || models[0].ContextWindow != 131_072 {
+		t.Fatalf("models = %+v, error: %v", models, err)
+	}
+	if requests != 0 {
+		t.Fatalf("the list was downloaded %d times, want it read from disk", requests)
 	}
 }
 

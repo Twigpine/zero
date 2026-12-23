@@ -347,6 +347,9 @@ func reasoningEffortsFromModels(models []providermodeldiscovery.Model, modelName
 		if !strings.EqualFold(strings.TrimSpace(discovered.ID), strings.TrimSpace(modelName)) {
 			continue
 		}
+		if len(discovered.ReasoningEfforts) == 0 {
+			return nil, false // not reported, which does not mean that it has none
+		}
 		seen := map[modelregistry.ReasoningEffort]bool{}
 		efforts := make([]modelregistry.ReasoningEffort, 0, len(discovered.ReasoningEfforts))
 		for _, raw := range discovered.ReasoningEfforts {

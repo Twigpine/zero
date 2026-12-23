@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -80,9 +81,18 @@ func withInputLimit(provider providercatalog.Descriptor, model Model) Model {
 }
 
 func discoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
+	// Both are asked at the same time. Either can stay without an answer until the
+	// time is up, and what the other one lists has to arrive anyway.
+	canProbe := canProbeProvider(provider, profile, options)
+	var liveModels []Model
+	var liveErr error
+	var probe sync.WaitGroup
+	if canProbe {
+		probe.Go(func() { liveModels, liveErr = Discover(ctx, profile, options) })
+	}
 	catalogModels, catalogErr := fetchCatalogModels(ctx, provider, options)
-	if canProbeProvider(provider, profile, options) {
-		liveModels, liveErr := Discover(ctx, profile, options)
+	probe.Wait()
+	if canProbe {
 		if liveErr == nil {
 			if merged := mergeLiveModels(provider, liveModels, catalogModels); len(merged) > 0 {
 				return merged, nil
@@ -91,17 +101,38 @@ func discoverCatalog(ctx context.Context, provider providercatalog.Descriptor, p
 			// the merge is empty. Fall through to the curated catalog below instead of
 			// returning an empty list that collapses the picker to the bare built-in
 			// set (and shows a misleading "no model ids" error) (M11).
-		} else if len(catalogModels) == 0 {
+		} else if len(catalogModels) == 0 || provider.Local {
 			return nil, liveErr
 		}
 	}
-	if len(catalogModels) > 0 {
-		return catalogModels, nil
+	// A local server only has the models that were installed on it, so a list
+	// from elsewhere cannot stand in for its answer.
+	if len(catalogModels) > 0 && !provider.Local {
+		return withBuiltInModels(provider, catalogModels), nil
 	}
 	if catalogErr != nil {
 		return nil, catalogErr
 	}
 	return nil, fmt.Errorf("no provider models discovered")
+}
+
+// withBuiltInModels adds the built-in models that models.dev does not list. The
+// picker offers them when it has no list at all, so one that lacks them must not
+// take them away. A list that comes from the provider itself is complete.
+func withBuiltInModels(provider providercatalog.Descriptor, models []Model) []Model {
+	if models[0].Source != providermodelcatalog.ModelsDevSource {
+		return models
+	}
+	listed := map[string]bool{}
+	for _, model := range models {
+		listed[model.ID] = true
+	}
+	for _, model := range modelsFromCatalog(providermodelcatalog.Models(provider)) {
+		if !listed[model.ID] {
+			models = append(models, model)
+		}
+	}
+	return models
 }
 
 // canProbeProvider reports whether the provider can be asked for its models.
@@ -120,8 +151,8 @@ const contextWindowProbeTimeout = 3 * time.Second
 
 // DiscoverContextWindow returns the longest prompt the profile's model accepts, or 0
 // when neither the provider nor the remote catalog knows it. The provider is
-// asked first: it is what serves the model, its list is small, and the catalog
-// is a download of several megabytes that every headless run would wait for.
+// asked first: it is what serves the model and its list is small. The catalog is
+// several megabytes, which a headless run waits for when none is on disk.
 func DiscoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) int {
 	return discoverContextWindow(ctx, provider, profile, options, contextWindowProbeTimeout)
 }
@@ -630,9 +661,8 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 	for _, model := range catalogModels {
 		byID[model.ID] = model
 	}
-	hasCatalog := len(byID) > 0
-	// Aggregators publish the live list as the source of truth. Keep live-only
-	// ids even when a remote catalog also loaded, instead of intersecting.
+	// Aggregators publish the live list as the source of truth. Elsewhere an id
+	// that only the live list has must look like a coding model.
 	preferLive := provider.Local ||
 		providermodelcatalog.PublicLiveCatalog(provider.ID) ||
 		providercatalog.NormalizeID(provider.ID) == "chatgpt"
@@ -646,12 +676,17 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 			} else if !providermodelcatalog.IsCodingModel(catalogModelFromDiscovery(catalog)) {
 				continue
 			}
-			// Prefer catalog metadata (tools, cost) but fill gaps from live.
-			if catalog.ContextWindow == 0 && live.ContextWindow > 0 {
-				catalog.ContextWindow = live.ContextWindow
+			// Prefer catalog metadata (tools, cost) but fill gaps from live. The
+			// provider knows best how long a window it serves, and an input limit
+			// that is listed for another window does not apply to it.
+			if live.ContextWindow > 0 && live.ContextWindow != catalog.ContextWindow {
+				catalog.ContextWindow, catalog.MaxInputTokens = live.ContextWindow, live.MaxInputTokens
 			}
 			if strings.TrimSpace(catalog.Description) == "" && strings.TrimSpace(live.Description) != "" {
 				catalog.Description = live.Description
+			}
+			if live.ToolCall {
+				catalog.ToolCall = true
 			}
 			if len(live.ReasoningEfforts) > 0 {
 				catalog.ReasoningEfforts = append([]string{}, live.ReasoningEfforts...)
@@ -676,9 +711,6 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 			}
 			catalog.Source = firstDiscoverySource(catalog.Source, "live")
 			result = append(result, catalog)
-			continue
-		}
-		if hasCatalog && !preferLive {
 			continue
 		}
 		if preferLive {

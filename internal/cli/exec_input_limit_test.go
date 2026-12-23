@@ -149,3 +149,27 @@ func TestModelContextWindowIsTheInputLimit(t *testing.T) {
 		t.Fatalf("modelContextWindow = %d, want 272000", got)
 	}
 }
+
+// Many providers list their models without a window. A run then takes it from
+// the models.dev list on disk, which is larger than a list of a provider may be.
+func TestContextWindowComesFromTheListOnDisk(t *testing.T) {
+	isolateCLIUserState(t)
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+	t.Setenv("ZERO_MODELS_URL", "http://127.0.0.1:0")
+	modelList := `{"groq":{"models":{"coder-1":{"tool_call":true,"limit":{"context":131072,"input":120000}}}},"padding":{"name":"` +
+		strings.Repeat("x", 5<<20) + `"}}`
+	if err := os.WriteFile(os.Getenv("ZERO_MODELS_CACHE_PATH"), []byte(modelList), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"coder-1","object":"model"}]}`))
+	}))
+	defer server.Close()
+
+	got := resolveAgentContextWindow(t.Context(), modelregistry.Registry{}, config.ProviderProfile{
+		CatalogID: "groq", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: server.URL + "/v1", APIKey: "test-key", Model: "coder-1",
+	})
+	if got != 120_000 {
+		t.Fatalf("the run is sized for %d tokens, want the 120000 of the list on disk", got)
+	}
+}
