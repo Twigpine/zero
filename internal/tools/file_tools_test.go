@@ -901,11 +901,8 @@ func TestGrepSkipsBinaryLikeFiles(t *testing.T) {
 		"pattern": "needle",
 		"path":    "image.png",
 	})
-	if direct.Status != StatusOK {
-		t.Fatalf("direct status=%s output=%s", direct.Status, direct.Output)
-	}
-	if strings.Contains(direct.Output, "image.png") || strings.Contains(direct.Output, "needle hidden") {
-		t.Fatalf("direct binary-like grep should be skipped, got:\n%s", direct.Output)
+	if direct.Status != StatusError || !strings.Contains(direct.Output, "image.png was not searched") || strings.Contains(direct.Output, "needle hidden") {
+		t.Fatalf("direct binary-like grep should be skipped and say so, got %s:\n%s", direct.Status, direct.Output)
 	}
 }
 

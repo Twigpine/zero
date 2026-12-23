@@ -148,7 +148,10 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 
 	var globMatcher *regexp.Regexp
 	if globPattern != "" {
-		globMatcher, err = compileGlob(globPattern)
+		if shouldSkipWorkspaceFile(globPattern) {
+			return errorResult("Error running grep: " + leftOutError("grep", globPattern).Error())
+		}
+		globMatcher, err = compileSearchGlob(tool.workspaceRoot, target, displayRoot, globPattern, exclude)
 		if err != nil {
 			return errorResult("Error running grep: " + err.Error())
 		}
@@ -262,7 +265,7 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 			return nil
 		}
 		if shouldSkipWorkspaceFile(relative) {
-			return nil
+			return leftOutError("grep", relative)
 		}
 		if exclude.fileExcluded(target) {
 			return nil
@@ -282,7 +285,7 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 		if globMatcher == nil || globMatcher.MatchString(filepath.Base(target)) {
 			return visit(target, false)
 		}
-		return nil
+		return fmt.Errorf("%s was not searched, because its name does not match the glob", relative)
 	}
 
 	return filepath.WalkDir(target, func(path string, entry os.DirEntry, walkErr error) error {
@@ -303,6 +306,10 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 			return nil
 		}
 		if path == target {
+			// WalkDir does not enter a link. os.Stat above does, so this is one.
+			if !entry.IsDir() {
+				return notFolderError(path, nameBelow(resolvedRoot, path))
+			}
 			return nil
 		}
 		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {

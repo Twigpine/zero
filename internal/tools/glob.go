@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -94,7 +96,7 @@ func (tool globTool) runWith(ctx context.Context, args map[string]any, exclude r
 	if err != nil {
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
-	matcher, err := compileGlob(pattern)
+	matcher, err := compileSearchGlob(tool.workspaceRoot, root, displayRoot, pattern, exclude)
 	if err != nil {
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
@@ -107,6 +109,10 @@ func (tool globTool) runWith(ctx context.Context, args map[string]any, exclude r
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
 	if len(matches) == 0 {
+		// Asked after the walk, because it does report a folder with such a name.
+		if shouldSkipWorkspaceFile(pattern) {
+			return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + leftOutError("glob", pattern).Error())
+		}
 		return okResult("No matches found for " + pattern)
 	}
 
@@ -158,6 +164,10 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 			return nil
 		}
 		if path == root {
+			// WalkDir does not enter a link or a file.
+			if !entry.IsDir() {
+				return notFolderError(path, displayRoot)
+			}
 			return nil
 		}
 		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {
@@ -199,6 +209,57 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 		return nil
 	})
 	return matches, err
+}
+
+// compileSearchGlob compiles a pattern that is matched against paths relative to
+// folder. The pattern may also be the absolute path of files in folder. One for a
+// place the search never goes to is an error, because "No matches found" would say
+// that there are no such files.
+func compileSearchGlob(workspaceRoot string, folder string, displayFolder string, pattern string, exclude readExcluder) (*regexp.Regexp, error) {
+	const hint = "Name the folder to search and use a pattern relative to it"
+	slashed := filepath.ToSlash(pattern)
+	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(pattern) {
+		relative, err := filepath.Rel(folder, pattern)
+		if (err != nil || !filepath.IsLocal(relative)) && !filepath.IsAbs(displayFolder) {
+			// folder is resolved. The pattern may start with the workspace as it was opened.
+			relative, err = filepath.Rel(filepath.Join(workspaceRoot, displayFolder), pattern)
+		}
+		if err != nil || !filepath.IsLocal(relative) {
+			return nil, fmt.Errorf("the pattern %s is an absolute path outside %s. %s", pattern, folder, hint)
+		}
+		slashed = filepath.ToSlash(relative)
+	}
+
+	names := strings.Split(slashed, "/")
+	if slices.Contains(names, "..") {
+		return nil, fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
+	}
+	last := names[len(names)-1]
+	if last == "" || last == "." {
+		return nil, fmt.Errorf("the pattern %s names a folder and not the files in it. %s", pattern, hint)
+	}
+	// "a//b" and "a/./b" are other spellings of "a/b", which is what the walk reports.
+	folders := slices.DeleteFunc(names[:len(names)-1], func(name string) bool { return name == "" || name == "." })
+	wildcard := false
+	current := folder
+	for _, name := range folders {
+		if shouldSkipDirectory(name) {
+			return nil, fmt.Errorf("the pattern %s asks for files below %s, and a search leaves out folders with that name. %s", pattern, name, hint)
+		}
+		wildcard = wildcard || strings.ContainsAny(name, "*?")
+		if wildcard {
+			continue
+		}
+		current = filepath.Join(current, name)
+		if exclude.dirExcluded(current) {
+			return nil, fmt.Errorf("the pattern %s asks for files below %s, which is excluded by the sandbox DenyRead policy", pattern, name)
+		}
+		// The walk does not go into links either.
+		if _, err := os.Readlink(current); err == nil {
+			return nil, fmt.Errorf("the pattern %s asks for files below %s, which is a link, and a search does not follow links. %s", pattern, name, hint)
+		}
+	}
+	return compileGlob(strings.Join(append(folders, last), "/"))
 }
 
 func compileGlob(pattern string) (*regexp.Regexp, error) {
