@@ -60,6 +60,7 @@ func (s *session) handleNotification(method string, params json.RawMessage, seq 
 	if err := json.Unmarshal(params, &payload); err != nil {
 		return
 	}
+	payload.URI = normalizeURI(payload.URI)
 	s.mu.Lock()
 	// Drop a delayed publish for a superseded version: if we've already synced a
 	// newer document version, an older version's diagnostics are stale and must

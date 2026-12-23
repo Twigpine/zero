@@ -79,7 +79,8 @@ type PublishDiagnosticsParams struct {
 
 // PathToURI converts an absolute filesystem path to a file:// URI, handling the
 // Windows drive-letter form (C:\x -> file:///C:/x). It is the inverse of
-// URIToPath; the pair round-trips for any absolute path.
+// URIToPath; the pair round-trips for any absolute path, except that the drive
+// letter becomes upper case so that one file has one URI.
 func PathToURI(path string) string {
 	if path == "" {
 		return ""
@@ -88,7 +89,7 @@ func PathToURI(path string) string {
 	// Windows absolute paths ("C:/x") need a leading slash so the drive becomes
 	// part of the URI path: /C:/x.
 	if len(slashed) >= 2 && slashed[1] == ':' {
-		slashed = "/" + slashed
+		slashed = "/" + strings.ToUpper(slashed[:1]) + slashed[1:]
 	}
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
@@ -113,4 +114,15 @@ func URIToPath(uri string) string {
 		path = path[1:]
 	}
 	return filepath.FromSlash(path)
+}
+
+// normalizeURI spells a file:// URI the way PathToURI does. Servers may escape
+// other characters or write the drive letter in lower case, as in
+// file:///c%3A/x. A non-file URI is returned unchanged.
+func normalizeURI(uri string) string {
+	path := URIToPath(uri)
+	if path == uri {
+		return uri
+	}
+	return PathToURI(path)
 }

@@ -202,6 +202,49 @@ func TestManagerCheckConcurrentReusesOneServer(t *testing.T) {
 	}
 }
 
+// hungShutdownServer never answers the shutdown request, so only the context
+// ends its Shutdown.
+type hungShutdownServer struct{ lspServer }
+
+func (hungShutdownServer) Shutdown(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The two checks after an edit can both start a server. Getting rid of the
+// spare one must not take longer than the check itself may.
+func TestManagerCheckDoesNotWaitForTheSpareServer(t *testing.T) {
+	base := stubStarter(nil, true)
+	var bothStarted sync.WaitGroup
+	bothStarted.Add(2)
+	m := fastManager(func(ctx context.Context, command []string, root string) (lspServer, error) {
+		bothStarted.Done()
+		bothStarted.Wait()
+		server, err := base(ctx, command, root)
+		return hungShutdownServer{server}, err
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := m.Check(ctx, "main.go", "package main")
+			done <- err
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Check still waits for the spare server to shut down")
+		}
+	}
+}
+
 type errShutdownServer struct{}
 
 func (errShutdownServer) Client() *Client { return NewClient(strings.NewReader(""), io.Discard) }
@@ -238,6 +281,35 @@ func TestSessionDropsStaleVersionPublish(t *testing.T) {
 	sess.handleNotification("textDocument/publishDiagnostics", fresh, 2)
 	if d := sess.diagnosticsFor(uri); len(d) != 1 || d[0].Message != "fresh" {
 		t.Fatalf("a current-version publish must apply, got %#v", d)
+	}
+}
+
+// Servers do not echo the URI of a document. They write its path in a spelling of
+// their own, and the publish must still end the wait for that document.
+func TestDiagnosticsAreFoundUnderAForeignURI(t *testing.T) {
+	for _, tc := range []struct{ name, uri, published string }{
+		{"escaped colon", PathToURI("C:/x/a.ts"), "file:///c%3A/x/a.ts"},
+		{"lower-case drive", PathToURI("C:/x/a.rs"), "file:///c:/x/a.rs"},
+		{"workspace with a lower-case drive", PathToURI("c:/x/a.rs"), "file:///C:/x/a.rs"},
+		{"escaped dollar", PathToURI("/x/routes/$id.tsx"), "file:///x/routes/%24id.tsx"},
+		{"escaped at and plus", PathToURI("/x/@types/+page.ts"), "file:///x/%40types/%2Bpage.ts"},
+		{"same spelling", PathToURI("/x/a b.go"), "file:///x/a%20b.go"},
+		{"not a file", "untitled:$id.ts", "untitled:$id.ts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newSession(errShutdownServer{})
+			params, _ := json.Marshal(PublishDiagnosticsParams{URI: tc.published, Diagnostics: []Diagnostic{{Message: "boom"}}})
+			sess.handleNotification("textDocument/publishDiagnostics", params, 1)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if !sess.waitForDiagnostics(ctx, tc.uri, 0, 0) {
+				t.Fatalf("a publish for %s did not end the wait for %s", tc.published, tc.uri)
+			}
+			if d := sess.diagnosticsFor(tc.uri); len(d) != 1 || d[0].Message != "boom" {
+				t.Fatalf("diagnostics for %s = %#v", tc.uri, d)
+			}
+		})
 	}
 }
 

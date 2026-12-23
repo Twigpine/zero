@@ -3,8 +3,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Twigpine/zero/internal/lsp"
 	"github.com/Twigpine/zero/internal/verify"
@@ -90,6 +94,75 @@ func TestLSPDiagnosticsCheckerPropagatesReadError(t *testing.T) {
 	if _, err := c.Check(context.Background(), "/nonexistent/zero-selfcorrect/missing.go"); err == nil {
 		t.Fatal("expected Check to propagate the file-read error, got nil")
 	}
+}
+
+// The loop waits for this check after every edit, so a language server that
+// sends nothing must not hold up the run, and a cancel must still end the wait.
+func TestSelfCorrectDoesNotWaitForASilentServer(t *testing.T) {
+	const handshake = "Content-Length: 36\r\n\r\n" + `{"jsonrpc":"2.0","id":1,"result":{}}`
+	for _, tc := range []struct {
+		name, reply string
+		limit       time.Duration
+		cancel      bool
+	}{
+		{name: "no diagnostics", reply: handshake, limit: 500 * time.Millisecond},
+		{name: "no answer at all", limit: 500 * time.Millisecond},
+		{name: "no diagnostics, run cancelled", reply: handshake, limit: time.Minute, cancel: true},
+		{name: "no answer at all, run cancelled", limit: time.Minute, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := lspCheckTimeout
+			lspCheckTimeout = tc.limit
+			defer func() { lspCheckTimeout = previous }()
+			manager, file := silentLSPServer(t, tc.reply)
+			sc := newTestCorrector(NewLSPDiagnosticsChecker(manager), nil, "high", 3)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				time.AfterFunc(500*time.Millisecond, cancel)
+			}
+			done := make(chan Outcome, 1)
+			go func() {
+				_, outcome := sc.AfterEdit(ctx, []string{file})
+				done <- outcome
+			}()
+			select {
+			case outcome := <-done:
+				if !tc.cancel && outcome != OutcomePassed {
+					t.Fatalf("outcome = %q, want %q: a silent server is not a failed check", outcome, OutcomePassed)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the run still waits for the language server")
+			}
+		})
+	}
+}
+
+// silentLSPServer puts a language server on PATH that writes reply and then
+// neither reads nor writes anything. It returns a file the server is asked about.
+func silentLSPServer(t *testing.T, reply string) (*lsp.Manager, string) {
+	t.Helper()
+	folder := t.TempDir()
+	name, script := "ruby-lsp", "#!/bin/sh\ncat \"${0%/*}/reply\"\nsleep 20\n"
+	if runtime.GOOS == "windows" {
+		t.Setenv("PATHEXT", ".BAT")
+		name, script = "ruby-lsp.bat", "@type \"%~dp0reply\"\r\n@%SystemRoot%\\System32\\ping.exe -n 21 127.0.0.1 >nul\r\n"
+	}
+	file := filepath.Join(folder, "main.rb")
+	for path, content := range map[string]string{file: "x = 1\n", filepath.Join(folder, "reply"): reply, filepath.Join(folder, name): script} {
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", folder+string(os.PathListSeparator)+os.Getenv("PATH"))
+	manager := lsp.NewManager(folder)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = manager.Shutdown(ctx)
+	})
+	return manager, file
 }
 
 func failingReport(stderr string) verify.Report {
