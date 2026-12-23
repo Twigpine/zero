@@ -211,8 +211,8 @@ func TestDiscoverReadsMediaTypesAsModalities(t *testing.T) {
 		models, err := discoverList(t, `{"data": [
 			{"id": "a", "architecture": {"input_modalities": `+given+`, "output_modalities": `+given+`}},
 			{"id": "b", "modalities": {"input": `+given+`, "output": `+given+`}}]}`)
-		if err != nil {
-			t.Fatalf("Discover: %v", err)
+		if err != nil || strings.Join(modelIDs(models), ",") != "a,b" {
+			t.Fatalf("%s: models = %+v, error: %v, want a and b", given, models, err)
 		}
 		for _, model := range models {
 			if in, out := strings.Join(model.InputModalities, ","), strings.Join(model.OutputModalities, ","); in != want || out != want {
