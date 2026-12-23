@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/config"
@@ -188,29 +189,90 @@ func TestACPRepeatsOnlyARefusedTurnThatDidNothing(t *testing.T) {
 	}
 }
 
-// When the shortened conversation is refused as well, the window is smaller than
-// assumed and the next one has to be shorter still.
-func TestACPShortensARefusedShortConversationFurther(t *testing.T) {
-	deps := testDeps(t)
-	deps.ContextWindow = func(context.Context, config.ProviderProfile) int { return 20_000 }
-	const accepted = 3_000
-	var sizes []int
-	deps.RunAgent = func(_ context.Context, prompt string, _ zeroruntime.Provider, _ agent.Options) (agent.Result, error) {
-		size := agent.ApproxTextTokens(prompt)
-		if sizes = append(sizes, size); size > accepted && len(sizes) > 1 {
-			return agent.Result{}, errors.New("prompt is too long")
-		}
-		return agent.Result{FinalAnswer: strings.Repeat("wait-longer ", 5_000)}, nil
+// The conversation gets shorter until the provider takes the prompt, or until
+// nothing is left to shorten. The window can be a guess that is far too large.
+func TestACPShortensARefusedConversationUntilItFits(t *testing.T) {
+	for _, test := range []struct{ window, accepted, prompts int }{
+		{20_000, 3_000, 2},  // already shortened when it is refused
+		{200_000, 1_000, 3}, // the first shorter one is refused too
+		{200_000, 0, 0},     // never accepted
+	} {
+		t.Run(fmt.Sprintf("%d of %d", test.accepted, test.window), func(t *testing.T) {
+			deps := testDeps(t)
+			deps.ContextWindow = func(context.Context, config.ProviderProfile) int { return test.window }
+			var sizes []int
+			deps.RunAgent = func(_ context.Context, prompt string, _ zeroruntime.Provider, _ agent.Options) (agent.Result, error) {
+				size := agent.ApproxTextTokens(prompt)
+				if sizes = append(sizes, size); size > test.accepted && len(sizes) > 1 {
+					return agent.Result{}, errors.New("prompt is too long")
+				}
+				return agent.Result{FinalAnswer: strings.Repeat("wait-longer ", 5_000)}, nil
+			}
+			h := newHarness(t, deps)
+			defer h.stop()
+			sessionID := newWindowSession(t, h)
+			promptWindowSession(t, h, sessionID)
+			err := h.client.Call(t.Context(), MethodSessionPrompt, PromptParams{
+				SessionID: sessionID, Prompt: []ContentBlock{{Type: "text", Text: "go on"}},
+			}, nil)
+			sizes = sizes[1:]
+			if test.accepted == 0 {
+				if err == nil || len(sizes) < 2 || len(sizes) > 10 {
+					t.Fatalf("the turn ended with %v after prompts of %v tokens", err, sizes)
+				}
+				return
+			}
+			if err != nil || len(sizes) != test.prompts {
+				t.Fatalf("the turn ended with %v after prompts of %v tokens, want %d prompts", err, sizes, test.prompts)
+			}
+		})
 	}
+}
+
+// refusingProvider answers the first turn. In the second one the connection
+// drops, and after that the provider refuses the conversation as too long.
+type refusingProvider struct{ requests int }
+
+func (p *refusingProvider) StreamCompletion(_ context.Context, request zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
+	answer := "Shorter works."
+	switch p.requests++; p.requests {
+	case 1:
+		answer = strings.Repeat("wait-longer ", 5_000)
+	case 2:
+		return nil, errors.New("read: connection reset by peer")
+	case 3:
+		return nil, errors.New("prompt is too long")
+	}
+	stream := make(chan zeroruntime.StreamEvent, 2)
+	stream <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventText, Content: answer}
+	stream <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone}
+	close(stream)
+	return stream, nil
+}
+
+// The notice about a lost connection is not an answer, so the turn can still
+// start again. The editor shows the notice as before.
+func TestACPShortensAfterALostConnection(t *testing.T) {
+	deps := testDeps(t)
+	deps.ContextWindow = func(context.Context, config.ProviderProfile) int { return 200_000 }
+	provider := &refusingProvider{}
+	deps.NewProvider = func(config.ProviderProfile) (zeroruntime.Provider, error) { return provider, nil }
 	h := newHarness(t, deps)
 	defer h.stop()
 	sessionID := newWindowSession(t, h)
 	promptWindowSession(t, h, sessionID)
-	err := h.client.Call(t.Context(), MethodSessionPrompt, PromptParams{
+	if err := h.client.Call(t.Context(), MethodSessionPrompt, PromptParams{
 		SessionID: sessionID, Prompt: []ContentBlock{{Type: "text", Text: "go on"}},
-	}, nil)
-	if err != nil || len(sizes) != 3 || sizes[1] > 20_000/4 {
-		t.Fatalf("the turn ended with %v after prompts of %v tokens", err, sizes[1:])
+	}, nil); err != nil {
+		t.Fatalf("the turn ended with %v after %d requests", err, provider.requests)
+	}
+	var got string
+	select {
+	case got = <-h.thoughts:
+	case <-time.After(10 * time.Second):
+	}
+	if want := "\n[connection lost — reconnecting 1/4…]\n"; got != want {
+		t.Fatalf("the editor shows %q as reasoning, want %q", got, want)
 	}
 }
 

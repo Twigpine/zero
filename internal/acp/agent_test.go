@@ -107,6 +107,7 @@ type clientHarness struct {
 	client        *Conn
 	updates       chan string
 	notifications chan ContentChunk
+	thoughts      chan string
 	// tools carries replayed and live tool-call notifications. They are a
 	// different wire shape from a message chunk, so decoding them into
 	// ContentChunk would silently blank every field the assertions need.
@@ -122,7 +123,7 @@ func newHarness(t *testing.T, deps Deps) *clientHarness {
 	client := NewConn(br, bw)
 	a := NewAgent(agentConn, deps)
 
-	h := &clientHarness{agent: a, client: client, updates: make(chan string, 128), notifications: make(chan ContentChunk, 128), tools: make(chan ToolCallUpdate, 128)}
+	h := &clientHarness{agent: a, client: client, updates: make(chan string, 128), notifications: make(chan ContentChunk, 128), thoughts: make(chan string, 128), tools: make(chan ToolCallUpdate, 128)}
 	client.HandleNotify(MethodSessionUpdate, func(_ context.Context, params json.RawMessage) {
 		// Decode the discriminator ALONE first. ContentChunk and ToolCallUpdate
 		// disagree on the shape of "content" (a block vs an array of them), so
@@ -154,6 +155,9 @@ func newHarness(t *testing.T, deps Deps) *clientHarness {
 		}
 		if probe.Update.SessionUpdate == UpdateAgentMessageChunk || probe.Update.SessionUpdate == UpdateUserMessageChunk {
 			h.notifications <- probe.Update
+		}
+		if probe.Update.SessionUpdate == UpdateAgentThoughtChunk {
+			h.thoughts <- probe.Update.Content.Text
 		}
 		if probe.Update.SessionUpdate == UpdateAgentMessageChunk {
 			h.updates <- probe.Update.Content.Text

@@ -607,6 +607,10 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 			answering = true
 			note.thought(text)
 		},
+		// Not from the model, so the turn has not started to answer.
+		OnNotice: func(text string) {
+			note.thought("\n[" + text + "]\n")
+		},
 		// Persist token usage the same way `zero exec` does, so `zero usage report`
 		// sees ACP sessions too. It joins the turn's buffered batch: a hard run
 		// failure that aborts the turn drops its usage together with its history.
@@ -632,14 +636,17 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	history := sess.snapshotHistory()
 	agentPrompt := turnPrompt(sess.id, history, effectivePrompt, window)
 	result, runErr := a.deps.RunAgent(ctx, agentPrompt, provider, opts)
-	if len(pendingEvents) == 1 && !answering && agent.IsContextLimitError(runErr) {
+	for len(pendingEvents) == 1 && !answering && ctx.Err() == nil && agent.IsContextLimitError(runErr) {
 		// The window was a guess, or the provider takes less than the model could.
 		// Only the request is queued, so no tool has run yet and the turn can start
 		// again with a shorter conversation. The size of the refused prompt is a
-		// better guess.
-		if shorter := shortenedPrompt(sess.id, history, effectivePrompt, agent.ApproxTextTokens(agentPrompt)); len(shorter) < len(agentPrompt) {
-			result, runErr = a.deps.RunAgent(ctx, shorter, provider, opts)
+		// better guess. This ends when nothing is left to shorten.
+		shorter := shortenedPrompt(sess.id, history, effectivePrompt, agent.ApproxTextTokens(agentPrompt))
+		if len(shorter) >= len(agentPrompt) {
+			break
 		}
+		agentPrompt = shorter
+		result, runErr = a.deps.RunAgent(ctx, agentPrompt, provider, opts)
 	}
 	if runErr != nil && ctx.Err() != nil {
 		// A cancel that interrupts a compaction comes back as a failed summary.
