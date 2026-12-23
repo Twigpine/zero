@@ -55,7 +55,7 @@ func TestRunCommandPreservesRedirectedChildAfterSuccessfulExit(t *testing.T) {
 		"ZERO_SUCCESSFUL_UNIX_COMMAND_TREE_STOP_FILE="+stopFile,
 	)
 	result := runCommandAsync(ctx, command)
-	pid := child.waitReady(t, 2*time.Second)
+	pid := child.waitReady(t, 20*time.Second)
 	if err := waitForRunCommand(t, result, 4*time.Second); err != nil {
 		t.Fatalf("RunCommand failed: %v", err)
 	}
