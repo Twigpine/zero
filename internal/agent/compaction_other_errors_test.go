@@ -32,6 +32,7 @@ func TestRunDoesNotCompactOnOtherErrors(t *testing.T) {
 	for _, message := range []string{
 		"rate limit error: Too many tokens, please wait before trying again.",
 		"provider error: Too many tokens per day, please wait before trying again.",
+		"provider error: Upstream error 429: too many tokens",
 		"auth error: your API key is missing or invalid (provider said: the 1M context window is not part of your plan)",
 		"provider request error: The image size exceeds the maximum of 5242880 bytes",
 		"provider request error: The number of tools exceeds the maximum of 128",
