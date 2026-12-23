@@ -47,7 +47,7 @@ func NewScopedGrepTool(workspaceRoot string, scope PathScope) Tool {
 				Properties: map[string]PropertySchema{
 					"pattern":          {Type: "string", Description: "Regular expression pattern to search for."},
 					"path":             {Type: "string", Description: "Directory or file to search. Relative paths stay in the workspace; use an absolute path to search a granted extra root. Defaults to workspace root.", Default: "."},
-					"glob":             {Type: "string", Description: `Optional glob filter, for example "**/*.go".`},
+					"glob":             {Type: "string", Description: `Optional glob filter, for example "**/*.{ts,tsx}".`},
 					"output_mode":      {Type: "string", Description: "Output mode.", Enum: []string{"content", "files_with_matches", "count"}, Default: "content"},
 					"case_insensitive": {Type: "boolean", Description: "Case insensitive search.", Default: false},
 					"head_limit":       {Type: "integer", Description: "Maximum content results to return.", Default: 50, Minimum: intPtr(1)},
@@ -147,6 +147,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 	}
 
 	var globMatcher *regexp.Regexp
+	var leftOut string
 	if globPattern != "" {
 		if shouldSkipWorkspaceFile(globPattern) {
 			return errorResult("Error running grep: " + leftOutError("grep", globPattern).Error())
@@ -156,7 +157,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		if info, err := os.Stat(target); err == nil && !info.IsDir() {
 			folder = filepath.Dir(target)
 		}
-		globMatcher, err = compileSearchGlob(folder, globPattern, exclude)
+		globMatcher, leftOut, err = compileSearchGlob(folder, globPattern, exclude)
 		if err != nil {
 			return errorResult("Error running grep: " + err.Error())
 		}
@@ -172,7 +173,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 			}
 			return errorResult("Error running grep: " + err.Error())
 		}
-		return applyDirectSearchBudget(collector.result(), directBudget, "narrow path/glob/pattern to continue")
+		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern to continue")
 	case "files_with_matches":
 		collector := &grepFileListCollector{}
 		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
@@ -181,7 +182,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 			}
 			return errorResult("Error running grep: " + err.Error())
 		}
-		return applyDirectSearchBudget(collector.result(), directBudget, "narrow path/glob/pattern to continue")
+		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern to continue")
 	default:
 		collector := &grepContentCollector{headLimit: headLimit}
 		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
@@ -190,11 +191,12 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 			}
 			return errorResult("Error running grep: " + err.Error())
 		}
-		return applyDirectSearchBudget(collector.result(), directBudget, "narrow path/glob/pattern or increase head_limit")
+		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern or increase head_limit")
 	}
 }
 
-func applyDirectSearchBudget(result Result, directBudget bool, hint string) Result {
+func applyDirectSearchBudget(result Result, leftOut string, directBudget bool, hint string) Result {
+	result.Output += leftOut
 	if !directBudget {
 		return result
 	}
