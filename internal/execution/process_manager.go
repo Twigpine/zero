@@ -54,6 +54,9 @@ type ProcessStart struct {
 	RelativeCwd string
 	TTY         bool
 	Metadata    map[string]string
+	// OnlyReads says that the command is certain to change no file, so the
+	// workspace is not compared before and after it.
+	OnlyReads bool
 	// AfterWait may append adapter diagnostics collected by a platform monitor.
 	AfterWait func() []byte
 }
@@ -134,7 +137,11 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 	command := input.Prepared.Command
 	buffer := newProcessOutputBuffer()
 	request := input.Request
-	observer := NewChangeObserver(request.WorkspaceRoots[0])
+	// A nil observer reports no changes.
+	var observer *ChangeObserver
+	if !input.OnlyReads {
+		observer = NewChangeObserver(request.WorkspaceRoots[0])
+	}
 	transport, err := manager.startTransport(command, buffer, input.TTY)
 	if err != nil {
 		manager.mu.Lock()

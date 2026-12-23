@@ -790,6 +790,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				if options.OnToolCall != nil {
 					options.OnToolCall(nextCall)
 				}
+				for _, event := range precomputed[next-precomputedStart].permissions {
+					options.OnPermission(event)
+				}
 				options.Trace.Counter(trace.CounterToolCalls, 1)
 				recordOutputBudgetTrace(options.Trace, sibling)
 				task.observe(taskStateEvent{kind: taskStateEventToolResult, arguments: nextCall.Arguments, toolResult: sibling})
@@ -817,11 +820,16 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			}
 		}
 		for index, call := range collected.ToolCalls {
+			// Before the run below, so the first call shows while it executes.
+			if options.OnToolCall != nil {
+				options.OnToolCall(call)
+			}
+			options.Trace.StampFirstUsefulAction()
 			// When this call starts a consecutive run of >= 2 auto-allowed read-only
 			// calls, execute the whole run concurrently now (see parallel_tools.go).
 			// The scan happens lazily at the run's first index — never ahead of a
 			// pending mutating call — so read-after-write ordering is preserved.
-			if index >= precomputedEnd {
+			if index >= precomputedEnd && index+1 < len(complete) {
 				// Capability-safe consecutive run (ReadOnly+ThreadSafe, no
 				// resource-key conflicts). See extendParallelRun.
 				runEnd := extendParallelRun(registry, complete, index, options)
@@ -832,14 +840,14 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					precomputedStart, precomputedEnd = index, runEnd
 				}
 			}
-			if options.OnToolCall != nil {
-				options.OnToolCall(call)
-			}
-			options.Trace.StampFirstUsefulAction()
 			var toolResult ToolResult
 			var abortErr error
 			if index >= precomputedStart && index < precomputedEnd {
-				toolResult, abortErr = precomputed[index-precomputedStart].result, precomputed[index-precomputedStart].abortErr
+				entry := precomputed[index-precomputedStart]
+				toolResult, abortErr = entry.result, entry.abortErr
+				for _, event := range entry.permissions {
+					options.OnPermission(event)
+				}
 			} else if index >= len(complete) {
 				toolResult = cutOffToolResult(call, limit)
 			} else {

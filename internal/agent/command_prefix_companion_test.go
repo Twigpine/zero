@@ -80,32 +80,3 @@ func TestApprovedPrefixStillCoversReadOnlyCommands(t *testing.T) {
 		}
 	}
 }
-
-func TestReadsAsWritten(t *testing.T) {
-	for _, testCase := range []struct {
-		goos, command string
-		want          bool
-	}{
-		{"linux", "go test ./... && git status", true},
-		{"linux", "go test \\\n  ./...", true},
-		{"linux", `find . \-delete`, false},
-		{"linux", "echo \\\\\n", false},
-		{"windows", "go test ./... && git status | rg -n a_b; echo user@host", true},
-		{"windows", "go test ./...\r\ngit status", true},
-		{"windows", `cd C:\src\zero && type docs\größe.md`, true},
-		{"windows", `echo \; New-Item made`, false},
-		{"windows", "echo a \\\nNew-Item made", false},
-		{"windows", "echo a \\\r\nNew-Item made", false},
-		{"windows", "echo a\rNew-Item made", false},
-		{"windows", "git diff a,--output=out", false},
-		{"windows", "git diff --stat\u00a0--output=out", false},
-		{"windows", "echo a # & del file", false},
-		{"windows", "echo %PATH%", false},
-		{"windows", "echo ^a", false},
-		{"windows", "echo @args", false},
-	} {
-		if got := readsAsWritten(testCase.command, testCase.goos); got != testCase.want {
-			t.Errorf("readsAsWritten(%q, %s) = %v, want %v", testCase.command, testCase.goos, got, testCase.want)
-		}
-	}
-}

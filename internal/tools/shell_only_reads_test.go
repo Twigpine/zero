@@ -1,0 +1,279 @@
+package tools
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// onlyReadsShells are the shells Zero uses on this platform.
+func onlyReadsShells() []shellRuntime {
+	if runtime.GOOS != "windows" {
+		return []shellRuntime{{GOOS: runtime.GOOS, Kind: shellKindPOSIX}}
+	}
+	return []shellRuntime{{GOOS: "windows", Kind: shellKindPowerShell}, {GOOS: "windows", Kind: shellKindCmd}}
+}
+
+func putFile(t *testing.T, content string, parts ...string) {
+	t.Helper()
+	path := filepath.Join(parts...)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const plainGitConfig = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n" +
+	"[remote \"origin\"]\n\turl = https://example.com/include/command.git\n" +
+	"[branch \"fix/external\"]\n\tremote = origin\n\tmerge = refs/heads/fix/external\n"
+
+// newTestRepository lays out what git needs to take dir as a repository.
+func newTestRepository(t *testing.T, dir string, config string) {
+	t.Helper()
+	putFile(t, "ref: refs/heads/main\n", dir, ".git", "HEAD")
+	putFile(t, config, dir, ".git", "config")
+	for _, name := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git", name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOnlyReadsLooksAtTheWords(t *testing.T) {
+	root := t.TempDir()
+	newTestRepository(t, root, plainGitConfig)
+	env := []string{"PATH=" + t.TempDir()}
+	accepted := []string{
+		"git status", "git status --short", "git --no-pager log --oneline -5", "git diff HEAD~1 -- go.mod",
+		"git status && git diff --stat", "git log -3 | rg fix", "rg -n needle internal", "echo ok",
+	}
+	refused := []string{
+		"git", "git commit", "git fetch", "git diff --output=out", "git -c core.fsmonitor=./hook status", "./git status",
+		"git status > out", "git status &", "rg --pre=./hook needle", "cd sub && git status", "cd sub",
+		"GIT_DIR=other git status", "GIT status", "git.exe status", "go vet ./...", "echo $(touch made)",
+	}
+	if runtime.GOOS != "windows" {
+		accepted = append(accepted, "ls -la", "cat go.mod | head -5", "git status; git diff")
+		refused = append(refused, "uniq in out", `find . \-delete`, "LS")
+	}
+	for _, shell := range onlyReadsShells() {
+		for _, command := range accepted {
+			if !shell.onlyReads(command, root, root, env) {
+				t.Errorf("%s: %q is not taken as a command that only reads", shell.Kind, command)
+			}
+		}
+		for _, command := range refused {
+			if shell.onlyReads(command, root, root, env) {
+				t.Errorf("%s: %q is taken as a command that only reads", shell.Kind, command)
+			}
+		}
+	}
+}
+
+// cmd.exe does not end a command at ";", and it looks for programs in the
+// current folder first.
+func TestOnlyReadsKnowsCmd(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("needs the Windows reading of a command")
+	}
+	root := t.TempDir()
+	env := []string{"PATH=" + t.TempDir()}
+	powerShell, cmd := onlyReadsShells()[0], onlyReadsShells()[1]
+	for _, command := range []string{"rg needle . ; echo --pre=hook", "rg needle .\necho --pre=hook"} {
+		if !powerShell.onlyReads(command, root, root, env) {
+			t.Errorf("PowerShell: %q is not taken as a command that only reads", command)
+		}
+		if cmd.onlyReads(command, root, root, env) {
+			t.Errorf("cmd.exe: %q is taken as a command that only reads", command)
+		}
+	}
+	putFile(t, "@echo off", root, "RG.cmd")
+	if !powerShell.onlyReads("rg needle .", root, root, env) {
+		t.Error("PowerShell does not run a program from the current folder, but rg is refused")
+	}
+	if cmd.onlyReads("rg needle .", root, root, env) {
+		t.Error("cmd.exe runs rg.cmd from the current folder, but rg is taken as a command that only reads")
+	}
+}
+
+func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
+	root := t.TempDir()
+	newTestRepository(t, root, plainGitConfig)
+	safePath := "PATH=" + t.TempDir()
+	list := func(entries ...string) string { return strings.Join(entries, string(filepath.ListSeparator)) }
+	for _, testCase := range []struct {
+		command string
+		env     []string
+		want    bool
+	}{
+		{"git status", []string{safePath, "GIT_EDITOR=vi", "GIT_AUTHOR_NAME=a", "GIT_PAGER=less", "GIT_EXTERNAL_DIFF="}, true},
+		{"git diff", []string{safePath, "GIT_EXTERNAL_DIFF=./hook"}, false},
+		{"git status", []string{safePath, "GIT_TRACE=/tmp/trace"}, false},
+		{"git status", []string{safePath, "GIT_CONFIG_COUNT=1"}, false},
+		{"git status", []string{safePath, "GIT_DIR=other"}, false},
+		{"rg needle", []string{safePath, "GIT_DIR=other"}, true},
+		{"rg needle", []string{safePath, "RIPGREP_CONFIG_PATH=rgrc"}, false},
+		{"git status", []string{safePath, "RIPGREP_CONFIG_PATH=rgrc"}, true},
+		{"git status", []string{"PATH="}, false},
+		{"git status", []string{list(safePath, "tools")}, false},
+		{"git status", []string{list(safePath, ".")}, false},
+		{"git status", []string{list(safePath, root)}, false},
+		{"git status", []string{list(safePath, filepath.Join(root, "node_modules", ".bin"))}, false},
+		{"git status", []string{list(safePath, filepath.Dir(root))}, true},
+		// Windows does not take an empty entry as the current folder.
+		{"git status", []string{list(safePath, "", filepath.Dir(root))}, runtime.GOOS == "windows"},
+		{"git status", []string{safePath, "BASH_FUNC_which%%=() { :; }"}, true},
+		{"git status", []string{safePath, "BASH_FUNC_git%%=() { :; }"}, runtime.GOOS == "windows"},
+		{"git status", []string{safePath, "BASH_FUNC_git()=() { :; }"}, runtime.GOOS == "windows"},
+	} {
+		if got := onlyReadsShells()[0].onlyReads(testCase.command, root, root, testCase.env); got != testCase.want {
+			t.Errorf("onlyReads(%q) with %q = %v, want %v", testCase.command, testCase.env, got, testCase.want)
+		}
+	}
+}
+
+func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
+	env := []string{"PATH=" + t.TempDir()}
+	onlyReads := func(root string, dir string) bool {
+		return onlyReadsShells()[0].onlyReads("git status", root, dir, env)
+	}
+	for _, config := range []string{
+		"[core]\n\tfsmonitor = ./hook\n",
+		"[core] fsmonitor = ./hook\n",
+		"\ufeff[CORE]\r\n\r\n  FSMonitor=./hook\r\n",
+		"[core]\n\thooksPath = .githooks\n",
+		"[diff]\n\texternal = ./hook\n",
+		"[diff \"text\"]\n\ttextconv = ./hook\n",
+		"[diff \"text\"]\n\tcommand = ./hook\n",
+		"[filter \"text\"]\n\tprocess = ./hook\n",
+		"[merge \"text\"]\n\tdriver = ./hook %O %A %B\n",
+		"[filter.text]\n\tclean = ./hook\n",
+		"[hook \"x\"]\n\tcommand = ./hook\n",
+		"[lfs \"extension.x\"]\n\tclean = ./hook\n",
+		"[gpg]\n\tprogram = ./hook\n",
+		"[include]\n\tpath = ../extra\n",
+		"[includeIf \"gitdir:/\"]\n\tpath = ../extra\n",
+		"[extensions]\n\tworktreeConfig = true\n",
+		"[extensions]\n\tpartialClone = origin\n",
+		"[remote \"origin\"]\n\tpromisor = true\n",
+	} {
+		root := t.TempDir()
+		newTestRepository(t, root, plainGitConfig+config)
+		if onlyReads(root, root) {
+			t.Errorf("git status is taken as a command that only reads with the config %q", config)
+		}
+	}
+
+	for name, change := range map[string]func(root string){
+		"a hook for index changes":       func(root string) { putFile(t, "", root, ".git", "hooks", "post-index-change") },
+		"a submodule":                    func(root string) { putFile(t, "DIRC\x00\x00\xe0\x00", root, ".git", "index") },
+		"a submodule of an older commit": func(root string) { putFile(t, "", root, ".git", "modules", "sub", "HEAD") },
+		"an index in two files":          func(root string) { putFile(t, "DIRC", root, ".git", "sharedindex.0123abcd") },
+		"no HEAD":                        func(root string) { _ = os.Remove(filepath.Join(root, ".git", "HEAD")) },
+		"no objects":                     func(root string) { _ = os.Remove(filepath.Join(root, ".git", "objects")) },
+		"no config":                      func(root string) { _ = os.Remove(filepath.Join(root, ".git", "config")) },
+		"no repository":                  func(root string) { _ = os.RemoveAll(filepath.Join(root, ".git")) },
+		"a link to a missing .git folder": func(root string) {
+			_ = os.RemoveAll(filepath.Join(root, ".git"))
+			putFile(t, "gitdir: gone\n", root, ".git")
+		},
+	} {
+		root := t.TempDir()
+		newTestRepository(t, root, plainGitConfig)
+		putFile(t, "DIRC\x00\x00\x81\xa4", root, ".git", "index")
+		putFile(t, "", root, ".git", "hooks", "pre-commit")
+		if !onlyReads(root, root) {
+			t.Fatal("git status in a plain repository is not taken as a command that only reads")
+		}
+		change(root)
+		if onlyReads(root, root) {
+			t.Errorf("git status is taken as a command that only reads with %s", name)
+		}
+	}
+
+	// The repository above the folder counts, but not when a nearer one is there.
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub", "folder")
+	newTestRepository(t, root, "[core]\n\tfsmonitor = ./hook\n")
+	putFile(t, "", sub, "file")
+	if onlyReads(sub, sub) {
+		t.Error("the config of the repository above the folder is not looked at")
+	}
+	newTestRepository(t, filepath.Join(root, "sub"), plainGitConfig)
+	if !onlyReads(sub, sub) {
+		t.Error("a plain repository inside another one is refused")
+	}
+	// A folder that is laid out like a .git folder is a repository for git too.
+	putFile(t, "ref: refs/heads/main\n", sub, "HEAD")
+	if onlyReads(sub, sub) {
+		t.Error("a folder that is itself a repository is not noticed")
+	}
+}
+
+func TestOnlyReadsFollowsALinkedCheckout(t *testing.T) {
+	main, linked := t.TempDir(), t.TempDir()
+	newTestRepository(t, main, plainGitConfig)
+	gitDir := filepath.Join(main, ".git", "worktrees", "linked")
+	putFile(t, "ref: refs/heads/other\n", gitDir, "HEAD")
+	putFile(t, "../..\n", gitDir, "commondir")
+	putFile(t, "gitdir: "+filepath.ToSlash(gitDir)+"\n", linked, ".git")
+	env := []string{"PATH=" + t.TempDir()}
+	if !onlyReadsShells()[0].onlyReads("git status", linked, linked, env) {
+		t.Fatal("git status in a linked checkout is not taken as a command that only reads")
+	}
+	putFile(t, "[core]\n\tfsmonitor = ./hook\n", main, ".git", "config")
+	if onlyReadsShells()[0].onlyReads("git status", linked, linked, env) {
+		t.Fatal("the config of the main repository is not looked at")
+	}
+}
+
+// The git in this test writes a file, which the real one does not do. That
+// shows whether the shell tools compared the workspace before and after it.
+func TestShellToolsCompareTheWorkspaceOnlyWhenACommandMayWrite(t *testing.T) {
+	programs := t.TempDir()
+	if runtime.GOOS == "windows" {
+		putFile(t, "@echo off\r\necho made>made.txt\r\necho clean\r\n", programs, "git.cmd")
+	} else {
+		putFile(t, "#!/bin/sh\necho made > made.txt\necho clean\n", programs, "git")
+	}
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(strings.ToUpper(name), "GIT_") {
+			t.Setenv(name, "")
+		}
+	}
+	systemPrograms := "/usr/bin" + string(filepath.ListSeparator) + "/bin"
+	if runtime.GOOS == "windows" {
+		systemPrograms = filepath.Join(os.Getenv("SystemRoot"), "System32")
+	}
+	t.Setenv("PATH", programs+string(filepath.ListSeparator)+systemPrograms)
+
+	for name, build := range map[string]func(root string) Tool{
+		"exec_command": func(root string) Tool { return NewScopedExecCommandTool(root, nil, newExecSessionManager()) },
+		"bash":         func(root string) Tool { return NewScopedBashTool(root, nil) },
+	} {
+		run := func(config string) Result {
+			root := execTestRoot(t)
+			newTestRepository(t, root, config)
+			result := build(root).Run(context.Background(), map[string]any{"command": "git status", "yield_time_ms": 30000})
+			if result.Status != StatusOK || !strings.Contains(result.Output, "clean") {
+				t.Fatalf("%s: git status = %s: %s", name, result.Status, result.Output)
+			}
+			if _, err := os.Stat(filepath.Join(root, "made.txt")); err != nil {
+				t.Fatalf("%s: the git of this test did not run: %v", name, err)
+			}
+			return result
+		}
+		if result := run(plainGitConfig); len(result.ChangedFiles) != 0 || len(result.ExecutionOutcome.Changes) != 0 {
+			t.Errorf("%s: the workspace was compared around git status, which reported %v", name, result.ChangedFiles)
+		}
+		if result := run("[core]\n\tfsmonitor = ./hook\n"); !slices.Equal(result.ChangedFiles, []string{"made.txt"}) {
+			t.Errorf("%s: the program that the repository names wrote made.txt, but the result reports %v", name, result.ChangedFiles)
+		}
+	}
+}
