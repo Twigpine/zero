@@ -68,17 +68,24 @@ func (m model) handleEffortCommand(args string) (model, string) {
 		return m, m.effortStatusCard("auto", "Reasoning effort selection will follow the active model/provider defaults.")
 	}
 
+	// A refused level changes nothing, so the card shows the one that is still set.
+	refuse := func(why string) (model, string) {
+		return m, m.effortStatusCard(m.effortDisplay(), why)
+	}
 	requested := modelregistry.ReasoningEffort(args)
 	if !modelregistry.ValidReasoningEffort(requested) {
-		return m, m.effortStatusCard(args, "Unknown reasoning effort: "+args)
+		return refuse("Unknown reasoning effort: " + args)
 	}
-	efforts := m.availableReasoningEfforts()
-	if len(efforts) == 0 {
-		return m, m.effortStatusCard("", "Active model does not expose reasoning effort controls.")
+	efforts, known := m.reasoningEfforts()
+	allowed := reasoningEffortAllowed(efforts, requested)
+	if !allowed && !known && requested == modelregistry.ReasoningEffortNone {
+		return refuse(`Reasoning effort "none" cannot be sent. Use /effort auto to send no level.`)
 	}
-	if !reasoningEffortAllowed(efforts, requested) {
-		return m, m.effortStatusCard(string(requested),
-			fmt.Sprintf("Reasoning effort %q is not supported by %s.", requested, displayValue(m.modelName, "the active model")))
+	if !allowed && known && len(efforts) == 0 {
+		return refuse("Active model does not expose reasoning effort controls.")
+	}
+	if !allowed && known {
+		return refuse(fmt.Sprintf("Reasoning effort %q is not supported by %s.", requested, displayValue(m.modelName, "the active model")))
 	}
 
 	m.reasoningEffort = requested
@@ -202,17 +209,21 @@ func (m model) effortStatusCard(value string, detail string) string {
 }
 
 func (m model) effortText() string {
-	efforts := m.availableReasoningEfforts()
+	efforts, known := m.reasoningEfforts()
 	fields := []commandField{
 		{Key: "active effort", Value: m.effortDisplay()},
 		{Key: "model", Value: displayValue(m.modelName, "none")},
 	}
 	actions := []string{"use /effort <value> to switch", "/effort auto to clear"}
 	if len(efforts) == 0 {
-		fields = append(fields, commandField{Key: "available", Value: "none for active model"})
+		available, summary := "none for active model", "no reasoning controls on this model"
+		if !known {
+			available, summary = "not known for active model", "a level is sent as it is"
+		}
+		fields = append(fields, commandField{Key: "available", Value: available})
 		return renderCommandCardTranscript(commandCard{
 			Title:    "Effort",
-			Summary:  []string{"active effort: " + m.effortDisplay(), "no reasoning controls on this model"},
+			Summary:  []string{"active effort: " + m.effortDisplay(), summary},
 			Sections: []commandCardSection{{Title: "State", Fields: fields}},
 			Actions:  actions,
 		})
@@ -257,9 +268,8 @@ func (m model) setProfileEffortRestore(restore bool) model {
 
 // reconcileEffortForModelSwitch applies the effort rules for a model switch.
 // efforts is the destination's supported ring and ringKnown whether that ring
-// is authoritative (a catalog entry, whose ring may be legitimately empty) or
-// missing knowledge (a live-discovered/custom model the catalog cannot vouch
-// for either way).
+// is authoritative (it may be legitimately empty) or missing knowledge (a model
+// that no list covers), as reasoningEfforts returns them.
 //
 // First the pre-existing generic rule: a KNOWN-unsupported preference is
 // dropped — the TUI run path forwards the effort to the provider unfiltered,
@@ -325,44 +335,21 @@ func (m model) reconcileProfileAfterModelSwitch(efforts []modelregistry.Reasonin
 }
 
 func (m model) availableReasoningEfforts() []modelregistry.ReasoningEffort {
+	efforts, _ := m.reasoningEfforts()
+	return efforts
+}
+
+// reasoningEfforts returns the levels of the active model, and whether that is
+// known or only a guess. See providermodeldiscovery.ReasoningEfforts.
+func (m model) reasoningEfforts() ([]modelregistry.ReasoningEffort, bool) {
 	if strings.TrimSpace(m.modelName) == "" {
-		return nil
-	}
-	if efforts, found := m.discoveredReasoningEfforts(); found {
-		return efforts
+		return nil, true
 	}
 	registry, err := modelregistry.DefaultRegistry()
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return registry.ReasoningEfforts(m.modelName)
-}
-
-func (m model) discoveredReasoningEfforts() ([]modelregistry.ReasoningEffort, bool) {
-	return reasoningEffortsFromModels(m.discoveredModelsForActiveProvider(), m.modelName)
-}
-
-func reasoningEffortsFromModels(models []providermodeldiscovery.Model, modelName string) ([]modelregistry.ReasoningEffort, bool) {
-	for _, discovered := range models {
-		if !strings.EqualFold(strings.TrimSpace(discovered.ID), strings.TrimSpace(modelName)) {
-			continue
-		}
-		if len(discovered.ReasoningEfforts) == 0 {
-			return nil, false // not reported, which does not mean that it has none
-		}
-		seen := map[modelregistry.ReasoningEffort]bool{}
-		efforts := make([]modelregistry.ReasoningEffort, 0, len(discovered.ReasoningEfforts))
-		for _, raw := range discovered.ReasoningEfforts {
-			effort := modelregistry.ReasoningEffort(strings.ToLower(strings.TrimSpace(raw)))
-			if effort == modelregistry.ReasoningEffortNone || !modelregistry.ValidReasoningEffort(effort) || seen[effort] {
-				continue
-			}
-			seen[effort] = true
-			efforts = append(efforts, effort)
-		}
-		return efforts, true
-	}
-	return nil, false
+	return providermodeldiscovery.ReasoningEfforts(registry, m.providerProfile, m.modelName, m.discoveredModelsForActiveProvider())
 }
 
 func (m model) effortDisplay() string {

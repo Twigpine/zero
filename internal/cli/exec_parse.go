@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/specialist"
 )
@@ -182,7 +183,11 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 			options.reasoningEffort = strings.TrimSpace(value)
 			index = next
 		case strings.HasPrefix(arg, "--reasoning-effort="):
-			options.reasoningEffort = strings.TrimSpace(strings.TrimPrefix(arg, "--reasoning-effort="))
+			value := strings.TrimSpace(strings.TrimPrefix(arg, "--reasoning-effort="))
+			if err := checkExecReasoningEffort("--reasoning-effort", value); value != "" && err != nil {
+				return options, false, err
+			}
+			options.reasoningEffort = value
 		case arg == "--use-spec":
 			options.useSpec = true
 		case arg == "--plan":
@@ -209,6 +214,9 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 			index = next
 		case strings.HasPrefix(arg, "--spec-reasoning-effort="):
 			value, err := requiredInlineFlagValue(arg, "--spec-reasoning-effort")
+			if err == nil {
+				err = checkExecReasoningEffort("--spec-reasoning-effort", value)
+			}
 			if err != nil {
 				return options, false, err
 			}
@@ -578,11 +586,9 @@ func nextFlagValue(args []string, index int, flag string) (string, int, error) {
 		default:
 			return "", index, execUsageError{fmt.Sprintf("Invalid input format %q. Expected text or stream-json.", next)}
 		}
-	case "--reasoning-effort", "--spec-reasoning-effort":
-		switch strings.ToLower(next) {
-		case "low", "medium", "high":
-		default:
-			return "", index, execUsageError{fmt.Sprintf("invalid %s %q. Expected low, medium, or high.", flag, next)}
+	case "-r", "--reasoning-effort", "--spec-reasoning-effort":
+		if err := checkExecReasoningEffort(flag, next); err != nil {
+			return "", index, err
 		}
 	case "--depth":
 		if _, err := strconv.Atoi(next); err != nil {
@@ -595,6 +601,15 @@ func nextFlagValue(args []string, index int, flag string) (string, int, error) {
 	}
 
 	return next, index + 1, nil
+}
+
+// checkExecReasoningEffort refuses a level that no model has. Whether the chosen
+// model has it is known only later, see execReasoningEffort.
+func checkExecReasoningEffort(flag string, value string) error {
+	if !modelregistry.ValidReasoningEffort(modelregistry.ReasoningEffort(strings.ToLower(value))) {
+		return execUsageError{fmt.Sprintf("invalid %s %q. Expected none, minimal, low, medium, high, xhigh, max, or ultra.", flag, value)}
+	}
+	return nil
 }
 
 func requiredInlineFlagValue(arg string, flag string) (string, error) {
