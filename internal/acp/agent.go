@@ -582,7 +582,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	queue(messageEvent("user", userText, attachments))
 
 	window := a.contextWindow(ctx, sess, resolved.Provider)
-	answering := false // the editor got some text or reasoning
+	started := false // the model answered: some text, some reasoning or a tool call
 	opts := agent.Options{
 		ContextWindow:  window,
 		Summarizer:     providers.CompactionSummarizerFactory(resolved.Provider, resolved.Preferences.CompactionModel, a.deps.NewProvider),
@@ -601,11 +601,11 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		Images:         images,
 		SupportsVision: supportsVision,
 		OnText: func(text string) {
-			answering = true
+			started = true
 			note.text(text)
 		},
 		OnReasoning: func(text string) {
-			answering = true
+			started = true
 			note.thought(text)
 		},
 		// Not from the model, so the turn has not started to answer.
@@ -619,6 +619,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 			queue(usageEvent(u))
 		},
 		OnToolCall: func(call agent.ToolCall) {
+			started = true
 			queue(toolCallEvent(call))
 			note.toolCall(call)
 		},
@@ -637,9 +638,9 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	history := sess.snapshotHistory()
 	agentPrompt := turnPrompt(sess.id, history, effectivePrompt, window)
 	result, runErr := a.deps.RunAgent(ctx, agentPrompt, provider, opts)
-	for len(pendingEvents) == 1 && !answering && ctx.Err() == nil && agent.IsContextLimitError(runErr) {
+	for !started && ctx.Err() == nil && agent.IsContextLimitError(runErr) {
 		// The window was a guess, or the provider takes less than the model could.
-		// Only the request is queued, so no tool has run yet and the turn can start
+		// No tool has run yet and the editor got nothing, so the turn can start
 		// again with a shorter conversation. The size of the refused prompt is a
 		// better guess. This ends when nothing is left to shorten.
 		shorter := shortenedPrompt(sess.id, history, effectivePrompt, agent.ApproxTextTokens(agentPrompt))

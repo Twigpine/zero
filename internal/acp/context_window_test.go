@@ -143,11 +143,13 @@ func TestACPAsksForTheContextWindowAgainAfterAFailedTurn(t *testing.T) {
 }
 
 // A refused turn starts again with a shorter conversation, but not once a tool
-// ran or a part of the answer was shown: the editor would get it twice.
+// ran or a part of the answer was shown: the editor would get it twice. A count
+// of tokens is not an answer.
 func TestACPRepeatsOnlyARefusedTurnThatDidNothing(t *testing.T) {
 	refused := errors.New("provider request error: Your input exceeds the context window of this model")
 	for name, before := range map[string]func(agent.Options){
 		"nothing":   nil,
+		"usage":     func(opts agent.Options) { opts.OnUsage(agent.Usage{InputTokens: 9_000}) },
 		"tool call": func(opts agent.Options) { opts.OnToolCall(agent.ToolCall{ID: "call-1", Name: "bash", Arguments: "{}"}) },
 		"text":      func(opts agent.Options) { opts.OnText("The first half") },
 		"reasoning": func(opts agent.Options) { opts.OnReasoning("Let me see") },
@@ -173,7 +175,7 @@ func TestACPRepeatsOnlyARefusedTurnThatDidNothing(t *testing.T) {
 			err := h.client.Call(t.Context(), MethodSessionPrompt, PromptParams{
 				SessionID: sessionID, Prompt: []ContentBlock{{Type: "text", Text: "go on"}},
 			}, nil)
-			if before != nil {
+			if before != nil && name != "usage" {
 				if err == nil || len(prompts) != 2 {
 					t.Fatalf("a turn that had started to answer was started %d times and ended with %v", len(prompts)-1, err)
 				}
