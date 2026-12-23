@@ -154,7 +154,7 @@ func resolveCapabilities(profile config.ProviderProfile, options Options) (zeror
 		return zeroruntime.ProviderCapabilities{}, err
 	}
 	if entry, ok := registry.Get(strings.TrimSpace(profile.Model)); ok {
-		caps.ContextWindow = entry.ContextLimits.ContextWindow
+		caps.ContextWindow = entry.ContextLimits.PromptLimit()
 		caps.SupportsVision = entry.Supports(modelregistry.ModelCapabilityVision)
 		caps.SupportsReasoning = entry.Supports(modelregistry.ModelCapabilityReasoning)
 		caps.SupportsPromptCache = entry.Supports(modelregistry.ModelCapabilityPromptCache)

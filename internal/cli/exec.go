@@ -1347,7 +1347,7 @@ func resolveSelectedModel(registry modelregistry.Registry, input string) (string
 	return entry.ID, notice
 }
 
-// modelContextWindow returns the resolved model's exact context window (max input
+// modelContextWindow returns the longest prompt the resolved model accepts (max input
 // tokens) from the registry, or 0 when the model isn't catalogued. Compaction call
 // sites wrap this in modelregistry.AgentContextWindow to apply a positive fallback;
 // display/report sites use the raw value so an unknown model shows no denominator.
@@ -1357,7 +1357,7 @@ func modelContextWindow(registry modelregistry.Registry, modelID string) int {
 		return 0
 	}
 	if entry, ok := registry.Resolve(trimmed); ok {
-		return entry.ContextLimits.ContextWindow
+		return entry.ContextLimits.PromptLimit()
 	}
 	return 0
 }

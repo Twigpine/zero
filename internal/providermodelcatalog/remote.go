@@ -209,6 +209,8 @@ func ModelsDevProviderID(provider providercatalog.Descriptor) string {
 		return "minimax"
 	case "fireworks":
 		return "fireworks-ai"
+	case "kilocode":
+		return "kilo"
 	default:
 		return strings.TrimSpace(provider.ID)
 	}
@@ -265,6 +267,7 @@ type remotePricing struct {
 
 type remoteLimit struct {
 	Context int `json:"context"`
+	Input   int `json:"input"`
 	Output  int `json:"output"`
 }
 
@@ -339,6 +342,7 @@ func (model remoteModel) toModel(key string, source string) Model {
 		ID:                     strings.TrimSpace(id),
 		Description:            description,
 		ContextWindow:          contextWindow,
+		MaxInputTokens:         model.Limit.Input,
 		ToolCall:               toolCall,
 		Reasoning:              reasoning,
 		ReasoningEfforts:       reasoningEfforts,

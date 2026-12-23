@@ -366,7 +366,7 @@ func TestRunProactiveCompactionTriggers(t *testing.T) {
 	result, err := Run(context.Background(), strings.Repeat("y", 8000), provider, Options{
 		Registry:               registry,
 		PermissionMode:         PermissionModeFullAuto,
-		ContextWindow:          1000, // ~250 token 80% threshold; easily exceeded
+		ContextWindow:          1000, // 700 token threshold; easily exceeded
 		CompactionPreserveLast: 2,
 	})
 	if err != nil {
@@ -451,6 +451,7 @@ type reactiveProvider struct {
 	turnRequests   int
 	failedOnce     bool
 	connectError   bool
+	streamError    string // replaces the usual context-limit message
 	bigText        string
 	finalText      string
 }
@@ -475,8 +476,12 @@ func (provider *reactiveProvider) StreamCompletion(ctx context.Context, request 
 		if provider.connectError {
 			return nil, errors.New("context_length_exceeded")
 		}
+		message := provider.streamError
+		if message == "" {
+			message = "This model's maximum context length is 1000 tokens. Please reduce the length of the messages."
+		}
 		return streamEvents([]zeroruntime.StreamEvent{
-			{Type: zeroruntime.StreamEventError, Error: "This model's maximum context length is 1000 tokens. Please reduce the length of the messages."},
+			{Type: zeroruntime.StreamEventError, Error: message},
 		}), nil
 	default:
 		return streamEvents(textTurn(provider.finalText)), nil
@@ -572,6 +577,49 @@ func TestRunReactiveCompactionRecovers(t *testing.T) {
 	}
 }
 
+// A provider that words its refusal differently still has to get a shorter
+// prompt. Every text here is taken from the source next to it, with the
+// placeholders filled in.
+func TestRunCompactsOnDocumentedContextErrors(t *testing.T) {
+	for _, tc := range []struct{ source, message string }{
+		{"Moonshot, https://platform.kimi.com/docs/api/errors",
+			"Input token length too long"},
+		{"Moonshot subscription endpoint, error reference under https://www.kimi.com/code/docs",
+			"Invalid request: Your request exceeded model token limit: 262144 (requested: 558009)"},
+		{"llama.cpp, tools/server/server-context.cpp",
+			"request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it"},
+		{"llama.cpp, tools/server/server-context.cpp",
+			"Context size has been exceeded."},
+		{"Z.ai, code 1261 on https://docs.z.ai/api-reference/api-code",
+			"Prompt too long"},
+		{"DashScope, https://www.alibabacloud.com/help/en/model-studio/error-code",
+			"Range of input length should be [1, 129024]"},
+		{"DashScope, https://www.alibabacloud.com/help/en/model-studio/error-code",
+			"Request validation failed: request->getInputTokenNum() must be smaller than max_model_seq_len_, 140000 vs 131072"},
+		{"xAI, quoted in https://github.com/chenyme/grok2api/issues/693",
+			"This model's maximum prompt length is 500000 but the request contains 907154 tokens."},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			provider := &reactiveProvider{
+				streamError: "provider request error: " + tc.message,
+				bigText:     strings.Repeat("b", 6000),
+				finalText:   "recovered",
+			}
+			registry := tools.NewRegistry()
+			registry.Register(tools.NewScopedReadFileTool(t.TempDir(), nil))
+			result, err := Run(context.Background(), strings.Repeat("z", 6000), provider, Options{
+				Registry:               registry,
+				PermissionMode:         PermissionModeFullAuto,
+				ContextWindow:          10_000_000, // only the refusal can start a compaction
+				CompactionPreserveLast: 2,
+			})
+			if err != nil || result.FinalAnswer != "recovered" || provider.summarizeCalls != 1 {
+				t.Fatalf("%s: answer %q after %d compactions, error: %v", tc.source, result.FinalAnswer, provider.summarizeCalls, err)
+			}
+		})
+	}
+}
+
 // midStreamReactiveProvider forwards some text BEFORE surfacing a context-limit
 // error mid-stream, then succeeds on the same-turn retry. It exists to prove the
 // reactive retry collect does not re-stream OnText/OnUsage (double output).
@@ -661,6 +709,8 @@ func TestIsContextLimitError(t *testing.T) {
 		"connection reset by peer",
 		"401 unauthorized",
 		"rate limit exceeded",
+		"rate limit error: Your account request reached organization TPM rate limit, current: 262144, limit: 260000",
+		"provider request error: Range of max_tokens should be [1, 8192]",
 	}
 	for _, message := range negatives {
 		if isContextLimitError(message) {
