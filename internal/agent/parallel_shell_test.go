@@ -68,9 +68,11 @@ func shellTestSetup(t *testing.T, script string) string {
 		}
 	}
 	t.Setenv("PATH", programs+string(filepath.ListSeparator)+system)
-	// The git config of the person who runs this test is not part of it.
+	// The git config of the person who runs this test is not part of it. The folder
+	// is not that of the programs, where "git" is a file and git/config an error.
+	home := t.TempDir()
 	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME"} {
-		t.Setenv(name, programs)
+		t.Setenv(name, home)
 	}
 	t.Setenv("HOMEPATH", "")
 	t.Setenv("HOMEDRIVE", "")
