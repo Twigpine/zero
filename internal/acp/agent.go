@@ -42,7 +42,11 @@ type Deps struct {
 	// turns compaction off.
 	ContextWindow func(ctx context.Context, profile config.ProviderProfile) int
 	NewProvider   func(profile config.ProviderProfile) (zeroruntime.Provider, error)
-	RunAgent      func(ctx context.Context, prompt string, provider zeroruntime.Provider, opts agent.Options) (agent.Result, error)
+	// TurnSessions returns the session the requests of one turn go through, which is
+	// where the request limits of the config apply. nil, or a nil result, sends them
+	// to the provider directly.
+	TurnSessions func(resolved config.ResolvedConfig, provider zeroruntime.Provider) zeroruntime.TurnSessionProvider
+	RunAgent     func(ctx context.Context, prompt string, provider zeroruntime.Provider, opts agent.Options) (agent.Result, error)
 	// BuildWorkspace creates the per-turn scoped tool workspace for a validated
 	// workspace root. Its Close method releases any resources the registry owns
 	// (notably MCP server connections) after the turn completes or is cancelled.
@@ -183,7 +187,7 @@ func (a *Agent) handleInitialize(_ context.Context, params json.RawMessage) (any
 			// ACP v1 optional methods are advertised as empty capability objects;
 			// clients must gate session/list and session/resume on their presence.
 			LoadSession:         true,
-			PromptCapabilities:  PromptCapabilities{Image: true},
+			PromptCapabilities:  PromptCapabilities{Image: true, EmbeddedContext: true},
 			SessionCapabilities: &SessionCapabilities{List: &struct{}{}, Resume: &struct{}{}},
 		},
 		AgentInfo: &info,
@@ -488,7 +492,7 @@ func (a *Agent) handleSessionPrompt(ctx context.Context, params json.RawMessage)
 	sess.turnMu.Lock()
 	defer sess.turnMu.Unlock()
 
-	userText := promptText(p.Prompt)
+	userText := promptText(p.Prompt, sess.cwd)
 	images := promptImages(p.Prompt)
 
 	turnCtx, cancel := context.WithCancel(ctx)
@@ -582,7 +586,8 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	queue(messageEvent("user", userText, attachments))
 
 	window := a.contextWindow(ctx, sess, resolved.Provider)
-	started := false // the model answered: some text, some reasoning or a tool call
+	var shown strings.Builder // the answer text the client got
+	started := false          // the model answered: some text, some reasoning or a tool call
 	opts := agent.Options{
 		ContextWindow:  window,
 		Summarizer:     providers.CompactionSummarizerFactory(resolved.Provider, resolved.Preferences.CompactionModel, a.deps.NewProvider),
@@ -600,17 +605,18 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		MaxTurns:       resolved.MaxTurns,
 		Images:         images,
 		SupportsVision: supportsVision,
-		OnText: func(text string) {
+		OnText: func(delta string) {
 			started = true
-			note.text(text)
+			shown.WriteString(delta)
+			note.text(delta)
 		},
-		OnReasoning: func(text string) {
+		OnReasoning: func(delta string) {
 			started = true
-			note.thought(text)
+			note.thought(delta)
 		},
 		// Not from the model, so the turn has not started to answer.
-		OnNotice: func(text string) {
-			note.thought("\n[" + text + "]\n")
+		OnNotice: func(message string) {
+			note.thought("\n[" + message + "]\n")
 		},
 		// Persist token usage the same way `zero exec` does, so `zero usage report`
 		// sees ACP sessions too. It joins the turn's buffered batch: a hard run
@@ -635,6 +641,10 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		},
 	}
 
+	if a.deps.TurnSessions != nil {
+		opts.TurnSessionProvider = a.deps.TurnSessions(resolved, provider)
+	}
+
 	history := sess.snapshotHistory()
 	agentPrompt := turnPrompt(sess.id, history, effectivePrompt, window)
 	result, runErr := a.deps.RunAgent(ctx, agentPrompt, provider, opts)
@@ -650,8 +660,9 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		agentPrompt = shorter
 		result, runErr = a.deps.RunAgent(ctx, agentPrompt, provider, opts)
 	}
-	if runErr != nil && ctx.Err() != nil {
-		// A cancel that interrupts a compaction comes back as a failed summary.
+	if ctx.Err() != nil && (runErr != nil || result.StopReason == agent.StopReasonMaxTurns) {
+		// A cancel that interrupts a compaction comes back as a failed summary, and
+		// one that interrupts the closing answer at the turn limit as a missing one.
 		runErr = ctx.Err()
 	}
 	if result.FinalAnswer != "" {
@@ -662,6 +673,15 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		// The provider may have been down when it was asked for the window as well.
 		sess.window = 0
 		return "", RPCError(codeInternalError, stopErr.Error())
+	}
+	// When a run is stopped, the loop writes the final answer itself instead of
+	// streaming one, so the client did not get it yet.
+	if !strings.HasSuffix(shown.String(), result.FinalAnswer) {
+		note.text("\n\n" + result.FinalAnswer)
+	}
+	if reason == StopMaxTurnRequests {
+		note.text(fmt.Sprintf("\n\n[zero warning] Stopped at the limit of %d turns for one message (maxTurns in the config). "+
+			"The work may not be finished. Send another message to continue.\n", result.Turns))
 	}
 	// ONE BATCH, ONE LOCK. The outcome gate above decides WHETHER the turn is
 	// committed; the store batch decides WHICH RECORDS STAY TOGETHER relative to
@@ -724,6 +744,10 @@ func stopReasonFor(result agent.Result, err error) (string, error) {
 			return StopCancelled, nil
 		}
 		return "", err
+	}
+	// First, because the closing answer after the turn limit can be cut off as well.
+	if result.StopReason == agent.StopReasonMaxTurns {
+		return StopMaxTurnRequests, nil
 	}
 	if result.FinishReason == zeroruntime.FinishReasonLength || result.FinishReason == zeroruntime.FinishReasonContextWindow {
 		return StopMaxTokens, nil
