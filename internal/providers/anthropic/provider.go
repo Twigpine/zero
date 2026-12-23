@@ -196,7 +196,7 @@ func (provider *Provider) StreamCompletion(
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(mapped)
+	mapped.body, err = json.Marshal(mapped)
 	if err != nil {
 		return nil, fmt.Errorf("encode Anthropic request: %w", err)
 	}
@@ -204,23 +204,28 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		provider.stream(ctx, mapped, body, request.PromptCacheKey, events)
+		providerio.RetryRefused(ctx, events, func(attempts int) *zeroruntime.StreamEvent {
+			return provider.stream(ctx, &mapped, request.PromptCacheKey, attempts, events)
+		})
 	}()
 	return events, nil
 }
 
-func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, body []byte, sessionID string, events chan<- zeroruntime.StreamEvent) {
+// stream sends the request and passes the answer on. It returns the error of a
+// request that the server refused inside the stream, see providerio.RetryRefused.
+// Corrections that the server asked for stay in mapped, so a repeat starts with them.
+func (provider *Provider) stream(ctx context.Context, mapped *messagesRequest, sessionID string, attempts int, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
 	// the request, which unblocks the SSE reader goroutine.
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
-	send := func(body []byte) (*http.Response, error) {
+	send := func() (*http.Response, error) {
 		customHeaders, beta := provider.customHeaders, provider.beta
 		if mapped.Thinking != nil && mapped.Thinking.BlockBinding != nil {
 			customHeaders, beta = withBeta(customHeaders, beta, bindingBeta)
 		}
-		return providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", body,
+		return providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", mapped.body,
 			providerio.AuthHeaders{
 				APIKey:            provider.apiKey,
 				DefaultAuthHeader: "x-api-key",
@@ -240,13 +245,14 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 				if provider.userAgent != "" {
 					request.Header.Set("User-Agent", provider.userAgent)
 				}
-			}, 0)
+			}, attempts)
 	}
-	response, err := send(body)
+	response, err := send()
 	resend := func() {
 		if changed, encodeErr := json.Marshal(mapped); encodeErr == nil {
 			_ = response.Body.Close()
-			response, err = send(changed)
+			mapped.body = changed
+			response, err = send()
 		}
 	}
 	// A server names one problem at a time, in an order of its own. Each one is
@@ -267,7 +273,7 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 			// requests are right the first time.
 			adaptive, dropsStale := mapped.Thinking.Type != "adaptive", mapped.Thinking.BlockBinding != nil
 			provider.adaptiveThinking.Store(adaptive)
-			provider.setThinking(&mapped, mapped.effort, adaptive)
+			provider.setThinking(mapped, mapped.effort, adaptive)
 			typeChanged = true
 			if lowered {
 				mapped.lowerMaxTokens()
@@ -290,7 +296,7 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 	}
 	if err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
-		return
+		return nil
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -298,7 +304,7 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		provider.emitHTTPError(ctx, response, events)
-		return
+		return nil
 	}
 
 	state := newStreamState()
@@ -311,21 +317,22 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 			Type:  zeroruntime.StreamEventError,
 			Error: provider.redact("provider stream error: " + providerio.StreamTimeoutMessage(err, provider.streamIdleTimeout)),
 		})
-		return
+		return nil
 	}
 	if err != nil {
 		state.closeOpen(ctx, events)
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		state.closeOpen(ctx, events)
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		return nil
 	}
 	if !state.done {
 		provider.emitDone(ctx, state, events)
 	}
+	return state.refusal
 }
 
 // refusesRequest reports whether a server that finds the requested output too
@@ -360,6 +367,12 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		return false
 	}
 
+	switch payload.Type {
+	case "message_start", "ping", "error":
+		// These come before an answer or instead of one.
+	default:
+		state.answered = true
+	}
 	switch payload.Type {
 	case "message_start":
 		if payload.Message != nil {
@@ -418,20 +431,30 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		provider.emitDone(ctx, state, events)
 	case "error":
 		message := "Anthropic stream error"
-		status := http.StatusInternalServerError
+		status, spent := http.StatusInternalServerError, false
 		if payload.Error != nil {
 			message = firstNonEmpty(payload.Error.Message, payload.Error.Type, message)
 			// The message alone can read like a prompt that is too long.
-			if payload.Error.Type == "rate_limit_error" {
+			switch payload.Error.Type {
+			case "rate_limit_error":
 				status = http.StatusTooManyRequests
+			case "overloaded_error":
+				status = 529
 			}
+			code, _ := payload.Error.Code.(string)
+			spent = providerio.QuotaSpent(provider.baseURL, code, payload.Error.Type)
 		}
 		state.closeOpen(ctx, events)
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+		event := zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
 			Error: provider.classifiedError(status, message),
-		})
+		}
 		state.done = true
+		if !state.answered && providerio.ShouldRetryStatus(status) && !spent {
+			state.refusal = &event
+			return false
+		}
+		providerio.SendEvent(ctx, events, event)
 		return false
 	}
 	return true
@@ -725,6 +748,12 @@ type streamState struct {
 	hasOutputUsage      bool
 	finishReason        string // normalized terminal stop reason (empty for normal stop)
 	done                bool
+	// answered is set with the first event of an answer, also when nothing of it is
+	// shown. From then on the request must not be sent again.
+	answered bool
+	// refusal is the error of a request that was refused before that. It has not
+	// been passed on.
+	refusal *zeroruntime.StreamEvent
 }
 
 // thinkingBuf accumulates one extended-thinking content block as it streams.

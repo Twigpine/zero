@@ -1,5 +1,10 @@
 package gemini
 
+import (
+	"bytes"
+	"encoding/json"
+)
+
 type generateContentRequest struct {
 	SystemInstruction *geminiContent    `json:"systemInstruction,omitempty"`
 	Contents          []geminiContent   `json:"contents"`
@@ -109,7 +114,15 @@ type usageMetadata struct {
 }
 
 type apiError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Status  string `json:"status"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Status  string          `json:"status"`
+	Details json.RawMessage `json:"details"`
+}
+
+// dailyQuotaSpent reports whether a limit per day is reached. Waiting a minute does not
+// change that. A limit per minute has the same code and status, and only the quotaId
+// tells them apart, for example GenerateRequestsPerDayPerProjectPerModel.
+func (e *apiError) dailyQuotaSpent() bool {
+	return bytes.Contains(e.Details, []byte("PerDay"))
 }

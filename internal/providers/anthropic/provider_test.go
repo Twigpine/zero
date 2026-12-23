@@ -537,8 +537,8 @@ func TestStreamCompletionEmitsStreamErrorObject(t *testing.T) {
 	if len(events) != 1 || events[0].Type != zeroruntime.StreamEventError {
 		t.Fatalf("events = %#v, want one error", events)
 	}
-	if !strings.HasPrefix(events[0].Error, "provider error:") {
-		t.Fatalf("error = %q, want provider error prefix", events[0].Error)
+	if !strings.HasPrefix(events[0].Error, "rate limit error:") {
+		t.Fatalf("error = %q, want rate limit error prefix", events[0].Error)
 	}
 	if strings.Contains(events[0].Error, "sk-ant") {
 		t.Fatalf("error leaked token: %q", events[0].Error)
