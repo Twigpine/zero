@@ -15,6 +15,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providercatalog"
 	"github.com/Twigpine/zero/internal/providermodelcatalog"
@@ -61,6 +62,7 @@ type Deps struct {
 type Workspace struct {
 	Registry       *tools.Registry
 	Sandbox        *sandbox.Engine
+	Hooks          *hooks.Dispatcher // nil runs no hooks
 	DeferThreshold int
 	Notices        []string
 	Cleanup        func() error
@@ -116,6 +118,10 @@ type acpSession struct {
 	// other resume path refuses (sessions.IsResumableKind). Set once when the
 	// session is first registered and never changed, so it is read without mu.
 	readOnly bool
+
+	// files remembers what the tools read and wrote, so that a later turn does not
+	// overwrite a file that was changed in the editor in between.
+	files *tools.FileTracker
 }
 
 // NewAgent builds the ACP server and registers its method handlers on conn.
@@ -562,6 +568,8 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		Model:          resolved.Provider.Model,
 		Registry:       registry,
 		Sandbox:        sandboxEngine,
+		Hooks:          workspace.Hooks,
+		FileTracker:    sess.files,
 		PermissionMode: mode,
 		DeferThreshold: workspace.DeferThreshold,
 		MaxTurns:       resolved.MaxTurns,
@@ -1283,7 +1291,7 @@ func (a *Agent) registerSession(id, cwd string, history []turnRecord, model stri
 	if existing := a.sessions[id]; existing != nil {
 		return existing, true
 	}
-	sess := &acpSession{id: id, cwd: cwd, mode: mode, model: model, models: models, restrictModels: restrictModels, history: history, readOnly: readOnly}
+	sess := &acpSession{id: id, cwd: cwd, mode: mode, model: model, models: models, restrictModels: restrictModels, history: history, readOnly: readOnly, files: tools.NewFileTracker()}
 	a.sessions[id] = sess
 	return sess, false
 }

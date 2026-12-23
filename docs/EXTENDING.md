@@ -211,6 +211,8 @@ For swarm members the matcher subject is the **agent type** (`subagent`, `teamma
 
 A hook's exit code decides what happens next: `0` continues, non-zero blocks the tool call (`beforeTool`) or surfaces an error (`afterTool`). `sessionStart` / `sessionEnd` / `specialistStart` / `specialistStop` hooks are advisory (failures are audited but do not interrupt the run). Hook execution is recorded in the audit log; the audit is reachable from the agent's view of past actions, not from a dedicated `zero doctor` check.
 
+Hooks run in the interactive UI, in `zero exec` and in editor sessions (`zero acp`). Each `zero exec` run and each message in an editor session reads `hooks.json` when it starts, so a change applies from the next one; the interactive UI reads the file once, when it starts. In the interactive UI and in an editor session, `sessionStart` and `sessionEnd` fire around every message. In plan mode only `beforeTool` hooks run. Project hooks need a workspace you trusted with `zero trust`; an editor session says in the conversation when it left them out. It does not load plugins, so hooks that a plugin declares do not run there.
+
 > **Roadmap.** An in-UI hooks manager is on the backlog. Today you edit the JSON directly.
 
 ## 5. MCP — Model Context Protocol
