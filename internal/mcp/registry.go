@@ -140,8 +140,10 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 			server := servers[index]
 			serverCtx, cancel := context.WithCancel(ctx)
 			done := make(chan connectResult, 1)
+			// Only for this connect: a later connection keeps a line of its own.
+			stray := &strayLine{}
 			go func() {
-				client, remote, err := connectAndList(serverCtx, factory, server)
+				client, remote, err := connectAndList(serverCtx, factory, server, stray)
 				done <- connectResult{client: client, remote: remote, err: err}
 			}()
 			select {
@@ -164,7 +166,7 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 						_ = res.client.Close()
 					}
 				}()
-				results[index] = connectResult{err: fmt.Errorf("connect timed out after %s", timeout)}
+				results[index] = connectResult{err: stray.explain(fmt.Errorf("connect timed out after %s", timeout))}
 			}
 		}(index)
 	}
@@ -213,15 +215,15 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 // connectAndList connects to one server and lists its tools. It does ONLY I/O
 // (no registry, permission-store, or other shared state), so it is safe to run
 // concurrently for every server. On a list error it closes the client.
-func connectAndList(ctx context.Context, factory func(context.Context, Server) (ToolClient, error), server Server) (ToolClient, []RemoteTool, error) {
-	client, err := factory(ctx, server)
+func connectAndList(ctx context.Context, factory func(context.Context, Server) (ToolClient, error), server Server, stray *strayLine) (ToolClient, []RemoteTool, error) {
+	client, err := factory(context.WithValue(ctx, strayLineContextKey{}, stray), server)
 	if err != nil {
 		return nil, nil, err
 	}
 	remoteTools, err := client.ListTools(ctx)
 	if err != nil {
 		_ = client.Close()
-		return nil, nil, fmt.Errorf("list MCP tools for %s: %w", server.Name, err)
+		return nil, nil, fmt.Errorf("list MCP tools for %s: %w", server.Name, stray.explain(err))
 	}
 	return client, remoteTools, nil
 }

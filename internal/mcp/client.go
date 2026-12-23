@@ -212,11 +212,17 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 		return nil, fmt.Errorf("start MCP server %s: %w", server.Name, err)
 	}
 
+	stray, ok := ctx.Value(strayLineContextKey{}).(*strayLine)
+	if !ok {
+		stray = &strayLine{}
+	}
+	reader := newMessageReader(stdout)
+	reader.stray = stray
 	client := &Client{
 		server:  server,
 		cmd:     cmd,
 		stdin:   stdin,
-		reader:  newMessageReader(stdout),
+		reader:  reader,
 		writer:  newMessageWriter(stdin),
 		nextID:  1,
 		cleanup: cleanup,
@@ -224,6 +230,7 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 	cleanupTransferred = true
 	if err := client.initialize(ctx); err != nil {
 		_ = client.Close()
+		err = stray.explain(err)
 		message := strings.TrimSpace(stderr.String())
 		if message != "" {
 			return nil, fmt.Errorf("initialize MCP server %s: %w: %s", server.Name, err, message)

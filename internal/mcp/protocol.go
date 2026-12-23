@@ -70,6 +70,10 @@ type rpcError struct {
 
 type messageReader struct {
 	reader *bufio.Reader
+	// stray is set where Zero is the client: servers print ordinary text and logs
+	// between their messages. Such a line is then skipped, and the first text kept
+	// here.
+	stray *strayLine
 }
 
 type messageWriter struct {
@@ -92,17 +96,15 @@ func newMessageWriter(writer io.Writer) *messageWriter {
 func (reader *messageReader) read() (rpcMessage, error) {
 	for {
 		line, err := reader.readLine()
+		trimmed := strings.TrimSpace(line)
 		if err != nil {
 			// A final message without a trailing newline still arrives with EOF.
-			if errors.Is(err, io.EOF) {
-				if trimmed := strings.TrimSpace(line); isJSONStart(trimmed) {
-					return decodeMessage([]byte(trimmed))
-				}
+			if errors.Is(err, io.EOF) && !reader.skip(trimmed) && isJSONStart(trimmed) {
+				return decodeMessage([]byte(trimmed))
 			}
 			return rpcMessage{}, err
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		if trimmed == "" || reader.skip(trimmed) {
 			continue // skip blank separator lines between messages
 		}
 		if isJSONStart(trimmed) {
@@ -111,6 +113,55 @@ func (reader *messageReader) read() (rpcMessage, error) {
 		// Not JSON — treat this line as the start of an LSP-style header block.
 		return reader.readHeaderFramed(strings.TrimRight(line, "\r\n"))
 	}
+}
+
+// skip reports whether a line is passed over because it is no message. Ordinary
+// text is kept for a later connect error, a log line in JSON is not. Of a header
+// block only Content-Length is needed, so the headers before it can be passed
+// over too.
+func (reader *messageReader) skip(trimmed string) bool {
+	if reader.stray == nil {
+		return false
+	}
+	if isJSONStart(trimmed) && json.Valid([]byte(trimmed)) {
+		return !holdsMessage(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, `"jsonrpc"`) {
+		// A broken message. Without the error a call waits for an answer that
+		// has already come.
+		return false
+	}
+	if _, ok := headerValue(trimmed, "content-length"); ok {
+		return false
+	}
+	if _, ok := headerValue(trimmed, "content-type"); !ok {
+		reader.stray.keep(trimmed)
+	}
+	return true
+}
+
+// holdsMessage reports whether a line of valid JSON is a message, or an array
+// with one in it. Some servers leave out "jsonrpc" in their answers.
+func holdsMessage(line string) bool {
+	decoder := json.NewDecoder(strings.NewReader(line))
+	if line[0] == '[' {
+		_, _ = decoder.Token()
+	}
+	for decoder.More() {
+		var fields struct{ JSONRPC, Method, ID, Result, Error json.RawMessage }
+		// The only possible error is an element that is no object.
+		_ = decoder.Decode(&fields)
+		if fields.JSONRPC != nil || fields.Method != nil || fields.ID != nil && (fields.Result != nil || fields.Error != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// headerValue returns the value of a header line with this name.
+func headerValue(line, header string) (string, bool) {
+	name, value, ok := strings.Cut(line, ":")
+	return value, ok && strings.EqualFold(strings.TrimSpace(name), header)
 }
 
 func isJSONStart(s string) bool {
@@ -151,7 +202,7 @@ func (reader *messageReader) readHeaderFramed(firstLine string) (rpcMessage, err
 	contentLength := 0
 	line := firstLine
 	for {
-		if name, value, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(name), "content-length") {
+		if value, ok := headerValue(line, "content-length"); ok {
 			parsed, err := strconv.Atoi(strings.TrimSpace(value))
 			if err != nil || parsed <= 0 {
 				return rpcMessage{}, fmt.Errorf("invalid MCP content length %q", value)
