@@ -155,6 +155,73 @@ func astCommandFields(command string) [][]string {
 	return commands
 }
 
+// inputGiven reports whether program is one of stdinPrograms and every call of
+// it in command that would open a prompt gets its input from a pipe or a
+// redirection, its own or that of a group around it. A command substitution
+// counts as without input. It is false when the command cannot be parsed.
+func inputGiven(command, program string) bool {
+	if !stdinPrograms[program] {
+		return false
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	given, waiting := false, false
+	var walk func(node syntax.Node, hasInput bool)
+	walk = func(node syntax.Node, hasInput bool) {
+		syntax.Walk(node, func(child syntax.Node) bool {
+			switch typed := child.(type) {
+			case *syntax.Stmt:
+				if !hasInput && redirectsInput(typed) {
+					walk(typed, true)
+					return false
+				}
+			case *syntax.BinaryCmd:
+				if !hasInput && (typed.Op == syntax.Pipe || typed.Op == syntax.PipeAll) {
+					walk(typed.X, false)
+					walk(typed.Y, true)
+					return false
+				}
+			case *syntax.CmdSubst, *syntax.ProcSubst:
+				if hasInput {
+					walk(typed, false)
+					return false
+				}
+			case *syntax.CallExpr:
+				fields := make([]string, 0, len(typed.Args))
+				for _, word := range typed.Args {
+					fields = append(fields, wordText(word))
+				}
+				if firstProgram(fields) == program && !hasNonInteractiveFlag(program, fields) {
+					given = given || hasInput
+					waiting = waiting || !hasInput
+				}
+			}
+			return true
+		})
+	}
+	walk(file, false)
+	return given && !waiting
+}
+
+// redirectsInput reports whether stmt itself has a file, a heredoc or a
+// here-string as its standard input. The terminal is no such input.
+func redirectsInput(stmt *syntax.Stmt) bool {
+	for _, redirect := range stmt.Redirs {
+		if redirect.N != nil && redirect.N.Value != "0" {
+			continue
+		}
+		switch redirect.Op {
+		case syntax.RdrIn, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			if wordText(redirect.Word) != "/dev/tty" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isLiteralWord reports whether every part of word is a static literal (bare or
 // quoted). A word containing a command substitution, parameter/arithmetic
 // expansion, process substitution, etc. is dynamic — its runtime value is

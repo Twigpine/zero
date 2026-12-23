@@ -82,6 +82,94 @@ func TestDetectInteractiveCommandAllowsNonInteractive(t *testing.T) {
 	}
 }
 
+// A program that gets its script or queries from a pipe or a redirection reads
+// them to the end and exits.
+func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
+	for _, command := range []string{
+		"python3 - <<'EOF'\nprint(1)\nEOF",
+		"python3 <<-EOF\n\tprint(1)\n\tEOF",
+		"cd app && node - <<'EOF'\nconsole.log(1)\nEOF",
+		"psql <<SQL\nselect 1;\nSQL",
+		"ssh host <<'EOF'\nuptime\nEOF",
+		"python3 <<< 'print(1)'",
+		"python3 < script.py",
+		"< script.py python3",
+		"mysql < dump.sql",
+		"sqlite3 app.db < schema.sql",
+		"sqlite3 <schema.sql",
+		"bash -c 'mysql < dump.sql'",
+		"cat x.py | python3",
+		"cat x.py | sudo -u app python3 -",
+		"echo 'puts 1' | ruby",
+		"echo '<?php echo 1;' | php",
+		"echo PING | redis-cli",
+		"cat x.js | mongosh",
+		"cat x.js | mongo",
+		`cat x.py | "$VENV/bin/python" -`,
+		// The pipe ends the line before.
+		"cat x.py |\npython3",
+		"cat x.py \\\n  | python3",
+		"make 2>&1 |& python3",
+		// The input comes from a group, or the group gets it.
+		"(cat a.py; cat b.py) | python3",
+		"{ cat a.py; cat b.py; } | python3",
+		"cat x.py | (cd app && python3 -)",
+		"cat x.py | { cd app; python3; }",
+		"(cd app && python3 && echo done) < x.py",
+		"for f in *.sql; do mysql < \"$f\"; done",
+	} {
+		if got := DetectInteractiveCommand(command, "linux"); got.Interactive {
+			t.Errorf("DetectInteractiveCommand(%q) = interactive (%q), want allowed", command, got.Command)
+		}
+	}
+	for _, command := range []string{
+		"@'\nprint('hello')\n'@ | python -",         // the example in the tool description
+		`[IO.File]::ReadAllText("x.py") | python -`, // the parser cannot read this
+	} {
+		if got := DetectInteractiveCommand(command, "windows"); got.Interactive {
+			t.Errorf("DetectInteractiveCommand(%q, windows) = interactive (%q), want allowed", command, got.Command)
+		}
+	}
+}
+
+func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
+	for _, tc := range []struct{ command, wantCmd string }{
+		{"python3 -", "python3"},
+		{"true || python", "python"},
+		{`[IO.File]::Exists("x.py") || python`, "python"}, // the parser cannot read this
+		{"true && python", "python"},
+		{"true |\ntrue\npython", "python"},
+		{"python | cat", "python"},
+		{"cat x.py | python3; python3", "python3"},
+		{"cat x.py | python3; node", "node"},
+		{"cat x.py | (python3); python3", "python3"},
+		{`cat x.py | python3; "$VENV/bin/python3"`, "python3"},
+		{"$SUDO python3", "python3"},
+		{"cat x.py | echo $(python3)", "python3"},
+		{"echo $(true\npython3) < x.py", "python3"},
+		{"bash -c python", "python"},
+		{"cat x.py | python3; bash -c python3", "python3"},
+		{"mysql > out.txt", "mysql"},
+		{"python3 3< x.py", "python3"},
+		{"python3 < /dev/tty", "python3"},
+		{"sqlite3 app.db", "sqlite3"},
+		{"ssh host", "ssh"},
+		// Input does not help a program that takes keys from the terminal.
+		{"cat x | less", "less"},
+		{"cat x |& less", "less"},
+		{`[IO.File]::ReadAllText("x") | less`, "less"},
+		{"less < x", "less"},
+		{"cat x | vim -", "vim"},
+		{"vim <<EOF\nx\nEOF", "vim"},
+		{"ls | fzf", "fzf"},
+	} {
+		got := DetectInteractiveCommand(tc.command, "linux")
+		if !got.Interactive || got.Command != tc.wantCmd {
+			t.Errorf("DetectInteractiveCommand(%q) = (%v, %q), want interactive %q", tc.command, got.Interactive, got.Command, tc.wantCmd)
+		}
+	}
+}
+
 func TestDetectInteractiveCommandHonorsWindows(t *testing.T) {
 	// edit and notepad are Windows-only interactive launchers.
 	if result := DetectInteractiveCommand("notepad config.ini", "windows"); !result.Interactive {
