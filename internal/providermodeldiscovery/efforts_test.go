@@ -27,6 +27,8 @@ func TestReasoningEffortsSources(t *testing.T) {
 	}
 	live := []Model{{ID: "openai/gpt-5.5", ReasoningEfforts: []string{"Low", "ultra", "none"}}, {ID: "gpt-4.1", ReasoningEfforts: []string{"low"}}}
 	silent := []Model{{ID: "openai/gpt-5.5", Reasoning: true}}
+	none := []Model{{ID: "openai/gpt-5.5", ReasoningEfforts: []string{" None "}}}
+	strange := []Model{{ID: "openai/gpt-5.5", ReasoningEfforts: []string{"turbo"}}, {ID: "acme/new", ReasoningEfforts: []string{"turbo"}}}
 	openRouter := config.ProviderProfile{CatalogID: "openrouter"}
 	custom := config.ProviderProfile{CatalogID: "custom-openai-compatible", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://proxy.example/v1"}
 	fromList := []modelregistry.ReasoningEffort{"low", "medium", "high", "xhigh"}
@@ -44,6 +46,9 @@ func TestReasoningEffortsSources(t *testing.T) {
 		{"registry before both lists", config.ProviderProfile{CatalogID: "openai"}, "gpt-4.1", live, nil, true},
 		{"provider's list before the one on disk", openRouter, "openai/gpt-5.5", live, []modelregistry.ReasoningEffort{"low", "ultra"}, true},
 		{"provider's list without levels", openRouter, "openai/gpt-5.5", silent, fromList, true},
+		{"provider's list with none only", openRouter, "openai/gpt-5.5", none, nil, true},
+		{"provider's list with strange levels only", openRouter, "openai/gpt-5.5", strange, fromList, true},
+		{"strange levels and nothing else", openRouter, "acme/new", strange, nil, false},
 		{"list on disk", openRouter, "openai/gpt-5.5", nil, fromList, true},
 		{"listed without reasoning", openRouter, "deepseek/deepseek-chat", nil, nil, true},
 		{"provider found by its address", config.ProviderProfile{CatalogID: "custom-openai-compatible", BaseURL: "https://openrouter.ai/api/v1/"}, "openai/gpt-5.5", nil, fromList, true},

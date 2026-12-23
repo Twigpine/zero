@@ -68,18 +68,24 @@ func (m model) handleEffortCommand(args string) (model, string) {
 		return m, m.effortStatusCard("auto", "Reasoning effort selection will follow the active model/provider defaults.")
 	}
 
+	// A refused level changes nothing, so the card shows the one that is still set.
+	refuse := func(why string) (model, string) {
+		return m, m.effortStatusCard(m.effortDisplay(), why)
+	}
 	requested := modelregistry.ReasoningEffort(args)
 	if !modelregistry.ValidReasoningEffort(requested) {
-		return m, m.effortStatusCard(args, "Unknown reasoning effort: "+args)
+		return refuse("Unknown reasoning effort: " + args)
 	}
 	efforts, known := m.reasoningEfforts()
-	refused := !reasoningEffortAllowed(efforts, requested) && (known || requested == modelregistry.ReasoningEffortNone)
-	if refused && len(efforts) == 0 {
-		return m, m.effortStatusCard("", "Active model does not expose reasoning effort controls.")
+	allowed := reasoningEffortAllowed(efforts, requested)
+	if !allowed && !known && requested == modelregistry.ReasoningEffortNone {
+		return refuse(`Reasoning effort "none" cannot be sent. Use /effort auto to send no level.`)
 	}
-	if refused {
-		return m, m.effortStatusCard(string(requested),
-			fmt.Sprintf("Reasoning effort %q is not supported by %s.", requested, displayValue(m.modelName, "the active model")))
+	if !allowed && known && len(efforts) == 0 {
+		return refuse("Active model does not expose reasoning effort controls.")
+	}
+	if !allowed && known {
+		return refuse(fmt.Sprintf("Reasoning effort %q is not supported by %s.", requested, displayValue(m.modelName, "the active model")))
 	}
 
 	m.reasoningEffort = requested

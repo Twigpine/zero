@@ -64,6 +64,12 @@ func TestEffortLevelsComeFromTheListOnDisk(t *testing.T) {
 		t.Errorf("kimi-k3 has no medium, the level is now %q", m.reasoningEffort)
 	}
 
+	for _, refused := range []string{"medium", "banana"} {
+		if _, card := m.handleEffortCommand(refused); !strings.Contains(card, "active effort: max") {
+			t.Errorf("/effort %s is refused, but the card does not show max:\n%s", refused, card)
+		}
+	}
+
 	// A level does not follow the session to a model without it.
 	if text := switchTo("openai/gpt-5.5"); m.reasoningEffort != "" || !strings.Contains(text, "effort auto (reset)") {
 		t.Errorf("max is still set on gpt-5.5: level %q, %q", m.reasoningEffort, text)
@@ -86,11 +92,15 @@ func TestEffortLevelsComeFromTheListOnDisk(t *testing.T) {
 	if effort("none"); m.reasoningEffort != "high" {
 		t.Errorf("none is not a level that can be sent, got %q", m.reasoningEffort)
 	}
+	if _, card := m.handleEffortCommand("none"); !strings.Contains(card, "active effort: high") || !strings.Contains(card, "Use /effort auto") {
+		t.Errorf("/effort none does not say that high is still set and how to clear it:\n%s", card)
+	}
 }
 
 // The provider wizard and the first setup choose a model too.
 func TestNewProviderDropsAnEffortItsModelLacks(t *testing.T) {
 	t.Setenv(config.ActiveProviderEnv, "")
+	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file") // the wizard stores the key
 	setup := newModel(context.Background(), Options{ReasoningEffort: "high", Setup: SetupOptions{
 		Visible:   true,
 		Providers: []SetupProviderOption{{ID: "openai", Name: "OpenAI", DefaultModel: "gpt-4.1"}},

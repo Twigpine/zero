@@ -1,6 +1,7 @@
 package providermodeldiscovery
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -22,7 +23,9 @@ func ReasoningEfforts(registry modelregistry.Registry, profile config.ProviderPr
 		return registry.ReasoningEfforts(model), true
 	}
 	for _, listed := range models {
-		if len(listed.ReasoningEfforts) > 0 && strings.EqualFold(strings.TrimSpace(listed.ID), model) {
+		// A list with only "none" says that there are no levels. One with only names
+		// that Zero does not know says nothing.
+		if slices.ContainsFunc(listed.ReasoningEfforts, isLevel) && strings.EqualFold(strings.TrimSpace(listed.ID), model) {
 			return modelregistry.ReasoningEffortLevels(listed.ReasoningEfforts), true
 		}
 	}
@@ -37,6 +40,10 @@ func ReasoningEfforts(registry modelregistry.Registry, profile config.ProviderPr
 		levels = registry.ReasoningEfforts(model) // by its name
 	}
 	return levels, known
+}
+
+func isLevel(name string) bool {
+	return modelregistry.ValidReasoningEffort(modelregistry.ReasoningEffort(strings.ToLower(strings.TrimSpace(name))))
 }
 
 // profileDescriptor returns the catalog entry of the provider behind a profile: the
