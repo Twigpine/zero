@@ -148,7 +148,8 @@ func splitJSONObject(data []byte) map[string][]byte {
 	}
 	values := map[string][]byte{}
 	var key []byte
-	depth, start := 0, 0
+	var open []byte // the brackets that are open, as the ones that close them
+	start := 0
 	for i := 0; i < len(data); i++ {
 		switch data[i] {
 		case '"':
@@ -158,24 +159,27 @@ func splitJSONObject(data []byte) map[string][]byte {
 					i++
 				}
 			}
-			if depth == 1 {
+			if len(open) == 1 {
 				key = data[quote:min(i+1, len(data))]
 			}
 		case '{', '[':
-			if depth == 1 {
+			if len(open) == 1 {
 				start = i
 			}
-			depth++
+			open = append(open, data[i]+2) // in ASCII, } is { + 2 and ] is [ + 2
 		case '}', ']':
-			depth--
-			if depth == 1 {
+			if open[len(open)-1] != data[i] {
+				return nil
+			}
+			open = open[:len(open)-1]
+			if len(open) == 1 {
 				var name string
 				if json.Unmarshal(key, &name) != nil {
 					return nil
 				}
 				values[name] = data[start : i+1]
 			}
-			if depth == 0 {
+			if len(open) == 0 {
 				if i+1 < len(data) {
 					return nil
 				}

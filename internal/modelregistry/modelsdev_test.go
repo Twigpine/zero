@@ -207,6 +207,7 @@ func TestModelsDevLookupsInADamagedList(t *testing.T) {
 	}{
 		{"nothing wrong", list, 1000, 2000},
 		{"cut off", strings.TrimSuffix(list, "\n}"), curatedGPT, curatedGemini},
+		{"wrong bracket at the end", strings.TrimSuffix(list, "}") + "]", curatedGPT, curatedGemini},
 		{"more after the end", list + "}", curatedGPT, curatedGemini},
 		{"inside brackets", "[" + list + "]", curatedGPT, curatedGemini},
 		{"zero bytes in a part that is not used", strings.Replace(list, `"id": "google"`, "\"id\": \"\x00\x00\x00\"", 1), curatedGPT, curatedGemini},
