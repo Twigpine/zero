@@ -24,9 +24,21 @@ const (
 	ModelsDevSource       = "models.dev"
 	openGatewaySource     = "opengateway"
 	openRouterSource      = "openrouter"
-	// OpenRouter's full catalog is about 1 MB today; keep headroom for growth.
-	catalogSizeLimit = 4 << 20
+	// ListSizeLimit is the most that Zero reads of a provider's own model list.
+	// OpenRouter's is about 1 MB today. A list of some hundred models needs a
+	// multiple of that when each one has a long description.
+	ListSizeLimit = 16 << 20
 )
+
+// ListReadLimit returns how many bytes to read of the answer to a request for a
+// model list. One more than ListSizeLimit shows that a list is too long. The text
+// of a failed request goes into an error message, so that is kept shorter.
+func ListReadLimit(statusCode int) int64 {
+	if statusCode < 200 || statusCode >= 300 {
+		return 4 << 20
+	}
+	return ListSizeLimit + 1
+}
 
 type FetchOptions struct {
 	HTTPClient     *http.Client
@@ -109,7 +121,7 @@ func ParseModelsDevProvider(body []byte, providerID string) ([]Model, error) {
 	var provider struct {
 		Models map[string]remoteModel `json:"models"`
 	}
-	if err := json.Unmarshal(entry, &provider); err != nil {
+	if err := modelregistry.DecodeModelList(entry, &provider); err != nil {
 		return nil, fmt.Errorf("decode models.dev provider %q: %w", providerID, err)
 	}
 	models := make([]Model, 0, len(provider.Models))
@@ -188,7 +200,7 @@ func parseOpenAIStyleModelList(body []byte) ([]remoteModel, error) {
 		Models []remoteModel `json:"models"`
 		Data   []remoteModel `json:"data"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := modelregistry.DecodeModelList(body, &payload); err != nil {
 		return nil, err
 	}
 	if len(payload.Models) > 0 {
@@ -324,20 +336,21 @@ func (model remoteModel) toModel(key string, source string) Model {
 		parsePricingString(model.Pricing.Completion),
 		model.Cost.Output,
 	)
-	inputModalities := cleanStrings(model.Modalities.Input)
+	inputModalities := CleanModalities(model.Modalities.Input)
 	if len(inputModalities) == 0 {
-		inputModalities = cleanStrings(model.Architecture.InputModalities)
+		inputModalities = CleanModalities(model.Architecture.InputModalities)
 	}
-	outputModalities := cleanStrings(model.Modalities.Output)
+	outputModalities := CleanModalities(model.Modalities.Output)
 	if len(outputModalities) == 0 {
-		outputModalities = cleanStrings(model.Architecture.OutputModalities)
+		outputModalities = CleanModalities(model.Architecture.OutputModalities)
 	}
 	toolCall := model.ToolCall || model.ToolCallCamel || model.Tools || containsFold(model.SupportedParameters, "tools")
-	reasoning := model.supportsReasoning() ||
+	reasoning, listedEfforts := ParseReasoning(model.ReasoningRaw)
+	reasoning = reasoning ||
 		containsFold(model.SupportedParameters, "reasoning") ||
 		containsFold(model.SupportedParameters, "reasoning_effort") ||
 		containsFold(model.SupportedParameters, "include_reasoning")
-	reasoningEfforts := model.supportedReasoningEfforts()
+	reasoningEfforts := cleanStrings(append(append([]string{}, model.ReasoningEfforts...), listedEfforts...))
 	serviceTiers := normalizedServiceTiers(model.ServiceTiers, model.AdditionalSpeed)
 
 	// Prefer the short display name for aggregator catalogs (OpenRouter's
@@ -396,29 +409,23 @@ func normalizeServiceTier(value string) string {
 	return value
 }
 
-func (model remoteModel) supportedReasoningEfforts() []string {
-	efforts := append([]string{}, model.ReasoningEfforts...)
-	var info remoteReasoningInfo
-	if err := json.Unmarshal(bytes.TrimSpace(model.ReasoningRaw), &info); err == nil {
-		efforts = append(efforts, info.Supported...)
-	}
-	return cleanStrings(efforts)
-}
-
-func (model remoteModel) supportsReasoning() bool {
-	raw := bytes.TrimSpace(model.ReasoningRaw)
+// ParseReasoning reads the "reasoning" field of a listed model. That is either a
+// boolean or an object that can name the levels the model has. An odd value in the
+// object does not cost the others.
+func ParseReasoning(raw json.RawMessage) (supported bool, efforts []string) {
+	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
-		return false
+		return false, nil
 	}
-	var flag bool
-	if err := json.Unmarshal(raw, &flag); err == nil {
-		return flag
+	if err := json.Unmarshal(raw, &supported); err == nil {
+		return supported, nil
 	}
 	var info remoteReasoningInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return false
+	if err := modelregistry.DecodeModelList(raw, &info); err != nil {
+		return false, nil
 	}
-	return info.Mandatory || info.DefaultEnabled || len(info.Supported) > 0
+	efforts = cleanStrings(info.Supported)
+	return info.Mandatory || info.DefaultEnabled || len(efforts) > 0, efforts
 }
 
 func annotateFreeModel(model Model, raw remoteModel) Model {
@@ -453,15 +460,15 @@ func fetchJSON(ctx context.Context, endpoint string, client *http.Client) ([]byt
 		return nil, err
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, catalogSizeLimit+1))
+	body, err := io.ReadAll(io.LimitReader(response.Body, ListReadLimit(response.StatusCode)))
 	if err != nil {
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("model catalog returned %s: %s", response.Status, strings.TrimSpace(string(body)))
 	}
-	if len(body) > catalogSizeLimit {
-		return nil, fmt.Errorf("model catalog is larger than the limit of %d MiB", catalogSizeLimit>>20)
+	if len(body) > ListSizeLimit {
+		return nil, fmt.Errorf("model catalog is larger than the limit of %d MiB", ListSizeLimit>>20)
 	}
 	return body, nil
 }
@@ -550,6 +557,22 @@ func parsePricingString(s string) float64 {
 		return 0
 	}
 	return val * 1e6
+}
+
+// CleanModalities returns the kinds of input or output that a list names for a
+// model. Some lists name them as media types, "image/png" or "image/*". All that
+// Zero asks is whether a model takes images at all, so those become "image".
+func CleanModalities(values []string) []string {
+	kinds := make([]string, 0, len(values))
+	for _, value := range values {
+		kind, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(value)), "/")
+		switch kind {
+		case "text", "image", "audio", "video":
+			value = kind
+		}
+		kinds = append(kinds, value)
+	}
+	return cleanStrings(kinds)
 }
 
 func cleanStrings(values []string) []string {

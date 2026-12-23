@@ -406,3 +406,25 @@ func TestStartModelsDevRefreshStartsNothingWhenTheFetchIsOff(t *testing.T) {
 		t.Fatalf("started %d refreshes with the fetch on, want 1", started)
 	}
 }
+
+// The list has thousands of entries by many providers. When one of them has an
+// odd value, a fresh list still has to be saved and used.
+func TestModelsDevListKeepsTheModelsNextToAnOddEntry(t *testing.T) {
+	const list = `{"odd": {"models": {"a": {"limit": {"context": "a lot"}}, "b": null, "c": 7}}, "wrong": 7,
+		"groq": {"models": {"coder-1": {"limit": {"context": 131072, "input": 100000}, "cost": "free"}}}}`
+	path := filepath.Join(t.TempDir(), "modelsdev.json")
+	downloads := serveModelsDev(t, path, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(list))
+	})
+
+	data, err := ModelsDevList(t.Context())
+	if err != nil || string(data) != list || downloads.Load() != 1 {
+		t.Fatalf("list = %q after %d downloads, error: %v", data, downloads.Load(), err)
+	}
+	if limit := readModelsDevCache(modelsDevMaxAge)["groq"]["coder-1"].Limit; limit.Context != 131072 || limit.Input != 100000 {
+		t.Fatalf("limits of the model from disk = %+v", limit)
+	}
+	if _, err := parseModelsDev([]byte(`["groq"]`)); err == nil || !strings.Contains(err.Error(), "cannot unmarshal array") {
+		t.Fatalf("error = %v, want one that says what the answer is", err)
+	}
+}

@@ -131,8 +131,21 @@ func TestFetchJSON(t *testing.T) {
 	}
 }
 
+// The whole answer goes into the error, so it must not grow with ListSizeLimit.
+func TestFetchJSONKeepsTheErrorOfALongRefusalShorter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("x", 5<<20)))
+	}))
+	defer srv.Close()
+	_, err := fetchJSON(context.Background(), srv.URL, srv.Client())
+	if err == nil || !strings.Contains(err.Error(), "502 Bad Gateway: xxx") || len(err.Error()) >= 5<<20 {
+		t.Fatalf("error = %.80v, want one with less than the 5 MiB of the answer", err)
+	}
+}
+
 func TestFetchJSONNamesTheLimitOfATooLargeCatalog(t *testing.T) {
-	size := catalogSizeLimit
+	size := ListSizeLimit
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("{}" + strings.Repeat(" ", size-2)))
 	}))
@@ -142,7 +155,7 @@ func TestFetchJSONNamesTheLimitOfATooLargeCatalog(t *testing.T) {
 		t.Fatalf("a catalog at the limit gave %d bytes and error %v", len(body), err)
 	}
 	size++
-	if _, err := fetchJSON(context.Background(), srv.URL, srv.Client()); err == nil || !strings.Contains(err.Error(), "larger than the limit of 4 MiB") {
+	if _, err := fetchJSON(context.Background(), srv.URL, srv.Client()); err == nil || !strings.Contains(err.Error(), "larger than the limit of 16 MiB") {
 		t.Fatalf("error = %v, want one that names the limit", err)
 	}
 }
@@ -158,7 +171,7 @@ func (send roundTripFunc) RoundTrip(request *http.Request) (*http.Response, erro
 func TestFetchModelsDevUsesTheListOnDisk(t *testing.T) {
 	list := `{"groq":{"models":{"coder-1":{"tool_call":true,"limit":{"context":131072}}}},
 		"other":{"models":{"coder-2":{"tags":"not a list"}}},"padding":{"name":"` +
-		strings.Repeat("x", catalogSizeLimit) + `"}}`
+		strings.Repeat("x", ListSizeLimit) + `"}}`
 	path := filepath.Join(t.TempDir(), "modelsdev.json")
 	if err := os.WriteFile(path, []byte(list), 0o600); err != nil {
 		t.Fatal(err)
