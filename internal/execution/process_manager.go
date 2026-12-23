@@ -79,8 +79,12 @@ type ProcessResult struct {
 	Enforcement     Enforcement
 	Report          AdapterReport
 	ReportErr       error
-	Changes         []Change
-	Metadata        map[string]string
+	// ChildLaunchOwnedByAdapter carries the prepared plan's ownership of the
+	// requested-child launch fact through to the caller, which for a retained
+	// session no longer has the plan.
+	ChildLaunchOwnedByAdapter bool
+	Changes                   []Change
+	Metadata                  map[string]string
 }
 
 type ProcessSnapshot struct {
@@ -162,6 +166,7 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		command:     command,
 		request:     request,
 		enforcement: input.Prepared.Enforcement,
+		ownedLaunch: input.Prepared.ChildLaunchOwnedByAdapter,
 		report:      input.Prepared.Report,
 		cleanup:     input.Prepared.Cleanup,
 		stdin:       transport.stdin,
@@ -184,10 +189,8 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		if transport.cleanup != nil {
 			transport.cleanup()
 		}
-		adapterReport, reportErr := AdapterReport{}, error(nil)
-		if process.report != nil {
-			adapterReport, reportErr = process.report()
-		}
+		// Before the cleanup, which removes the report file.
+		adapterReport, reportErr := process.finalReport()
 		changes := observer.Changes()
 		if process.cleanup != nil {
 			process.cleanup()
@@ -423,31 +426,53 @@ func (manager *ProcessManager) removeCompletedLater(process *managedProcess) {
 }
 
 type managedProcess struct {
-	id           int
-	commandText  string
-	cwd          string
-	relativeCwd  string
-	startedAt    time.Time
-	lastUsedAt   time.Time
-	tty          bool
-	command      *exec.Cmd
-	request      Request
-	enforcement  Enforcement
-	report       func() (AdapterReport, error)
-	cleanup      func()
-	stdin        io.WriteCloser
-	output       *processOutputBuffer
-	reaped       chan struct{}
-	doneOnce     sync.Once
-	done         chan struct{}
-	kill         func(int) error
-	mu           sync.Mutex
-	exitCode     *int
-	waitErr      error
-	resultReport AdapterReport
-	reportErr    error
-	changes      []Change
-	metadata     map[string]string
+	id          int
+	commandText string
+	cwd         string
+	relativeCwd string
+	startedAt   time.Time
+	lastUsedAt  time.Time
+	tty         bool
+	command     *exec.Cmd
+	request     Request
+	enforcement Enforcement
+	ownedLaunch bool
+	// launchObserved is what the last readable report said about the launch, so a
+	// live result can carry it. Guarded by mu.
+	launchObserved bool
+	// launchMu makes reading the report and recording its answer one step, so a
+	// slow poll cannot write an old answer over a newer one. launchSettled is
+	// guarded by it and ends the live reads.
+	launchMu      sync.Mutex
+	launchSettled bool
+	report        func() (AdapterReport, error)
+	cleanup       func()
+	stdin         io.WriteCloser
+	output        *processOutputBuffer
+	reaped        chan struct{}
+	doneOnce      sync.Once
+	done          chan struct{}
+	kill          func(int) error
+	mu            sync.Mutex
+	exitCode      *int
+	waitErr       error
+	resultReport  AdapterReport
+	reportErr     error
+	changes       []Change
+	metadata      map[string]string
+}
+
+// launchedReportLocked returns the report to hand out, with an observed launch
+// folded in. That covers a live result, and a finished one whose last read
+// failed. A last read that worked has already set launchObserved to its own
+// answer, so a withdrawn launch is not folded back in. Caller holds mu.
+func (process *managedProcess) launchedReportLocked() AdapterReport {
+	report := process.resultReport
+	if report.ChildLaunched == nil && process.launchObserved {
+		launched := true
+		report.ChildLaunched = &launched
+	}
+	return report
 }
 
 func (process *managedProcess) markDone(err error, exitCode int, report AdapterReport, reportErr error, changes []Change) {
@@ -461,8 +486,75 @@ func (process *managedProcess) markDone(err error, exitCode int, report AdapterR
 	process.doneOnce.Do(func() { close(process.done) })
 }
 
+// observeLaunch reads the adapter's launch report while the process is still
+// running, and records what it says about the launch.
+//
+// THE LAUNCH FACT IS A LIFECYCLE TRANSITION, NOT TERMINAL DATA. The Windows
+// helper publishes childLaunched immediately after CreateProcessAsUser creates
+// the restricted child, and then waits for it. The manager used to read the
+// report only in the post-Wait goroutine, so for the entire live lifetime of a
+// retained session the report was the zero value: the first exec_command reply
+// and every write_stdin poll resolved Launched=false and disclosed nothing,
+// even though the fact was sitting readable on disk. A watcher or an abandoned
+// retained session could therefore never be told the write jail had been traded
+// away. The MCP launcher already reads the report while its server is live;
+// this is the same read, in the launcher that was left behind.
+//
+// A LAUNCH CAN BE TAKEN BACK, SO IT IS READ AGAIN ON EVERY POLL. The helper
+// publishes before it resumes the suspended child, so there is a window where
+// the fact is readable and the child has executed nothing. If the resume then
+// fails, the helper retracts the record with an explicit false, and if it cannot
+// write that either, it removes the file. See recordLaunch for how both are read.
+//
+// It costs one small read per poll on a wrapped plan. An unwrapped plan does no
+// extra work.
+func (process *managedProcess) observeLaunch() {
+	if process.report == nil || !process.ownedLaunch {
+		return
+	}
+	process.launchMu.Lock()
+	defer process.launchMu.Unlock()
+	if process.launchSettled {
+		return
+	}
+	report, err := process.report()
+	process.recordLaunch(report, err)
+}
+
+// finalReport takes the last read of the report, once the helper is gone and
+// before the plan's cleanup removes the file. No poll reads the file after it, so
+// the file that the cleanup removed is never mistaken for a withdrawn launch.
+func (process *managedProcess) finalReport() (AdapterReport, error) {
+	if process.report == nil {
+		return AdapterReport{}, nil
+	}
+	process.launchMu.Lock()
+	defer process.launchMu.Unlock()
+	process.launchSettled = true
+	report, err := process.report()
+	process.recordLaunch(report, err)
+	return report, err
+}
+
+// recordLaunch keeps the answer of one report read. Caller holds launchMu.
+//
+// A report with no launch in it counts as no launch, also after one was seen:
+// every read happens before the cleanup, so the only thing that can have removed
+// a published launch is the helper withdrawing it. A read that failed says
+// nothing either way, because the helper may be halfway through writing, and
+// leaves the last answer in place.
+func (process *managedProcess) recordLaunch(report AdapterReport, err error) {
+	if err != nil || !process.ownedLaunch {
+		return
+	}
+	process.mu.Lock()
+	process.launchObserved = report.ChildLaunched != nil && *report.ChildLaunched
+	process.mu.Unlock()
+}
+
 func (process *managedProcess) collectResult(ctx context.Context, wait time.Duration, interrupted bool) ProcessResult {
 	output, truncated := process.collect(ctx, wait)
+	process.observeLaunch()
 	process.mu.Lock()
 	exitCode := 0
 	exited := process.exitCode != nil
@@ -473,8 +565,9 @@ func (process *managedProcess) collectResult(ctx context.Context, wait time.Dura
 		ProcessID: process.id, CommandText: process.commandText, RelativeCwd: process.relativeCwd,
 		TTY: process.tty, Output: output, OutputTruncated: truncated, Exited: exited,
 		ExitCode: exitCode, Interrupted: interrupted, Request: process.request,
-		Enforcement: process.enforcement, Report: process.resultReport, ReportErr: process.reportErr,
-		Changes: append([]Change(nil), process.changes...), Metadata: cloneStringMap(process.metadata),
+		Enforcement: process.enforcement, Report: process.launchedReportLocked(), ReportErr: process.reportErr,
+		ChildLaunchOwnedByAdapter: process.ownedLaunch,
+		Changes:                   append([]Change(nil), process.changes...), Metadata: cloneStringMap(process.metadata),
 	}
 	process.mu.Unlock()
 	return result
