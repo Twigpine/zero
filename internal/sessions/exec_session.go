@@ -204,7 +204,7 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 	if prepared.Mode == ModeNew || len(prepared.ContextEvents) == 0 {
 		return prompt
 	}
-	lines := promptContextLines(promptContextEvents(prepared.ContextEvents), prepared.ContextWindow)
+	lines := promptContextLines(prepared.ContextEvents, prepared.ContextWindow)
 	label := "Continuing"
 	sessionID := prepared.Session.SessionID
 	if prepared.Mode == ModeFork {
@@ -224,7 +224,8 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 }
 
 // promptContextEvents chooses what a resumed turn is told about the session so
-// far.
+// far, one line for each event and at most room bytes. leftOut is the number of
+// earlier events that did not fit.
 //
 // A RESUMED TURN NEEDS TO KNOW WHAT THE PREVIOUS ONE DID, NOT ONLY WHAT IT SAID.
 //
@@ -251,7 +252,7 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 // budget, so a tool-heavy interrupted turn can never push an earlier message out
 // of the context. That is the property #460 added this filter for and it still
 // holds.
-func promptContextEvents(events []Event) []Event {
+func promptContextEvents(events []Event, room int) (selected []Event, leftOut int) {
 	// Enough to describe an interrupted turn's work, small enough that the
 	// conversation still dominates the prompt.
 	const maxPromptContextTailEvents = 24
@@ -283,23 +284,41 @@ func promptContextEvents(events []Event) []Event {
 		// An unrecognized event stream still says more than nothing.
 		conversation = append(conversation, events...)
 	}
-	if len(conversation) > maxPromptContextEvents {
-		conversation = conversation[len(conversation)-maxPromptContextEvents:]
+	// The newest summary stands for everything before it. It stays whatever else
+	// has to go, and the room for its text is set aside first.
+	summary, slots := newestSummary(conversation), maxPromptContextEvents
+	if summary >= 0 {
+		slots--
+		room -= summarySize(conversation[summary], room)
 	}
+	leftOut = newestThatFit(conversation, summary, slots, room)
+	if leftOut > 0 {
+		// Leaving out one more event with every message would give each prompt a new
+		// beginning, and a provider only reuses its cache for a beginning it has
+		// seen. So events go in steps of up to a quarter of what fits.
+		step := max(1, room/(4*maxContextLineBytes))
+		leftOut = min((leftOut+step-1)/step*step, len(conversation)-1)
+	}
+	kept := conversation[leftOut:]
+	for index, event := range kept {
+		if leftOut+index != summary {
+			room -= len(contextLine(event))
+		}
+	}
+	if summary >= 0 && summary < leftOut {
+		leftOut--
+		kept = append([]Event{conversation[summary]}, kept...)
+	}
+	conversation = kept
 	// Tail slots exist only when the conversation uses fewer than the 80-event
 	// cap. A session whose conversation already fills it carries no interrupted
 	// tool work, which is what every session did before tool events were admitted
 	// at all, and what the #460 cap is there to hold. Reserving a minimum tail by
 	// trimming conversation further is a product decision, not this change.
 	tailBudget := min(maxPromptContextTailEvents, maxPromptContextEvents-len(conversation))
-	if tailBudget < 0 {
-		tailBudget = 0
-	}
-	if len(tail) > tailBudget {
-		tail = tail[len(tail)-tailBudget:]
-	}
+	tail = tail[newestThatFit(tail, -1, tailBudget, room):]
 	if len(tail) == 0 {
-		return conversation
+		return conversation, leftOut
 	}
 	// Merged back into execution order: the sequence numbers are rendered, so a
 	// list that jumps backwards would read as a corrupted history.
@@ -307,7 +326,25 @@ func promptContextEvents(events []Event) []Event {
 	merged = append(merged, conversation...)
 	merged = append(merged, tail...)
 	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Sequence < merged[j].Sequence })
-	return merged
+	return merged, leftOut
+}
+
+// newestThatFit returns where the newest events start whose lines fit in room
+// bytes, at most count of them. Room for the event at reserved is already set
+// aside, so it always fits.
+func newestThatFit(events []Event, reserved, count, room int) int {
+	first := len(events)
+	for ; first > 0; first-- {
+		if first-1 == reserved {
+			continue
+		}
+		room -= len(contextLine(events[first-1]))
+		if count == 0 || room < 0 {
+			break
+		}
+		count--
+	}
+	return first
 }
 
 // toolCallIdentityKeys are the argument fields that say WHAT a call was about

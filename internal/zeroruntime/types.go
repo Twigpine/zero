@@ -63,6 +63,9 @@ const (
 	// content/safety filter (OpenAI finish_reason=="content_filter",
 	// Gemini finishReason=="SAFETY").
 	FinishReasonContentFilter = "content_filter"
+	// FinishReasonContextWindow means the response was cut off because the
+	// conversation filled the model's context window.
+	FinishReasonContextWindow = "model_context_window_exceeded"
 )
 
 // ToolCall is a normalized assistant request to run a tool.

@@ -344,6 +344,10 @@ type Options struct {
 	ServiceTier      string
 	Cwd              string
 	SystemPrompt     string
+	// WorkspaceScan is a scan of Cwd the caller started earlier, so that it runs
+	// while something else is slow. nil, or a scan of another directory, makes Run
+	// do its own.
+	WorkspaceScan *WorkspaceScan
 	// TransientSystemPrompt adds trusted runtime guidance for this run only.
 	// Empty preserves the ordinary system prompt byte-for-byte.
 	TransientSystemPrompt string
@@ -529,7 +533,7 @@ func (result Result) TruncationNotice() string {
 	switch result.FinishReason {
 	case zeroruntime.FinishReasonLength:
 		return "Response was cut off at the output token limit and may be incomplete. " +
-			"Raise the model's max output tokens or ask zero to continue."
+			"Ask zero to continue, or to do the work in smaller parts."
 	case zeroruntime.FinishReasonContentFilter:
 		return "Response was withheld or cut off by the provider's content filter and may be incomplete."
 	case "":

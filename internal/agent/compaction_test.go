@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -698,6 +699,10 @@ func TestIsContextLimitError(t *testing.T) {
 		"prompt is too long: 250000 tokens > 200000 maximum",
 		"Please reduce the length of the messages",
 		"input length and `max_tokens` exceed context limit",
+		"The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).",
+		"Request exceeds the maximum allowed number of bytes",
+		"Request exceeds the maximum size",
+		"The request body exceeds the maximum size of 4194304 bytes",
 	}
 	for _, message := range positives {
 		if !isContextLimitError(message) {
@@ -750,6 +755,62 @@ func TestCompactNeverProducesConsecutiveUserMessages(t *testing.T) {
 	for i := 1; i < len(out); i++ {
 		if out[i].Role == zeroruntime.MessageRoleUser && out[i-1].Role == zeroruntime.MessageRoleUser {
 			t.Fatalf("consecutive user messages at %d in %+v", i, out)
+		}
+	}
+}
+
+// limitedProvider refuses every prompt over its limit. Each turn adds about 3000
+// tokens to the history until the turns are used up.
+type limitedProvider struct {
+	limit, turns, refused int
+}
+
+func (provider *limitedProvider) StreamCompletion(_ context.Context, request zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
+	if estimateTokens(request.Messages)+estimateToolDefTokens(request.Tools) > provider.limit {
+		provider.refused++
+		return nil, errors.New("context_length_exceeded")
+	}
+	if len(request.Tools) == 0 {
+		return streamEvents(textTurn("SUMMARY")), nil
+	}
+	provider.turns--
+	if provider.turns < 0 {
+		return streamEvents(textTurn("done")), nil
+	}
+	return streamEvents(toolTurnWithText(strings.Repeat("word ", 2400), strconv.Itoa(provider.turns), "list_directory", "{}")), nil
+}
+
+func TestRunRemembersTheRefusedPromptSize(t *testing.T) {
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewListDirectoryTool(t.TempDir()))
+	provider := &limitedProvider{limit: 40_000, turns: 60}
+	result, err := Run(context.Background(), "work", provider, Options{
+		Registry:       registry,
+		PermissionMode: PermissionModeFullAuto,
+		ContextWindow:  200_000,
+		MaxTurns:       80,
+	})
+	if err != nil || result.FinalAnswer != "done" {
+		t.Fatalf("the run ended after %d refused prompts with %d turns left: %v", provider.refused, provider.turns, err)
+	}
+	if provider.refused != 1 {
+		t.Fatalf("%d prompts were refused, want only the first", provider.refused)
+	}
+}
+
+func TestRecoverRemembersOnlyAWindowRefusal(t *testing.T) {
+	messages := []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: strings.Repeat("word ", 400)}}
+	for message, want := range map[string]int{
+		"provider request error: prompt is too long":                          estimateTokens(messages),
+		"rate limit error: Too many tokens, please wait before trying again.": 10_000,
+		"provider request error: Request exceeds the maximum size":            10_000,
+	} {
+		state := newCompactionState(Options{ContextWindow: 10_000}, nil)
+		if _, _, err := state.recover(context.Background(), &mockProvider{}, messages, nil, message); err != nil {
+			t.Fatal(err)
+		}
+		if state.window != want {
+			t.Errorf("after %q the window is %d, want %d", message, state.window, want)
 		}
 	}
 }

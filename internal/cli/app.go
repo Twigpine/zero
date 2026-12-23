@@ -81,6 +81,7 @@ type appDeps struct {
 	selectSandboxBackend         func(sandbox.BackendOptions) sandbox.Backend
 	runSandboxSetupHelper        func(path string, args []string, stdout io.Writer, stderr io.Writer) error
 	registerMCPTools             func(context.Context, *tools.Registry, config.MCPConfig, mcp.RegisterOptions) (mcpToolRuntime, error)
+	startExecWorkspaceWork       func(workspaceRoot string) *execWorkspaceWork
 	prepareWorktree              func(context.Context, worktrees.Options) (worktrees.Result, error)
 	releaseWorktree              func(context.Context, worktrees.Options, string) error
 	detectVerifyPlan             func(string) (verify.Plan, error)
@@ -588,6 +589,9 @@ func fillAppDeps(deps appDeps) appDeps {
 	}
 	if deps.registerMCPTools == nil {
 		deps.registerMCPTools = defaults.registerMCPTools
+	}
+	if deps.startExecWorkspaceWork == nil {
+		deps.startExecWorkspaceWork = startExecWorkspaceWork
 	}
 	if deps.prepareWorktree == nil {
 		deps.prepareWorktree = defaults.prepareWorktree

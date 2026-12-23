@@ -867,6 +867,47 @@ func TestRewindRefreshesInMemorySessionState(t *testing.T) {
 	}
 }
 
+// After /compact, only the summary and what follows it go into the next prompt.
+// A rewind or a goal run reads the session again and must keep it that way.
+func TestReloadingACompactedSessionKeepsItCompacted(t *testing.T) {
+	store := testSessionStore(t)
+	session, err := store.Create(sessions.CreateInput{Title: "Compacted", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		appendTestEvent(t, store, session.SessionID, sessions.EventMessage, map[string]any{"role": "user", "content": "COVERED BY THE SUMMARY"})
+	}
+	appendTestEvent(t, store, session.SessionID, sessions.EventMessage, map[string]any{"role": "assistant", "content": "kept answer"})
+	plan, err := store.PlanCompaction(session.SessionID, sessions.CompactionOptions{PreserveLast: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordCompaction(session.SessionID, sessions.RecordCompactionInput{Plan: plan, Summary: "the summary"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CreateGoal(session.SessionID, "finish the uploader", 0); err != nil {
+		t.Fatal(err)
+	}
+	appendTestEvent(t, store, session.SessionID, sessions.EventSessionCheckpoint, map[string]any{"tool": "write_file", "files": []any{}})
+
+	resumed, _ := newModel(context.Background(), Options{SessionStore: store}).handleResumeCommand(session.SessionID)
+	rewound, _, _ := resumed.handleRewindCommand("latest")
+	for name, m := range map[string]model{
+		"resume":   resumed,
+		"goal run": resumed.reconcileGoalAfterRun(nil, nil),
+		"rewind":   rewound,
+	} {
+		prompt := m.sessionPrompt("next request")
+		if !strings.Contains(prompt, "the summary") || !strings.Contains(prompt, "kept answer") {
+			t.Errorf("after a %s the prompt has no summary or no recent answer:\n%s", name, prompt)
+		}
+		if strings.Contains(prompt, "COVERED BY THE SUMMARY") {
+			t.Errorf("after a %s the prompt repeats what the summary covers", name)
+		}
+	}
+}
+
 func TestResumeCommandIsBlockedWhileRunPending(t *testing.T) {
 	store := testSessionStore(t)
 	active, err := store.Create(sessions.CreateInput{Title: "Active"})

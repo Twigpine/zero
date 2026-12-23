@@ -101,16 +101,22 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
 	matchShellToSandbox(registry, resolved.Sandbox)
 
+	runner := execution.NewRunner(engine)
+	// A turn is one run, as with zero exec, so it gets the hooks and the trust that
+	// are on disk when it starts, like the rest of its setup. Plan mode has them as
+	// well: a beforeTool hook also protects files from being read.
+	hookDispatcher, hookSkip := newHookDispatcher(workspaceRoot, workspaceRoot, runner)
 	workspace := &acp.Workspace{
-		Registry: registry, Sandbox: engine,
+		Registry: registry, Sandbox: engine, Hooks: hookDispatcher,
 		DeferThreshold: resolved.Tools.DeferThreshold,
+		Notices:        acpTrustNotices("hooks", hookSkip),
 	}
 	if mode != agent.PermissionModePlan {
 		// MCP stdio servers are subprocesses. Passing the engine to their runner
 		// keeps them inside the exact sandbox / lifecycle path used by zero exec.
 		runtime, trustSkip, err := registerMCPToolsForWorkspaceWithOptions(
 			ctx, workspaceRoot, registry, deps, mcp.AutonomyLow, workspaceRoot,
-			mcp.RegisterOptions{Execution: execution.NewRunner(engine), AdvertiseInAuto: true},
+			mcp.RegisterOptions{Execution: runner, AdvertiseInAuto: true},
 		)
 		if err != nil {
 			// RegisterTools may have connected an earlier server before reporting a
@@ -121,7 +127,7 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 			return nil, err
 		}
 		workspace.Cleanup = runtime.Close
-		workspace.Notices = acpMCPSetupNotices(trustSkip, runtime)
+		workspace.Notices = append(workspace.Notices, acpMCPSetupNotices(trustSkip, runtime)...)
 	}
 	registerLocalControlTools(registry, workspaceRoot, resolved.LocalControl)
 	// MCP tools are deferred-eligible. Register their loader only after every
@@ -130,15 +136,21 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 	return workspace, nil
 }
 
-func acpMCPSetupNotices(skip trustSkip, runtime mcpToolRuntime) []string {
-	var notices []string
-	if skip.excludedProjectConfig {
-		if skip.trustCheckErrored {
-			notices = append(notices, "The workspace-trust store could not be read; project MCP servers were ignored (fail-closed). Run 'zero trust' to enable them.")
-		} else {
-			notices = append(notices, "Project MCP servers were ignored in this untrusted workspace. Run 'zero trust' to enable them.")
-		}
+// acpTrustNotices tells the client which part of the project configuration was left
+// out because the workspace is not trusted. An editor does not show stderr, where
+// the other surfaces say it.
+func acpTrustNotices(part string, skip trustSkip) []string {
+	if !skip.excludedProjectConfig {
+		return nil
 	}
+	if skip.trustCheckErrored {
+		return []string{"The workspace-trust store could not be read; project " + part + " were ignored (fail-closed). Run 'zero trust' to enable them."}
+	}
+	return []string{"Project " + part + " were ignored in this untrusted workspace. Run 'zero trust' to enable them."}
+}
+
+func acpMCPSetupNotices(skip trustSkip, runtime mcpToolRuntime) []string {
+	notices := acpTrustNotices("MCP servers", skip)
 	if runtime == nil {
 		return notices
 	}
