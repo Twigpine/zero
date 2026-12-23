@@ -248,19 +248,33 @@ func userComparesSubmodules(env []string) bool {
 	return false
 }
 
+// gitConfigOfSystem is the config for all users on Linux and macOS.
+var gitConfigOfSystem = "/etc/gitconfig"
+
 // gitConfigsOfMachine returns where the config for all users of a machine can be. Linux
 // and macOS have it in /etc and older versions on Windows in ProgramData. Others have
 // it next to the folder of the git in PATH, one level up from "cmd" or "bin" and two
-// from "mingw64\bin".
+// from "mingw64\bin". The shell passes over a folder or a file that is no program, so
+// the search ends at the first git that everyone can run. Looking through all of PATH
+// would take longer than the comparison that this check saves.
 func gitConfigsOfMachine(env map[string]string) []string {
-	files := []string{"/etc/gitconfig"}
+	files := []string{gitConfigOfSystem}
 	if runtime.GOOS == "windows" {
 		files = []string{filepath.Join(env["PROGRAMDATA"], "Git", "config")}
 	}
 	for _, folder := range filepath.SplitList(env["PATH"]) {
 		for _, name := range []string{"git", "git.exe"} {
-			if _, err := os.Stat(filepath.Join(folder, name)); err == nil {
-				return append(files, filepath.Join(folder, "..", "etc", "gitconfig"), filepath.Join(folder, "..", "..", "etc", "gitconfig"))
+			info, err := os.Stat(filepath.Join(folder, name))
+			if err != nil {
+				continue
+			}
+			files = append(files, filepath.Join(folder, "..", "etc", "gitconfig"), filepath.Join(folder, "..", "..", "etc", "gitconfig"))
+			program := name == "git" && info.Mode().Perm()&0o111 == 0o111
+			if runtime.GOOS == "windows" {
+				program = name == "git.exe"
+			}
+			if program && info.Mode().IsRegular() {
+				return files
 			}
 		}
 	}

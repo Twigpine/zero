@@ -127,6 +127,9 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 	root := t.TempDir()
 	newTestRepository(t, root, plainGitConfig)
 	safePath := "PATH=" + t.TempDir()
+	realConfig := gitConfigOfSystem
+	t.Cleanup(func() { gitConfigOfSystem = realConfig })
+	gitConfigOfSystem = filepath.Join(t.TempDir(), "gitconfig")
 	list := func(entries ...string) string { return strings.Join(entries, string(filepath.ListSeparator)) }
 	home := func(parts ...string) string {
 		folder := t.TempDir()
@@ -137,8 +140,23 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 	installedGit := func(config string, program ...string) string {
 		folder := t.TempDir()
 		putFile(t, config, folder, program[0], "etc", "gitconfig")
-		putFile(t, "", append([]string{folder}, program...)...)
-		return filepath.Dir(filepath.Join(append([]string{folder}, program...)...))
+		path := filepath.Join(append([]string{folder}, program...)...)
+		putFile(t, "", path)
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Dir(path)
+	}
+	git, notGit := "git", "git.exe"
+	if runtime.GOOS == "windows" {
+		git, notGit = notGit, git
+	}
+	otherGits := list(t.TempDir(), t.TempDir(), t.TempDir())
+	putFile(t, "", filepath.SplitList(otherGits)[2], notGit)
+	putFile(t, "", filepath.SplitList(otherGits)[0], "git", "file")
+	putFile(t, "", filepath.SplitList(otherGits)[1], "git")
+	if err := os.Chmod(filepath.Join(filepath.SplitList(otherGits)[1], "git"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	for _, testCase := range []struct {
 		command string
@@ -158,11 +176,16 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 		{"git show", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".config", "git", "config")}, false},
 		{"git log -p", []string{safePath, "XDG_CONFIG_HOME=" + home("[includeIf \"gitdir:/\"]\n\tpath = more\n", "git", "config")}, false},
 		{"git diff", []string{safePath, "USERPROFILE=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, false},
+		{"git status", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, false},
 		{"git status -v", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, false},
 		{"git branch", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, true},
 		{"git diff", []string{noMachineConfig, "PATH=" + installedGit("[diff]\n\tsubmodule = diff\n", "git", "cmd", "git.exe")}, true},
 		{"git diff", []string{"PATH=" + installedGit("[diff]\n\tsubmodule = diff\n", "git", "cmd", "git.exe")}, false},
 		{"git diff", []string{"GIT_CONFIG_NOSYSTEM=0", "PATH=" + installedGit("[include]\n\tpath = more\n", "git", "mingw64", "bin", "git")}, false},
+		{"git diff", []string{"PATH=" + list(otherGits, installedGit("[user]\n\tname = A\n", "git", "cmd", git))}, true},
+		{"git diff", []string{"PATH=" + list(otherGits, installedGit("[diff]\n\tsubmodule = diff\n", "git", "cmd", git))}, false},
+		// Only the first one that runs counts.
+		{"git diff", []string{"PATH=" + list(installedGit("", "git", "cmd", git), installedGit("[diff]\n\tsubmodule = diff\n", "git", "cmd", git))}, true},
 		{"git status", []string{"PATH="}, false},
 		{"git status", []string{list(safePath, "tools")}, false},
 		{"git status", []string{list(safePath, ".")}, false},
@@ -179,10 +202,15 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 			t.Errorf("onlyReads(%q) with %q = %v, want %v", testCase.command, testCase.env, got, testCase.want)
 		}
 	}
+	config, env := gitConfigOfSystem, []string{safePath}
 	if runtime.GOOS == "windows" {
-		env := []string{safePath, "ProgramData=" + home("[diff]\n\tsubmodule = diff\n", "Git", "config")}
-		if onlyReadsShells()[0].onlyReads("git diff", root, root, env) {
-			t.Error("the config in ProgramData is not looked at")
+		folder := t.TempDir()
+		config, env = filepath.Join(folder, "Git", "config"), append(env, "ProgramData="+folder)
+	}
+	for content, want := range map[string]bool{"[user]\n\tname = A\n": true, "[diff]\n\tsubmodule = diff\n": false} {
+		putFile(t, content, config)
+		if got := onlyReadsShells()[0].onlyReads("git diff", root, root, env); got != want {
+			t.Errorf("git diff only reads with %q for all users: %v, want %v", content, got, want)
 		}
 	}
 }
