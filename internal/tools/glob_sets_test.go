@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -107,13 +108,18 @@ func TestSearchGlobChoicesAndSets(t *testing.T) {
 // Every choice goes through the checks for places that are not searched. The others
 // are searched, and the answer names what is missing.
 func TestSearchGlobNamesChoicesItLeavesOut(t *testing.T) {
-	workspace := globSetsWorkspace(t, "src/a.go", "node_modules/b.go", "secret/c.go", "secret[1/c.go", "partly/c.go", "partly/open/d.go", "picture.png")
+	workspace := globSetsWorkspace(t, "src/a.go", "node_modules/b.go", "secret/c.go", "secret[1/c.go", "hidden{1,2}/e.go", "hidden2/e.go", "partly/c.go", "partly/open/d.go", "picture.png")
 	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "link"))
 	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "[cr]"))
 	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "link[1"))
+	// mklink does not take a name with a comma.
+	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "new"))
+	if err := os.Rename(filepath.Join(workspace, "new"), filepath.Join(workspace, "link{1,2}")); err != nil {
+		t.Fatal(err)
+	}
 	writeTestFile(t, filepath.Join(workspace, "c", "a.go"), "needle\n")
 	policy := sandbox.DefaultPolicy()
-	policy.DenyRead = []string{filepath.Join(workspace, "secret"), filepath.Join(workspace, "partly"), filepath.Join(workspace, "secret[1")}
+	policy.DenyRead = []string{filepath.Join(workspace, "secret"), filepath.Join(workspace, "partly"), filepath.Join(workspace, "secret[1"), filepath.Join(workspace, "hidden{1,2}")}
 	policy.AllowRead = []string{filepath.Join(workspace, "partly", "open")}
 	run := globSetsRunner(workspace, sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: policy}))
 
@@ -130,6 +136,11 @@ func TestSearchGlobNamesChoicesItLeavesOut(t *testing.T) {
 		{"{secret,src}/*.go", "src/a.go", "[left out of the results: the pattern secret/*.go asks for files below secret, which is excluded by the sandbox DenyRead policy]"},
 		{"{part,secre}{ly,t}/c.go", none, "[left out of the results: the pattern secret/c.go asks for files below secret, which is excluded by the sandbox DenyRead policy]"},
 		{"partly/{c,open/d}.go", "partly/open/d.go", ""},
+		{"partly/ope{n,r}/d.go", "partly/open/d.go", "[left out of the results: the pattern partly/oper/d.go asks for files below oper, which is excluded by the sandbox DenyRead policy]"},
+		// Folders whose names look like choices.
+		{"link{1,2}/*.go", none, "[left out of the results: the pattern link{1,2}/*.go asks for files below link{1,2}, which is a link, and"},
+		{"link{1,2}/*.{go,png}", none, "[left out of the results, with 2 more of the choices: the pattern link{1,2}/*.{go,png} asks for files below link{1,2}, which is a link, and"},
+		{"hidden{1,2}/[d-f].go", "hidden2/e.go", "[left out of the results: the pattern hidden{1,2}/[d-f].go asks for files below hidden{1,2}, which is excluded by the sandbox DenyRead policy]"},
 		{"{**/c,**/a}.go", "c/a.go\nsrc/a.go", ""},
 		{"[ps][ae][cr]*/[a-c].go", none, ""},
 		{"[!l]*/{,open/}[a-d].go", "c/a.go\npartly/open/d.go\nsrc/a.go", ""},

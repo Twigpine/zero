@@ -228,19 +228,23 @@ const maxGlobChoiceBytes = 8 << 10
 // choices, the others are searched and leftOut is a note for the end of the answer.
 func compileSearchGlob(folder string, pattern string, exclude readExcluder) (matcher *regexp.Regexp, leftOut string, err error) {
 	var expressions [][]string
-	written, writtenErr := searchGlobExpression(folder, pattern, false, exclude)
+	written, writtenPlace, writtenErr := searchGlobExpression(folder, pattern, false, exclude)
 	if writtenErr == nil {
 		expressions = append(expressions, written)
 	}
 
 	var refused []error
+	// Only the pattern as it is written looks for a folder that is called "{a,b}". With
+	// a denied folder above it, every name is refused, also when there is no such folder.
+	named := writtenPlace == "" || exclude.fileExcluded(filepath.Dir(writtenPlace))
 	if strings.ContainsAny(pattern, "{[") {
 		choices := expandBraces(pattern)
 		if choices == nil {
 			return nil, "", errors.New("the pattern is too long or has too many choices. Search for a part of them at a time")
 		}
 		for _, choice := range choices {
-			expression, err := searchGlobExpression(folder, choice, true, exclude)
+			expression, place, err := searchGlobExpression(folder, choice, true, exclude)
+			named = named || place == writtenPlace
 			if expression != nil {
 				expressions = append(expressions, expression)
 			}
@@ -254,6 +258,9 @@ func compileSearchGlob(folder string, pattern string, exclude readExcluder) (mat
 	}
 	if len(expressions) == 0 {
 		return nil, "", writtenErr
+	}
+	if !named {
+		refused = slices.Insert(refused, 0, writtenErr)
 	}
 	if len(refused) == 1 {
 		leftOut = fmt.Sprintf("\n\n[left out of the results: %v]", refused[0])
@@ -269,13 +276,14 @@ func compileSearchGlob(folder string, pattern string, exclude readExcluder) (mat
 // searchGlobExpression returns the regular expression for a pattern without choices,
 // in parts, or an error when the search does not go there. It returns both when the
 // pattern names such a place only if a name like "[id]" is taken as it is written. The
-// pattern may also be the absolute path of files in folder.
-func searchGlobExpression(folder string, pattern string, sets bool, exclude readExcluder) ([]string, error) {
+// place is set when it is a folder that was looked up. The pattern may also be the
+// absolute path of files in folder.
+func searchGlobExpression(folder string, pattern string, sets bool, exclude readExcluder) (expression []string, place string, err error) {
 	const hint = "Name the folder to search and use a pattern relative to it"
 	slashed := filepath.ToSlash(pattern)
 	// These two are asked first, because filepath.Clean and filepath.Rel remove what they look for.
 	if slices.Contains(strings.Split(slashed, "/"), "..") {
-		return nil, fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
+		return nil, "", fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
 	}
 	namesFolder := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
 	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(pattern) {
@@ -283,7 +291,7 @@ func searchGlobExpression(folder string, pattern string, sets bool, exclude read
 		// in folder stay in the pattern and are refused below.
 		relative, err := filepath.Rel(folder, sandbox.NormalizePrefixForRoot(filepath.Clean(pattern), folder))
 		if err != nil || !filepath.IsLocal(relative) {
-			return nil, fmt.Errorf("the pattern %s is an absolute path outside %s. %s", pattern, folder, hint)
+			return nil, "", fmt.Errorf("the pattern %s is an absolute path outside %s. %s", pattern, folder, hint)
 		}
 		slashed = filepath.ToSlash(relative)
 	}
@@ -291,7 +299,7 @@ func searchGlobExpression(folder string, pattern string, sets bool, exclude read
 	names := strings.Split(slashed, "/")
 	last := names[len(names)-1]
 	if namesFolder || last == "." {
-		return nil, fmt.Errorf("the pattern %s names a folder and not the files in it. %s", pattern, hint)
+		return nil, "", fmt.Errorf("the pattern %s names a folder and not the files in it. %s", pattern, hint)
 	}
 	// "a//b" and "a/./b" are other spellings of "a/b", which is what the walk reports.
 	folders := slices.DeleteFunc(names[:len(names)-1], func(name string) bool { return name == "" || name == "." })
@@ -300,7 +308,7 @@ func searchGlobExpression(folder string, pattern string, sets bool, exclude read
 	var refusal error
 	for _, name := range folders {
 		if shouldSkipDirectory(name) {
-			return nil, fmt.Errorf("the pattern %s asks for files below %s, and a search leaves out folders with that name. %s", pattern, name, hint)
+			return nil, "", fmt.Errorf("the pattern %s asks for files below %s, and a search leaves out folders with that name. %s", pattern, name, hint)
 		}
 		wildcard = wildcard || strings.ContainsAny(name, "*?")
 		if wildcard {
@@ -316,12 +324,15 @@ func searchGlobExpression(folder string, pattern string, sets bool, exclude read
 		// Names with a set are looked up as they are written, like "[id]". They stand
 		// for other folders too, so the rest of the pattern is still searched.
 		set = set || sets && hasGlobSet(name)
-		if refusal != nil && !set {
-			return nil, refusal
+		if refusal != nil {
+			place = current
+			wildcard = true // names behind it are not looked up
+			if !set {
+				return nil, place, refusal
+			}
 		}
-		wildcard = refusal != nil // names behind it are not looked up
 	}
-	return globToRegexp(strings.Join(append(folders, last), "/"), sets), refusal
+	return globToRegexp(strings.Join(append(folders, last), "/"), sets), place, refusal
 }
 
 // expandBraces returns the patterns that a pattern stands for when {a,b} means a or
