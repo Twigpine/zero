@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -326,42 +327,10 @@ func safeSuffixBoundary(messages []zeroruntime.Message, systemEnd int, boundary 
 	return boundary
 }
 
-// isContextLimitError reports whether a provider error string looks like a
-// context-window / prompt-too-long error from a common provider. Matching is
-// substring-based and case-insensitive so it tolerates phrasing differences
-// across providers. TestRunCompactsOnDocumentedContextErrors names the source of
-// the provider-specific texts.
+// isContextLimitError reports whether a provider error string says that the
+// prompt does not fit the model.
 func isContextLimitError(message string) bool {
-	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" {
-		return false
-	}
-	needles := []string{
-		"context length",
-		"context window",
-		"context_length_exceeded",
-		"maximum context",
-		"context limit",
-		"prompt is too long",
-		"too many tokens",
-		"reduce the length of the messages",
-		"exceeds the maximum",
-		"input is too long",
-		"input token length too long",
-		"exceeded model token limit",
-		"exceeds the available context size",
-		"context size has been exceeded",
-		"prompt too long",
-		"maximum prompt length",
-		"range of input length should be",
-		"must be smaller than max_model_seq_len",
-	}
-	for _, needle := range needles {
-		if strings.Contains(lowered, needle) {
-			return true
-		}
-	}
-	return false
+	return errhint.IsContextLimit(message)
 }
 
 // isStreamTimeoutError reports whether a streamed error is a provider stream

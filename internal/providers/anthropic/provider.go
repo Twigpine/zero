@@ -418,13 +418,18 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		provider.emitDone(ctx, state, events)
 	case "error":
 		message := "Anthropic stream error"
+		status := http.StatusInternalServerError
 		if payload.Error != nil {
 			message = firstNonEmpty(payload.Error.Message, payload.Error.Type, message)
+			// The message alone can read like a prompt that is too long.
+			if payload.Error.Type == "rate_limit_error" {
+				status = http.StatusTooManyRequests
+			}
 		}
 		state.closeOpen(ctx, events)
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
-			Error: provider.classifiedError(http.StatusInternalServerError, message),
+			Error: provider.classifiedError(status, message),
 		})
 		state.done = true
 		return false

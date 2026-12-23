@@ -788,7 +788,7 @@ func (m model) handleRewindCommand(args string) (model, string, tea.Cmd) {
 	if meta, getErr := m.sessionStore.Get(m.activeSession.SessionID); getErr == nil {
 		m.activeSession = *meta
 	}
-	events, readErr := m.sessionStore.ReadEvents(m.activeSession.SessionID)
+	events, readErr := m.resumeEvents(m.activeSession.SessionID)
 	if readErr != nil {
 		m.sessionEvents = nil // drop stale context so it can't reach the next prompt
 		var refreshCmd tea.Cmd
