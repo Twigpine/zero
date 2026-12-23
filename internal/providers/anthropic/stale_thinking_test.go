@@ -426,6 +426,27 @@ func TestKeptDropIsTakenBackWhenRefused(t *testing.T) {
 	}
 }
 
+// The setting needs a thinking type. A server that only knows the type with a
+// budget accepts the setting, but refuses the type a request without an effort
+// gets for it.
+func TestKeptDropIsTakenBackWhenItsTypeIsRefused(t *testing.T) {
+	t.Parallel()
+	server := &historyServer{calls: lookFiveTimes(), budgetOnly: true}
+	provider := server.provider(t, Options{BaseURL: customURL, Model: "claude-opus-5-6"})
+	if err := fiveSteps(provider, "high", loadTool); err != nil {
+		t.Fatal(err)
+	}
+	server.sent = nil
+	for range 2 {
+		if failure := ask(t, provider, ""); failure != "" {
+			t.Errorf("error = %q", failure)
+		}
+	}
+	if want := []int{400, 200, 200}; !slices.Equal(server.statuses(), want) {
+		t.Errorf("answers = %v, want %v", server.statuses(), want)
+	}
+}
+
 // A server that also refuses the output limit and the thinking type may name the
 // changed history first.
 func TestStaleThinkingIsCorrectedWithOtherProblems(t *testing.T) {

@@ -253,7 +253,9 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 	// corrected at most once.
 	typeChanged, lowered, settingAdded := false, false, false
 	for err == nil {
-		if refusesDropSetting(response) {
+		// Without an effort the thinking type is only sent because the setting needs
+		// one, so a refused type goes the same way as a refused setting.
+		if refusesDropSetting(response) || mapped.effort == "" && refusesThinkingType(response) {
 			// Another server took the setting before. A conversation with an unchanged
 			// history does not need it, but one that was just refused without it does.
 			if settingAdded || !mapped.keepStaleThinking() {
