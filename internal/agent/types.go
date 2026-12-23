@@ -344,6 +344,10 @@ type Options struct {
 	ServiceTier      string
 	Cwd              string
 	SystemPrompt     string
+	// WorkspaceScan is a scan of Cwd the caller started earlier, so that it runs
+	// while something else is slow. nil, or a scan of another directory, makes Run
+	// do its own.
+	WorkspaceScan *WorkspaceScan
 	// TransientSystemPrompt adds trusted runtime guidance for this run only.
 	// Empty preserves the ordinary system prompt byte-for-byte.
 	TransientSystemPrompt string
