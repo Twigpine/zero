@@ -379,13 +379,15 @@ func fetchProviderModels(ctx context.Context, endpoint string, profile config.Pr
 	}
 	defer response.Body.Close()
 
-	// OpenRouter's full catalog is ~0.5MB today; keep headroom for growth.
-	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(response.Body, providermodelcatalog.ListReadLimit(response.StatusCode)))
 	if err != nil {
 		return nil, redactDiscoveryError(err, profile)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, redactDiscoveryError(fmt.Errorf("models endpoint returned %s: %s", response.Status, strings.TrimSpace(string(body))), profile)
+	}
+	if len(body) > providermodelcatalog.ListSizeLimit {
+		return nil, fmt.Errorf("the list of models is larger than the limit of %d MiB", providermodelcatalog.ListSizeLimit>>20)
 	}
 
 	models, err := parseModelsResponse(body)
@@ -464,7 +466,6 @@ type modelsResponseItem struct {
 	ToolCall           bool     `json:"tool_call"`
 	ToolCallCamel      bool     `json:"toolCall"`
 	Tools              bool     `json:"tools"`
-	Reasoning          bool     `json:"reasoning"`
 	ReasoningEfforts   []string `json:"reasoning_efforts"`
 	DefaultReasoning   string   `json:"default_reasoning_level"`
 	SupportedReasoning []struct {
@@ -484,6 +485,8 @@ type modelsResponseItem struct {
 		InputModalities  []string `json:"input_modalities"`
 		OutputModalities []string `json:"output_modalities"`
 	} `json:"architecture"`
+	// A boolean or an object, see providermodelcatalog.ParseReasoning.
+	Reasoning json.RawMessage `json:"reasoning"`
 }
 
 type modelsResponse struct {
@@ -493,7 +496,7 @@ type modelsResponse struct {
 
 func parseModelsResponse(body []byte) ([]Model, error) {
 	var payload modelsResponse
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := modelregistry.DecodeModelList(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode models response: %w", err)
 	}
 	seen := map[string]bool{}
@@ -536,19 +539,20 @@ func parseModelsResponse(body []byte) ([]Model, error) {
 		)
 		toolCall := item.ToolCall || item.ToolCallCamel || item.Tools ||
 			discoveryContainsFold(item.SupportedParameters, "tools")
-		reasoning := item.Reasoning ||
+		reasoning, listedEfforts := providermodelcatalog.ParseReasoning(item.Reasoning)
+		reasoning = reasoning ||
 			discoveryContainsFold(item.SupportedParameters, "reasoning") ||
 			discoveryContainsFold(item.SupportedParameters, "reasoning_effort") ||
 			discoveryContainsFold(item.SupportedParameters, "include_reasoning")
-		efforts := reasoningEfforts(item)
+		efforts := reasoningEfforts(item, listedEfforts)
 		serviceTiers := modelServiceTiers(item)
-		inputModalities := cleanDiscoveryStrings(item.Modalities.Input)
+		inputModalities := providermodelcatalog.CleanModalities(item.Modalities.Input)
 		if len(inputModalities) == 0 {
-			inputModalities = cleanDiscoveryStrings(item.Architecture.InputModalities)
+			inputModalities = providermodelcatalog.CleanModalities(item.Architecture.InputModalities)
 		}
-		outputModalities := cleanDiscoveryStrings(item.Modalities.Output)
+		outputModalities := providermodelcatalog.CleanModalities(item.Modalities.Output)
 		if len(outputModalities) == 0 {
-			outputModalities = cleanDiscoveryStrings(item.Architecture.OutputModalities)
+			outputModalities = providermodelcatalog.CleanModalities(item.Architecture.OutputModalities)
 		}
 		models = append(models, Model{
 			ID:                     id,
@@ -600,8 +604,8 @@ func normalizeServiceTier(value string) string {
 	return value
 }
 
-func reasoningEfforts(item modelsResponseItem) []string {
-	efforts := append([]string{}, item.ReasoningEfforts...)
+func reasoningEfforts(item modelsResponseItem, listed []string) []string {
+	efforts := append(append([]string{}, item.ReasoningEfforts...), listed...)
 	for _, level := range item.SupportedReasoning {
 		efforts = append(efforts, level.Effort)
 	}
@@ -728,20 +732,6 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 		}
 		live.Source = firstDiscoverySource(live.Source, "live")
 		result = append(result, live)
-	}
-	return result
-}
-
-func cleanDiscoveryStrings(values []string) []string {
-	result := make([]string, 0, len(values))
-	seen := map[string]bool{}
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		result = append(result, value)
 	}
 	return result
 }

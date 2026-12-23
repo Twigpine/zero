@@ -320,3 +320,10 @@ func TestAtomicDetectionWithoutUsableModelsOmitsAdoption(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeLocalModelIDsKeepsTheModelsNextToAnOddEntry(t *testing.T) {
+	got := decodeLocalModelIDs(strings.NewReader(`{"data":[{"id":"a"},null,7,{"id":7},{"id":null},{"id":"b"}]}`))
+	if strings.Join(got, ",") != "a,b" {
+		t.Fatalf("model ids = %q, want a and b", got)
+	}
+}
