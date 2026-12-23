@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Transient-failure retry, shared by every provider.
@@ -32,7 +34,9 @@ import (
 // timeout, context deadline) are NOT retried: a completion POST is
 // non-idempotent and may already have reached and been processed by the server,
 // so replaying it could duplicate (billable) work. Only the INITIAL request is
-// ever in scope; once the response body starts streaming it is never re-issued.
+// ever in scope; once an answer starts streaming it is never re-issued. A refusal
+// that is all the stream contains is not an answer, see RetryRefused. A 429 that says
+// that the quota is used up is final, see QuotaSpent.
 // Pre-send classification is by syscall errno (portable across POSIX and
 // Windows), scoped to an Op=="dial" *net.OpError so the same errno raised on a
 // post-send read/write can't be misread as pre-send. NXDOMAIN is treated as
@@ -257,7 +261,7 @@ func SendWithRetry(
 		// since every reset costs a status attempt and those are capped.
 		preSendAttempts = 0
 
-		if ShouldRetryStatus(response.StatusCode) {
+		if ShouldRetryStatus(response.StatusCode) && !quotaSpent(url, response) {
 			statusAttempts++
 			if statusAttempts < maxAttempts {
 				if r := trace.FromContext(ctx); r != nil {
@@ -439,6 +443,109 @@ func connectOpError(err error) *net.OpError {
 // duplicate work.
 func ShouldRetryStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable || code == 529
+}
+
+// spentQuotaNames are the codes and types that servers put in a 429 when the credit,
+// the plan or a spend limit is used up. Waiting a minute does not change that. The
+// first seven are OpenAI's, usage_limit_reached is what a ChatGPT plan answers, and the
+// last one is Moonshot's.
+var spentQuotaNames = map[string]bool{
+	"insufficient_quota":                true,
+	"billing_not_active":                true,
+	"credit_balance_exhausted":          true,
+	"api_key_spend_limit_exceeded":      true,
+	"project_spend_limit_exceeded":      true,
+	"organization_spend_limit_exceeded": true,
+	"organization_usage_limit_exceeded": true,
+	"usage_limit_reached":               true,
+	"exceeded_current_quota_error":      true,
+}
+
+// QuotaSpent reports whether the code or the type of an error says that the quota is
+// used up, so that the request must not be repeated. endpoint is the URL it was sent
+// to: Alibaba uses insufficient_quota for its limit of tokens per minute, which does
+// end by itself.
+func QuotaSpent(endpoint, code, kind string) bool {
+	for _, name := range []string{code, kind} {
+		if spentQuotaNames[name] && (name != "insufficient_quota" || !isAlibaba(endpoint)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlibaba(endpoint string) bool {
+	parsed, err := url.Parse(endpoint)
+	return err == nil && strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".aliyuncs.com")
+}
+
+// errorBodyWait is how long a retry waits for the text of the error, which nearly always
+// comes with the status. It is a variable so that tests can shorten it.
+var errorBodyWait = 5 * time.Second
+
+// quotaSpent is QuotaSpent for an HTTP response. The body can still be read afterwards,
+// but it is empty if the server did not send the error in time.
+func quotaSpent(endpoint string, response *http.Response) bool {
+	if response.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	type result struct {
+		read       *bytes.Buffer
+		code, kind string
+	}
+	body, done := response.Body, make(chan result, 1)
+	go func() {
+		var parsed struct {
+			Error struct {
+				Code any    `json:"code"`
+				Type string `json:"type"`
+			} `json:"error"`
+		}
+		// The decoder stops at the end of the object. Reading on would wait for a server
+		// that keeps the connection open.
+		read := &bytes.Buffer{}
+		_ = json.NewDecoder(io.TeeReader(io.LimitReader(body, 64*1024), read)).Decode(&parsed)
+		code, _ := parsed.Error.Code.(string)
+		done <- result{read, code, parsed.Error.Type}
+	}()
+	timer := time.NewTimer(errorBodyWait)
+	defer timer.Stop()
+	select {
+	case got := <-done:
+		response.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(got.read, body), body}
+		return QuotaSpent(endpoint, got.code, got.kind)
+	case <-timer.C:
+		// This ends the read, but for a compressed body it first waits for the read.
+		go func() { _ = body.Close() }()
+		response.Body = http.NoBody
+		return false
+	}
+}
+
+// RetryRefused runs one streaming request. A server can accept a request with status
+// 200 and only then say inside the stream that it is overloaded or that a rate limit
+// is reached. send returns the error event of such a refusal instead of passing it on,
+// and the request is repeated on the same schedule as after a 429 response. When send
+// returns nil, the stream is over. It must return nil as soon as any part of an answer
+// arrived, because the user has seen it and the server charges for it.
+//
+// attempts is how often send may try to get a response. Every refusal inside a stream
+// leaves one less, so that both kinds of refusal together stay bounded.
+func RetryRefused(ctx context.Context, events chan<- zeroruntime.StreamEvent, send func(attempts int) *zeroruntime.StreamEvent) {
+	for attempt := 1; ; attempt++ {
+		refusal := send(defaultMaxRetryAttempts - attempt + 1)
+		if refusal == nil {
+			return
+		}
+		if attempt == defaultMaxRetryAttempts || !Backoff(ctx, attempt, 0) {
+			SendEvent(ctx, events, *refusal)
+			return
+		}
+		trace.FromContext(ctx).Counter(trace.CounterRetryCount, 1)
+	}
 }
 
 // Backoff waits before retry attempt N (1-based), returning false if the context

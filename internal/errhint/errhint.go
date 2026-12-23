@@ -142,6 +142,9 @@ func Classify(err error) Category {
 func TUIHint(err error) string {
 	switch Classify(err) {
 	case Auth:
+		if namesChatGPTSignIn(err) {
+			return "ChatGPT sign-in rejected: run /provider to sign in again"
+		}
 		return "API key rejected — run /provider to re-check your credentials"
 	case RateLimit:
 		return "Rate limited — wait a moment, or switch model with /model"
@@ -164,6 +167,9 @@ func TUIHint(err error) string {
 func CLIHint(err error) string {
 	switch Classify(err) {
 	case Auth:
+		if namesChatGPTSignIn(err) {
+			return "ChatGPT sign-in rejected: run `zero auth chatgpt` to sign in again"
+		}
 		return "API key rejected — run `zero setup`, `zero auth openrouter` for OpenRouter, or set the provider's API key"
 	case RateLimit:
 		return "Rate limited — wait a moment, or switch model with --model"
@@ -178,6 +184,12 @@ func CLIHint(err error) string {
 	default:
 		return ""
 	}
+}
+
+// namesChatGPTSignIn reports whether an error of the class Auth is about a ChatGPT
+// login. There is no API key to check then.
+func namesChatGPTSignIn(err error) bool {
+	return strings.Contains(err.Error(), "zero auth chatgpt")
 }
 
 func containsAny(haystack string, needles ...string) bool {

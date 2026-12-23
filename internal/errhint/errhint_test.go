@@ -100,3 +100,16 @@ func TestHintsPresentForKnownCategories(t *testing.T) {
 		t.Fatalf("CLIHint(unknown) = %q, want empty", h)
 	}
 }
+
+// A ChatGPT login has no API key, so its hint must not ask for one.
+func TestHintsForAChatGPTLogin(t *testing.T) {
+	err := errors.New("auth error: ChatGPT did not accept your sign-in. Run `zero auth chatgpt` to sign in again, then retry.")
+	for _, tc := range []struct{ name, hint, want string }{
+		{"TUI", TUIHint(err), "/provider"},
+		{"CLI", CLIHint(err), "`zero auth chatgpt`"},
+	} {
+		if !strings.Contains(tc.hint, tc.want) || strings.Contains(tc.hint, "API key") {
+			t.Errorf("%s hint = %q, want it to name %s and no API key", tc.name, tc.hint, tc.want)
+		}
+	}
+}

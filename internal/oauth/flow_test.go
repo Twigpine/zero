@@ -263,6 +263,24 @@ func TestPostTokenRefusesInsecureEndpoint(t *testing.T) {
 	}
 }
 
+// Only an answer that the login is no longer good may tell the user to sign in again.
+func TestRefreshReportsARefusedLogin(t *testing.T) {
+	for status, want := range map[int]bool{400: true, 401: true, 429: false, 503: false} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"used before"}`)
+		}))
+		_, err := Refresh(context.Background(), server.Client(), Config{TokenEndpoint: server.URL}, Token{RefreshToken: "old"}, nil)
+		server.Close()
+		if errors.Is(err, ErrGrantRefused) != want {
+			t.Errorf("status %d: errors.Is(%v, ErrGrantRefused) = %v, want %v", status, err, !want, want)
+		}
+		if err == nil || err.Error() != `oauth: token endpoint error "invalid_grant": used before` {
+			t.Errorf("status %d: error = %v", status, err)
+		}
+	}
+}
+
 func TestRefreshNoToken(t *testing.T) {
 	_, err := Refresh(context.Background(), http.DefaultClient, Config{TokenEndpoint: "https://a/token"}, Token{}, nil)
 	if !errors.Is(err, ErrNoRefreshToken) {
