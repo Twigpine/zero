@@ -9,7 +9,10 @@
 // of dumping an identical red blob for every failure mode.
 package errhint
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // Category buckets a provider/model failure into a small set of classes that each
 // map to a distinct recovery action.
@@ -61,7 +64,6 @@ var contextLimitTexts = []string{
 	"maximum context",
 	"context limit",
 	"prompt is too long",
-	"too many tokens",
 	"reduce the length of the messages",
 	"input is too long",
 	"input token length too long",
@@ -73,6 +75,13 @@ var contextLimitTexts = []string{
 	"range of input length should be",
 	"must be smaller than max_model_seq_len",
 }
+
+var (
+	// "status code: 429", "HTTP/1.1 429", "(429)"
+	namedStatus429 = regexp.MustCompile(`(status|code|error|http(/\d(\.\d)?)?)\W{0,4}429\b|\(429\)`)
+	// "429 tokens", "429 input tokens", "429,131"
+	tokenCount = regexp.MustCompile(`\b429(\s+\w+)?\s+tokens?\b|\d+(,\d{3})+\b`)
+)
 
 // IsContextLimit reports whether a provider error says that the prompt does not
 // fit the model. Compaction, the retries and the hints all ask this one function.
@@ -86,6 +95,13 @@ func IsContextLimit(message string) bool {
 		return false
 	}
 	if containsAny(m, contextLimitTexts...) {
+		return true
+	}
+	// This one alone can mean the prompt or the tokens per minute. A status 429 next to
+	// it says which. The number can also be how many tokens there are. After these words it
+	// is, unless it is called a status.
+	before, after, found := strings.Cut(tokenCount.ReplaceAllString(m, "count"), "too many tokens")
+	if found && !containsStatusCode(before, "429") && !namedStatus429.MatchString(after) {
 		return true
 	}
 	// "The input token count (1196265) exceeds the maximum number of tokens allowed
@@ -106,7 +122,7 @@ func IsContextLimit(message string) bool {
 // providerMarkers) so local failures never draw a provider hint, then sub-classifies.
 // Order matters: more specific signatures are tested before broader ones (e.g.
 // "context length" as overflow before the generic "timeout" as connectivity, and
-// before the status codes, which can be part of a token count like 131,429).
+// before the status codes, which only say how the request was refused).
 func Classify(err error) Category {
 	if err == nil {
 		return Unknown
@@ -213,7 +229,8 @@ func containsStatusCode(haystack string, codes ...string) bool {
 // codes as a standalone number — not embedded in a longer digit run like
 // "completed in 4290ms" or "request id 14015". Exported so other packages (e.g.
 // the reconnect classifier) can gate on a status code without re-implementing
-// the digit-boundary check.
+// the digit-boundary check. A comma does not end a number that goes on with a digit, as
+// in 131,429.
 func HasStatusCode(haystack string, codes ...string) bool {
 	for _, code := range codes {
 		for from := 0; ; {
@@ -222,9 +239,10 @@ func HasStatusCode(haystack string, codes ...string) bool {
 				break
 			}
 			pos := from + rel
-			beforeOK := pos == 0 || !isASCIIDigit(haystack[pos-1])
-			end := pos + len(code)
-			afterOK := end >= len(haystack) || !isASCIIDigit(haystack[end])
+			before := strings.TrimSuffix(haystack[:pos], ",")
+			after := strings.TrimPrefix(haystack[pos+len(code):], ",")
+			beforeOK := before == "" || !isASCIIDigit(before[len(before)-1])
+			afterOK := after == "" || !isASCIIDigit(after[0])
 			if beforeOK && afterOK {
 				return true
 			}
