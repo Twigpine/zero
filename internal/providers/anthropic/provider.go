@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Twigpine/zero/internal/providers/providerio"
@@ -39,6 +40,8 @@ const (
 	minThinkingBudget = 1024
 	minResponseTokens = 4096
 )
+
+const maxErrorBody = 64 * 1024
 
 // thinkingBudgetForEffort maps a requested reasoning effort to a thinking token
 // budget. 0 means "no extended thinking".
@@ -125,6 +128,7 @@ type Provider struct {
 	model             string
 	maxTokens         int
 	maxTokensAssumed  bool // not confirmed by the registry
+	adaptiveThinking  atomic.Bool
 	version           string
 	beta              string
 	authHeader        string
@@ -160,7 +164,7 @@ func New(options Options) (*Provider, error) {
 	if version == "" {
 		version = defaultVersion
 	}
-	return &Provider{
+	provider := &Provider{
 		apiKey:            options.APIKey,
 		baseURL:           baseURL,
 		model:             model,
@@ -177,7 +181,9 @@ func New(options Options) (*Provider, error) {
 		userAgent:         options.UserAgent,
 		streamIdleTimeout: providerio.ResolveStreamIdleTimeout(options.StreamIdleTimeout),
 		sessionHeader:     providerio.NewSessionHeader(options.SessionHeader),
-	}, nil
+	}
+	provider.adaptiveThinking.Store(expectsAdaptiveThinking(baseURL, model))
+	return provider, nil
 }
 
 // StreamCompletion sends one streaming Anthropic Messages request.
@@ -232,11 +238,32 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 			}, 0)
 	}
 	response, err := send(body)
-	if err == nil && provider.maxTokensAssumed && refusesRequest(response.StatusCode) && mapped.lowerMaxTokens() {
-		if smaller, encodeErr := json.Marshal(mapped); encodeErr == nil {
+	resend := func() {
+		if changed, encodeErr := json.Marshal(mapped); encodeErr == nil {
 			_ = response.Body.Close()
-			response, err = send(smaller)
+			response, err = send(changed)
 		}
+	}
+	// A server names one problem at a time, in an order of its own. Each of the two
+	// is corrected at most once.
+	typeChanged, lowered := false, false
+	for err == nil {
+		if !typeChanged && mapped.effort != "" && refusesThinkingType(response) {
+			// The guess from the name was wrong. Keep the answer, so that later
+			// requests are right the first time.
+			adaptive := mapped.Thinking.Type != "adaptive"
+			provider.adaptiveThinking.Store(adaptive)
+			provider.setThinking(&mapped, mapped.effort, adaptive)
+			typeChanged = true
+			if lowered {
+				mapped.lowerMaxTokens()
+			}
+		} else if provider.maxTokensAssumed && refusesRequest(response.StatusCode) && mapped.lowerMaxTokens() {
+			lowered = true
+		} else {
+			break
+		}
+		resend()
 	}
 	if err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
@@ -290,10 +317,7 @@ func refusesRequest(status int) bool {
 // lowerMaxTokens lowers the limit to the one sent when nothing is known about the
 // model, and reports whether that is lower.
 func (request *messagesRequest) lowerMaxTokens() bool {
-	smallest := defaultMaxTokens
-	if request.Thinking != nil {
-		smallest = max(smallest, request.Thinking.BudgetTokens+minResponseTokens)
-	}
+	smallest := max(defaultMaxTokens, request.thinkingRoom+minResponseTokens)
 	if request.MaxTokens <= smallest {
 		return false
 	}
@@ -412,7 +436,7 @@ func (provider *Provider) emitDone(ctx context.Context, state *streamState, even
 }
 
 func (provider *Provider) emitHTTPError(ctx context.Context, response *http.Response, events chan<- zeroruntime.StreamEvent) {
-	body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	body, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
 	message := response.Status
 	if parsed := parseErrorMessage(body); parsed != "" {
 		message = parsed
@@ -440,17 +464,13 @@ func (provider *Provider) anthropicRequest(request zeroruntime.CompletionRequest
 		Messages:  messages,
 		Stream:    true,
 	}
-	// MiniMax-M3.1-Flash uses adaptive thinking with output_config.effort instead
-	// of Anthropic's token budget. For other models, the budget is counted against
-	// max_tokens, so raise max_tokens to leave room for the response. Temperature
-	// is intentionally left unset (Anthropic requires the default when thinking
-	// is on).
+	// Temperature is intentionally left unset: the API requires the default when
+	// thinking is on.
 	if effort := miniMaxM31FlashEffort(provider.model, request.ReasoningEffort); effort != "" {
 		mapped.Thinking = &thinkingConfig{Type: "adaptive"}
 		mapped.OutputConfig = &outputConfig{Effort: effort}
-	} else if budget, effectiveMax, enabled := resolveThinking(request.ReasoningEffort, provider.maxTokens); enabled {
-		mapped.MaxTokens = effectiveMax
-		mapped.Thinking = &thinkingConfig{Type: "enabled", BudgetTokens: budget}
+	} else {
+		provider.setThinking(&mapped, request.ReasoningEffort, provider.adaptiveThinking.Load())
 	}
 	// Prompt caching: send the (stable, per-run) system prompt as a cacheable text
 	// block so the system instructions + tool definitions are not re-billed on
@@ -695,6 +715,10 @@ func mapStopReason(reason string) string {
 		// The model declined to respond — surface it as content-filtered so the
 		// empty/partial turn isn't mistaken for a normal completion (M4).
 		return zeroruntime.FinishReasonContentFilter
+	case "model_context_window_exceeded":
+		// The answer was cut off because the conversation filled the window. A
+		// larger max_tokens would not help, so this is not FinishReasonLength.
+		return zeroruntime.FinishReasonContextWindow
 	default:
 		// end_turn / tool_use / stop_sequence (and "") are normal completions.
 		// pause_turn is also normal here: it is Anthropic's long-running-turn pause

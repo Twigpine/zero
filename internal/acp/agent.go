@@ -651,7 +651,7 @@ func stopReasonFor(result agent.Result, err error) (string, error) {
 		}
 		return "", err
 	}
-	if result.FinishReason == "length" {
+	if result.FinishReason == zeroruntime.FinishReasonLength || result.FinishReason == zeroruntime.FinishReasonContextWindow {
 		return StopMaxTokens, nil
 	}
 	if result.FinishReason == "content_filter" {
