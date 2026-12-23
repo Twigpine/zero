@@ -576,6 +576,20 @@ func CredentialValues(apiKey, authHeaderValue string, customHeaders map[string]s
 	return values
 }
 
+// HasCredential reports whether a profile sets a credential of its own, as an API key, an
+// auth header or a custom header with the name of one.
+func HasCredential(apiKey, authHeaderValue string, customHeaders map[string]string) bool {
+	if strings.TrimSpace(apiKey) != "" || strings.TrimSpace(authHeaderValue) != "" {
+		return true
+	}
+	for name, value := range customHeaders {
+		if strings.TrimSpace(value) != "" && credentialHeaderName(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func credentialHeaderName(name string) bool {
 	if redaction.IsSensitiveKey(name, redaction.Options{}) {
 		return true

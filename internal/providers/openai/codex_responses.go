@@ -1072,14 +1072,15 @@ func (p *CodexProvider) redact(message string) string {
 
 // classifiedError wraps a non-2xx body with the same status-code-aware
 // prefix the openai provider uses ("auth error: ", "rate limit error: ",
-// "provider error: ", "provider request error: "). There is no API key to check
-// here, unless the profile sets a credential of its own, so a refused login names the
-// command that signs in again.
+// "provider error: ", "provider request error: "). A login is used whenever there is one,
+// and without one only a profile with a credential of its own has something else to
+// check. In every other case a refusal names the command that signs in again.
 func (p *CodexProvider) classifiedError(statusCode int, message string) string {
 	if p.inner == nil {
 		return providerio.ClassifiedError(statusCode, message)
 	}
-	if (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) && p.inner.authHeaderValue == "" {
+	refused := statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
+	if refused && (p.inner.oauthResolver != nil || !providerio.HasCredential(p.inner.apiKey, p.inner.authHeaderValue, p.inner.customHeaders)) {
 		text := "auth error: ChatGPT did not accept your sign-in. Run `zero auth chatgpt` to sign in again, then retry."
 		if detail := p.redact(message); detail != "" {
 			text += " (provider said: " + detail + ")"
