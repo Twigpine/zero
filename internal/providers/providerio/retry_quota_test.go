@@ -4,8 +4,11 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -26,6 +29,7 @@ func TestSendWithRetryDoesNotWaitForAUsedUpQuota(t *testing.T) {
 		"plan":                  {openAI, `{"error":{"type":"usage_limit_reached"}}`, 1},
 		"Moonshot balance":      {"https://api.moonshot.ai/v1", `{"error":{"type":"exceeded_current_quota_error"}}`, 1},
 		"Alibaba tokens":        {alibaba, `{"error":{"code":"insufficient_quota","type":"insufficient_quota"}}`, 3},
+		"Alibaba balance":       {alibaba, `{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}`, 1},
 		"rate limit":            {openAI, `{"error":{"code":"rate_limit_exceeded","type":"tokens","message":"quota per minute"}}`, 3},
 		"status as the code":    {openAI, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"exceeded your current quota"}}`, 3},
 		"no JSON, a large page": {openAI, long, 3},
@@ -78,6 +82,41 @@ func TestSendWithRetryReadsOnlyTheErrorBeforeARetry(t *testing.T) {
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK || requests != 2 {
 		t.Errorf("status %d after %d requests, want 200 after 2", response.StatusCode, requests)
+	}
+}
+
+// The status alone is enough for a retry when the text of the error never comes. A
+// compressed body is the hard case: closing it waits for the read of its first bytes.
+func TestSendWithRetryDoesNotWaitForAStalledError(t *testing.T) {
+	shrinkBackoff(t)
+	wait := errorBodyWait
+	errorBodyWait = 50 * time.Millisecond
+	t.Cleanup(func() { errorBodyWait = wait })
+	for _, encoding := range []string{"identity", "gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if requests.Add(1) > 1 {
+					return
+				}
+				w.Header().Set("Content-Encoding", encoding)
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			response, err := SendWithRetry(ctx, server.Client(), http.MethodPost, server.URL, []byte("{}"), nil, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusOK || requests.Load() != 2 {
+				t.Errorf("status %d after %d requests, want 200 after 2", response.StatusCode, requests.Load())
+			}
+		})
 	}
 }
 

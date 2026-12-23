@@ -309,10 +309,10 @@ func (session *codexTurnSession) streamWebSocket(
 // worthSendingOverHTTP reports whether an event refuses a request that
 // is worth sending over plain HTTP instead: this connection or its response chain
 // is gone, or the refusal is one the HTTP path recovers from by itself (it
-// refreshes an expired login and waits out a rate limit). A failed response with
-// usage or with a finished item is not a refusal, because the server worked on it.
+// refreshes an expired login and waits out a rate limit). After a finished item, or
+// with usage in a failed response, it is not a refusal, because the server worked on it.
 func (provider *CodexProvider) worthSendingOverHTTP(event *responsesEvent, state *responsesState) bool {
-	if !event.isError() && (event.Type != responsesEventFailed || event.Response == nil || event.Response.Usage != nil || state.itemDone) {
+	if state.itemDone || !event.isError() && (event.Type != responsesEventFailed || event.Response == nil || event.Response.Usage != nil) {
 		return false
 	}
 	detail, status := event.errorDetail()

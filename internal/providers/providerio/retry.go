@@ -466,34 +466,63 @@ var spentQuotaNames = map[string]bool{
 // to: Alibaba uses insufficient_quota for its limit of tokens per minute, which does
 // end by itself.
 func QuotaSpent(endpoint, code, kind string) bool {
-	if code == "insufficient_quota" || kind == "insufficient_quota" {
-		parsed, err := url.Parse(endpoint)
-		return err != nil || !strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".aliyuncs.com")
+	for _, name := range []string{code, kind} {
+		if spentQuotaNames[name] && (name != "insufficient_quota" || !isAlibaba(endpoint)) {
+			return true
+		}
 	}
-	return spentQuotaNames[code] || spentQuotaNames[kind]
+	return false
 }
 
-// quotaSpent is QuotaSpent for an HTTP response. The body can still be read afterwards.
+func isAlibaba(endpoint string) bool {
+	parsed, err := url.Parse(endpoint)
+	return err == nil && strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".aliyuncs.com")
+}
+
+// errorBodyWait is how long a retry waits for the text of the error, which nearly always
+// comes with the status. It is a variable so that tests can shorten it.
+var errorBodyWait = 5 * time.Second
+
+// quotaSpent is QuotaSpent for an HTTP response. The body can still be read afterwards,
+// but it is empty if the server did not send the error in time.
 func quotaSpent(endpoint string, response *http.Response) bool {
 	if response.StatusCode != http.StatusTooManyRequests {
 		return false
 	}
-	var parsed struct {
-		Error struct {
-			Code any    `json:"code"`
-			Type string `json:"type"`
-		} `json:"error"`
+	type result struct {
+		read       *bytes.Buffer
+		code, kind string
 	}
-	// The decoder stops at the end of the object. Reading on would wait for a server
-	// that keeps the connection open.
-	var read bytes.Buffer
-	_ = json.NewDecoder(io.TeeReader(io.LimitReader(response.Body, 64*1024), &read)).Decode(&parsed)
-	response.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(&read, response.Body), response.Body}
-	code, _ := parsed.Error.Code.(string)
-	return QuotaSpent(endpoint, code, parsed.Error.Type)
+	body, done := response.Body, make(chan result, 1)
+	go func() {
+		var parsed struct {
+			Error struct {
+				Code any    `json:"code"`
+				Type string `json:"type"`
+			} `json:"error"`
+		}
+		// The decoder stops at the end of the object. Reading on would wait for a server
+		// that keeps the connection open.
+		read := &bytes.Buffer{}
+		_ = json.NewDecoder(io.TeeReader(io.LimitReader(body, 64*1024), read)).Decode(&parsed)
+		code, _ := parsed.Error.Code.(string)
+		done <- result{read, code, parsed.Error.Type}
+	}()
+	timer := time.NewTimer(errorBodyWait)
+	defer timer.Stop()
+	select {
+	case got := <-done:
+		response.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(got.read, body), body}
+		return QuotaSpent(endpoint, got.code, got.kind)
+	case <-timer.C:
+		// This ends the read, but for a compressed body it first waits for the read.
+		go func() { _ = body.Close() }()
+		response.Body = http.NoBody
+		return false
+	}
 }
 
 // RetryRefused runs one streaming request. A server can accept a request with status

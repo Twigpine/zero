@@ -249,6 +249,7 @@ func newCodexWebSocketServer(t *testing.T, payloads ...string) *codexWebSocketSe
 // after each refusal here is only there to show whether the refusal was missed.
 func TestCodexTurnSessionHandlesRefusedRequests(t *testing.T) {
 	const text = `{"type":"response.output_text.delta","delta":"websocket"}`
+	const reasoning = `{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs-1","summary":[],"encrypted_content":"x"}}`
 	refusal := func(status int, code string) string {
 		return fmt.Sprintf(`{"type":"error","status":%d,"error":{"type":"invalid_request_error","code":%q,"message":"refused"}}`, status, code)
 	}
@@ -268,6 +269,7 @@ func TestCodexTurnSessionHandlesRefusedRequests(t *testing.T) {
 		// The request may have been processed, so it must not be sent twice.
 		{"server error", []string{refusal(500, "server_error")}, "", 500, 0},
 		{"rate limit after output", []string{text, refusal(429, "rate_limit_exceeded")}, "websocket", 429, 0},
+		{"rate limit after a finished step", []string{reasoning, refusal(429, "rate_limit_exceeded")}, "", 429, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := newCodexWebSocketServer(t, append(tc.payloads, text, `{"type":"response.completed","response":{"id":"resp-1","status":"completed"}}`)...)
