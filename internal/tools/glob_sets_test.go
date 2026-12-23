@@ -107,12 +107,13 @@ func TestSearchGlobChoicesAndSets(t *testing.T) {
 // Every choice goes through the checks for places that are not searched. The others
 // are searched, and the answer names what is missing.
 func TestSearchGlobNamesChoicesItLeavesOut(t *testing.T) {
-	workspace := globSetsWorkspace(t, "src/a.go", "node_modules/b.go", "secret/c.go", "partly/c.go", "partly/open/d.go", "picture.png")
+	workspace := globSetsWorkspace(t, "src/a.go", "node_modules/b.go", "secret/c.go", "secret[1/c.go", "partly/c.go", "partly/open/d.go", "picture.png")
 	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "link"))
 	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "[cr]"))
+	linkDirForTool(t, filepath.Join(workspace, "src"), filepath.Join(workspace, "link[1"))
 	writeTestFile(t, filepath.Join(workspace, "c", "a.go"), "needle\n")
 	policy := sandbox.DefaultPolicy()
-	policy.DenyRead = []string{filepath.Join(workspace, "secret"), filepath.Join(workspace, "partly")}
+	policy.DenyRead = []string{filepath.Join(workspace, "secret"), filepath.Join(workspace, "partly"), filepath.Join(workspace, "secret[1")}
 	policy.AllowRead = []string{filepath.Join(workspace, "partly", "open")}
 	run := globSetsRunner(workspace, sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: policy}))
 
@@ -145,7 +146,9 @@ func TestSearchGlobNamesChoicesItLeavesOut(t *testing.T) {
 	}
 
 	// Without a choice that can be searched the answer is an error as before.
-	for _, pattern := range []string{"node_modules/{a,b}.go", "secret/[a-z].go", "link/{a,b}.go", "{a,b}/../c.go", "src/{a,b}/"} {
+	for _, pattern := range []string{"node_modules/{a,b}.go", "secret/[a-z].go", "link/{a,b}.go", "{a,b}/../c.go", "src/{a,b}/",
+		// A "[" that is not closed is no set, so these name one folder.
+		"link[1/a.go", "link[1/[a-z].go", "secret[1/*.go"} {
 		for tool, got := range run(pattern) {
 			if got.Status != StatusError || !strings.Contains(got.Output, "the pattern "+pattern+" ") {
 				t.Errorf("%s %s = %s %q, want an error for the pattern", tool, pattern, got.Status, got.Output)

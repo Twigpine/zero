@@ -315,7 +315,7 @@ func searchGlobExpression(folder string, pattern string, sets bool, exclude read
 		}
 		// Names with a set are looked up as they are written, like "[id]". They stand
 		// for other folders too, so the rest of the pattern is still searched.
-		set = set || sets && strings.Contains(name, "[")
+		set = set || sets && hasGlobSet(name)
 		if refusal != nil && !set {
 			return nil, refusal
 		}
@@ -466,6 +466,18 @@ func globToRegexp(pattern string, sets bool) []string {
 		}
 	}
 	return parts
+}
+
+// hasGlobSet reports whether a name has a set in it, and not only a "[".
+func hasGlobSet(name string) bool {
+	for index := range len(name) {
+		if name[index] == '[' {
+			if _, length := globSet(name[index:]); length > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // globSet returns the expression and the length of the set that pattern starts with,
