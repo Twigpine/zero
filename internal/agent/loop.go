@@ -116,6 +116,23 @@ const abortedToolResultNotice = "aborted: run halted by the repeated-failure gua
 const droppedToolCallNotice = "Your previous tool call was malformed (it was missing a tool name) and was not executed. " +
 	"Re-issue the tool call with a valid tool name and JSON arguments, or reply with your final answer."
 
+// splitWorkAdvice ends every message about an answer that was cut off.
+const splitWorkAdvice = "Put less into one answer: for example, write the first part of a file now " +
+	"and add the rest with edits in your next answers."
+
+// cutOffBy names the limit that ended an answer early, or is "" for any other end.
+// The last tool call of such an answer can be incomplete.
+func cutOffBy(finishReason string) string {
+	switch finishReason {
+	case zeroruntime.FinishReasonLength:
+		return "by the output limit"
+	case zeroruntime.FinishReasonContextWindow:
+		return "because the context window was full"
+	default:
+		return ""
+	}
+}
+
 // escalationFailedNoticePrefix introduces the brief, user-role note recorded
 // when a requested mid-run model switch could not be performed (the
 // ModelSwitcher returned an error). The run continues on the current model;
@@ -571,12 +588,15 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			Reasoning: collected.ReasoningBlocks,
 		})
 
+		limit := cutOffBy(collected.FinishReason)
+		cutOff := limit != ""
 		if len(collected.ToolCalls) == 0 {
 			// The model intended a tool call but it was malformed and dropped.
 			// Tell it to retry rather than silently treating text as the answer.
 			// This path is handled before the no-output guard so a dropped-call
-			// turn is never counted as a runaway empty turn.
-			if collected.DroppedToolCalls > 0 {
+			// turn is never counted as a runaway empty turn. A call that lost its name
+			// because the answer was cut off is counted: it would be sent again as it was.
+			if collected.DroppedToolCalls > 0 && !cutOff {
 				messages = append(messages, zeroruntime.Message{
 					Role:    zeroruntime.MessageRoleUser,
 					Content: droppedToolCallNotice,
@@ -586,7 +606,12 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// No-output guard: a turn with visible text is a real final answer.
 			// A truly-empty turn (no text, no tool calls, no dropped calls) is
 			// counted toward the runaway cap so we stop before burning maxTurns.
-			if guards.observeTurn(collected) {
+			// So is text that only announces a call lost when the answer was cut off.
+			counted := collected
+			if collected.DroppedToolCalls > 0 {
+				counted.Text = ""
+			}
+			if guards.observeTurn(counted) {
 				result.FinalAnswer = noOutputStopAnswer(result.Turns)
 				// Under the headless completion gate this stop is unfinished work,
 				// not a successful final answer: the guard exists precisely because
@@ -599,13 +624,18 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				result.Messages = copyMessages(messages)
 				return result, nil
 			}
-			if strings.TrimSpace(collected.Text) == "" {
+			if strings.TrimSpace(collected.Text) == "" || collected.DroppedToolCalls > 0 {
 				// Empty-but-under-cap turn: nudge the model to make progress
 				// rather than treating the empty response as a final answer.
+				nudge := "Your previous response had no visible output and no tool calls. " +
+					"Continue the task by using a tool or reply with your final answer."
+				if cutOff {
+					nudge = "Your answer was cut off " + limit + " before it contained a complete tool call, " +
+						"so nothing was run. " + splitWorkAdvice
+				}
 				messages = append(messages, zeroruntime.Message{
-					Role: zeroruntime.MessageRoleUser,
-					Content: "Your previous response had no visible output and no tool calls. " +
-						"Continue the task by using a tool or reply with your final answer.",
+					Role:    zeroruntime.MessageRoleUser,
+					Content: nudge,
 				})
 				continue
 			}
@@ -671,8 +701,20 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// A turn with tool calls is progress: update guard counters before
 		// executing so the empty-turn counter resets and plan-tracking signals
 		// stay current.
-		guards.observeTurn(collected)
-		for _, call := range collected.ToolCalls {
+		//
+		// The last call of an answer that was cut off is not run. It can be
+		// incomplete even when its arguments parse: a server may close the JSON
+		// itself, and a raw patch can end between two files. It counts as a call
+		// here, but a plan in it was never set.
+		complete, observed := collected.ToolCalls, collected
+		if cutOff {
+			last := len(complete) - 1
+			complete = complete[:last]
+			observed.ToolCalls = append([]ToolCall(nil), collected.ToolCalls...)
+			observed.ToolCalls[last].Name = ""
+		}
+		guards.observeTurn(observed)
+		for _, call := range complete {
 			if call.Name == planToolName {
 				task.observe(taskStateEvent{kind: taskStateEventPlan, arguments: call.Arguments})
 			}
@@ -782,7 +824,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			if index >= precomputedEnd {
 				// Capability-safe consecutive run (ReadOnly+ThreadSafe, no
 				// resource-key conflicts). See extendParallelRun.
-				runEnd := extendParallelRun(registry, collected.ToolCalls, index, options)
+				runEnd := extendParallelRun(registry, complete, index, options)
 				if runEnd-index >= 2 {
 					batchSpan := options.Trace.Span(trace.SpanToolExecution)
 					precomputed = executeParallelReadBatch(ctx, registry, collected.ToolCalls, index, runEnd, permissionMode, options)
@@ -798,6 +840,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			var abortErr error
 			if index >= precomputedStart && index < precomputedEnd {
 				toolResult, abortErr = precomputed[index-precomputedStart].result, precomputed[index-precomputedStart].abortErr
+			} else if index >= len(complete) {
+				toolResult = cutOffToolResult(call, limit)
 			} else {
 				toolSpan := options.Trace.Span(trace.SpanToolExecution)
 				toolResult, abortErr = executeToolCall(ctx, registry, call, permissionMode, options)
@@ -870,7 +914,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// and cleared the record they were supposed to accumulate.
 			policyRefusal := isPolicyRefusal(toolResult)
 			countedFailure := retriableFailure || policyRefusal
-			outcome := guards.observeToolResult(call.Name, countedFailure, retriableFailure, toolResult.ModelOutput(), toolResult.DenialReason)
+			// The schema hint is no help for a call that was only too long.
+			hintable := retriableFailure && index < len(complete)
+			outcome := guards.observeToolResult(call.Name, countedFailure, hintable, toolResult.ModelOutput(), toolResult.DenialReason)
 			// The profile's failure-streak trigger is for RETRIABLE failures: it
 			// restores the displaced turn budget and reasoning effort on the theory
 			// that the tool is struggling and needs room. A policy refusal is not a
@@ -1019,7 +1065,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// calls executed above; surface the dropped call too so it is never
 		// silently ignored just because the turn also did real work. This is
 		// independent of (and additive to) the failure-hint / plan-reminder nudges.
-		if collected.DroppedToolCalls > 0 {
+		// After a cut-off the last result already says what to do, and sending the
+		// lost call again as it was is not it.
+		if collected.DroppedToolCalls > 0 && !cutOff {
 			messages = append(messages, zeroruntime.Message{
 				Role:    zeroruntime.MessageRoleUser,
 				Content: droppedToolCallNotice,
@@ -1186,6 +1234,18 @@ func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *c
 		Content: collected.Text,
 	})
 	return collected.Text, finalMessages, collected.FinishReason
+}
+
+// cutOffToolResult answers the last call of an answer that was cut off.
+// The text is the same each time, so the repeated-failure guard counts repeats.
+func cutOffToolResult(call ToolCall, limit string) ToolResult {
+	return ToolResult{
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		Status:     tools.StatusError,
+		Output: "Error: Your answer was cut off " + limit + ", so this " + call.Name +
+			" call may be incomplete and was not run. " + splitWorkAdvice,
+	}
 }
 
 func historySafeToolCalls(calls []ToolCall) []ToolCall {
