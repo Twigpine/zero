@@ -10,6 +10,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -80,14 +82,46 @@ func TestSubmitReturnsWhileTheStartingStateIsStillBeingRecorded(t *testing.T) {
 	<-returned
 }
 
-func TestRunDoesNothingBeforeItsStartingStateIsRecorded(t *testing.T) {
+// readProbeTool stands in for any tool that only reads.
+type readProbeTool struct{ writeProbeTool }
+
+func (readProbeTool) Name() string { return "read_probe" }
+func (readProbeTool) Capabilities() tools.ToolCapabilities {
+	return tools.ToolCapabilities{Effect: tools.EffectReadOnly}
+}
+
+func TestRunChangesNothingBeforeItsStartingStateIsRecorded(t *testing.T) {
+	afterTool := func(enabled bool) *hooks.Dispatcher {
+		return hooks.NewDispatcher(hooks.DispatcherOptions{Config: hooks.Config{Enabled: true, Hooks: []hooks.Definition{
+			{ID: "other", Event: hooks.EventAfterTool, Matcher: "another_tool", Command: "true", Enabled: enabled},
+		}}})
+	}
+	for _, test := range []struct {
+		name  string
+		tool  string
+		hooks *hooks.Dispatcher
+		early []string
+		want  []string
+	}{
+		{"a tool that writes", "write_probe", nil, []string{"request"}, []string{"request", "recorded", "tool", "request", "checked"}},
+		{"a tool that reads", "read_probe", nil, []string{"request", "tool", "request"}, []string{"request", "tool", "request", "recorded", "checked"}},
+		{"a hook", "read_probe", afterTool(true), nil, []string{"recorded", "request", "tool", "request", "checked"}},
+		{"a disabled hook", "read_probe", afterTool(false), []string{"request", "tool", "request"}, []string{"request", "tool", "request", "recorded", "checked"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testStartingStateOrder(t, test.tool, test.hooks, test.early, test.want)
+		})
+	}
+}
+
+func testStartingStateOrder(t *testing.T, tool string, dispatcher *hooks.Dispatcher, early, want []string) {
 	synctest.Test(t, func(t *testing.T) {
 		var steps []string
 		release := make(chan struct{})
 		provider := &scriptedProvider{
 			scripts: [][]zeroruntime.StreamEvent{
 				{
-					{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "call", ToolName: "write_probe"},
+					{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "call", ToolName: tool},
 					{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: "call", ArgumentsFragment: `{}`},
 					{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: "call"},
 					{Type: zeroruntime.StreamEventDone},
@@ -100,10 +134,13 @@ func TestRunDoesNothingBeforeItsStartingStateIsRecorded(t *testing.T) {
 			beforeCall: func(int) { steps = append(steps, "request") },
 		}
 		registry := tools.NewRegistry()
-		registry.Register(writeProbeTool{ran: func() { steps = append(steps, "tool") }})
+		probe := writeProbeTool{ran: func() { steps = append(steps, "tool") }}
+		registry.Register(probe)
+		registry.Register(readProbeTool{probe})
 		m := newModel(context.Background(), Options{
 			Cwd:          t.TempDir(),
 			Provider:     provider,
+			AgentOptions: agent.Options{Hooks: dispatcher},
 			Registry:     registry,
 			SessionStore: testSessionStore(t),
 			PrepareRunCompletionWarning: func(context.Context) func() string {
@@ -121,12 +158,12 @@ func TestRunDoesNothingBeforeItsStartingStateIsRecorded(t *testing.T) {
 		go func() { finished <- execCmd(cmd) }()
 		// Everything the run could still do by itself has happened after this.
 		synctest.Wait()
-		if len(steps) != 0 {
-			t.Errorf("the run went ahead without its starting state: %v", steps)
+		if !slices.Equal(steps, early) {
+			t.Errorf("steps before the starting state is recorded = %v, want %v", steps, early)
 		}
 		close(release)
 		response := <-finished
-		if want := []string{"recorded", "request", "tool", "request", "checked"}; !slices.Equal(steps, want) {
+		if !slices.Equal(steps, want) {
 			t.Errorf("steps = %v, want %v", steps, want)
 		}
 

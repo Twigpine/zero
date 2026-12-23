@@ -48,9 +48,10 @@ type Options struct {
 	RuntimeMessageSink          func(tea.Msg)
 	// PrepareRunCompletionWarning records the state a run starts from and returns
 	// the check that compares against it when that run has ended; the check
-	// returns the notice to show, or "". Both may run git, so the run's own
-	// command calls them and Update never does. The context is the run's, so
-	// cancelling the run stops them.
+	// returns the notice to show, or "". Both may run git, so Update never calls
+	// them. The state is recorded next to the first model request and is complete
+	// before the run calls a hook or a tool that can change files. The context is
+	// the run's, so cancelling the run stops them.
 	PrepareRunCompletionWarning func(context.Context) func() string
 	Registry                    *tools.Registry
 	// AwaitToolReadiness gives prompt-critical integration startup a bounded

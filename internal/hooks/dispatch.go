@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -147,6 +148,14 @@ func executionCommandRunner(runner *execution.Runner) commandRunner {
 // Only beforeTool gates the tool; other events are observational.
 func blocksOn(event Event) bool {
 	return event == EventBeforeTool
+}
+
+// HasHooks reports whether any hook can run.
+func (dispatcher *Dispatcher) HasHooks() bool {
+	if dispatcher == nil || !dispatcher.config.Enabled {
+		return false
+	}
+	return slices.ContainsFunc(dispatcher.config.Hooks, func(hook Definition) bool { return hook.Enabled })
 }
 
 // Dispatch runs every enabled hook configured for the input event (and matcher,

@@ -672,9 +672,8 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// Kept as a named variable (rather than inlined into Options below) because
 	// the write tools also use it for conflict checks across a run.
 	fileTracker := tools.NewFileTracker()
-	scratchBaseline := workspaceWork.scratchBaseline()
 	emitScratchWarning := func() {
-		if notice := scratchFileWarning(context.Background(), workspaceRoot, scratchBaseline); notice != "" {
+		if notice := workspaceWork.scratchWarning(context.Background()); notice != "" {
 			writer.warning(notice)
 		}
 	}
@@ -683,6 +682,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
+	if hookDispatcher.HasHooks() {
+		workspaceWork.filesMayChange()
+	}
 	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
 	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
@@ -738,6 +740,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		OnReasoning:             writer.reasoning,
 		OnNotice:                writer.warning,
 		OnToolCall: func(call agent.ToolCall) {
+			if registry.Capabilities(call.Name).Effect != tools.EffectReadOnly {
+				workspaceWork.filesMayChange()
+			}
 			writer.toolCall(call, registry)
 			sessionRecorder.append(sessions.EventToolCall, map[string]any{
 				"id":        call.ID,

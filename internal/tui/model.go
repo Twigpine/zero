@@ -6015,19 +6015,30 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		if m.turnTimer != nil {
 			m.turnTimer.start(started)
 		}
+		// awaitStartingState has to be called before the run does anything that can
+		// change files, so that nothing it changes ends up in its own starting state.
+		awaitStartingState := func() {}
 		if m.prepareRunCompletionWarning != nil {
-			// Finished before the run starts its hooks, its model request or a tool,
-			// so nothing the run changes can end up in its own starting state. The
-			// state stays with this run: a cancelled run that is still winding down
-			// cannot replace the one the next run compares against.
-			completionWarning := m.prepareRunCompletionWarning(runCtx)
+			// This can take a while in a large repository, so the model request goes
+			// out meanwhile. The state stays with this run: a cancelled run that is
+			// still winding down cannot replace the one the next run compares against.
+			var completionWarning func() string
+			recorded := make(chan struct{})
+			go func() {
+				defer close(recorded)
+				completionWarning = m.prepareRunCompletionWarning(runCtx)
+			}()
+			awaitStartingState = func() { <-recorded }
 			defer func() {
 				response, ok := msg.(agentResponseMsg)
 				if !ok || runCtx.Err() != nil {
 					return
 				}
 				m.sendFinishedAnswer(runID, response.rows)
-				response.completionWarning = completionWarning()
+				awaitStartingState()
+				if runCtx.Err() == nil {
+					response.completionWarning = completionWarning()
+				}
 				// The turn stays open during the check, so the time it settles on
 				// has to include it.
 				response.turnElapsed = m.activeTurnElapsed(started)
@@ -6064,6 +6075,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			m.awaitToolReadiness(runCtx)
 		}
 		options := m.agentOptions
+		if options.Hooks.HasHooks() {
+			awaitStartingState()
+		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
 			sessions.IsResumableKind(m.activeSession.SessionKind)
@@ -6358,6 +6372,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 
 		onToolCall := options.OnToolCall
 		options.OnToolCall = func(call agent.ToolCall) {
+			if options.Registry.Capabilities(call.Name).Effect != tools.EffectReadOnly {
+				awaitStartingState()
+			}
 			flushReasoning(m.now())
 			toolCalls++
 			callSeq[call.ID]++
