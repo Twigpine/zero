@@ -768,12 +768,12 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 // describeForReuse describes the file at path for a later call of unchanged, or
 // returns nil when a file that replaced it could look the same.
 //
-// On NTFS it cannot, because a new file never gets the number of the one it
-// replaced. On other systems it can, and then only the time tells the two apart.
-// So this returns nil outside Windows, where reading the file back costs next to
-// nothing, and on drives like FAT that round the time to 10 ms or more.
+// It cannot on a drive that gives every new file a number of its own. On others
+// only the time tells the two apart, so there the file is read again. That costs
+// next to nothing outside Windows. It is also read again when the drive seems to
+// round the time to 10 ms or more.
 func describeForReuse(path string) os.FileInfo {
-	if runtime.GOOS != "windows" {
+	if !keepsFileNumbersApart(path) {
 		return nil
 	}
 	info, err := os.Stat(path)

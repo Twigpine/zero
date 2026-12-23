@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -71,9 +70,7 @@ func setModTime(t *testing.T, path string, at time.Time) {
 // To see that without a clock, the test changes both files so that nothing but
 // their text differs. Zero itself never changes them like that.
 func TestAppendDoesNotReadBackItsOwnFiles(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("the files are always read here, see describeForReuse")
-	}
+	driveKeepsFileNumbersApart(t, true)
 	store := NewStore(StoreOptions{RootDir: t.TempDir()})
 	if _, err := store.Create(CreateInput{SessionID: "s", Title: "mine"}); err != nil {
 		t.Fatal(err)
@@ -97,6 +94,34 @@ func TestAppendDoesNotReadBackItsOwnFiles(t *testing.T) {
 	}
 }
 
+// driveKeepsFileNumbersApart decides for one test what the drive is taken for.
+func driveKeepsFileNumbersApart(t *testing.T, answer bool) {
+	t.Helper()
+	real := keepsFileNumbersApart
+	keepsFileNumbersApart = func(string) bool { return answer }
+	t.Cleanup(func() { keepsFileNumbersApart = real })
+}
+
+// On other drives a new file can have the number, size and time of the one it
+// replaced, so an append has to read both files again.
+func TestAppendReadsTheFilesOnOtherDrives(t *testing.T) {
+	driveKeepsFileNumbersApart(t, false)
+	store := NewStore(StoreOptions{RootDir: t.TempDir()})
+	if _, err := store.Create(CreateInput{SessionID: "s", Title: "mine"}); err != nil {
+		t.Fatal(err)
+	}
+	last := appendMessage(t, store)
+	changeInPlace(t, store.metadataPath("s"), `"mine"`, `"read"`, 0)
+	changeInPlace(t, store.eventsPath("s"), fmt.Sprintf(`"sequence":%d`, last.Sequence), `"sequence":9`, 0)
+
+	if event := appendMessage(t, store); event.Sequence != 10 {
+		t.Errorf("event %d was added after event 9", event.Sequence)
+	}
+	if session, err := store.Get("s"); err != nil || session.Title != "read" {
+		t.Errorf("title = %q (err %v), want the one from the file", session.Title, err)
+	}
+}
+
 func hasRoundTime(t *testing.T, path string) bool {
 	t.Helper()
 	return modTime(t, path).Nanosecond()%int(10*time.Millisecond) == 0
@@ -105,21 +130,30 @@ func hasRoundTime(t *testing.T, path string) bool {
 // On a drive that rounds file times, two versions of a file can have the same
 // time and the same number, so such a file is never taken as unchanged.
 func TestFileWithARoundTimeIsReadAgain(t *testing.T) {
+	driveKeepsFileNumbersApart(t, true)
 	path := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(path, []byte("text"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fine := time.Date(2026, 6, 4, 10, 0, 0, 123456700, time.UTC)
-	for _, round := range []time.Duration{0, 10 * time.Millisecond, 2 * time.Second} {
-		at := fine
-		if round > 0 {
-			at = fine.Truncate(round)
-		}
-		setModTime(t, path, at)
-		want := round == 0 && runtime.GOOS == "windows"
-		if got := unchanged(path, describeForReuse(path)); got != want {
-			t.Errorf("times rounded to %v: unchanged = %v, want %v", round, got, want)
-		}
+	for _, test := range []struct {
+		name string
+		at   time.Time
+		want bool
+	}{
+		{"exact", fine, true},
+		{"rounded to 10 ms", fine.Truncate(10 * time.Millisecond), false},
+		{"rounded to 2 s", fine.Truncate(2 * time.Second), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			setModTime(t, path, test.at)
+			if test.want && hasRoundTime(t, path) {
+				t.Skip("this drive rounds file times")
+			}
+			if got := unchanged(path, describeForReuse(path)); got != test.want {
+				t.Errorf("unchanged = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 
