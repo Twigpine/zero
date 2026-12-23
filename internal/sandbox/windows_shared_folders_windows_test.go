@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"io"
 	"os"
@@ -195,20 +196,26 @@ func mayWrite(t *testing.T, config WindowsSandboxCommandConfig, dir string) bool
 func TestCommonProgramsRunInTheWindowsSandbox(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
+	// The cargo in PATH can be rustup, which reads its settings first.
+	rustup := cmp.Or(os.Getenv("RUSTUP_HOME"), filepath.Join(os.Getenv("USERPROFILE"), ".rustup"))
+	cargo, err := filepath.Glob(filepath.Join(rustup, "toolchains", "*", "bin", "cargo.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	isolatePrograms(t)
 	for _, command := range [][]string{
 		{"git", "init", "--quiet", "repository"},
 		{"git", "-C", "repository", "status"},
 		{"python", "-c", "import random, subprocess; open('python.txt', 'w').write(str(random.random()))"},
 		{"curl.exe", "--version"},
-		{"cargo", "--version"},
+		{append(cargo, "cargo")[0], "--version"},
 		{"dotnet", "--version"},
 		{"node", "-e", "require('fs').writeFileSync('node.txt', require('crypto').randomUUID())"},
 		{"go", "version"},
 		{"pwsh.exe", "-NoLogo", "-NoProfile", "-Command", "Set-Content pwsh.txt (New-Guid)"},
 		{"powershell.exe", "-NoLogo", "-NoProfile", "-Command", "Set-Content powershell.txt ([guid]::NewGuid())"},
 	} {
-		t.Run(strings.Join(command[:min(len(command), 4)], " "), func(t *testing.T) {
+		t.Run(filepath.Base(command[0])+" "+strings.Join(command[1:min(len(command), 4)], " "), func(t *testing.T) {
 			path, err := exec.LookPath(command[0])
 			if err != nil {
 				t.Skip(err)
@@ -229,13 +236,6 @@ func TestCommonProgramsRunInTheWindowsSandbox(t *testing.T) {
 // isolatePrograms keeps programs away from the settings and caches of the developer.
 func isolatePrograms(t *testing.T) {
 	t.Helper()
-	// Cargo asks rustup which toolchain there is, and that is not a setting.
-	profile := os.Getenv("USERPROFILE")
-	for name, folder := range map[string]string{"RUSTUP_HOME": ".rustup", "CARGO_HOME": ".cargo"} {
-		if os.Getenv(name) == "" {
-			t.Setenv(name, filepath.Join(profile, folder))
-		}
-	}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
 		for _, prefix := range []string{"GIT_", "PYTHON", "NODE_", "CURL_", "DOTNET_", "GO"} {
@@ -248,7 +248,7 @@ func isolatePrograms(t *testing.T) {
 		}
 	}
 	private := t.TempDir()
-	for _, name := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "DOTNET_CLI_HOME", "GOPATH", "GOCACHE"} {
+	for _, name := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "DOTNET_CLI_HOME", "GOPATH", "GOCACHE", "RUSTUP_HOME", "CARGO_HOME"} {
 		t.Setenv(name, private)
 	}
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -694,6 +694,43 @@ func TestFolderThatBecomesAWorkspaceWhileItIsClosedIsOpenedAgain(t *testing.T) {
 	}
 }
 
+// The entry can be one that this account may set, but not take off again.
+func TestWorkspaceThatStaysClosedIsReported(t *testing.T) {
+	shares, home := sharesFolder(t), t.TempDir()
+	shared, other := makeFolder(t, shares, "shared"), makeFolder(t, shares, "then")
+	for _, folder := range []string{shared, other} {
+		setDACL(t, folder, "D:(A;OICI;0x1301bf;;;WD)(A;;FA;;;OW)")
+	}
+	lookForSharedFoldersIn(t, windowsSharedFolderRoot{shares, 1})
+	beforeEntry(t, func(folder string) {
+		if folder == shared {
+			if err := ensureWindowsUnelevatedSetup(sandboxedCommandIn(shared, home)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	protect := protectWindowsSharedFolder
+	protectWindowsSharedFolder = func(guard windowsSharedFolderGuard, folder string) {
+		protect(guard, folder)
+		if folder == shared {
+			descriptor, err := windows.GetNamedSecurityInfo(folder, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			setDACL(t, folder, strings.ReplaceAll(descriptor.String(), ";FA;;;OW)", ";RC;;;OW)"))
+		}
+	}
+	config := sandboxedCommandIn(t.TempDir(), home)
+	if err := refreshWindowsSharedFolders(config, true); err == nil || !strings.Contains(err.Error(), shared) {
+		t.Errorf("error = %v, want one that names the workspace", err)
+	}
+	result, _, err := LoadWindowsSharedFolders(home)
+	if err != nil || !slices.Equal(result.Protected, []string{shared, other}) || len(result.Pending) != 0 {
+		t.Errorf("result = %+v, %v, want both folders closed", result, err)
+	}
+}
+
 func beforeEntry(t *testing.T, do func(folder string)) {
 	t.Helper()
 	protect := protectWindowsSharedFolder
@@ -754,6 +791,40 @@ func TestNextCommandClosesTheFoldersThatAreLeft(t *testing.T) {
 	result, _, err := LoadWindowsSharedFolders(config.SandboxHome)
 	if err != nil || !slices.Equal(result.Protected, []string{next, last}) || !slices.Equal(result.Open, []string{slow}) || len(result.Pending) != 0 {
 		t.Errorf("result = %+v, %v, want only the first folder open", result, err)
+	}
+}
+
+// Going on with the folders that are left is not a look. If each command that ends early
+// counted as one, new shared folders would not be found for longer than a day.
+func TestFoldersThatAreLeftDoNotPutOffTheNextLook(t *testing.T) {
+	shares := sharesFolder(t)
+	shared := makeFolder(t, shares, "shared")
+	setDACL(t, shared, everyoneFull)
+	lookForSharedFoldersIn(t, windowsSharedFolderRoot{shares, 1})
+	config := sandboxedCommandIn(t.TempDir(), t.TempDir())
+	found := time.Now().Add(-23 * time.Hour)
+	if err := saveWindowsSharedFolders(config.SandboxHome, WindowsSharedFolders{
+		CheckedAt: found, Identity: testGuard(t, config.SandboxHome).deny.String(), Open: []string{shared}, Pending: []string{shared},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	saved := func() time.Time {
+		result, _, err := LoadWindowsSharedFolders(config.SandboxHome)
+		if err != nil {
+			t.Error(err)
+		}
+		return result.CheckedAt
+	}
+	beforeEntry(t, func(string) {
+		if at := saved(); !at.Equal(found) {
+			t.Errorf("the last look is now %v ago, want 23 hours", time.Since(at))
+		}
+	})
+	if err := refreshWindowsSharedFolders(config, false); err != nil {
+		t.Fatal(err)
+	}
+	if ago := time.Since(saved()); ago > time.Hour {
+		t.Errorf("the last look is %v ago, but there was one at the end", ago)
 	}
 }
 
@@ -869,6 +940,46 @@ func TestFilesThatDidNotGetTheEntryAreNamed(t *testing.T) {
 	}
 	if code, _ := runSandboxed(t, config); code == 0 {
 		t.Error("the sandbox can write to the file")
+	}
+}
+
+// Nobody can say whether the sandbox can write to a file whose permissions this account
+// may not read.
+func TestFilesWithUnknownPermissionsAreNotCalledClosed(t *testing.T) {
+	shares, home := sharesFolder(t), t.TempDir()
+	shared := makeFolder(t, shares, "shared")
+	file := filepath.Join(shared, "file.txt")
+	setDACL(t, shared, "D:(A;OICI;0x1101bf;;;WD)(A;;FA;;;OW)")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setDACLWith(t, file, "D:(A;;0x100000;;;OW)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+	guard := testGuard(t, home)
+	if !guard.state(file).unknown {
+		t.Skip("this account can read the permissions of every file")
+	}
+	lookForSharedFoldersIn(t, windowsSharedFolderRoot{shares, 1})
+	config := sandboxedCommandIn(t.TempDir(), home)
+	if result := lookAgain(t, config); !result.Incomplete || !slices.Equal(result.Protected, []string{shared}) {
+		t.Errorf("result = %+v, want the folder closed and the look not complete", result)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if result := lookAgain(t, config); result.Incomplete {
+		t.Errorf("result = %+v, want a complete look without the file", result)
+	}
+
+	later := time.Now().Add(time.Minute)
+	if open, complete := guard.hasOpenFile(filepath.Join(shares, "gone"), later); open || !complete {
+		t.Errorf("a folder that is gone: open %v, complete %v", open, complete)
+	}
+	if _, complete := guard.hasOpenFile(filepath.Join(shares, "gone"), time.Now()); complete {
+		t.Error("a folder is looked into after the time is up")
+	}
+	setDACL(t, shared, "D:(A;;RCWDSD;;;OW)")
+	if _, complete := guard.hasOpenFile(shared, later); complete {
+		t.Error("a folder that cannot be listed counts as seen")
 	}
 }
 

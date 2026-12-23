@@ -187,8 +187,8 @@ func TestDoctorNamesTheFoldersTheWindowsSandboxLeavesOpen(t *testing.T) {
 	if got := report.Check("sandbox.shared_folders"); got != nil {
 		t.Errorf("before the first search: %+v", got)
 	}
-	if got := run("windows", `{"schemaVersion":1,"incomplete":true}`); got == nil || !strings.Contains(got.Message, "ended early") {
-		t.Errorf("with a search that ended early: %+v", got)
+	if got := run("windows", `{"schemaVersion":1,"incomplete":true}`); got == nil || !strings.Contains(got.Message, "did not see everything") {
+		t.Errorf("with a search that did not see everything: %+v", got)
 	}
 	open := `{"schemaVersion":1,"open":["C:\\1","C:\\2","C:\\3","C:\\4","C:\\5","C:\\6"]}`
 	if got := run("linux", open); got != nil {

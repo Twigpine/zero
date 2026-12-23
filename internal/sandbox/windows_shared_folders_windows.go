@@ -165,16 +165,17 @@ func refreshWindowsSharedFolders(config WindowsSandboxCommandConfig, always bool
 		limit = windowsSharedFoldersSetupScanTime
 	}
 	roots := windowsSharedFolderRoots()
-	// Not another look, which would find the folder again that took too long.
-	look := windowsSharedFolderLook{shared: previous.Pending, complete: !previous.Incomplete}
+	// Not another look, which would find the folder again that took too long. The time
+	// stays that of the last look, so that the next one is not put off.
+	look, looked := windowsSharedFolderLook{shared: previous.Pending, complete: !previous.Incomplete}, previous.CheckedAt
 	if !resume {
-		look = guard.find(roots, time.Now().Add(limit))
+		look, looked = guard.find(roots, time.Now().Add(limit)), time.Now()
 		if previous, _, err = LoadWindowsSharedFolders(config.SandboxHome); err != nil {
 			return err
 		}
 	}
 	result := func(more ...string) WindowsSharedFolders {
-		folders := WindowsSharedFolders{CheckedAt: time.Now(), Identity: guard.deny.String(), Incomplete: !look.complete, Protected: slices.Clone(more), Open: slices.Clone(look.shared)}
+		folders := WindowsSharedFolders{CheckedAt: looked, Identity: guard.deny.String(), Incomplete: !look.complete, Protected: slices.Clone(more), Open: slices.Clone(look.shared)}
 		// A command can have opened one of these for its workspace in the meantime.
 		for _, folder := range slices.Concat(look.denied, previous.Protected) {
 			if state := guard.state(folder); state.denied {
@@ -185,6 +186,7 @@ func refreshWindowsSharedFolders(config WindowsSandboxCommandConfig, always bool
 		}
 		return folders
 	}
+	var failed error
 	if len(look.shared) > 0 {
 		for i, folder := range look.shared {
 			// Saved first, with the folders as open and as protected. The command can end
@@ -196,14 +198,14 @@ func refreshWindowsSharedFolders(config WindowsSandboxCommandConfig, always bool
 			if err := saveWindowsSharedFolders(config.SandboxHome, folders); err != nil {
 				return err
 			}
-			guard.protectUnlessWorkspace(config.SandboxHome, folder)
+			failed = errors.Join(failed, guard.protectUnlessWorkspace(config.SandboxHome, folder))
 		}
 		previous.Protected = append(previous.Protected, look.shared...)
 		// A second look, because not every folder can be closed, and Windows does not
 		// say so when it cannot pass the entry on to a folder below.
-		look = guard.find(roots, time.Now().Add(limit))
+		look, looked = guard.find(roots, time.Now().Add(limit)), time.Now()
 	}
-	return saveWindowsSharedFolders(config.SandboxHome, result())
+	return errors.Join(saveWindowsSharedFolders(config.SandboxHome, result()), failed)
 }
 
 func appendMissingWindowsPath(paths []string, path string) []string {
@@ -300,7 +302,9 @@ type windowsSharedFolderLook struct {
 	// shared are the open folders, and those with an entry that a file in them did not get.
 	shared []string
 	// denied are the folders that have a deny entry already.
-	denied   []string
+	denied []string
+	// complete says that there was enough time, and that the permissions of every file
+	// in a closed folder could be read.
 	complete bool
 }
 
@@ -370,19 +374,28 @@ func (guard windowsSharedFolderGuard) find(roots []windowsSharedFolderRoot, dead
 // is closed. Windows does not pass an entry on to a file whose permissions the user may
 // not change, such as one that another account made, and it does not say so.
 func (guard windowsSharedFolderGuard) hasOpenFile(folder string, deadline time.Time) (open, complete bool) {
+	if !time.Now().Before(deadline) {
+		return false, false
+	}
 	entries, err := os.ReadDir(folder)
 	if err != nil {
-		return false, true
+		return false, errors.Is(err, os.ErrNotExist)
 	}
+	complete = true
 	for _, entry := range entries {
 		if !time.Now().Before(deadline) {
 			return false, false
 		}
-		if entry.Type().IsRegular() && guard.state(filepath.Join(folder, entry.Name())).open {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		state := guard.state(filepath.Join(folder, entry.Name()))
+		if state.open {
 			return true, true
 		}
+		complete = complete && !state.unknown
 	}
-	return false, true
+	return false, complete
 }
 
 // isInWorkspace reports whether a folder above this one is a workspace.
@@ -449,12 +462,14 @@ type windowsSharedFolderState struct {
 	// workspace says that the list names a sandbox that was given the folder, or one
 	// above it.
 	workspace bool
+	// unknown says that the permissions could not be read.
+	unknown bool
 }
 
 func (guard windowsSharedFolderGuard) state(path string) windowsSharedFolderState {
 	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return windowsSharedFolderState{}
+		return windowsSharedFolderState{unknown: !errors.Is(err, os.ErrNotExist)}
 	}
 	dacl, _, err := descriptor.DACL()
 	if err != nil || dacl == nil {
@@ -531,7 +546,7 @@ var protectWindowsSharedFolder = windowsSharedFolderGuard.protect
 // protectUnlessWorkspace closes a folder, but not one that a sandbox was given, which
 // has to stay writable. Another command can start in the folder at any time. It takes
 // the entry off before it runs, and if it did that too early, it is taken off here.
-func (guard windowsSharedFolderGuard) protectUnlessWorkspace(sandboxHome, folder string) {
+func (guard windowsSharedFolderGuard) protectUnlessWorkspace(sandboxHome, folder string) error {
 	isWorkspace := func() bool {
 		if workspaces, err := loadWindowsWorkspaces(sandboxHome); err == nil {
 			guard.workspaces = workspaces
@@ -539,12 +554,15 @@ func (guard windowsSharedFolderGuard) protectUnlessWorkspace(sandboxHome, folder
 		return guard.state(folder).workspace || guard.isInWorkspace(folder)
 	}
 	if isWorkspace() {
-		return
+		return nil
 	}
 	protectWindowsSharedFolder(guard, folder)
 	if isWorkspace() {
-		_, _ = guard.release(filepath.VolumeName(folder)+`\`, folder)
+		if _, err := guard.release(filepath.VolumeName(folder)+`\`, folder); err != nil {
+			return fmt.Errorf("open %s again, which is a workspace: %w", folder, err)
+		}
 	}
+	return nil
 }
 
 // protect denies the sandbox writing to a folder and what is in it. Not everybody may

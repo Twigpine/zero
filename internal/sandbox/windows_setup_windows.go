@@ -69,7 +69,7 @@ func runWindowsSandboxSetup(config WindowsSandboxSetupConfig, stderr io.Writer) 
 // time for a large one. What stays open is in `zero doctor`.
 func setUpWindowsSharedFolders(config WindowsSandboxCommandConfig, stderr io.Writer) error {
 	if err := refreshWindowsSharedFolders(config, true); err != nil {
-		fmt.Fprintln(stderr, WindowsSandboxSetupName+": the sandbox is set up, but shared folders are not protected: "+err.Error())
+		fmt.Fprintln(stderr, WindowsSandboxSetupName+": the sandbox is set up, but there is a problem with shared folders: "+err.Error())
 	}
 	return releaseWindowsSharedFolders(config)
 }

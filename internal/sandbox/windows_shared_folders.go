@@ -34,8 +34,8 @@ type WindowsSharedFolders struct {
 	// Pending are the open folders that no command has begun to close. The one that
 	// found them ended before that, and the next goes on with them.
 	Pending []string `json:"pending,omitempty"`
-	// Incomplete says that the look took too long and ended early, or that the result
-	// cannot be read.
+	// Incomplete says that the look took too long and ended early or could not see the
+	// permissions of a file, or that the result cannot be read.
 	Incomplete bool `json:"incomplete,omitempty"`
 }
 
