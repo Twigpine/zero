@@ -228,16 +228,21 @@ func TestCodexLoginErrorNamesTheSignIn(t *testing.T) {
 		status  int
 		resolve func() (string, error)
 		own     string
+		header  string
 		signIn  bool
 	}{
-		{"refused token", 401, works, "", true},
-		{"forbidden", 403, works, "", true},
-		{"expired login", 200, refusedLogin(400), "", true},
-		{"login used elsewhere", 200, refusedLogin(401), "", true},
-		{"login without a refresh token", 200, func() (string, error) { return "", oauth.ErrNoRefreshToken }, "", true},
-		{"broken login server", 200, refusedLogin(503), "", false},
-		{"credential of the profile", 401, nil, "Token own-credential", false},
-		{"other error", 400, works, "", false},
+		{"refused token", 401, works, "", "X-Gateway-Key", true},
+		{"forbidden", 403, works, "", "X-Gateway-Key", true},
+		{"expired login", 200, refusedLogin(400), "", "X-Gateway-Key", true},
+		{"login used elsewhere", 200, refusedLogin(401), "", "X-Gateway-Key", true},
+		{"login without a refresh token", 200, func() (string, error) { return "", oauth.ErrNoRefreshToken }, "", "X-Gateway-Key", true},
+		{"broken login server", 200, refusedLogin(503), "", "X-Gateway-Key", false},
+		{"no login", 401, nil, "", "X-Trace-Name", true},
+		{"credential of the profile", 401, nil, "Token own-credential", "X-Trace-Name", false},
+		{"credential in a custom header", 401, nil, "", "X-Gateway-Key", false},
+		// The login takes the place of the auth header.
+		{"login and a credential of the profile", 401, works, "Token own-credential", "X-Trace-Name", true},
+		{"other error", 400, works, "", "X-Gateway-Key", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -245,8 +250,8 @@ func TestCodexLoginErrorNamesTheSignIn(t *testing.T) {
 			}))
 			defer server.Close()
 			provider := newCodexSessionTestProvider(t, server)
-			provider.inner.customHeaders = map[string]string{"X-Gateway-Key": secret}
-			provider.inner.authHeaderValue = tc.own
+			provider.inner.customHeaders = map[string]string{tc.header: secret}
+			provider.inner.apiKey, provider.inner.authHeaderValue = "", tc.own
 			if tc.resolve != nil {
 				provider.inner.oauthResolver = func(context.Context, bool) (string, string, bool, error) {
 					value, err := tc.resolve()
