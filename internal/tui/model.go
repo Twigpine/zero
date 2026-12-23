@@ -509,6 +509,9 @@ type model struct {
 	// rather than "/command" matches, so completion inserts a path token instead
 	// of replacing the whole input.
 	suggestionsAreFiles bool
+	// fileListTruncated is true when the "@file" list does not cover the whole
+	// project, so a search without a match can say so.
+	fileListTruncated bool
 	// suggestionsAreSpecialists is true when the overlay is showing leading
 	// "@specialist" matches; completion inserts "@name " and the submit path
 	// expands the mention into a Task-delegation directive (launchPrompt).

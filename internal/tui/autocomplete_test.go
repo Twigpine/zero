@@ -3,7 +3,11 @@ package tui
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -808,7 +812,7 @@ func TestFileSuggestionsUseWorkspaceIndexSkipRules(t *testing.T) {
 // bounded in directory-heavy trees.
 func TestFileSuggestionsBoundCountsDirectories(t *testing.T) {
 	root := t.TempDir()
-	// Many empty directories sort before "zzz" lexically, so WalkDir visits them
+	// Many empty directories sort before "zzz" lexically, so the walk visits them
 	// first and exhausts the budget before reaching the matching file.
 	for i := 0; i < 50; i++ {
 		if err := os.MkdirAll(filepath.Join(root, "dir"+string(rune('a'+i%26))+string(rune('0'+i/26))), 0o755); err != nil {
@@ -830,6 +834,106 @@ func TestFileSuggestionsBoundCountsDirectories(t *testing.T) {
 	// Ample budget: the match is reachable.
 	if got := suggestionTokens(fileSuggestionsBounded(root, "needle", maxFileWalk)); !contains(got, "@zzz/needle.go") {
 		t.Fatalf("with an ample budget the match should be found, got %v", got)
+	}
+}
+
+// At the limit the deepest files are missing, and those of build and cache
+// folders before any other, whatever their place in the alphabet is.
+func TestFileSuggestionsFindFilesBesideABigFolder(t *testing.T) {
+	tests := []struct {
+		name, big string
+		files     []string
+	}{
+		{"environment that sorts first", ".venv/lib", []string{"manage.py", "shop/views/list.py"}},
+		{"folder that sorts first", "assets/icons", []string{"package.json", "src/app.ts"}},
+		{"build folder below a package", "crates/core/target", []string{"crates/core/tests/it/main.rs", "readme.md"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for i := range 20 {
+				mustWriteFile(t, root, tc.big+"/item"+strconv.Itoa(i)+".txt")
+			}
+			for _, file := range tc.files {
+				mustWriteFile(t, root, file)
+			}
+			for _, file := range tc.files {
+				if got := suggestionTokens(fileSuggestionsBounded(root, file, 15)); !contains(got, "@"+file) {
+					t.Errorf("@%s offers %v", file, got)
+				}
+			}
+			if got := suggestionTokens(fileSuggestionsBounded(root, "item19", 15)); len(got) != 0 {
+				t.Errorf("the rest of the big folder should be beyond the limit, got %v", got)
+			}
+			if got := suggestionTokens(fileSuggestions(root, "item19")); !contains(got, "@"+tc.big+"/item19.txt") {
+				t.Errorf("below the limit the big folder must stay findable, got %v", got)
+			}
+		})
+	}
+}
+
+func TestFileSuggestionsOrderOfASmallProject(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{".venv/lib/dep.py", "app/main.py", "app/target/out.txt", "docs/guide.md", "readme.md"} {
+		mustWriteFile(t, root, file)
+	}
+	want := []string{
+		"@readme.md", "@.venv/", "@app/", "@docs/",
+		"@app/main.py", "@docs/guide.md", "@.venv/lib/", "@app/target/",
+		"@.venv/lib/dep.py", "@app/target/out.txt",
+	}
+	if got := suggestionTokens(fileSuggestions(root, "")); !slices.Equal(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+}
+
+func TestFileSuggestionsDoNotFollowLinksToFolders(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	mustWriteFile(t, root, "main.go")
+	mustWriteFile(t, outside, "elsewhere.go")
+	link := filepath.Join(root, "link")
+	if runtime.GOOS == "windows" {
+		// A junction needs no privilege, unlike a symlink.
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+			t.Skipf("cannot create a junction: %v %s", err, out)
+		}
+	} else if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	if got, want := suggestionTokens(fileSuggestions(root, "")), []string{"@link", "@main.go"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// A project that was itself opened through a link is listed.
+	if got, want := suggestionTokens(fileSuggestions(link, "")), []string{"@elsewhere.go"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFilePaletteSaysWhenTheListIsIncomplete(t *testing.T) {
+	const notice = "no matching files, the list stops after 4000 entries"
+	root := t.TempDir()
+	mustWriteFile(t, root, "manage.py")
+	open := func(input string) model {
+		m := newModel(context.Background(), Options{Cwd: root})
+		m.width, m.height = 96, 30
+		return typeRunes(t, m, input)
+	}
+	if plain := plainRender(t, open("@missing").View()); !strings.Contains(plain, "no matching files") || strings.Contains(plain, notice) {
+		t.Fatalf("the list of a small project is complete, got %q", plain)
+	}
+
+	root = t.TempDir()
+	mustWriteFile(t, root, "manage.py")
+	for i := range maxFileWalk {
+		if err := os.MkdirAll(filepath.Join(root, ".venv", strconv.Itoa(i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := suggestionNames(open("read @manage.py")); !slices.Equal(got, []string{"@manage.py"}) {
+		t.Errorf("@manage.py offers %v", got)
+	}
+	if plain := plainRender(t, open("@missing").View()); !strings.Contains(plain, notice) {
+		t.Errorf("want %q in %q", notice, plain)
 	}
 }
 

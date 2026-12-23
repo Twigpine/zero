@@ -268,18 +268,18 @@ func TestShouldSkipDirLeavesScanOnlyDirsVisibleToTools(t *testing.T) {
 		if ShouldSkipDir(name) {
 			t.Fatalf("ShouldSkipDir(%q)=true: tools would stop seeing it", name)
 		}
-		if !isScanOnlySkipDir(name) {
-			t.Fatalf("isScanOnlySkipDir(%q)=false want true", name)
+		if !IsScanOnlySkipDir(name) {
+			t.Fatalf("IsScanOnlySkipDir(%q)=false want true", name)
 		}
 	}
 	for _, name := range []string{"Target", " target ", "__PYCACHE__", ".VENV"} {
-		if !isScanOnlySkipDir(name) {
-			t.Fatalf("isScanOnlySkipDir(%q)=false want true (case/whitespace-insensitive)", name)
+		if !IsScanOnlySkipDir(name) {
+			t.Fatalf("IsScanOnlySkipDir(%q)=false want true (case/whitespace-insensitive)", name)
 		}
 	}
 	for _, name := range []string{"src", "targets", "venv2", "internal"} {
-		if isScanOnlySkipDir(name) {
-			t.Fatalf("isScanOnlySkipDir(%q)=true want false", name)
+		if IsScanOnlySkipDir(name) {
+			t.Fatalf("IsScanOnlySkipDir(%q)=true want false", name)
 		}
 	}
 }

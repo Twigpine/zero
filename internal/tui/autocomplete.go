@@ -1,7 +1,7 @@
 package tui
 
 import (
-	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -33,6 +33,8 @@ const fileIndexTTL = 30 * time.Second
 type fileSuggestionIndex struct {
 	files []string
 	dirs  []string
+	// truncated is true when the walk stopped at its limit.
+	truncated bool
 }
 
 type cachedFileSuggestionIndex struct {
@@ -106,6 +108,7 @@ func (m *model) recomputeSuggestions() {
 		m.filePaletteOpen = true
 		m.suggestionsAreFiles = true
 		m.suggestions = fileSuggestions(m.cwd, query.Query)
+		m.fileListTruncated = cachedFileSuggestionsIndex(m.cwd, maxFileWalk).truncated
 		if m.suggestionIdx >= len(m.suggestions) || m.suggestionIdx < 0 {
 			m.suggestionIdx = 0
 		}
@@ -522,15 +525,15 @@ func fileSuggestions(cwd, partial string) []commandSuggestion {
 // fileSuggestionsBounded is fileSuggestions with an explicit walk budget so the
 // per-keystroke bound is unit-testable without materializing maxFileWalk entries.
 func fileSuggestionsBounded(cwd, partial string, maxVisited int) []commandSuggestion {
-	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
-		return nil
-	}
 	index := cachedFileSuggestionsIndex(cwd, maxVisited)
 	return rankedFileSuggestions(index, partial, maxFileSuggestions)
 }
 
 func cachedFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return fileSuggestionIndex{}
+	}
 	key := filepath.Clean(cwd) + "\x00" + strconv.Itoa(maxVisited)
 	now := time.Now()
 	fileSuggestionIndexCache.Lock()
@@ -547,46 +550,48 @@ func cachedFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex 
 	return index
 }
 
+// buildFileSuggestionsIndex walks level by level, so that at the limit the
+// deepest files are missing and not everything that sorts after one big folder.
+// Build and cache folders are read after everything else.
 func buildFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex {
 	index := fileSuggestionIndex{}
 	visited := 0
-	_ = filepath.WalkDir(cwd, func(currentPath string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if visited >= maxVisited {
-			return fs.SkipAll
-		}
-		// Count every entry (directories included) so the walk is bounded even in
-		// directory-heavy trees where few entries are files; otherwise a deep tree
-		// could be traversed in full on each keystroke and stall the TUI.
-		visited++
-		if d.IsDir() {
-			if currentPath != cwd && workspaceindex.ShouldSkipDir(d.Name()) {
-				return fs.SkipDir
+	// Paths are relative to cwd and use "/" on every platform, so the inserted
+	// "@path" token is portable and matchable.
+	queue, last := []string{""}, []string{}
+walk:
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		entries, _ := os.ReadDir(filepath.Join(cwd, dir))
+		for _, entry := range entries {
+			if visited >= maxVisited {
+				index.truncated = true
+				break walk
 			}
-			if currentPath != cwd {
-				rel, relErr := filepath.Rel(cwd, currentPath)
-				if relErr == nil {
-					rel = filepath.ToSlash(rel)
-					index.dirs = append(index.dirs, rel)
+			// Count every entry (directories included) so the walk is bounded even in
+			// directory-heavy trees where few entries are files; otherwise a deep tree
+			// could be traversed in full on each keystroke and stall the TUI.
+			visited++
+			rel := path.Join(dir, entry.Name())
+			switch {
+			case !entry.IsDir(): // also a link to a folder, which is not followed
+				if !workspaceindex.ShouldSkipFile(rel) {
+					index.files = append(index.files, rel)
 				}
+			case workspaceindex.ShouldSkipDir(entry.Name()):
+			case workspaceindex.IsScanOnlySkipDir(entry.Name()):
+				index.dirs = append(index.dirs, rel)
+				last = append(last, rel)
+			default:
+				index.dirs = append(index.dirs, rel)
+				queue = append(queue, rel)
 			}
-			return nil
 		}
-		rel, relErr := filepath.Rel(cwd, currentPath)
-		if relErr != nil {
-			rel = filepath.Base(currentPath)
+		if len(queue) == 0 {
+			queue, last = last, nil
 		}
-		// Emit forward-slash paths on every platform (filepath.Rel uses "\" on
-		// Windows) so the inserted "@path" token is portable and matchable.
-		rel = filepath.ToSlash(rel)
-		if workspaceindex.ShouldSkipFile(rel) {
-			return nil
-		}
-		index.files = append(index.files, rel)
-		return nil
-	})
+	}
 	sort.Strings(index.files)
 	sort.Strings(index.dirs)
 	return index
