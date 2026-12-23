@@ -475,13 +475,146 @@ func TestFilePaletteStaysOpenForNoMatches(t *testing.T) {
 		t.Fatalf("expected no file matches, got %v", suggestionNames(m))
 	}
 	plain := plainRender(t, m.View())
-	for _, want := range []string{"Files", "search > missing", "no matching files"} {
+	for _, want := range []string{"Files", "search > missing", "no matching files", "Enter send"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("no-match file palette should include %q in %q", want, plain)
 		}
 	}
 	if strings.Contains(plain, "@missing") {
 		t.Fatalf("bare @ query should stay inside palette display without @ prefix, got %q", plain)
+	}
+}
+
+func TestEnterSendsPromptThatEndsWithAtWord(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, root, "src/client/api/tests/setup.ts")
+	mustWriteFile(t, root, "src/types/node.ts")
+	mustWriteFile(t, root, "src/jane.ts")
+
+	for _, prompt := range []string{
+		"upgrade to react@19",
+		"upgrade to react@latest", // the letters of "latest" match setup.ts
+		"pip install pkg[extra]@latest",
+		"set the author to jane.doe@example.com",
+		"clone git@github.com:acme/widget.git",
+		"why does it need @Override",
+		"install @babel/core@7",
+		"read https://medium.com/@jane",
+		"!git show @",
+		"!npm i @types/node",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			m := newModel(context.Background(), Options{Cwd: root})
+			m = typeRunes(t, m, prompt)
+
+			// The returned command is not run, so nothing leaves the test.
+			updated, _ := m.Update(testKey(tea.KeyEnter))
+			m = updated.(model)
+
+			if got := m.composerValue(); got != "" {
+				t.Fatalf("Enter should send the prompt, composer still holds %q", got)
+			}
+			if got := m.inputHistory; len(got) != 1 || got[0] != prompt {
+				t.Fatalf("sent input = %q, want %q", got, prompt)
+			}
+			if m.suggestionsActive() {
+				t.Fatal("the file picker should be closed after the prompt was sent")
+			}
+		})
+	}
+}
+
+func TestAtSignOpensFilePickerUnlessInsideWord(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, root, "src/main.ts")
+	mustWriteFile(t, root, "src/page@v2.ts")
+	mustWriteFile(t, root, "src/@types/node.d.ts")
+	mustWriteFile(t, root, "src/logo(1)@2x.svg")
+
+	for _, tc := range []struct{ typed, want string }{
+		{"read @main", "read @src/main.ts "},
+		{"read (@main", "read (@src/main.ts "},
+		{"read [@main", "read [@src/main.ts "},
+		{`read "@main`, `read "@src/main.ts `},
+		{"看@main", "看@src/main.ts "},
+		{"read @page@v2", "read @src/page@v2.ts "},
+		{"read @src/@types/node", "read @src/@types/node.d.ts "},
+		{"read @logo(1)@2x", "read @src/logo(1)@2x.svg "},
+	} {
+		t.Run(tc.typed, func(t *testing.T) {
+			m := newModel(context.Background(), Options{Cwd: root})
+			m = typeRunes(t, m, tc.typed)
+			updated, _ := m.Update(testKey(tea.KeyEnter))
+			if got := updated.(model).composerValue(); got != tc.want {
+				t.Fatalf("composer after Enter = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, typed := range []string{"react@", "v1.@", "a_@", "a-@", "a+@", "19@", "josé@", "src/@", `src\@`, "f()@", "a[0]@", "${T}@", "<T>@", "!cat @"} {
+		if m := typeRunes(t, newModel(context.Background(), Options{Cwd: root}), typed); m.suggestionsActive() {
+			t.Errorf("%q should not open the file picker, got %v", typed, suggestionNames(m))
+		}
+	}
+}
+
+func TestTabAndEscOnWordWithAtSign(t *testing.T) {
+	for _, tc := range []struct{ typed, afterEsc string }{
+		{"add @types/node", "add "}, // the picker owns the word
+		{"add react@19", ""},        // plain text: Esc clears the composer
+	} {
+		m := newModel(context.Background(), Options{Cwd: t.TempDir()})
+		m = typeRunes(t, m, tc.typed)
+
+		updated, _ := m.Update(testKey(tea.KeyTab))
+		m = updated.(model)
+		if got := m.composerValue(); got != tc.typed {
+			t.Errorf("%q: Tab changed the text to %q", tc.typed, got)
+		}
+		updated, _ = m.Update(testKey(tea.KeyEsc))
+		if got := updated.(model).composerValue(); got != tc.afterEsc {
+			t.Errorf("%q: composer after Esc = %q, want %q", tc.typed, got, tc.afterEsc)
+		}
+	}
+}
+
+func TestWordInFoldedPasteOpensNoFilePicker(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, root, "src/main.ts")
+
+	for _, tc := range []struct{ name, paste, typed string }{
+		{"three lines", "error in line 1\nerror in line 2\nplease look at @main", ""},
+		{"one long line", strings.Repeat("error in line 1, ", 20) + "please look at @main", ""},
+		{"word typed on", strings.Repeat("error in line 1, ", 20) + "please look at @ma", "in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newModel(context.Background(), Options{Cwd: root})
+			updated, _ := m.Update(testPaste(tc.paste))
+			m = updated.(model)
+			if len(m.composerPastePreviews) != 1 {
+				t.Fatalf("setup: the paste should be folded, got %d previews", len(m.composerPastePreviews))
+			}
+			m = typeRunes(t, m, tc.typed)
+			text := tc.paste + tc.typed
+
+			// The first Esc during a run keeps the draft when no picker is open.
+			running := m
+			running.pending = true
+			updated, _ = running.Update(testKey(tea.KeyEsc))
+			if got := updated.(model).composerValue(); got != text {
+				t.Errorf("composer after Esc = %q, want %q", got, text)
+			}
+
+			// The returned command is not run, so nothing leaves the test.
+			updated, _ = m.Update(testKey(tea.KeyEnter))
+			m = updated.(model)
+			if got := m.composerValue(); got != "" {
+				t.Fatalf("Enter should send the paste, composer holds %q", got)
+			}
+			if got := m.inputHistory; len(got) != 1 || got[0] != text {
+				t.Fatalf("sent input = %q, want %q", got, text)
+			}
+		})
 	}
 }
 
