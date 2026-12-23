@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once the first release is
 tagged. Until then, source builds report the version `dev`.
 
+## [0.15.1](https://github.com/Twigpine/zero/compare/v0.15.0...v0.15.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **execution:** say why a command with a terminal did not start ([#1333](https://github.com/Twigpine/zero/issues/1333)) ([219d269](https://github.com/Twigpine/zero/commit/219d26980cfd3e0976cc07e74803977fecc0e1db))
+* **release:** pin helper overrides and package releases in PR CI ([#1335](https://github.com/Twigpine/zero/issues/1335)) ([89ec2fa](https://github.com/Twigpine/zero/commit/89ec2fa35dba1e6683cc59dfaa21695c9344990b))
+
 ## [0.15.0](https://github.com/Twigpine/zero/compare/v0.14.0...v0.15.0) (2026-12-23)
 
 

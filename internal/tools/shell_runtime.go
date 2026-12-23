@@ -50,11 +50,20 @@ const windowsPowerShellFailurePrefix = "$ErrorActionPreference = 'Stop'\n"
 
 const windowsPowerShellExitSuffix = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
 
+// The shells of this host. On Windows, finding one searches the PATH and starts
+// PowerShell, so that is left until something asks for this shell, and it is done
+// once per process. Whoever asks while it is still going on waits for it.
 var (
-	sandboxShellOnce sync.Once
-	sandboxShell     shellRuntime
-	hostShellOnce    sync.Once
-	hostShell        shellRuntime
+	// sandboxShell is the shell for the commands the model runs. They normally
+	// run in the sandbox, so on Windows the shell has to start there.
+	sandboxShell = sync.OnceValue(func() shellRuntime {
+		return detectShellRuntimeWithProbe(runtime.GOOS, exec.LookPath, os.Getenv, powerShellStartsInSandbox)
+	})
+	// hostShell is the shell for commands that never run in the sandbox: the
+	// ones the user types, and all of them when the sandbox is off.
+	hostShell = sync.OnceValue(func() shellRuntime {
+		return detectShellRuntimeWithProbe(runtime.GOOS, exec.LookPath, os.Getenv, powerShellExecutableUsable)
+	})
 )
 
 // windowsMsysProneNames is the single source of truth for POSIX coreutil and
@@ -88,28 +97,12 @@ var (
 	windowsMsysBinaryPathPattern = regexp.MustCompile(`(?i)(?:\\usr\\bin\\|\\mingw64\\bin\\|msys-2\.0\.dll|cygwin1\.dll)`)
 )
 
-// detectShellRuntime returns the shell for the commands the model runs. They
-// normally run in the sandbox, so on Windows the shell has to start there.
+// detectShellRuntime returns sandboxShell, or what it would be on another system.
 func detectShellRuntime(goos string) shellRuntime {
 	if goos != runtime.GOOS {
 		return detectShellRuntimeWithLookup(goos, exec.LookPath, os.Getenv)
 	}
-	sandboxShellOnce.Do(func() {
-		sandboxShell = detectShellRuntimeWithProbe(goos, exec.LookPath, os.Getenv, powerShellStartsInSandbox)
-	})
-	return sandboxShell
-}
-
-// detectHostShellRuntime returns the shell for commands that never run in the
-// sandbox: the ones the user types, and all of them when the sandbox is off.
-func detectHostShellRuntime(goos string) shellRuntime {
-	if goos != runtime.GOOS {
-		return detectShellRuntimeWithLookup(goos, exec.LookPath, os.Getenv)
-	}
-	hostShellOnce.Do(func() {
-		hostShell = detectShellRuntimeWithProbe(goos, exec.LookPath, os.Getenv, powerShellExecutableUsable)
-	})
-	return hostShell
+	return sandboxShell()
 }
 
 func detectShellRuntimeWithLookup(goos string, lookPath func(string) (string, error), getenv func(string) string) shellRuntime {
@@ -192,7 +185,7 @@ func (shell shellRuntime) arguments(command string) []string {
 // HostShellCommand returns the shell executable and argv for a command that
 // runs outside the sandbox on this host.
 func HostShellCommand(command string) (string, []string) {
-	shell := detectHostShellRuntime(runtime.GOOS)
+	shell := hostShell()
 	return shell.Executable, shell.arguments(command)
 }
 
@@ -200,7 +193,7 @@ func HostShellCommand(command string) (string, []string) {
 // cmd.exe fallback needs a Windows-specific raw command line, while PowerShell
 // and POSIX shells use normal argv handling.
 func NewHostShellCommandContext(ctx context.Context, commandText string) *exec.Cmd {
-	shell := detectHostShellRuntime(runtime.GOOS)
+	shell := hostShell()
 	command := exec.CommandContext(ctx, shell.Executable, shell.arguments(commandText)...)
 	applyWindowsShellCommandLine(command, commandText, false, shell.Kind == shellKindCmd)
 	return command
@@ -258,14 +251,30 @@ func (shell shellRuntime) powerShellProblem() string {
 // ShellEnvironmentGuidance returns the concise, model-facing shell rule for the
 // registry's shell tools.
 func ShellEnvironmentGuidance(registry *Registry) string {
+	return hostShellEnvironmentGuidanceForRuntime(registryShell(registry)())
+}
+
+func registryShell(registry *Registry) func() shellRuntime {
 	if registry != nil {
 		if tool, ok := registry.Get(ExecCommandToolName); ok {
 			if command, ok := tool.(execCommandTool); ok {
-				return hostShellEnvironmentGuidanceForRuntime(command.shell)
+				return command.shell
 			}
 		}
 	}
-	return hostShellEnvironmentGuidanceForRuntime(detectShellRuntime(runtime.GOOS))
+	return sandboxShell
+}
+
+// StartShellCheck finds the shell of the registry's shell tools in the
+// background. The first model request names that shell, and on Windows finding it
+// can take as long as the rest of the startup. Call it when the registry has its
+// final shell, and call the returned function before the program ends or gives
+// the terminal to something else: it waits until the check is over, so that no
+// PowerShell is left running.
+func StartShellCheck(registry *Registry) (wait func()) {
+	shell := registryShell(registry)
+	go shell()
+	return func() { shell() }
 }
 
 // UseHostShell moves the registry's shell tools to the shell this host has
@@ -274,8 +283,10 @@ func ShellEnvironmentGuidance(registry *Registry) string {
 func UseHostShell(registry *Registry) {
 	for _, name := range []string{ExecCommandToolName, WriteStdinToolName, "bash"} {
 		if tool, ok := registry.Get(name); ok {
-			if shellTool, ok := tool.(interface{ withShell(shellRuntime) Tool }); ok {
-				registry.Register(shellTool.withShell(detectHostShellRuntime(runtime.GOOS)))
+			if shellTool, ok := tool.(interface {
+				withShell(func() shellRuntime) Tool
+			}); ok {
+				registry.Register(shellTool.withShell(hostShell))
 			}
 		}
 	}

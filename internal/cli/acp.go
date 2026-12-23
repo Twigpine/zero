@@ -15,6 +15,7 @@ import (
 	"github.com/Twigpine/zero/internal/providermodeldiscovery"
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 const acpUsage = `zero acp — serve the Agent Client Protocol (ACP) over stdio
@@ -91,6 +92,8 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 	}
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
 	matchShellToSandbox(registry, resolved.Sandbox)
+	// Runs beside the MCP servers below.
+	defer tools.StartShellCheck(registry)()
 
 	runner := execution.NewRunner(engine)
 	// A turn is one run, as with zero exec, so it gets the hooks and the trust that
