@@ -298,6 +298,7 @@ func TestSearchGlobReachesFilesOrExplains(t *testing.T) {
 		{".", "node_modules/pkg/*.txt", "", hint},
 		{".", "**/node_modules/**", "", hint},
 		{".", "sub/sub/*.txt", "", hint},
+		{".", filepath.ToSlash(alias) + "/sub/sub/*.txt", "", hint},
 		{".", "real/", "", hint},
 		{".", "./", "", hint},
 		{".", filepath.ToSlash(alias) + "/", "", hint},
@@ -329,6 +330,50 @@ func TestSearchGlobReachesFilesOrExplains(t *testing.T) {
 		}
 		check(NewGlobTool(alias), map[string]any{"cwd": tc.folder, "pattern": tc.pattern}, wantGlob)
 		check(NewGrepTool(alias), map[string]any{"path": tc.folder, "pattern": "needle", "glob": tc.pattern, "output_mode": "files_with_matches"}, wantGrep)
+	}
+}
+
+// A folder can have more than one path, such as /tmp and /private/tmp on macOS. The
+// search takes any that leads to it, so an absolute pattern may start with any too.
+func TestSearchTakesAbsoluteGlobForAnyPathToFolder(t *testing.T) {
+	workspace, outside := searchPathWorkspace(t)
+	links := t.TempDir()
+	added, inside := filepath.Join(links, "added"), filepath.Join(workspace, "inside")
+	for link, target := range map[string]string{added: outside, inside: filepath.Join(workspace, "real", "sub")} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("cannot create a symlink: %v", err)
+		}
+	}
+	const hint = "Name the folder to search and use a pattern relative to it"
+	file := filepath.ToSlash(outside) + "/private.txt" // outside the workspace the answer is the full path
+	for name, scope := range map[string]PathScope{
+		"added":           fixedRoots{write: []string{workspace, outside}},
+		"allowed to read": fixedRoots{write: []string{workspace}, read: []string{outside}},
+	} {
+		for _, tc := range []struct{ folder, pattern, wantGrep, wantGlob string }{
+			{added, filepath.Join(added, "*.txt"), file, file},
+			{added, filepath.Join(outside, "*.txt"), file, file},
+			{outside, filepath.Join(added, "*.txt"), file, file},
+			{inside, filepath.Join(inside, "*.txt"), "real/sub/one.txt", "one.txt"},
+			{filepath.Join(workspace, "real", "sub"), filepath.Join(inside, "*.txt"), "real/sub/one.txt", "one.txt"},
+			{added, filepath.Join(workspace, "*.txt"), "", ""},
+			{added, filepath.Join(links, "*.txt"), "", ""},
+			{workspace, filepath.Join(added, "*.txt"), "", ""},
+			{workspace, filepath.Join(inside, "*.txt"), "", ""}, // a link in the searched folder
+		} {
+			check := func(tool Tool, args map[string]any, want string) {
+				got := tool.Run(context.Background(), args)
+				if want == "" {
+					if got.Status != StatusError || !strings.HasSuffix(got.Output, hint) {
+						t.Errorf("%s %s in %s that was %s = %s %q, want an error with %q", tool.Name(), tc.pattern, tc.folder, name, got.Status, got.Output, hint)
+					}
+				} else if got.Status != StatusOK || got.Output != want {
+					t.Errorf("%s %s in %s that was %s = %s %q, want %q", tool.Name(), tc.pattern, tc.folder, name, got.Status, got.Output, want)
+				}
+			}
+			check(NewScopedGrepTool(workspace, scope), map[string]any{"path": tc.folder, "pattern": "needle", "glob": tc.pattern, "output_mode": "files_with_matches"}, tc.wantGrep)
+			check(NewScopedGlobTool(workspace, scope), map[string]any{"cwd": tc.folder, "pattern": tc.pattern}, tc.wantGlob)
+		}
 	}
 }
 

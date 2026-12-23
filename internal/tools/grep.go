@@ -151,12 +151,12 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		if shouldSkipWorkspaceFile(globPattern) {
 			return errorResult("Error running grep: " + leftOutError("grep", globPattern).Error())
 		}
-		folder, displayFolder := target, displayRoot
+		folder := target
 		// A single file is compared by its name, so the glob starts at its folder.
 		if info, err := os.Stat(target); err == nil && !info.IsDir() {
-			folder, displayFolder = filepath.Dir(target), filepath.Dir(displayRoot)
+			folder = filepath.Dir(target)
 		}
-		globMatcher, err = compileSearchGlob(tool.workspaceRoot, folder, displayFolder, globPattern, exclude)
+		globMatcher, err = compileSearchGlob(folder, globPattern, exclude)
 		if err != nil {
 			return errorResult("Error running grep: " + err.Error())
 		}

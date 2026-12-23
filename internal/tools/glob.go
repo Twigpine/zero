@@ -96,7 +96,7 @@ func (tool globTool) runWith(ctx context.Context, args map[string]any, exclude r
 	if err != nil {
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
-	matcher, err := compileSearchGlob(tool.workspaceRoot, root, displayRoot, pattern, exclude)
+	matcher, err := compileSearchGlob(root, pattern, exclude)
 	if err != nil {
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
@@ -215,17 +215,15 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 // folder. The pattern may also be the absolute path of files in folder. One for a
 // place the search never goes to is an error, because "No matches found" would say
 // that there are no such files.
-func compileSearchGlob(workspaceRoot string, folder string, displayFolder string, pattern string, exclude readExcluder) (*regexp.Regexp, error) {
+func compileSearchGlob(folder string, pattern string, exclude readExcluder) (*regexp.Regexp, error) {
 	const hint = "Name the folder to search and use a pattern relative to it"
 	slashed := filepath.ToSlash(pattern)
 	// Asked first, because filepath.Rel drops such an ending.
 	namesFolder := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
 	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(pattern) {
-		relative, err := filepath.Rel(folder, pattern)
-		if (err != nil || !filepath.IsLocal(relative)) && !filepath.IsAbs(displayFolder) {
-			// folder is resolved. The pattern may start with the workspace as it was opened.
-			relative, err = filepath.Rel(filepath.Join(workspaceRoot, displayFolder), pattern)
-		}
+		// folder is resolved. The pattern may name it by any path that leads there. Links
+		// in folder stay in the pattern and are refused below.
+		relative, err := filepath.Rel(folder, sandbox.NormalizePrefixForRoot(filepath.Clean(pattern), folder))
 		if err != nil || !filepath.IsLocal(relative) {
 			return nil, fmt.Errorf("the pattern %s is an absolute path outside %s. %s", pattern, folder, hint)
 		}
