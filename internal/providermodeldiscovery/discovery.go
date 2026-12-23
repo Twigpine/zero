@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -80,15 +81,17 @@ func withInputLimit(provider providercatalog.Descriptor, model Model) Model {
 }
 
 func discoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
-	// The provider is asked first. A request for the models.dev list that gets no
-	// answer would use up all the time, while the list on disk can still be read.
+	// Both are asked at the same time. Either can stay without an answer until the
+	// time is up, and what the other one lists has to arrive anyway.
 	canProbe := canProbeProvider(provider, profile, options)
 	var liveModels []Model
 	var liveErr error
+	var probe sync.WaitGroup
 	if canProbe {
-		liveModels, liveErr = Discover(ctx, profile, options)
+		probe.Go(func() { liveModels, liveErr = Discover(ctx, profile, options) })
 	}
 	catalogModels, catalogErr := fetchCatalogModels(ctx, provider, options)
+	probe.Wait()
 	if canProbe {
 		if liveErr == nil {
 			if merged := mergeLiveModels(provider, liveModels, catalogModels); len(merged) > 0 {

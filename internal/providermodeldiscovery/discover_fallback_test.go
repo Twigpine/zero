@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -115,37 +116,52 @@ func TestDiscoverCatalogOffersNoLocalModelsWithoutALiveList(t *testing.T) {
 }
 
 // Where models.dev is blocked, the request for its list hangs until the time is
-// up. What the provider lists has to arrive anyway.
-func TestDiscoverCatalogDoesNotNeedAnAnswerFromModelsDev(t *testing.T) {
-	var asked atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/models" {
-			asked.Store(true)
-			_, _ = w.Write([]byte(`{"data":[{"id":"qwen-local"}]}`))
-			return
-		}
-		if asked.Load() {
-			http.Error(w, "too late to matter", http.StatusServiceUnavailable)
-			return
-		}
-		<-r.Context().Done()
-	}))
-	defer server.Close()
-	t.Setenv("ZERO_MODELS_CACHE_PATH", filepath.Join(t.TempDir(), "modelsdev.json"))
-	t.Setenv("ZERO_MODELS_URL", server.URL+"/api.json")
-	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
-	provider, ok := providercatalog.Get("lmstudio")
-	if !ok {
-		t.Fatal("provider lmstudio is missing from the catalog")
+// up, and a provider can hang as well. The list that arrives has to be enough.
+func TestDiscoverCatalogNeedsOnlyOneAnswer(t *testing.T) {
+	answers := map[string]string{
+		"/v1/models": `{"data":[{"id":"qwen-local"}]}`,
+		"/api.json":  `{"xai":{"models":{"grok-next":{"tool_call":true}}}}`,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	for _, tt := range []struct {
+		silent   string // hangs until the other one was asked
+		provider string
+		want     string
+	}{
+		{silent: "/api.json", provider: "lmstudio", want: "qwen-local"},
+		{silent: "/v1/models", provider: "xai", want: "grok-next"},
+	} {
+		t.Run(tt.silent+" is silent", func(t *testing.T) {
+			otherAsked := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tt.silent {
+					_, _ = w.Write([]byte(answers[r.URL.Path]))
+					close(otherAsked)
+					return
+				}
+				select {
+				case <-otherAsked:
+				case <-r.Context().Done():
+				}
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}))
+			defer server.Close()
+			t.Setenv("ZERO_MODELS_CACHE_PATH", filepath.Join(t.TempDir(), "modelsdev.json"))
+			t.Setenv("ZERO_MODELS_URL", server.URL+"/api.json")
+			t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+			provider, ok := providercatalog.Get(tt.provider)
+			if !ok {
+				t.Fatalf("provider %s is missing from the catalog", tt.provider)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
 
-	models, err := DiscoverCatalog(ctx, provider, config.ProviderProfile{
-		CatalogID: "lmstudio", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: server.URL + "/v1",
-	}, Options{})
-	if got := strings.Join(modelIDs(models), ","); err != nil || got != "qwen-local" {
-		t.Fatalf("models = %q and error %v, want the list of the provider", got, err)
+			models, err := DiscoverCatalog(ctx, provider, config.ProviderProfile{
+				CatalogID: tt.provider, ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: server.URL + "/v1", APIKey: "key",
+			}, Options{})
+			if err != nil || !slices.Contains(modelIDs(models), tt.want) {
+				t.Fatalf("models = %q and error %v, want %s among them", modelIDs(models), err, tt.want)
+			}
+		})
 	}
 }
 

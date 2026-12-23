@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -396,9 +397,12 @@ func TestDiscoverCatalogOpenGatewayDropsRetiredAndKeepsDefault(t *testing.T) {
 		{"id":"xiaomi/mimo-v2.6-pro","name":"MiMo V2.6-Pro","context_window":262144,"supports_tools":true,"status":"active"},
 		{"id":"qwen/qwen-plus","name":"Qwen Plus","context_window":131072,"status":"retired","successor":"qwen/qwen3.7-max"}
 	]}`
+	var mu sync.Mutex
 	var paths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/catalog/v1/models", "/v1/models":
 			_, _ = w.Write([]byte(body))
@@ -432,8 +436,9 @@ func TestDiscoverCatalogOpenGatewayDropsRetiredAndKeepsDefault(t *testing.T) {
 	if !slices.Contains(modelIDs(models), descriptor.DefaultModel) {
 		t.Fatalf("default model %q missing from discovered %v", descriptor.DefaultModel, modelIDs(models))
 	}
-	if strings.Join(paths, ",") != "/v1/models,/catalog/v1/models" {
-		t.Fatalf("requests = %v, want live probe then catalog fetch", paths)
+	slices.Sort(paths) // both are asked at the same time
+	if strings.Join(paths, ",") != "/catalog/v1/models,/v1/models" {
+		t.Fatalf("requests = %v, want one live probe and one catalog fetch", paths)
 	}
 }
 

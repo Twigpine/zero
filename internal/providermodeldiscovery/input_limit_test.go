@@ -11,7 +11,23 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/testutil"
 )
+
+// TestMain keeps the tests away from the developer's own cache, where the
+// models.dev list is. A test that sets ZERO_MODELS_CACHE_PATH still gets its own.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "zero-discovery-tests-*")
+	if err != nil {
+		panic(err)
+	}
+	if _, err := testutil.IsolateUserDirs(dir); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
 
 // useModelList puts a models.dev list on disk for the test. A process keeps the
 // first list it reads, so every test in this package has to use this one.

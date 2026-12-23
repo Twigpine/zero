@@ -289,13 +289,20 @@ var (
 	// waits for that copy and does not start a second download.
 	modelsDevTurn = make(chan struct{}, 1)
 	// modelsDevUnsaved keeps a list that could not be written to its cache
-	// path, so that it is not downloaded again. Guarded by modelsDevTurn.
-	modelsDevUnsaved = map[string][]byte{}
+	// path, so that it is not downloaded again while it is recent. Guarded by
+	// modelsDevTurn.
+	modelsDevUnsaved = map[string]modelsDevCopy{}
 )
+
+type modelsDevCopy struct {
+	data       []byte
+	downloaded time.Time
+}
 
 // refreshModelsDev downloads the list and saves it, unless another caller has
 // done so by the time it is this one's turn. The list is returned when it was
-// downloaded, also when it could not be saved.
+// downloaded, also when it could not be saved. When the download fails, that is
+// the copy from the last time, if it is not on disk.
 func refreshModelsDev(ctx context.Context, path string, maxAge time.Duration) ([]byte, error) {
 	select {
 	case modelsDevTurn <- struct{}{}:
@@ -303,17 +310,22 @@ func refreshModelsDev(ctx context.Context, path string, maxAge time.Duration) ([
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if data := modelsDevUnsaved[path]; data != nil || modelsDevCacheIsFresh(path, maxAge) {
-		return data, nil
+	if modelsDevCacheIsFresh(path, maxAge) {
+		return nil, nil
+	}
+	unsaved := modelsDevUnsaved[path]
+	if unsaved.data != nil && time.Since(unsaved.downloaded) < maxAge {
+		return unsaved.data, nil
 	}
 	data, err := downloadModelsDev(ctx)
 	if err != nil {
-		return nil, err
+		return unsaved.data, err
 	}
 	if err := saveModelsDev(path, data); err != nil {
-		modelsDevUnsaved[path] = data
+		modelsDevUnsaved[path] = modelsDevCopy{data: data, downloaded: time.Now()}
 		return data, err
 	}
+	delete(modelsDevUnsaved, path)
 	return data, nil
 }
 

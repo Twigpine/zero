@@ -140,6 +140,50 @@ func TestModelsDevListKeepsAListItCannotSave(t *testing.T) {
 	}
 }
 
+// A process can run for weeks, so a list that is only in memory gets old too.
+func TestModelsDevListReplacesAnOldListItCouldNotSave(t *testing.T) {
+	folder := filepath.Join(t.TempDir(), "cache")
+	writeAged(t, folder, "", 0) // a file where the folder should be
+	cachePath := filepath.Join(folder, "modelsdev.json")
+	const newer = sampleModelsDev + "\n"
+	answer := sampleModelsDev
+	requests := serveModelsDev(t, cachePath, func(w http.ResponseWriter, r *http.Request) {
+		if answer == "" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(answer))
+	})
+	list := func(step string, want string, wantRequests int32) {
+		t.Helper()
+		if data, err := ModelsDevList(t.Context()); err != nil || string(data) != want {
+			t.Errorf("%s: got %d bytes and error %v, want %d bytes", step, len(data), err, len(want))
+		}
+		if got := requests.Load(); got != wantRequests {
+			t.Errorf("%s: %d requests so far, want %d", step, got, wantRequests)
+		}
+	}
+	list("first use", sampleModelsDev, 1)
+
+	kept := modelsDevUnsaved[cachePath]
+	kept.downloaded = kept.downloaded.Add(-8 * 24 * time.Hour)
+	modelsDevUnsaved[cachePath] = kept
+	answer = ""
+	list("a week later without a network", sampleModelsDev, 2)
+
+	answer = newer
+	if err := os.Remove(folder); err != nil {
+		t.Fatal(err)
+	}
+	list("a week later", newer, 3)
+	if data, err := os.ReadFile(cachePath); err != nil || string(data) != newer {
+		t.Errorf("%d bytes on disk and error %v, want the new list", len(data), err)
+	}
+	if _, still := modelsDevUnsaved[cachePath]; still {
+		t.Error("the old list is still in memory after the new one was saved")
+	}
+}
+
 func TestSavingTheListRemovesOldLeftovers(t *testing.T) {
 	for _, override := range []bool{false, true} {
 		t.Run("chosen folder "+strconv.FormatBool(override), func(t *testing.T) {
