@@ -36,6 +36,9 @@ func (shell shellRuntime) onlyReads(command string, workspaceRoot string, dir st
 		if !KnownSafeCommandSegment(words) || words[0] != commandName(words[0]) || words[0] == "cd" {
 			return false
 		}
+		if words[0] == "git" && !gitWordsOnlyRead(words, env) {
+			return false
+		}
 		names = append(names, words[0])
 	}
 	if !environmentOnlyReads(names, workspaceRoot, dir, env) {
@@ -135,15 +138,143 @@ func folderHasProgram(dir string, names []string) bool {
 	})
 }
 
-// repositoryProgramConfig finds the git config keys and sections that can make a
-// command from the list run a program: the file system monitor, hooks, diff
-// drivers, filters, merge drivers ("git show --remerge-diff" merges again),
-// signature checks, and the transport that fetches objects a partial clone
-// lacks. Included files and the config of a single checkout can hold any of
-// them. A key can follow its section on the same line, and values that look like
-// a key only cost time.
-var repositoryProgramConfig = regexp.MustCompile(`(?i)\[\s*(filter|include)|` +
-	`(^|[\n\]])[\s\x{feff}]*(fsmonitor|hookspath|external|textconv|command|clean|driver|program|promisor|partialclone|worktreeconfig)\b`)
+// harmlessGitOptions are the options of git status, log, diff and show that make git
+// run no other program. It is a list of what is known to be harmless, because git
+// has more of the other kind than anyone remembers: --help runs a viewer that the
+// config names, --alternate-refs a command, and --submodule=diff another git in
+// the folder of a submodule. An option that is missing here only costs time.
+var harmlessGitOptions = regexp.MustCompile(`^(-[0-9]+|-[abcgimpqrstuvwzEFPRW]+|-u(no|normal|all)|-[nU][0-9]*|-[MCB][0-9%]*|-[SGL].*|--(` +
+	strings.Join([]string{
+		// what to show
+		"cached|staged|merge-base|all|branches|tags|remotes|glob|exclude|max-count|skip|since|after|until|before",
+		"author|committer|grep|all-match|invert-grep|regexp-ignore-case|fixed-strings|extended-regexp|perl-regexp",
+		"merges|no-merges|first-parent|follow|left-right|left-only|right-only|cherry|cherry-pick|cherry-mark",
+		"ancestry-path|full-history|simplify-by-decoration|boundary|no-walk|walk-reflogs|diff-filter|pickaxe-all|pickaxe-regex",
+		"untracked-files|ignored|show-stash|ahead-behind|no-ahead-behind|ignore-submodules",
+		// how to show it
+		"oneline|graph|decorate|no-decorate|format|pretty|date|abbrev|no-abbrev|abbrev-commit|no-abbrev-commit|source|parents",
+		"reverse|topo-order|date-order|author-date-order|notes|no-notes|mailmap|no-mailmap",
+		"patch|no-patch|unified|raw|stat|shortstat|numstat|dirstat|summary|compact-summary|patch-with-stat|name-only|name-status",
+		"color|no-color|color-words|word-diff|word-diff-regex|color-moved|no-color-moved|text|binary|full-index|cc",
+		"ignore-all-space|ignore-space-change|ignore-space-at-eol|ignore-cr-at-eol|ignore-blank-lines",
+		"minimal|patience|histogram|diff-algorithm|function-context|inter-hunk-context|relative|no-relative",
+		"find-renames|find-copies|find-copies-harder|renames|no-renames|no-prefix|src-prefix|dst-prefix",
+		"no-ext-diff|no-textconv|check|quiet|exit-code|short|branch|porcelain|long|verbose|column|no-column|null",
+	}, "|") + `)(=.*)?)$`)
+
+// gitWordsOnlyRead reports whether a git command from the list of safe commands has
+// only harmless options and cannot compare the inside of submodules.
+func gitWordsOnlyRead(words []string, env []string) bool {
+	index, subcommand, ok := gitSubcommand(words)
+	if !ok {
+		return false
+	}
+	// These have no patches, and the list of safe commands names all options of branch.
+	if subcommand != "status" && subcommand != "branch" && userComparesSubmodules(env) {
+		return false
+	}
+	for _, word := range words[index+1:] {
+		if word == "--" {
+			break
+		}
+		if !strings.HasPrefix(word, "-") {
+			continue
+		}
+		if subcommand != "branch" && !harmlessGitOptions.MatchString(word) {
+			return false
+		}
+		// These ask about signatures, which another program checks.
+		if strings.Contains(word, "%G") || strings.Contains(word, "%(signature") {
+			return false
+		}
+	}
+	return true
+}
+
+// userComparesSubmodules reports whether the user's own git config can turn on
+// diff.submodule=diff. An older commit can name a repository in the workspace as a
+// submodule that neither the index nor .git knows, and git then runs in that
+// folder, under its config. Included files are not read.
+func userComparesSubmodules(env []string) bool {
+	values := map[string]string{}
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if runtime.GOOS == "windows" {
+			key = strings.ToUpper(key)
+		}
+		values[key] = value
+	}
+	var files []string
+	if folder := values["XDG_CONFIG_HOME"]; folder != "" {
+		files = append(files, filepath.Join(folder, "git", "config"))
+	}
+	// Without HOME git looks for the other two on Windows.
+	for _, home := range []string{values["HOME"], values["HOMEDRIVE"] + values["HOMEPATH"], values["USERPROFILE"]} {
+		if home != "" {
+			files = append(files, filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git", "config"))
+		}
+	}
+	for _, file := range files {
+		config, err := os.ReadFile(file)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		config = bytes.ToLower(config)
+		if err != nil || bytes.Contains(config, []byte("submodule")) || bytes.Contains(config, []byte("[include")) {
+			return true
+		}
+	}
+	return false
+}
+
+// harmlessGitConfig are the keys that git itself, the tools around it and people
+// usually put into the config of a repository, by section. None of them makes a
+// command from the list run a program. Many others do: the file system monitor,
+// hooks, diff and merge drivers, filters, signature checks, included files.
+var harmlessGitConfig = map[string][]string{
+	"core": {"repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "symlinks",
+		"precomposeunicode", "autocrlf", "eol", "safecrlf", "longpaths", "untrackedcache", "sparsecheckout", "sparsecheckoutcone"},
+	// Makes git read config.worktree too, see repositoryNamesNoProgram.
+	"extensions": {"worktreeconfig"},
+	"remote":     {"url", "pushurl", "fetch", "tagopt", "prune", "gh-resolved"},
+	"branch": {"remote", "merge", "rebase", "pushremote", "description", "vscode-merge-base", "gh-merge-base",
+		"github-pr-owner-number"},
+	"user":   {"name", "email", "signingkey"},
+	"commit": {"gpgsign"},
+	"pull":   {"rebase", "ff"},
+	"push":   {"default", "autosetupremote", "followtags"},
+	"fetch":  {"prune"},
+	"rerere": {"enabled", "autoupdate"},
+	"gc":     {"auto"},
+	"http":   {"extraheader"},
+	"lfs":    {"repositoryformatversion", "access", "locksverify"},
+}
+
+var (
+	gitConfigSection = regexp.MustCompile(`^\[([A-Za-z]+)([ \t]+"([^"\\]|\\.)*")?\]$`)
+	gitConfigKey     = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9-]*)[ \t]*(=(.*[^\\])?)?$`)
+)
+
+// harmlessConfig reports whether a repository config has only harmless keys. It
+// reads the usual layout, with one section or key on a line, and refuses the rest.
+func harmlessConfig(config []byte) bool {
+	var keys []string
+	for line := range strings.SplitSeq(string(config), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if section := gitConfigSection.FindStringSubmatch(line); section != nil {
+			keys = harmlessGitConfig[strings.ToLower(section[1])]
+			continue
+		}
+		key := gitConfigKey.FindStringSubmatch(line)
+		if key == nil || !slices.Contains(keys, strings.ToLower(key[1])) {
+			return false
+		}
+	}
+	return true
+}
 
 // gitlinkMode is how the index stores the mode of a submodule, 0160000. git
 // status and git diff run git in every submodule, under that repository's own
@@ -169,14 +300,19 @@ func repositoryNamesNoProgram(dir string) bool {
 	case !errors.Is(err, fs.ErrNotExist):
 		return false
 	}
-	// Without these git does not take the folder and goes on to the one above.
+	// Without these git does not take the folder and goes on to the one above. The dot
+	// asks for the permission to go into them, as git does.
 	for _, name := range []string{"objects", "refs"} {
-		if _, err := os.Stat(filepath.Join(commonDir, name)); err != nil {
+		if _, err := os.Stat(filepath.Join(commonDir, name) + string(filepath.Separator) + "."); err != nil {
 			return false
 		}
 	}
 	config, err := os.ReadFile(filepath.Join(commonDir, "config"))
-	if err != nil || repositoryProgramConfig.Match(config) {
+	if err != nil || !harmlessConfig(config) {
+		return false
+	}
+	config, err = os.ReadFile(filepath.Join(gitDir, "config.worktree"))
+	if !errors.Is(err, fs.ErrNotExist) && (err != nil || !harmlessConfig(config)) {
 		return false
 	}
 	// The only hook these commands can run: git status and git diff write the
@@ -202,6 +338,20 @@ func repositoryNamesNoProgram(dir string) bool {
 	return !bytes.Contains(index, gitlinkMode)
 }
 
+// gitHead is what a HEAD has to hold. With anything else git does not take the
+// folder and goes on to the one above. It also takes a link to a ref, which only
+// very old repositories have.
+var gitHead = regexp.MustCompile(`^(ref:\s*refs/\S+|[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\s*$`)
+
+func validGitHead(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	head, err := os.ReadFile(path)
+	return err == nil && gitHead.Match(head)
+}
+
 // repositoryFolder finds the .git folder for dir the way git does.
 func repositoryFolder(dir string) (string, bool) {
 	dir, err := filepath.EvalSymlinks(dir)
@@ -223,8 +373,7 @@ func repositoryFolder(dir string) (string, bool) {
 			}
 		}
 		if err == nil {
-			_, err = os.Stat(filepath.Join(gitDir, "HEAD"))
-			return gitDir, err == nil
+			return gitDir, validGitHead(filepath.Join(gitDir, "HEAD"))
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return "", false

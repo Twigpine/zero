@@ -29,9 +29,12 @@ func putFile(t *testing.T, content string, parts ...string) {
 	}
 }
 
-const plainGitConfig = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n" +
-	"[remote \"origin\"]\n\turl = https://example.com/include/command.git\n" +
-	"[branch \"fix/external\"]\n\tremote = origin\n\tmerge = refs/heads/fix/external\n"
+const plainGitConfig = "# what git, an editor and a server that runs tests write\n[core]\n\trepositoryformatversion = 0\n" +
+	"\tfileMode = false\r\n\tbare = false\r\n\tlogallrefupdates = true\n\tsymlinks = false\n\tignorecase = true\n" +
+	"[remote \"origin\"]\n\turl = https://example.com/include/command.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n" +
+	"[branch \"fix/external\"]\n\tremote = origin\n\tmerge = refs/heads/fix/external\n\tvscode-merge-base = origin/main\n\n" +
+	"[user]\n\tname = A \"quoted\" name ; and a comment\n\temail=a@example.com\n[gc]\n\tauto = 0\n" +
+	"[http \"https://example.com/\"]\n\textraheader = AUTHORIZATION: basic x\n"
 
 // newTestRepository lays out what git needs to take dir as a repository.
 func newTestRepository(t *testing.T, dir string, config string) {
@@ -52,11 +55,17 @@ func TestOnlyReadsLooksAtTheWords(t *testing.T) {
 	accepted := []string{
 		"git status", "git status --short", "git --no-pager log --oneline -5", "git diff HEAD~1 -- go.mod",
 		"git status && git diff --stat", "git log -3 | rg fix", "rg -n needle internal", "echo ok",
+		"git status -sb", "git status --porcelain=v1 -uno", "git log -p --follow --since=2026-01-01 -- go.mod", "git log -n 5 -Sneedle",
+		"git log --graph --all --decorate --date=short", "git show --stat --format=fuller HEAD", "git show -U5 -w --word-diff",
+		"git diff --cached --name-only --diff-filter=ACM", "git diff -M90 main...HEAD", "git branch -a --list", "git log -- --help",
 	}
 	refused := []string{
 		"git", "git commit", "git fetch", "git diff --output=out", "git -c core.fsmonitor=./hook status", "./git status",
 		"git status > out", "git status &", "rg --pre=./hook needle", "cd sub && git status", "cd sub",
 		"GIT_DIR=other git status", "GIT status", "git.exe status", "go vet ./...", "echo $(touch made)",
+		// Options that make git run a viewer, a command, or git in the folder of a submodule.
+		"git status --help", "git log --alternate-refs", "git diff --submodule=diff HEAD~1", "git log -p --submodule", "git show --ext-diff",
+		"git show --textconv", "git show --remerge-diff", "git log --diff-merges=remerge", "git log --show-signature", "git log --made-up",
 	}
 	if runtime.GOOS != "windows" {
 		accepted = append(accepted, "ls -la", "cat go.mod | head -5", "git status; git diff")
@@ -71,6 +80,14 @@ func TestOnlyReadsLooksAtTheWords(t *testing.T) {
 		for _, command := range refused {
 			if shell.onlyReads(command, root, root, env) {
 				t.Errorf("%s: %q is taken as a command that only reads", shell.Kind, command)
+			}
+		}
+	}
+	// On Windows a percent sign is refused before the options are looked at.
+	for format, want := range map[string]bool{"%h %s": true, "%h %G?": false, "%GS": false, "%(refname)": true, "%(signature)": false} {
+		for _, subcommand := range []string{"log", "branch"} {
+			if got := gitWordsOnlyRead([]string{"git", subcommand, "--format=" + format}, env); got != want {
+				t.Errorf("git %s with the format %q only reads: %v, want %v", subcommand, format, got, want)
 			}
 		}
 	}
@@ -107,6 +124,11 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 	newTestRepository(t, root, plainGitConfig)
 	safePath := "PATH=" + t.TempDir()
 	list := func(entries ...string) string { return strings.Join(entries, string(filepath.ListSeparator)) }
+	home := func(parts ...string) string {
+		folder := t.TempDir()
+		putFile(t, parts[0], append([]string{folder}, parts[1:]...)...)
+		return folder
+	}
 	for _, testCase := range []struct {
 		command string
 		env     []string
@@ -120,6 +142,12 @@ func TestOnlyReadsLooksAtTheEnvironment(t *testing.T) {
 		{"rg needle", []string{safePath, "GIT_DIR=other"}, true},
 		{"rg needle", []string{safePath, "RIPGREP_CONFIG_PATH=rgrc"}, false},
 		{"git status", []string{safePath, "RIPGREP_CONFIG_PATH=rgrc"}, true},
+		{"git diff", []string{safePath, "HOME=" + home("[user]\n\tname = A\n[filter \"lfs\"]\n\tprocess = git-lfs\n", ".gitconfig")}, true},
+		{"git diff", []string{safePath, "HOME=" + home("[diff]\n\tSubmodule = diff\n", ".gitconfig")}, false},
+		{"git show", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".config", "git", "config")}, false},
+		{"git log -p", []string{safePath, "XDG_CONFIG_HOME=" + home("[includeIf \"gitdir:/\"]\n\tpath = more\n", "git", "config")}, false},
+		{"git diff", []string{safePath, "USERPROFILE=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, false},
+		{"git status", []string{safePath, "HOME=" + home("[diff]\n\tsubmodule = diff\n", ".gitconfig")}, true},
 		{"git status", []string{"PATH="}, false},
 		{"git status", []string{list(safePath, "tools")}, false},
 		{"git status", []string{list(safePath, ".")}, false},
@@ -159,9 +187,16 @@ func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
 		"[gpg]\n\tprogram = ./hook\n",
 		"[include]\n\tpath = ../extra\n",
 		"[includeIf \"gitdir:/\"]\n\tpath = ../extra\n",
-		"[extensions]\n\tworktreeConfig = true\n",
 		"[extensions]\n\tpartialClone = origin\n",
 		"[remote \"origin\"]\n\tpromisor = true\n",
+		"[core]\n\talternateRefsCommand = ./hook\n",
+		"[man]\n\tviewer = x\n[man \"x\"]\n\tcmd = ./hook\n",
+		"[diff]\n\tsubmodule = diff\n",
+		"[log]\n\tshowSignature = true\n",
+		"[made]\n\tup = true\n",
+		"[core]\n\tbare = false \\\n\tfsmonitor = ./hook\n",
+		"[core \"x\"] fsmonitor = ./hook\n",
+		"[core]\n\tbare\u0000 = false\n",
 	} {
 		root := t.TempDir()
 		newTestRepository(t, root, plainGitConfig+config)
@@ -175,10 +210,17 @@ func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
 		"a submodule":                    func(root string) { putFile(t, "DIRC\x00\x00\xe0\x00", root, ".git", "index") },
 		"a submodule of an older commit": func(root string) { putFile(t, "", root, ".git", "modules", "sub", "HEAD") },
 		"an index in two files":          func(root string) { putFile(t, "DIRC", root, ".git", "sharedindex.0123abcd") },
-		"no HEAD":                        func(root string) { _ = os.Remove(filepath.Join(root, ".git", "HEAD")) },
-		"no objects":                     func(root string) { _ = os.Remove(filepath.Join(root, ".git", "objects")) },
-		"no config":                      func(root string) { _ = os.Remove(filepath.Join(root, ".git", "config")) },
-		"no repository":                  func(root string) { _ = os.RemoveAll(filepath.Join(root, ".git")) },
+		"a hook for one checkout": func(root string) {
+			putFile(t, plainGitConfig+"[extensions]\n\tworktreeConfig = true\n", root, ".git", "config")
+			putFile(t, "[core]\n\tfsmonitor = ./hook\n", root, ".git", "config.worktree")
+		},
+		"no HEAD":                     func(root string) { _ = os.Remove(filepath.Join(root, ".git", "HEAD")) },
+		"an empty HEAD":               func(root string) { putFile(t, "", root, ".git", "HEAD") },
+		"a HEAD that is not a ref":    func(root string) { putFile(t, "ref: heads/main\n", root, ".git", "HEAD") },
+		"a HEAD that is not a commit": func(root string) { putFile(t, strings.Repeat("a", 39)+"\n", root, ".git", "HEAD") },
+		"no objects":                  func(root string) { _ = os.Remove(filepath.Join(root, ".git", "objects")) },
+		"no config":                   func(root string) { _ = os.Remove(filepath.Join(root, ".git", "config")) },
+		"no repository":               func(root string) { _ = os.RemoveAll(filepath.Join(root, ".git")) },
 		"a link to a missing .git folder": func(root string) {
 			_ = os.RemoveAll(filepath.Join(root, ".git"))
 			putFile(t, "gitdir: gone\n", root, ".git")
@@ -188,8 +230,11 @@ func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
 		newTestRepository(t, root, plainGitConfig)
 		putFile(t, "DIRC\x00\x00\x81\xa4", root, ".git", "index")
 		putFile(t, "", root, ".git", "hooks", "pre-commit")
-		if !onlyReads(root, root) {
-			t.Fatal("git status in a plain repository is not taken as a command that only reads")
+		for _, head := range []string{strings.Repeat("0a", 20) + "\n", strings.Repeat("0a", 32) + "\n", "ref: refs/heads/main\n"} {
+			putFile(t, head, root, ".git", "HEAD")
+			if !onlyReads(root, root) {
+				t.Fatalf("git status in a plain repository with the HEAD %q is not taken as a command that only reads", head)
+			}
 		}
 		change(root)
 		if onlyReads(root, root) {
@@ -197,8 +242,16 @@ func TestOnlyReadsLooksAtTheRepository(t *testing.T) {
 		}
 	}
 
-	// The repository above the folder counts, but not when a nearer one is there.
+	// Many repositories have a config for each checkout, and it is usually as plain.
 	root := t.TempDir()
+	newTestRepository(t, root, plainGitConfig+"[extensions]\n\tworktreeConfig = true\n")
+	putFile(t, "[core]\n\tsparseCheckout = true\n", root, ".git", "config.worktree")
+	if !onlyReads(root, root) {
+		t.Error("a repository with a harmless config for one checkout is refused")
+	}
+
+	// The repository above the folder counts, but not when a nearer one is there.
+	root = t.TempDir()
 	sub := filepath.Join(root, "sub", "folder")
 	newTestRepository(t, root, "[core]\n\tfsmonitor = ./hook\n")
 	putFile(t, "", sub, "file")
