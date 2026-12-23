@@ -545,6 +545,20 @@ func TestStreamCompletionEmitsStreamErrorObject(t *testing.T) {
 	}
 }
 
+// A stream error has no status of its own, so its type has to say that it is a
+// rate limit. The message alone reads like a prompt that is too long.
+func TestStreamCompletionClassifiesStreamRateLimit(t *testing.T) {
+	t.Parallel()
+	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSSEEvent(w, "error", `{"type":"error","error":{"type":"rate_limit_error","message":"Too many tokens in the last minute"}}`)
+	})
+
+	events := collectProviderEvents(t, provider)
+	if len(events) != 1 || events[0].Error != "rate limit error: Too many tokens in the last minute" {
+		t.Fatalf("events = %#v, want one rate limit error", events)
+	}
+}
+
 func TestStreamCompletionRejectsMalformedHistoryBeforeDispatch(t *testing.T) {
 	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {

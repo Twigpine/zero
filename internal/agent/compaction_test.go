@@ -698,6 +698,10 @@ func TestIsContextLimitError(t *testing.T) {
 		"prompt is too long: 250000 tokens > 200000 maximum",
 		"Please reduce the length of the messages",
 		"input length and `max_tokens` exceed context limit",
+		"The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).",
+		"Request exceeds the maximum allowed number of bytes",
+		"Request exceeds the maximum size",
+		"The request body exceeds the maximum size of 4194304 bytes",
 	}
 	for _, message := range positives {
 		if !isContextLimitError(message) {

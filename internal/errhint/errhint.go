@@ -44,13 +44,62 @@ var providerMarkers = []string{
 	"provider stream error:",
 }
 
+// contextLimitTexts are the ways providers say that a prompt does not fit the
+// model. TestRunCompactsOnDocumentedContextErrors in internal/agent names the source
+// of the provider-specific ones.
+var contextLimitTexts = []string{
+	"context length",
+	"context window",
+	"context_length_exceeded",
+	"maximum context",
+	"context limit",
+	"prompt is too long",
+	"too many tokens",
+	"reduce the length of the messages",
+	"input is too long",
+	"input token length too long",
+	"exceeded model token limit",
+	"exceeds the available context size",
+	"context size has been exceeded",
+	"prompt too long",
+	"maximum prompt length",
+	"range of input length should be",
+	"must be smaller than max_model_seq_len",
+}
+
+// IsContextLimit reports whether a provider error says that the prompt does not
+// fit the model. Compaction, the retries and the hints all ask this one function.
+//
+// An error the provider layer already classified as something else is not one,
+// whatever it says. A rate limit can read almost the same: "Too many tokens,
+// please wait before trying again."
+func IsContextLimit(message string) bool {
+	m := strings.ToLower(message)
+	if containsAny(m, "auth error:", "rate limit", "rate_limit", "please wait") {
+		return false
+	}
+	if containsAny(m, contextLimitTexts...) {
+		return true
+	}
+	// "The input token count (1196265) exceeds the maximum number of tokens allowed
+	// (1048576)." An image, the number of tools and the requested output can exceed
+	// a maximum too, and a shorter conversation does not help with those. It does
+	// help when the request has too many bytes.
+	return strings.Contains(m, "exceeds the maximum") &&
+		containsAny(m, "token", "input length", "prompt length", "number of bytes",
+			"request exceeds the maximum size", "request size", "request body") &&
+		!containsAny(m, "image", "output token", "completion token", "max_tokens", "max_new_tokens",
+			"max_output_tokens", "max_completion_tokens", "maxoutputtokens")
+}
+
 // Classify buckets err by scanning its message for known signatures. It is a
 // deliberately conservative string heuristic — the provider layer has already
 // discarded the numeric HTTP status by the time the error reaches a UI surface,
 // so the message is all we have. It first gates on a provider-origin marker (see
 // providerMarkers) so local failures never draw a provider hint, then sub-classifies.
 // Order matters: more specific signatures are tested before broader ones (e.g.
-// "context length" as overflow before the generic "timeout" as connectivity).
+// "context length" as overflow before the generic "timeout" as connectivity, and
+// before the status codes, which can be part of a token count like 131,429).
 func Classify(err error) Category {
 	if err == nil {
 		return Unknown
@@ -62,15 +111,14 @@ func Classify(err error) Category {
 	switch {
 	case strings.Contains(m, "rate limit error: local rpm limit for"):
 		return LocalRPM
+	case IsContextLimit(m):
+		return ContextOverflow
 	case containsAny(m, "auth error:", "unauthorized", "api key", "api_key", "invalid_api_key",
 		"authentication", "permission denied", "forbidden") || containsStatusCode(m, "401", "403"):
 		return Auth
-	case containsAny(m, "rate limit", "rate_limit", "too many requests", "quota",
+	case containsAny(m, "rate limit", "rate_limit", "too many requests", "too many tokens", "quota",
 		"resource_exhausted", "overloaded") || containsStatusCode(m, "429", "529"):
 		return RateLimit
-	case containsAny(m, "context length", "context window", "maximum context", "context_length_exceeded",
-		"too many tokens", "prompt is too long", "reduce the length", "maximum context length"):
-		return ContextOverflow
 	case containsAny(m, "model not found", "model_not_found", "does not exist", "unknown model",
 		"no such model", "unsupported model", "invalid model", "model is not"):
 		return ModelNotFound

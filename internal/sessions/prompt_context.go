@@ -3,6 +3,7 @@ package sessions
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -22,19 +23,25 @@ const (
 )
 
 // promptContextLines renders the events a continued session starts from. Every
-// event gets one line. The room that is left goes to the full text of messages
-// that do not fit on theirs: the /compact summary first, because it stands for
-// everything before it, then the user's messages, then the assistant's, newest
-// first.
+// event gets one line, and when they do not all fit, one line says how many
+// earlier ones are missing. The room that is left goes to the full text of
+// messages that do not fit on theirs: the /compact summary first, because it
+// stands for everything before it, then the user's messages, then the
+// assistant's, newest first.
 //
 // Messages get no more than a quarter of the model's window. A token is about
 // four bytes, so that is one byte for each token of the window.
 func promptContextLines(events []Event, contextWindow int) []string {
-	lines := make([]string, len(events))
 	room := promptContextBytes
 	if contextWindow > 0 {
 		room = min(room, contextWindow)
 	}
+	newest := -1
+	if index := newestSummary(events); index >= 0 {
+		newest = events[index].Sequence
+	}
+	events, leftOut := promptContextEvents(events, room)
+	lines := make([]string, len(events))
 	for i, event := range events {
 		lines[i] = contextLine(event)
 		room -= len(lines[i])
@@ -42,6 +49,9 @@ func promptContextLines(events []Event, contextWindow int) []string {
 	for _, wanted := range []string{contextSummary, contextUser, contextAssistant} {
 		for i := len(events) - 1; i >= 0; i-- {
 			kind, header, text := fullContextText(events[i])
+			if kind == contextSummary && events[i].Sequence != newest {
+				kind = contextAssistant // an older one must not take the newest one's room
+			}
 			if kind != wanted {
 				continue
 			}
@@ -54,7 +64,46 @@ func promptContextLines(events []Event, contextWindow int) []string {
 			lines[i] = full
 		}
 	}
+	if leftOut > 0 {
+		// After the summary, so that the unchanged beginning includes it.
+		at := 0
+		if events[0].Type == EventCompaction {
+			at = 1
+		}
+		lines = slices.Insert(lines, at, fmt.Sprintf("- [%d earlier events are left out here, so this is not the whole conversation]", leftOut))
+	}
 	return lines
+}
+
+// newestSummary returns the index of the summary that stands for everything
+// before it, or -1. A compacted session is read with its newest summary first,
+// see RehydrateEvents, and an older one can follow among the events that were
+// recent when the newest was written. In a raw log the newest is the last one.
+func newestSummary(events []Event) int {
+	newest := -1
+	for index, event := range events {
+		if event.Type != EventCompaction {
+			continue
+		}
+		if _, err := decodeCompactionPayload(event); err != nil {
+			continue
+		}
+		if index == 0 {
+			return 0
+		}
+		newest = index
+	}
+	return newest
+}
+
+// summarySize is how much of room to set aside for a summary: its whole text, up
+// to what one message may take and up to half of the room.
+func summarySize(event Event, room int) int {
+	_, header, text := fullContextText(event)
+	if text == "" {
+		return len(contextLine(event))
+	}
+	return len(header) + min(len(text), maxContextMessageBytes, room/2)
 }
 
 const (
