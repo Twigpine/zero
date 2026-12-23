@@ -9,7 +9,10 @@
 // of dumping an identical red blob for every failure mode.
 package errhint
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // Category buckets a provider/model failure into a small set of classes that each
 // map to a distinct recovery action.
@@ -73,6 +76,8 @@ var contextLimitTexts = []string{
 	"must be smaller than max_model_seq_len",
 }
 
+var namedStatus429 = regexp.MustCompile(`(status|code|http|error)\W{0,4}429\b|\(429\)`)
+
 // IsContextLimit reports whether a provider error says that the prompt does not
 // fit the model. Compaction, the retries and the hints all ask this one function.
 //
@@ -88,8 +93,8 @@ func IsContextLimit(message string) bool {
 		return true
 	}
 	// This one alone can mean the prompt or the tokens per minute. A status 429 next to
-	// it says which.
-	if strings.Contains(m, "too many tokens") && !containsStatusCode(m, "429") {
+	// it says which. A number after it can also be how many tokens there are.
+	if before, after, found := strings.Cut(m, "too many tokens"); found && !containsStatusCode(before, "429") && !namedStatus429.MatchString(after) {
 		return true
 	}
 	// "The input token count (1196265) exceeds the maximum number of tokens allowed
