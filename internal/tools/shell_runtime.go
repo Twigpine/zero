@@ -71,7 +71,7 @@ var (
 // rather than a cmd.exe-native command, and so fail under the write-restricted
 // Windows sandbox (#458). Every Windows MSYS-detection path (the preflight
 // command scan below, the exported MsysProneCommandName, and the
-// known-safe-segment guard in internal/agent/command_prefix.go) derives from
+// known-safe-segment guard in shell_safe_commands.go) derives from
 // this one set, so they cannot drift out of sync with each other.
 var windowsMsysProneNames = map[string]bool{
 	"cat": true, "cut": true, "expr": true, "grep": true, "head": true,

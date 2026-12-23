@@ -158,6 +158,19 @@ func (dispatcher *Dispatcher) HasHooks() bool {
 	return slices.ContainsFunc(dispatcher.config.Hooks, func(hook Definition) bool { return hook.Enabled })
 }
 
+// WatchesTool reports whether a hook runs before or after calls of the tool.
+func (dispatcher *Dispatcher) WatchesTool(toolName string) bool {
+	if dispatcher == nil {
+		return false
+	}
+	for _, event := range []Event{EventBeforeTool, EventAfterTool} {
+		if len(Select(dispatcher.config, SelectInput{Event: event, ToolName: toolName})) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Dispatch runs every enabled hook configured for the input event (and matcher,
 // for tool events). It returns once all hooks have run, or early if a blocking
 // hook vetoes the action.

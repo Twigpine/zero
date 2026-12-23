@@ -542,3 +542,20 @@ func TestDispatchBeforeToolFailsClosedWhenHookTimesOut(t *testing.T) {
 		t.Fatalf("Reason = %q, want a timeout reason", outcome.Reason)
 	}
 }
+
+func TestWatchesTool(t *testing.T) {
+	watches := func(enabled bool, hook Definition) bool {
+		hook.ID, hook.Command, hook.Enabled = "h1", "note", true
+		return NewDispatcher(DispatcherOptions{Config: Config{Enabled: enabled, Hooks: []Definition{hook}}}).WatchesTool("bash")
+	}
+	if (*Dispatcher)(nil).WatchesTool("bash") {
+		t.Error("no dispatcher watches a tool")
+	}
+	if !watches(true, Definition{Event: EventBeforeTool}) || !watches(true, Definition{Event: EventAfterTool, Matcher: "bash"}) {
+		t.Error("a hook on tool calls is not seen")
+	}
+	if watches(false, Definition{Event: EventBeforeTool}) || watches(true, Definition{Event: EventSessionStart}) ||
+		watches(true, Definition{Event: EventBeforeTool, Matcher: "read_file"}) {
+		t.Error("a hook that never runs for bash is taken as one that does")
+	}
+}

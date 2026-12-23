@@ -71,6 +71,10 @@ func execCommandArg(args map[string]any) (string, error) {
 	return aliasedStringArg(args, []string{"cmd", "command", "script", "shell"}, "", true, false)
 }
 
+func execWorkdirArg(args map[string]any) (string, error) {
+	return aliasedStringArg(args, []string{"workdir", "cwd", "dir", "directory"}, ".", false, true)
+}
+
 func NewExecCommandTool(workspaceRoot string, manager *execSessionManager) Tool {
 	return NewScopedExecCommandTool(workspaceRoot, nil, manager)
 }
@@ -109,7 +113,8 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 				Reason:          "Shell commands can read, write, or execute programs.",
 				AdvertiseInAuto: true,
 			},
-			// PTY/shell session — never concurrent.
+			// PTY/shell session, so not concurrent. See CapabilitiesForArgs for the
+			// commands that only read.
 			capabilities: ToolCapabilities{Effect: EffectInteractive, ThreadSafe: false, ResourceKeys: processResourceKeys},
 		},
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
@@ -117,6 +122,16 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 		manager:       manager,
 		shell:         sandboxShell,
 	}
+}
+
+func (tool execCommandTool) CapabilitiesForArgs(args map[string]any) ToolCapabilities {
+	command, commandErr := execCommandArg(args)
+	workdir, workdirErr := execWorkdirArg(args)
+	tty, ttyErr := boolArg(args, "tty", false)
+	if commandErr != nil || workdirErr != nil || ttyErr != nil || tty {
+		return tool.Capabilities()
+	}
+	return tool.shell().callCapabilities(tool.Capabilities(), command, tool.workspaceRoot, workdir, args)
 }
 
 func (tool execCommandTool) withShell(shell func() shellRuntime) Tool {
@@ -170,7 +185,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	if err != nil {
 		return errorResult("Error: Invalid arguments for exec_command: " + err.Error())
 	}
-	workdir, err := aliasedStringArg(args, []string{"workdir", "cwd", "dir", "directory"}, ".", false, true)
+	workdir, err := execWorkdirArg(args)
 	if err != nil {
 		return errorResult("Error: Invalid arguments for exec_command: " + err.Error())
 	}
@@ -240,6 +255,8 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 		},
 		Request: executionRequest, CommandText: commandText, RelativeCwd: relativeCwd,
 		TTY: ttyRequested, Metadata: meta,
+		// A terminal gives git a pager, which can be any program.
+		OnlyReads: !ttyRequested && shell.onlyReads(commandText, tool.workspaceRoot, absoluteCwd, command.Env),
 		AfterWait: func() []byte {
 			blocks := monitor.Stop()
 			if len(blocks) == 0 {

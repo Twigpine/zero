@@ -75,6 +75,15 @@ func NewScopedBashTool(workspaceRoot string, scope PathScope) Tool {
 	}
 }
 
+func (tool bashTool) CapabilitiesForArgs(args map[string]any) ToolCapabilities {
+	command, commandErr := bashCommandArg(args)
+	cwd, cwdErr := stringArg(args, "cwd", ".", false)
+	if commandErr != nil || cwdErr != nil {
+		return tool.Capabilities()
+	}
+	return tool.shell().callCapabilities(tool.Capabilities(), command, tool.workspaceRoot, cwd, args)
+}
+
 func (tool bashTool) withShell(shell func() shellRuntime) Tool {
 	tool.shell = shell
 	return tool
@@ -168,7 +177,11 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	defer plan.Cleanup()
 	addSandboxMeta(meta, plan)
 	executionRequest := execExecutionRequest(command, plan, absoluteCwd, false)
-	changeObserver := execution.NewChangeObserver(plan.WorkspaceRoot)
+	// A nil observer reports no changes.
+	var changeObserver *execution.ChangeObserver
+	if !shell.onlyReads(commandText, tool.workspaceRoot, absoluteCwd, command.Env) {
+		changeObserver = execution.NewChangeObserver(plan.WorkspaceRoot)
+	}
 
 	// Bound the capture so a command with runaway output (`cat huge.log`, `yes`)
 	// can't grow Zero's memory before truncation: only the head+tail each stream
