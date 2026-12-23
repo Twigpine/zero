@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -14,6 +15,7 @@ import (
 )
 
 type commandTree struct {
+	mu            sync.Mutex // keeps cancel from using a job that close has closed
 	job           windows.Handle
 	processHandle windows.Handle
 	contained     bool
@@ -38,7 +40,7 @@ func (tree *commandTree) attach(process *os.Process) error {
 		return nil
 	}
 	handle, err := windows.OpenProcess(
-		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_SUSPEND_RESUME,
 		false,
 		uint32(process.Pid),
 	)
@@ -53,18 +55,25 @@ func (tree *commandTree) attach(process *os.Process) error {
 		return fmt.Errorf("assign suspended command process to job: %w", err)
 	}
 	tree.contained = true
-	return resumeProcess(uint32(process.Pid))
+	if err := resumeProcess(handle); err != nil {
+		return resumeProcessThread(uint32(process.Pid))
+	}
+	return nil
 }
 
 func (tree *commandTree) cancel() error {
 	<-tree.ready
-	if tree.contained {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	if tree.contained && tree.job != 0 {
 		return windows.TerminateJobObject(tree.job, 1)
 	}
 	return nil
 }
 
 func (tree *commandTree) close() (err error) {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 	if tree.job != 0 {
 		err = errors.Join(err, windows.CloseHandle(tree.job))
 		tree.job = 0
@@ -78,7 +87,24 @@ func (tree *commandTree) close() (err error) {
 
 var assignCommandProcessToJob = windows.AssignProcessToJobObject
 
-func resumeProcess(pid uint32) (err error) {
+var ntResumeProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
+
+// resumeProcess lets a suspended process run. NtResumeProcess is not a
+// documented call, so the caller falls back to resumeProcessThread.
+var resumeProcess = func(process windows.Handle) error {
+	if err := ntResumeProcess.Find(); err != nil {
+		return err
+	}
+	if status, _, _ := ntResumeProcess.Call(uintptr(process)); status != 0 {
+		return windows.NTStatus(status)
+	}
+	return nil
+}
+
+// resumeProcessThread does the same with documented calls. Windows can only
+// list the threads of all processes together, which takes tens of milliseconds
+// on a desktop with many programs open.
+var resumeProcessThread = func(pid uint32) (err error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
 		return err
