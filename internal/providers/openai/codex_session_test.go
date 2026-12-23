@@ -413,7 +413,48 @@ func TestCodexTurnSessionReportsWebSocketIdleTimeout(t *testing.T) {
 	}
 }
 
+// The caller reads the last event of an answer a moment before the session is free
+// again. A request sent in that moment waits instead of ending the run.
+func TestCodexTurnSessionStreamWaitsForTheOneBefore(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer connection.CloseNow()
+		for {
+			if _, _, err := connection.Read(request.Context()); err != nil {
+				return
+			}
+			<-release
+			writeWebSocketEvents(request.Context(), connection, codexText, codexDone)
+		}
+	}))
+	defer server.Close()
+	session := openCodexSession(t, newCodexSessionTestProvider(t, server))
+	defer session.Close()
+
+	first, err := session.Stream(t.Context(), codexHello)
+	if err != nil {
+		t.Fatalf("first Stream: %v", err)
+	}
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	second, err := session.Stream(t.Context(), codexHello)
+	if err != nil {
+		t.Fatalf("second Stream: %v", err)
+	}
+	for name, stream := range map[string]<-chan zeroruntime.StreamEvent{"first": first, "second": second} {
+		if collected := zeroruntime.CollectStream(t.Context(), stream); collected.Text == "" || collected.Error != "" {
+			t.Errorf("%s stream: text = %q, error = %q, want an answer", name, collected.Text, collected.Error)
+		}
+	}
+}
+
 func TestCodexTurnSessionRejectsOverlappingStreams(t *testing.T) {
+	previous := streamEndWait
+	streamEndWait = 50 * time.Millisecond
+	defer func() { streamEndWait = previous }()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once

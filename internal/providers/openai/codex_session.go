@@ -30,6 +30,10 @@ const (
 
 var errCodexTurnSessionBusy = errors.New("codex turn session already has an active stream")
 
+// streamEndWait bounds how long a request waits for the stream before it to end. The
+// caller has the last event of that stream a moment before the session is free again.
+var streamEndWait = 5 * time.Second
+
 // NewCodexTurnSessionProvider enables one Responses WebSocket connection for
 // each agent run. The session falls back to the existing HTTP/SSE provider when
 // the endpoint cannot upgrade or loses its response chain.
@@ -70,7 +74,7 @@ type codexTurnSession struct {
 	lastRequest    *responsesRequest
 	lastResponseID string
 	lastOutput     []inputItem
-	streamActive   bool
+	streamDone     chan struct{} // open while a stream runs, otherwise nil
 
 	prewarmOnce sync.Once
 	prewarmDone chan struct{}
@@ -116,16 +120,27 @@ func (session *codexTurnSession) Stream(ctx context.Context, request zeroruntime
 	}
 
 	session.mu.Lock()
-	if session.streamActive {
+	if previous := session.streamDone; previous != nil {
 		session.mu.Unlock()
-		return nil, errCodexTurnSessionBusy
+		select {
+		case <-previous:
+		case <-time.After(streamEndWait):
+			return nil, errCodexTurnSessionBusy
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		session.mu.Lock()
+		if session.streamDone != nil {
+			session.mu.Unlock()
+			return nil, errCodexTurnSessionBusy
+		}
 	}
 	if session.webSocketOff || session.connection == nil {
 		session.mu.Unlock()
 		trace.FromContext(ctx).Counter(trace.CounterResponsesHTTPFallback, 1)
 		return session.provider.StreamCompletion(ctx, request)
 	}
-	session.streamActive = true
+	session.streamDone = make(chan struct{})
 	connection := session.connection
 	wireRequest := *fullRequest
 	wireRequest.Type = responsesWebSocketRequest
@@ -157,7 +172,8 @@ func (session *codexTurnSession) Stream(ctx context.Context, request zeroruntime
 
 func (session *codexTurnSession) releaseStream() {
 	session.mu.Lock()
-	session.streamActive = false
+	close(session.streamDone)
+	session.streamDone = nil
 	session.mu.Unlock()
 }
 
