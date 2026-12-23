@@ -1,6 +1,7 @@
 package modelregistry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -64,7 +65,8 @@ type modelsDevProvider struct {
 }
 
 // parseModelsDev decodes an api.json document into provider-slug -> api-model
-// -> record. api.json is a top-level object keyed by provider id.
+// -> record. api.json is a top-level object keyed by provider id. It checks a
+// download as a whole. Lookups in the saved copy go through openModelsDev.
 func parseModelsDev(data []byte) (map[string]map[string]modelsDevModel, error) {
 	var doc map[string]modelsDevProvider
 	if err := json.Unmarshal(data, &doc); err != nil {
@@ -81,6 +83,92 @@ func parseModelsDev(data []byte) (map[string]map[string]modelsDevModel, error) {
 		return nil, fmt.Errorf("modelregistry: models.dev document has no providers")
 	}
 	return providers, nil
+}
+
+// modelsDevSnapshot has a function for each provider of a saved api.json
+// document. It returns the raw records of that provider's models.
+type modelsDevSnapshot map[string]func() map[string][]byte
+
+// openModelsDev prepares lookups in an api.json document. Zero needs the records
+// of a few models, and decoding all of them would hold up the first request, so a
+// record is decoded when it is looked up. The result is nil when a part of the
+// document is missing. Zero bytes count as missing: a crash can leave them in a
+// file, and JSON has none.
+func openModelsDev(data []byte) modelsDevSnapshot {
+	providers := splitJSONObject(data)
+	if len(providers) == 0 || bytes.IndexByte(data, 0) >= 0 {
+		return nil
+	}
+	snapshot := make(modelsDevSnapshot, len(providers))
+	for slug, provider := range providers {
+		snapshot[slug] = sync.OnceValue(func() map[string][]byte {
+			return splitJSONObject(splitJSONObject(provider)["models"])
+		})
+	}
+	return snapshot
+}
+
+// model looks up the record of a model. A record that cannot be decoded counts as
+// missing.
+func (snapshot modelsDevSnapshot) model(slug, id string) (modelsDevModel, bool) {
+	models, ok := snapshot[slug]
+	if !ok {
+		return modelsDevModel{}, false
+	}
+	var record modelsDevModel
+	if raw, ok := models()[id]; !ok || json.Unmarshal(raw, &record) != nil {
+		return modelsDevModel{}, false
+	}
+	return record, true
+}
+
+// splitJSONObject returns the objects and arrays in a JSON object by their key.
+// It leaves out other values, and returns nil when data is not one complete
+// object. It is fast because it only follows quotes and brackets, so the values
+// it returns still have to be checked.
+func splitJSONObject(data []byte) map[string][]byte {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		return nil
+	}
+	values := map[string][]byte{}
+	var key []byte
+	depth, start := 0, 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			quote := i
+			for i++; i < len(data) && data[i] != '"'; i++ {
+				if data[i] == '\\' {
+					i++
+				}
+			}
+			if depth == 1 {
+				key = data[quote:min(i+1, len(data))]
+			}
+		case '{', '[':
+			if depth == 1 {
+				start = i
+			}
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 1 {
+				var name string
+				if json.Unmarshal(key, &name) != nil {
+					return nil
+				}
+				values[name] = data[start : i+1]
+			}
+			if depth == 0 {
+				if i+1 < len(data) {
+					return nil
+				}
+				return values
+			}
+		}
+	}
+	return nil
 }
 
 // modelsDevSlugs maps an entry's provider kind to the models.dev provider ids
@@ -103,7 +191,7 @@ func modelsDevSlugs(kind ProviderKind) []string {
 // base pricing from the snapshot, when the snapshot knows the model. Tiered
 // pricing is never touched: models.dev has no tier data, and mixing a live
 // base rate with curated tiers would misprice the tier boundaries.
-func applyModelsDevOverrides(entries []ModelEntry, providers map[string]map[string]modelsDevModel) []ModelEntry {
+func applyModelsDevOverrides(entries []ModelEntry, providers modelsDevSnapshot) []ModelEntry {
 	if len(providers) == 0 {
 		return entries
 	}
@@ -112,12 +200,8 @@ func applyModelsDevOverrides(entries []ModelEntry, providers map[string]map[stri
 		var record modelsDevModel
 		found := false
 		for _, slug := range modelsDevSlugs(entry.Provider) {
-			if models, ok := providers[slug]; ok {
-				if candidate, ok := models[strings.TrimSpace(entry.APIModel)]; ok {
-					record = candidate
-					found = true
-					break
-				}
+			if record, found = providers.model(slug, strings.TrimSpace(entry.APIModel)); found {
+				break
 			}
 		}
 		if !found {
@@ -151,11 +235,11 @@ func applyModelsDevOverrides(entries []ModelEntry, providers map[string]map[stri
 // number means that it describes a different version or deployment. Nothing is
 // fetched, so without a usable cache the answer is 0.
 func ListedInputLimit(provider string, model string, contextWindow int) int {
-	limit := cachedModelsDevProviders()[provider][strings.TrimSpace(model)].Limit
-	if limit.Context != contextWindow {
+	record, _ := cachedModelsDevProviders().model(provider, strings.TrimSpace(model))
+	if record.Limit.Context != contextWindow {
 		return 0
 	}
-	return limit.Input
+	return record.Limit.Input
 }
 
 // modelsDevCachePath returns the on-disk cache location. ZERO_MODELS_CACHE_PATH
@@ -173,7 +257,7 @@ func modelsDevCachePath() (string, error) {
 
 var (
 	modelsDevOnce    sync.Once
-	modelsDevCached  map[string]map[string]modelsDevModel
+	modelsDevCached  modelsDevSnapshot
 	modelsDevEnabled atomic.Bool
 )
 
@@ -187,11 +271,12 @@ func EnableModelsDevOverlay() {
 }
 
 // cachedModelsDevProviders loads the cached snapshot once per process. Not
-// enabled, missing, stale (> modelsDevMaxAge), or malformed all yield nil and
-// the curated catalog is used untouched. Read once deliberately:
+// enabled, missing, stale (> modelsDevMaxAge), or incomplete all yield nil and
+// the curated catalog is used untouched. A record that cannot be decoded leaves
+// only its own model untouched. Read once deliberately:
 // DefaultRegistry is called on hot paths (pickers, cost views) and must not
 // re-stat the file every time; a background refresh benefits the NEXT process.
-func cachedModelsDevProviders() map[string]map[string]modelsDevModel {
+func cachedModelsDevProviders() modelsDevSnapshot {
 	if !modelsDevEnabled.Load() || strings.TrimSpace(os.Getenv("ZERO_DISABLE_MODELS_FETCH")) != "" {
 		return nil
 	}
@@ -200,8 +285,8 @@ func cachedModelsDevProviders() map[string]map[string]modelsDevModel {
 }
 
 // readModelsDevCache reads the snapshot from disk. It returns nil when the file
-// is missing, malformed, or older than maxAge.
-func readModelsDevCache(maxAge time.Duration) map[string]map[string]modelsDevModel {
+// is missing, incomplete, or older than maxAge.
+func readModelsDevCache(maxAge time.Duration) modelsDevSnapshot {
 	path, err := modelsDevCachePath()
 	if err != nil {
 		return nil
@@ -214,11 +299,7 @@ func readModelsDevCache(maxAge time.Duration) map[string]map[string]modelsDevMod
 	if err != nil {
 		return nil
 	}
-	providers, err := parseModelsDev(data)
-	if err != nil {
-		return nil
-	}
-	return providers
+	return openModelsDev(data)
 }
 
 // startModelsDevRefresh starts a background RefreshModelsDevCache. Tests

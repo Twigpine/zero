@@ -50,7 +50,7 @@ func NearestReasoningEffort(levels []ReasoningEffort, requested ReasoningEffort)
 // the model is missing, or its thinking can only be switched on and off. A model
 // that does not think is known to have no levels. Nothing is fetched.
 func ListedReasoningEfforts(provider, model string) (levels []ReasoningEffort, known bool) {
-	record := cachedModelsDevProviders()[provider][strings.TrimSpace(model)]
+	record, _ := cachedModelsDevProviders().model(provider, strings.TrimSpace(model))
 	var options []struct {
 		Type   string   `json:"type"`
 		Values []string `json:"values"`

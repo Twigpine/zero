@@ -33,12 +33,13 @@ const (
 func ListedOutputLimit(providerID, model string) int {
 	providers := modelsDevProvidersOfAnyAge()
 	model = strings.TrimSpace(model)
-	if limit := providers[providerID][model].outputLimit(); limit > 0 {
-		return limit
+	if record, _ := providers.model(providerID, model); record.outputLimit() > 0 {
+		return record.outputLimit()
 	}
 	lowest := 0
-	for _, models := range providers {
-		if limit := models[model].outputLimit(); limit > 0 && (lowest == 0 || limit < lowest) {
+	for slug := range providers {
+		record, _ := providers.model(slug, model)
+		if limit := record.outputLimit(); limit > 0 && (lowest == 0 || limit < lowest) {
 			lowest = limit
 		}
 	}
@@ -59,13 +60,13 @@ func (record modelsDevModel) outputLimit() int {
 // that is too old for it, or one that was downloaded after the process started.
 var modelsDevLate struct {
 	sync.Mutex
-	providers map[string]map[string]modelsDevModel
+	providers modelsDevSnapshot
 }
 
 // modelsDevProvidersOfAnyAge is cachedModelsDevProviders without the age limit.
 // That limit exists because the curated catalog may be newer than an old
 // snapshot, and a model outside the catalog has nothing newer to fall back on.
-func modelsDevProvidersOfAnyAge() map[string]map[string]modelsDevModel {
+func modelsDevProvidersOfAnyAge() modelsDevSnapshot {
 	if providers := cachedModelsDevProviders(); providers != nil {
 		return providers
 	}

@@ -2,10 +2,12 @@ package modelregistry
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -59,11 +61,7 @@ func TestApplyModelsDevOverrides(t *testing.T) {
 	resetModelsDevCacheForTest()
 	t.Cleanup(resetModelsDevCacheForTest)
 
-	providers, err := parseModelsDev([]byte(sampleModelsDev))
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := applyModelsDevOverrides(DefaultModelEntries(), providers)
+	entries := applyModelsDevOverrides(DefaultModelEntries(), openModelsDev([]byte(sampleModelsDev)))
 
 	var sonnet, geminiPro, opus ModelEntry
 	for _, entry := range entries {
@@ -150,6 +148,139 @@ func TestInputLimitFromTheModelsDevSnapshot(t *testing.T) {
 		if got := ListedInputLimit(tc.provider, tc.model, tc.window); got != tc.want {
 			t.Errorf("%s: input limit %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+const twoProvidersModelsDev = `{
+	"openai": {"id": "openai", "models": {"gpt-4.1": {"limit": {"context": 1000}}}},
+	"google": {"id": "google", "models": {"gemini-2.5-pro": {"limit": {"context": 2000}}}}
+}`
+
+// contextWindowOf returns the window that the default catalog has for a model.
+func contextWindowOf(t *testing.T, id string) int {
+	t.Helper()
+	for _, entry := range DefaultModelEntries() {
+		if entry.ID == id {
+			return entry.ContextLimits.ContextWindow
+		}
+	}
+	t.Fatalf("%s is not in the catalog", id)
+	return 0
+}
+
+// The first request waits for these lookups, and the real list has more than 300
+// other providers. Allocations are counted because they do not depend on how busy
+// the machine is.
+func TestModelsDevLookupsDoNotDecodeOtherProviders(t *testing.T) {
+	path := useModelsDevCache(t)
+	allocations := func(otherModels int) float64 {
+		list := `{"router": {"models": {"other": {}`
+		for i := range otherModels {
+			list += fmt.Sprintf(`, "other-%d": {"limit": {"context": 128000, "output": 16384}}`, i)
+		}
+		list += `}},` + strings.TrimPrefix(twoProvidersModelsDev, "{")
+		if err := os.WriteFile(path, []byte(list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return testing.AllocsPerRun(5, func() {
+			resetModelsDevCacheForTest()
+			EnableModelsDevOverlay()
+			if window := contextWindowOf(t, "gpt-4.1"); window != 1000 {
+				t.Fatalf("the list was not used: window %d", window)
+			}
+		})
+	}
+	few, many := allocations(0), allocations(1000)
+	if extra := many - few; extra > 100 {
+		t.Fatalf("1,000 models of a provider that is not looked up cost %.0f more allocations, so they were all decoded", extra)
+	}
+}
+
+func TestModelsDevLookupsInADamagedList(t *testing.T) {
+	const list = twoProvidersModelsDev
+	path := useModelsDevCache(t)
+	curatedGPT, curatedGemini := contextWindowOf(t, "gpt-4.1"), contextWindowOf(t, "gemini-2.5-pro")
+
+	for _, tc := range []struct {
+		name, list          string
+		wantGPT, wantGemini int
+	}{
+		{"nothing wrong", list, 1000, 2000},
+		{"cut off", strings.TrimSuffix(list, "\n}"), curatedGPT, curatedGemini},
+		{"more after the end", list + "}", curatedGPT, curatedGemini},
+		{"inside brackets", "[" + list + "]", curatedGPT, curatedGemini},
+		{"zero bytes in a part that is not used", strings.Replace(list, `"id": "google"`, "\"id\": \"\x00\x00\x00\"", 1), curatedGPT, curatedGemini},
+		{"empty file", "", curatedGPT, curatedGemini},
+		// One entry that cannot be read does not cost the others.
+		{"odd entry", strings.Replace(list, `{"context": 1000}`, `"unlimited"`, 1), curatedGPT, 2000},
+		{"odd entry of another provider", `{"router": {"models": {"other": {"limit": "unlimited"}}},` + strings.TrimPrefix(list, "{"), 1000, 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.list), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			resetModelsDevCacheForTest()
+			EnableModelsDevOverlay()
+			if got := contextWindowOf(t, "gpt-4.1"); got != tc.wantGPT {
+				t.Errorf("gpt-4.1 has a window of %d, want %d", got, tc.wantGPT)
+			}
+			if got := contextWindowOf(t, "gemini-2.5-pro"); got != tc.wantGemini {
+				t.Errorf("gemini-2.5-pro has a window of %d, want %d", got, tc.wantGemini)
+			}
+		})
+	}
+}
+
+// A lookup finds every record that decoding the whole list finds, also with
+// quotes, brackets and escapes in odd places.
+func TestModelsDevLookupsMatchTheDecodedList(t *testing.T) {
+	const list = ` {
+		"plain": {"id": "plain", "env": ["{", "]"], "doc": "} , \" { \\", "other": {"models": {"wrong": {}}}, "models": {
+			"a": {"name": "say \"}\" \\", "limit": {"context": 3, "input": 2, "output": 1}},
+			"b": {"cost": {"input": 0.5, "output": 1e1, "cache_read": 0.05, "cache_write": 0.6}},
+			"empty": {}
+		}},
+		"with \"quotes\" and \u0061 {": {"models": {
+			"vendor\/model\u002d1": {"reasoning": true, "reasoning_options": [{"type": "effort", "values": ["low", "}"]}]},
+			"v\\": {"reasoning": {"supported": [true]}, "modalities": {"input": ["text"]}}
+		}},
+		"no models": {"id": "no models"}, "nothing": null
+	}
+`
+	decoded, err := parseModelsDev([]byte(list))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := openModelsDev([]byte(list))
+	found := 0
+	for slug, models := range snapshot {
+		found += len(models())
+		for id := range models() {
+			want, listed := decoded[slug][id]
+			if got, ok := snapshot.model(slug, id); !ok || !listed || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s/%s is %+v (%t), want %+v (%t)", slug, id, got, ok, want, listed)
+			}
+		}
+	}
+	if found != 5 {
+		t.Errorf("found %d models, want 5", found)
+	}
+}
+
+func TestApplyModelsDevOverridesTriesTheProvidersInOrder(t *testing.T) {
+	t.Setenv("ZERO_MODELS_CACHE_PATH", filepath.Join(t.TempDir(), "absent.json"))
+	resetModelsDevCacheForTest()
+	t.Cleanup(resetModelsDevCacheForTest)
+
+	windows := map[string]int{}
+	for _, entry := range applyModelsDevOverrides(DefaultModelEntries(), openModelsDev([]byte(`{
+		"google-vertex": {"models": {"gemini-2.5-pro": {"limit": {"context": 1}}, "gemini-2.5-flash": {"limit": {"context": 2}}}},
+		"google": {"models": {"gemini-2.5-pro": {"limit": {"context": 3}}}}
+	}`))) {
+		windows[entry.ID] = entry.ContextLimits.ContextWindow
+	}
+	if windows["gemini-2.5-pro"] != 3 || windows["gemini-2.5-flash"] != 2 {
+		t.Fatalf("windows %d and %d, want 3 from google and 2 from google-vertex", windows["gemini-2.5-pro"], windows["gemini-2.5-flash"])
 	}
 }
 
