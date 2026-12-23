@@ -501,8 +501,10 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 // It is exported because the tools layer shares it to normalize absolute
 // paths per scope root before running its own single-root checks.
 //
-// Algorithm: walk absPath component-by-component, resolving each via
-// EvalSymlinks. Once the running resolved prefix equals resolvedRoot we are
+// Algorithm: walk absPath component-by-component, resolving each link via
+// EvalSymlinks. Of everything else only its own name is looked up, because the
+// path to it is resolved by then, and this runs for every file a search visits.
+// Once the running resolved prefix equals resolvedRoot we are
 // inside the root — stop resolving and append the remaining components
 // verbatim. If a component inside the root is a symlink, leave it for
 // validateWorkspacePath to handle. Non-existent tail components are always
@@ -525,6 +527,7 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 	tail := strings.TrimPrefix(filepath.Clean(absPath), volume)
 	parts := strings.Split(strings.TrimPrefix(tail, string(filepath.Separator)), string(filepath.Separator))
 	current := volumeRoot
+	resolvable := true
 	for i, part := range parts {
 		if part == "" {
 			continue
@@ -553,15 +556,23 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
 			current = resolved
+			// The link can lead to a junction, see below.
+			target, err := os.Lstat(resolved)
+			resolvable = err == nil && target.IsDir()
 			continue
 		}
 		// Regular component outside root — resolve it.
-		resolved, err := filepath.EvalSymlinks(next)
-		if err != nil {
-			current = next
-		} else {
-			current = resolved
+		if resolvable {
+			if resolved, err := resolvedChild(current, part); err == nil {
+				next = resolved
+			} else {
+				resolvable = false
+			}
 		}
+		current = next
+		// What is below a name that cannot be resolved stays as it is written, and so
+		// does what is below a junction, which is not a folder for EvalSymlinks.
+		resolvable = resolvable && info.IsDir()
 	}
 	return current
 }
