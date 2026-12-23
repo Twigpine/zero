@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,6 +250,47 @@ func TestPowerShellArgumentsDisableProfilesAndRequestUTF8(t *testing.T) {
 	}
 }
 
+func TestPowerShellFailurePrefixForRedirectedErrors(t *testing.T) {
+	const legacy = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	const redirectPrefix = "$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'\ntrap { break }\n"
+	for _, test := range []struct {
+		executable, command, prefix string
+	}{
+		{legacy, "go build ./... 2>&1", redirectPrefix},
+		{legacy, "git fetch 2>$null", redirectPrefix},
+		{legacy, "go vet ./... *>&1 | Select-Object -Last 20", redirectPrefix},
+		{legacy, "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; go build ./... 2>&1", redirectPrefix},
+		{legacy, "git fetch 2>$null; if ($LASTEXITCODE -eq 0) { git merge }", redirectPrefix},
+		{legacy, "# Let's test the trap\ngo test ./internal/trap 2>&1", redirectPrefix},
+		{legacy, "Write-Output \"$(go version 2>&1)\"", redirectPrefix},
+		{legacy, "powershell -NoProfile -File .\\build.ps1 2>&1", redirectPrefix},
+		{legacy, "powershell -file 'C:\\my app\\build.ps1' 2>&1; .\\test.ps1", windowsPowerShellFailurePrefix},
+		{legacy, "go build ./...", windowsPowerShellFailurePrefix},
+		{legacy, "go list ./... > packages.txt", windowsPowerShellFailurePrefix},
+		{legacy, "'<h2>Title</h2>' | Set-Content index.html", windowsPowerShellFailurePrefix},
+		{legacy, "go list ./pkg2>packages.txt", windowsPowerShellFailurePrefix},
+		{legacy, "$erroractionpreference = 'Continue'; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "$PSDefaultParameterValues = @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "$PSDefaultParameterValues += @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "$PSDefaultParameterValues.Add('*:Encoding', 'utf8'); go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "trap { continue }; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "trap [System.IO.IOException] { continue }; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "git fetch 2>$null; if ($?) { git merge }", windowsPowerShellFailurePrefix},
+		{legacy, "git fetch 2>&1; Write-Output \"fetched: $?\"", windowsPowerShellFailurePrefix},
+		{legacy, "& 'C:\\my app\\build.ps1' 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "Import-Module Tools; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "ipmo .\\tools.psd1; go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{`C:\Program Files\PowerShell\7\pwsh.exe`, "go build ./... 2>&1", windowsPowerShellFailurePrefix},
+	} {
+		shell := shellRuntime{GOOS: "windows", Executable: test.executable, Syntax: "PowerShell", Kind: shellKindPowerShell}
+		args := shell.arguments(test.command)
+		want := windowsPowerShellUTF8Prefix + test.prefix + test.command + windowsPowerShellExitSuffix
+		if got := args[len(args)-1]; got != want {
+			t.Errorf("%s: script = %q, want %q", test.executable, got, want)
+		}
+	}
+}
+
 func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows PowerShell integration test")
@@ -288,6 +330,60 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 			t.Fatalf("script continued after cmdlet failure: %q", output)
 		}
 	})
+
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"silent.ps1": "$ErrorActionPreference = 'SilentlyContinue'\nGet-Item no-such-item\nWrite-Output done\n",
+		"stderr.ps1": "cmd /c 'echo one>&2& echo two>&2'\n",
+		"tools.psm1": "function Invoke-Simple { Get-Item no-such-item; Write-Output done }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name, command string
+		exitCode      int
+		want          string
+		continues     bool
+	}{
+		{"native stderr with success", "cmd /c 'echo one>&2& echo two>&2' 2>&1; Write-Output after", 0, "two", true},
+		{"discarded native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>$null; Write-Output after", 0, "after", true},
+		{"native stderr with failure", "cmd /c 'echo one>&2& echo two>&2& exit 5' 2>&1; Write-Output after", 5, "two", true},
+		{"exit code after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; if ($LASTEXITCODE -eq 0) { Write-Output after }", 0, "two", true},
+		{"status after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; if ($?) { Write-Output after }", 1, "NativeCommandError", false},
+		{"script file in another process", "powershell -NoProfile -File .\\stderr.ps1 2>&1; Write-Output after", 0, "two", true},
+		{"script file with its own preference", ".\\silent.ps1 2>&1; Write-Output after", 0, "done", true},
+		{"redirected cmdlet error in a module", "Import-Module .\\tools.psm1; Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"redirected cmdlet error", "Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"redirected unknown command", "no-such-command 2>&1; Write-Output after", 1, "CommandNotFoundException", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := exec.Command(executable, shell.arguments(test.command)...)
+			command.Dir = dir
+			// CI starts the tests from PowerShell 7, whose module path hides modules
+			// of Windows PowerShell. Without the variable it uses its own default.
+			command.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+				name, _, _ := strings.Cut(entry, "=")
+				return strings.EqualFold(name, "PSModulePath")
+			})
+			// Windows does not run script files by default.
+			command.Env = append(command.Env, "PSExecutionPolicyPreference=Bypass")
+			output, _ := command.CombinedOutput()
+			if got := command.ProcessState.ExitCode(); got != test.exitCode {
+				t.Errorf("exit code = %d, want %d", got, test.exitCode)
+			}
+			// PowerShell repeats the command in its error text, so what a program
+			// printed has to be a line of its own.
+			lines := strings.Split(strings.ReplaceAll(string(output), "\r\n", "\n"), "\n")
+			if test.continues && !slices.Contains(lines, test.want) || !strings.Contains(string(output), test.want) {
+				t.Errorf("output has no %q: %s", test.want, output)
+			}
+			if got := slices.Contains(lines, "after"); got != test.continues {
+				t.Errorf("ran the next statement = %t, want %t: %s", got, test.continues, output)
+			}
+		})
+	}
 }
 
 func TestWindowsPowerShellGuidanceAvoidsUnsupportedChainOperators(t *testing.T) {
@@ -301,7 +397,7 @@ func TestWindowsPowerShellGuidanceAvoidsUnsupportedChainOperators(t *testing.T) 
 		shellGuidanceForRuntime(shell),
 		hostShellEnvironmentGuidanceForRuntime(shell),
 	} {
-		for _, want := range []string{"Windows PowerShell 5.1", "&&", "||", "if ($?)"} {
+		for _, want := range []string{"Windows PowerShell 5.1", "&&", "||", "if ($?)", "2>&1 is not needed", "$LASTEXITCODE -eq 0"} {
 			if !strings.Contains(guidance, want) {
 				t.Fatalf("legacy PowerShell guidance missing %q: %q", want, guidance)
 			}

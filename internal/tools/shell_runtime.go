@@ -48,6 +48,30 @@ const windowsPowerShellUTF8Prefix = "try { [Console]::OutputEncoding = [System.T
 
 const windowsPowerShellFailurePrefix = "$ErrorActionPreference = 'Stop'\n"
 
+// windowsPowerShellRedirectFailurePrefix is for commands that redirect the error
+// stream in Windows PowerShell 5.1. There, each redirected line of a native
+// program is an error, and $ErrorActionPreference = 'Stop' ends the script at the
+// first one. This stops at errors of cmdlets and at exceptions only.
+const windowsPowerShellRedirectFailurePrefix = "$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'\ntrap { break }\n"
+
+// powerShellErrorRedirect matches 2> and *> at the start of a word. PowerShell
+// takes the 2 in <h2> and in file2>out.txt for text.
+var powerShellErrorRedirect = regexp.MustCompile(`(^|\W)[2*]>`)
+
+// powerShellNeedsStop matches commands that keep windowsPowerShellFailurePrefix.
+// The other prefix wins over the preference and the trap of a command or of a
+// script file, breaks when the table of default parameters is changed, and does
+// not reach into a module. $? is false after a program that succeeded but wrote
+// to the redirected stderr: the step behind it would be skipped with exit code 0.
+//
+// Quoted text counts too, because a quoted path is called and "$?" is read. A
+// match in plain text only means that the command keeps the usual prefix.
+var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|PSDefaultParameterValues\s*(\+?=|\.)|\btrap\s*[{\[]|\$\?|\.ps[dm]?1\b|\b(Import-Module|ipmo)\b`)
+
+// powerShellFileArgument matches the script in "powershell -File build.ps1". It
+// runs in a process of its own, where no prefix reaches it.
+var powerShellFileArgument = regexp.MustCompile(`(?i)(^|\s)-File\s+('[^']*'|"[^"]*"|[^\s'"]+)`)
+
 const windowsPowerShellExitSuffix = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
 
 // The shells of this host. On Windows, finding one searches the PATH and starts
@@ -173,13 +197,21 @@ func windowsPowerShellCandidates(getenv func(string) string) []string {
 func (shell shellRuntime) arguments(command string) []string {
 	switch shell.Kind {
 	case shellKindPowerShell:
-		script := windowsPowerShellUTF8Prefix + windowsPowerShellFailurePrefix + command + windowsPowerShellExitSuffix
+		script := windowsPowerShellUTF8Prefix + shell.powerShellFailurePrefix(command) + command + windowsPowerShellExitSuffix
 		return []string{"-NoLogo", "-NoProfile", "-Command", script}
 	case shellKindCmd:
 		return zeroSandbox.WindowsShellArgs(command)
 	default:
 		return []string{"-c", command}
 	}
+}
+
+func (shell shellRuntime) powerShellFailurePrefix(command string) string {
+	if shell.isWindowsPowerShell() && powerShellErrorRedirect.MatchString(command) &&
+		!powerShellNeedsStop.MatchString(powerShellFileArgument.ReplaceAllString(command, " ")) {
+		return windowsPowerShellRedirectFailurePrefix
+	}
+	return windowsPowerShellFailurePrefix
 }
 
 // HostShellCommand returns the shell executable and argv for a command that
@@ -307,7 +339,7 @@ func legacyPowerShellChainGuidance(shell shellRuntime) string {
 	if !shell.isWindowsPowerShell() {
 		return ""
 	}
-	return " This host uses Windows PowerShell 5.1, which does not support && or ||. Use separate statements when execution is unconditional, or if ($?) { ... } and if (-not $?) { ... } for conditional chaining."
+	return " This host uses Windows PowerShell 5.1, which does not support && or ||. Use separate statements when execution is unconditional, or if ($?) { ... } and if (-not $?) { ... } for conditional chaining. Stderr is already captured, so 2>&1 is not needed. After a redirect of stderr, test $LASTEXITCODE -eq 0, not $?."
 }
 
 func (shell shellRuntime) isWindowsPowerShell() bool {
