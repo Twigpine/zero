@@ -44,6 +44,13 @@ var providerMarkers = []string{
 	"provider stream error:",
 }
 
+// authTexts and throttleTexts are the ways providers say that they refused a login
+// or that they are busy.
+var (
+	authTexts     = []string{"auth error:", "unauthorized", "api key", "api_key", "authentication", "permission denied", "forbidden"}
+	throttleTexts = []string{"rate limit", "rate_limit", "too many requests", "quota", "resource_exhausted", "overloaded"}
+)
+
 // contextLimitTexts are the ways providers say that a prompt does not fit the
 // model. TestRunCompactsOnDocumentedContextErrors in internal/agent names the source
 // of the provider-specific ones.
@@ -70,12 +77,12 @@ var contextLimitTexts = []string{
 // IsContextLimit reports whether a provider error says that the prompt does not
 // fit the model. Compaction, the retries and the hints all ask this one function.
 //
-// An error the provider layer already classified as something else is not one,
-// whatever it says. A rate limit can read almost the same: "Too many tokens,
-// please wait before trying again."
+// An error about a login or a rate limit is not one, whatever else it says. A rate
+// limit can read almost the same: "Too many tokens, please wait before trying
+// again."
 func IsContextLimit(message string) bool {
 	m := strings.ToLower(message)
-	if containsAny(m, "auth error:", "rate limit", "rate_limit", "please wait") {
+	if containsAny(m, authTexts...) || containsAny(m, throttleTexts...) || strings.Contains(m, "please wait") {
 		return false
 	}
 	if containsAny(m, contextLimitTexts...) {
@@ -113,11 +120,9 @@ func Classify(err error) Category {
 		return LocalRPM
 	case IsContextLimit(m):
 		return ContextOverflow
-	case containsAny(m, "auth error:", "unauthorized", "api key", "api_key", "invalid_api_key",
-		"authentication", "permission denied", "forbidden") || containsStatusCode(m, "401", "403"):
+	case containsAny(m, authTexts...) || containsStatusCode(m, "401", "403"):
 		return Auth
-	case containsAny(m, "rate limit", "rate_limit", "too many requests", "too many tokens", "quota",
-		"resource_exhausted", "overloaded") || containsStatusCode(m, "429", "529"):
+	case containsAny(m, throttleTexts...) || strings.Contains(m, "too many tokens") || containsStatusCode(m, "429", "529"):
 		return RateLimit
 	case containsAny(m, "model not found", "model_not_found", "does not exist", "unknown model",
 		"no such model", "unsupported model", "invalid model", "model is not"):
