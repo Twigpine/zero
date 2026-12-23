@@ -73,7 +73,8 @@ func shellTestSetup(t *testing.T, script string) string {
 
 // meetingGit is a git that notes its start, waits until count of them have
 // started, and ends with its number as output and exit code. The first one that
-// waits for longer than 25 seconds says so and lets the others go on.
+// waits for longer than 25 seconds says so and lets the others go on. It fails for
+// anything but "git show", because Run asks git about the workspace on its own.
 func meetingGit(t *testing.T, count int) (script string, started func() int) {
 	t.Helper()
 	notes := t.TempDir()
@@ -94,11 +95,11 @@ func meetingGit(t *testing.T, count int) (script string, started func() int) {
 		return len(entries)
 	}
 	if runtime.GOOS == "windows" {
-		return "@echo off\nset turns=0\necho x>\"%NOTES%\\%2\"\n:again\nif exist \"%NOTES%\\alone\" goto alone\n" + test +
+		return "@echo off\nif not \"%1\"==\"show\" exit /b 1\nset turns=0\necho x>\"%NOTES%\\%2\"\n:again\nif exist \"%NOTES%\\alone\" goto alone\n" + test +
 			"goto done\n:missing\nset /a turns+=1\nif %turns% gtr 25 echo x>\"%NOTES%\\alone\"\nping -n 2 127.0.0.1 >nul\ngoto again\n" +
 			":alone\necho the others did not start\n:done\necho output %2\nexit /b %2\n", started
 	}
-	return "#!/bin/sh\n: > \"$NOTES/$2\"\nmet() {\n" + test + "}\nturns=0\n" +
+	return "#!/bin/sh\n[ \"$1\" = show ] || exit 1\n: > \"$NOTES/$2\"\nmet() {\n" + test + "}\nturns=0\n" +
 		"until met || [ -e \"$NOTES/alone\" ]; do\n  turns=$((turns+1))\n  [ $turns -gt 25 ] && : > \"$NOTES/alone\"\n  sleep 1\ndone\n" +
 		"[ -e \"$NOTES/alone\" ] && echo 'the others did not start'\necho \"output $2\"\nexit \"$2\"\n", started
 }
