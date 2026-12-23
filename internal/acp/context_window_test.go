@@ -142,11 +142,16 @@ func TestACPAsksForTheContextWindowAgainAfterAFailedTurn(t *testing.T) {
 }
 
 // A refused turn starts again with a shorter conversation, but not once a tool
-// ran: that would run it twice.
-func TestACPRepeatsOnlyARefusedTurnWithoutToolCalls(t *testing.T) {
+// ran or a part of the answer was shown: the editor would get it twice.
+func TestACPRepeatsOnlyARefusedTurnThatDidNothing(t *testing.T) {
 	refused := errors.New("provider request error: Your input exceeds the context window of this model")
-	for _, tools := range []int{0, 1} {
-		t.Run(fmt.Sprintf("%d tool calls", tools), func(t *testing.T) {
+	for name, before := range map[string]func(agent.Options){
+		"nothing":   nil,
+		"tool call": func(opts agent.Options) { opts.OnToolCall(agent.ToolCall{ID: "call-1", Name: "bash", Arguments: "{}"}) },
+		"text":      func(opts agent.Options) { opts.OnText("The first half") },
+		"reasoning": func(opts agent.Options) { opts.OnReasoning("Let me see") },
+	} {
+		t.Run(name, func(t *testing.T) {
 			deps := testDeps(t)
 			deps.ContextWindow = func(context.Context, config.ProviderProfile) int { return 200_000 }
 			var prompts []string
@@ -155,8 +160,8 @@ func TestACPRepeatsOnlyARefusedTurnWithoutToolCalls(t *testing.T) {
 				if len(prompts) != 2 {
 					return agent.Result{FinalAnswer: strings.Repeat("The retry loop doubles its wait. ", 5_000)}, nil
 				}
-				for range tools {
-					opts.OnToolCall(agent.ToolCall{ID: "call-1", Name: "bash", Arguments: "{}"})
+				if before != nil {
+					before(opts)
 				}
 				return agent.Result{}, refused
 			}
@@ -167,9 +172,9 @@ func TestACPRepeatsOnlyARefusedTurnWithoutToolCalls(t *testing.T) {
 			err := h.client.Call(t.Context(), MethodSessionPrompt, PromptParams{
 				SessionID: sessionID, Prompt: []ContentBlock{{Type: "text", Text: "go on"}},
 			}, nil)
-			if tools > 0 {
+			if before != nil {
 				if err == nil || len(prompts) != 2 {
-					t.Fatalf("a turn that ran a tool started %d times and ended with %v", len(prompts)-1, err)
+					t.Fatalf("a turn that had started to answer was started %d times and ended with %v", len(prompts)-1, err)
 				}
 				return
 			}
@@ -180,6 +185,48 @@ func TestACPRepeatsOnlyARefusedTurnWithoutToolCalls(t *testing.T) {
 				t.Fatalf("the second prompt has %d bytes after %d, and ends with %q", len(prompts[2]), len(prompts[1]), prompts[2][len(prompts[2])-20:])
 			}
 		})
+	}
+}
+
+// When the shortened conversation is refused as well, the window is smaller than
+// assumed and the next one has to be shorter still.
+func TestACPShortensARefusedShortConversationFurther(t *testing.T) {
+	deps := testDeps(t)
+	deps.ContextWindow = func(context.Context, config.ProviderProfile) int { return 20_000 }
+	const accepted = 3_000
+	var sizes []int
+	deps.RunAgent = func(_ context.Context, prompt string, _ zeroruntime.Provider, _ agent.Options) (agent.Result, error) {
+		size := agent.ApproxTextTokens(prompt)
+		if sizes = append(sizes, size); size > accepted && len(sizes) > 1 {
+			return agent.Result{}, errors.New("prompt is too long")
+		}
+		return agent.Result{FinalAnswer: strings.Repeat("wait-longer ", 5_000)}, nil
+	}
+	h := newHarness(t, deps)
+	defer h.stop()
+	sessionID := newWindowSession(t, h)
+	promptWindowSession(t, h, sessionID)
+	err := h.client.Call(t.Context(), MethodSessionPrompt, PromptParams{
+		SessionID: sessionID, Prompt: []ContentBlock{{Type: "text", Text: "go on"}},
+	}, nil)
+	if err != nil || len(sizes) != 3 || sizes[1] > 20_000/4 {
+		t.Fatalf("the turn ended with %v after prompts of %v tokens", err, sizes[1:])
+	}
+}
+
+// Many short messages have to fit a small window too, together with the request.
+func TestTurnPromptFitsASmallWindow(t *testing.T) {
+	var history []turnRecord
+	for range 40 {
+		history = append(history, turnRecord{user: strings.Repeat("question ", 60), assistant: strings.Repeat("answer ", 80)})
+	}
+	request := strings.Repeat("And-now? ", 1_500)
+	for _, window := range []int{8_000, 16_000} {
+		prompt := turnPrompt("s1", history, request, window)
+		conversation, limit := agent.ApproxTextTokens(prompt)-agent.ApproxTextTokens(request), (window-agent.ApproxTextTokens(request))/4
+		if conversation > limit+50 || !strings.HasSuffix(prompt, "\n"+request) {
+			t.Errorf("a window of %d got %d tokens of conversation, want at most %d", window, conversation, limit)
+		}
 	}
 }
 

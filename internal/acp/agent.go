@@ -582,6 +582,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	queue(messageEvent("user", userText, attachments))
 
 	window := a.contextWindow(ctx, sess, resolved.Provider)
+	answering := false // the editor got some text or reasoning
 	opts := agent.Options{
 		ContextWindow:  window,
 		Summarizer:     providers.CompactionSummarizerFactory(resolved.Provider, resolved.Preferences.CompactionModel, a.deps.NewProvider),
@@ -598,8 +599,14 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		MaxTurns:       resolved.MaxTurns,
 		Images:         images,
 		SupportsVision: supportsVision,
-		OnText:         note.text,
-		OnReasoning:    note.thought,
+		OnText: func(text string) {
+			answering = true
+			note.text(text)
+		},
+		OnReasoning: func(text string) {
+			answering = true
+			note.thought(text)
+		},
 		// Persist token usage the same way `zero exec` does, so `zero usage report`
 		// sees ACP sessions too. It joins the turn's buffered batch: a hard run
 		// failure that aborts the turn drops its usage together with its history.
@@ -625,11 +632,12 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	history := sess.snapshotHistory()
 	agentPrompt := turnPrompt(sess.id, history, effectivePrompt, window)
 	result, runErr := a.deps.RunAgent(ctx, agentPrompt, provider, opts)
-	if len(pendingEvents) == 1 && agent.IsContextLimitError(runErr) {
+	if len(pendingEvents) == 1 && !answering && agent.IsContextLimitError(runErr) {
 		// The window was a guess, or the provider takes less than the model could.
 		// Only the request is queued, so no tool has run yet and the turn can start
-		// again with a shorter conversation.
-		if shorter := shortenedPrompt(sess.id, history, effectivePrompt, window); len(shorter) < len(agentPrompt) {
+		// again with a shorter conversation. The size of the refused prompt is a
+		// better guess.
+		if shorter := shortenedPrompt(sess.id, history, effectivePrompt, agent.ApproxTextTokens(agentPrompt)); len(shorter) < len(agentPrompt) {
 			result, runErr = a.deps.RunAgent(ctx, shorter, provider, opts)
 		}
 	}

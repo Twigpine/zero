@@ -254,6 +254,20 @@ func TestContinuedSessionContextFitsASmallWindow(t *testing.T) {
 	}
 }
 
+// A long request leaves less of a small window for the earlier conversation.
+func TestContinuedSessionLeavesRoomForTheRequest(t *testing.T) {
+	var events []Event
+	for sequence := 1; sequence <= 60; sequence++ {
+		events = append(events, contextMessage(t, sequence, "user", strings.Repeat("m", 600)))
+	}
+	for request, limit := range map[int]int{0: 8_000, 20_000: 3_000, 40_000: 600} {
+		prompt := FormatExecPrompt(strings.Repeat("r", request), PreparedExec{Mode: ModeResume, ContextEvents: events, ContextWindow: 8_000})
+		if conversation := len(prompt) - request; conversation > limit+300 || !strings.Contains(prompt, "- #60 message") {
+			t.Errorf("a request of %d bytes came with %d bytes of conversation, want at most %d and the newest message", request, conversation, limit)
+		}
+	}
+}
+
 func TestContinuedSessionWithManyMessagesFitsASmallWindow(t *testing.T) {
 	events := []Event{contextEvent(t, 1, EventCompaction, map[string]any{"summary": "FIRST " + strings.Repeat("s", 10_000) + " LAST"})}
 	for sequence := 2; sequence <= 90; sequence++ {
