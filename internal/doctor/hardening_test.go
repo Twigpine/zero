@@ -2,6 +2,8 @@ package doctor
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -156,6 +158,39 @@ func TestSandboxCheckReportsWindowsNativeSetupStates(t *testing.T) {
 	}
 	if !strings.Contains(noPathHelpers.Message, string(sandbox.BackendWindowsRestrictedToken)) {
 		t.Fatalf("expected native Windows backend in message, got %q", noPathHelpers.Message)
+	}
+}
+
+func TestDoctorNamesTheFoldersTheWindowsSandboxLeavesOpen(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ZERO_WINDOWS_SANDBOX_HOME", home)
+	run := func(goos, result string) *Check {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "windows-shared-folders.json"), []byte(result), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report := Run(Options{Now: fixedDoctorClock("2026-06-12T10:08:00Z"), Runtime: "go", GOOS: goos, LookupExecutable: stubLookup()})
+		return report.Check("sandbox.shared_folders")
+	}
+	if got := run("windows", `{"schemaVersion":1,"protected":["C:\\a"]}`); got != nil {
+		t.Errorf("with no open folder: %+v", got)
+	}
+	if got := run("windows", "{"); got != nil {
+		t.Errorf("with a broken result: %+v", got)
+	}
+	if got := run("windows", `{"schemaVersion":1,"incomplete":true}`); got == nil || !strings.Contains(got.Message, "ended early") {
+		t.Errorf("with a search that ended early: %+v", got)
+	}
+	open := `{"schemaVersion":1,"open":["C:\\1","C:\\2","C:\\3","C:\\4","C:\\5","C:\\6"]}`
+	if got := run("linux", open); got != nil {
+		t.Errorf("on Linux: %+v", got)
+	}
+	got := run("windows", open)
+	if got == nil || got.Status != StatusWarn || !strings.Contains(got.Message, `C:\5 and 1 more`) {
+		t.Fatalf("check = %+v, want a warning with five of the six folders", got)
+	}
+	if remedy, _ := got.Details["remedy"].(string); !strings.Contains(remedy, "zero sandbox setup") {
+		t.Errorf("remedy = %q", remedy)
 	}
 }
 

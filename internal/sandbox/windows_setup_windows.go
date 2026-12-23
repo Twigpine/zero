@@ -57,7 +57,21 @@ func runWindowsSandboxSetup(config WindowsSandboxSetupConfig, stderr io.Writer) 
 		fmt.Fprintln(stderr, WindowsSandboxSetupName+": "+err.Error())
 		return 1
 	}
+	if err := setUpWindowsSharedFolders(config.commandConfig(), stderr); err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxSetupName+": "+err.Error())
+		return 1
+	}
 	return 0
+}
+
+// setUpWindowsSharedFolders does what each command does with shared folders. An
+// administrator may change the permissions of nearly every one, and here there is
+// time for a large one. What stays open is in `zero doctor`.
+func setUpWindowsSharedFolders(config WindowsSandboxCommandConfig, stderr io.Writer) error {
+	if err := refreshWindowsSharedFolders(config, true); err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxSetupName+": the sandbox is set up, but shared folders are not protected: "+err.Error())
+	}
+	return releaseWindowsSharedFolders(config)
 }
 
 // windowsProcessIsElevated reports whether the current process runs with an

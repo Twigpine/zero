@@ -118,6 +118,47 @@ func windowsSandboxSetupCheck(goos string, backend sandbox.Backend, workspaceRoo
 	return nil
 }
 
+// windowsSharedFoldersCheck names the folders that a sandboxed command can write
+// to on Windows because every account can. It is nil when there are none or when
+// no command has looked for them yet.
+func windowsSharedFoldersCheck(goos string) *Check {
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "windows" {
+		return nil
+	}
+	sandboxHome, err := sandbox.ResolveWindowsSandboxHome(nil)
+	if err != nil {
+		return nil // sandbox.backend reports this.
+	}
+	folders, _, err := sandbox.LoadWindowsSharedFolders(sandboxHome)
+	if err != nil {
+		result := check("sandbox.shared_folders", "Shared folders", StatusWarn, "Could not read which folders the sandbox leaves open: "+err.Error(), nil)
+		return &result
+	}
+	var problems []string
+	if len(folders.Open) > 0 {
+		const shown = 5
+		names := strings.Join(folders.Open[:min(len(folders.Open), shown)], ", ")
+		if more := len(folders.Open) - shown; more > 0 {
+			names += fmt.Sprintf(" and %d more", more)
+		}
+		problems = append(problems, "Every account on this computer can write to some folders, so sandboxed commands can too: "+names+".")
+	}
+	if folders.Incomplete {
+		problems = append(problems, "The last search for folders that every account can write to ended early, so there can be more.")
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	result := check("sandbox.shared_folders", "Shared folders", StatusWarn, strings.Join(problems, " "), map[string]any{
+		"folders": folders.Open,
+		"remedy":  "run `zero sandbox setup` from an elevated (Administrator) terminal, which can protect most of them. A folder that was a workspace stays open",
+	})
+	return &result
+}
+
 func doctorSandboxPolicy(cfg config.SandboxConfig) sandbox.Policy {
 	policy := sandbox.DefaultPolicy()
 	switch sandbox.NetworkMode(cfg.Network) {

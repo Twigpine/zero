@@ -175,7 +175,9 @@ func TestACPEndToEndPrompt(t *testing.T) {
 	h := newHarness(t, testDeps(t))
 	defer h.stop()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// On Windows the first prompt of the process also starts PowerShell to see
+	// whether it works, which may take 10 seconds on a busy machine.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// initialize
