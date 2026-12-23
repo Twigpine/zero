@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/imageinput"
+	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -35,18 +37,27 @@ type Content struct {
 	// MimeType names what a non-text block holds. Additive and omitempty, so
 	// servers that never send it decode exactly as before. Image blocks with
 	// valid data are forwarded on Result.Images; MimeType is what lets a
-	// remaining dropped block (audio, resource, failed decode) be described
+	// remaining dropped block (audio, blob, failed decode) be described
 	// instead of vanishing (#823).
 	MimeType string `json:"mimeType,omitempty"`
 	// Data is the MCP image block's base64 payload. Additive and omitempty so a
 	// result that never sent it still unmarshals. Decoded only for type
 	// "image"; other types leave it unread.
 	Data string `json:"data,omitempty"`
+	// URI and Name belong to a "resource_link" block, Resource to a "resource"
+	// block. blockText decodes them, so that a value of an unexpected type costs
+	// one block and not the whole result.
+	URI      json.RawMessage `json:"uri,omitempty"`
+	Name     json.RawMessage `json:"name,omitempty"`
+	Resource json.RawMessage `json:"resource,omitempty"`
 }
 
 type CallToolResult struct {
-	Content []Content `json:"content"`
-	IsError bool      `json:"isError,omitempty"`
+	Content           []Content       `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
+	// note is a text of Zero itself, shown after what the server sent.
+	note string
 }
 
 type ToolClient interface {
@@ -753,11 +764,78 @@ func mergeProcessEnv(env map[string]string) []string {
 func TextContent(content []Content) string {
 	parts := make([]string, 0, len(content))
 	for _, item := range content {
-		if item.Type == "text" {
-			parts = append(parts, item.Text)
-		}
+		parts = append(parts, blockText(item)...)
 	}
 	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+// blockText returns the text of one block in one or two parts, or nil for a
+// block that holds none.
+func blockText(item Content) []string {
+	switch item.Type {
+	case "text":
+		return []string{item.Text}
+	case "resource":
+		// Text is nil for a blob, and points to "" for an empty text file.
+		var resource struct {
+			URI  string  `json:"uri"`
+			Text *string `json:"text"`
+		}
+		if json.Unmarshal(item.Resource, &resource) == nil && resource.Text != nil {
+			return []string{"[resource] " + resource.URI, *resource.Text}
+		}
+	case "resource_link":
+		var uri, name string
+		if json.Unmarshal(item.URI, &uri) == nil && uri != "" &&
+			(item.Name == nil || json.Unmarshal(item.Name, &name) == nil) {
+			return []string{"[resource link] " + strings.TrimSpace(name+" "+uri)}
+		}
+	}
+	return nil
+}
+
+// structuredText returns the structured content of a result as JSON text without
+// secrets, or "" when there is none, and whether it removed one.
+func structuredText(raw json.RawMessage) (text string, redacted bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil || value == nil {
+		return "", false
+	}
+	encoded := jsonText(value)
+	text = redactJSONStrings(encoded)
+	return text, text != encoded
+}
+
+var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+// redactJSONStrings removes secrets from every string and key in JSON text, also
+// from JSON inside a string. The patterns must see a string without its escapes,
+// because the n of \n hides the start of a token that follows a line break.
+func redactJSONStrings(text string) string {
+	return jsonString.ReplaceAllStringFunc(text, func(quoted string) string {
+		var value string
+		if json.Unmarshal([]byte(quoted), &value) != nil {
+			return quoted
+		}
+		redacted := redaction.RedactString(redactJSONStrings(value), redaction.Options{})
+		if redacted == value {
+			return quoted
+		}
+		return jsonText(redacted)
+	})
+}
+
+// jsonText returns value as JSON text, with & instead of \u0026.
+func jsonText(value any) string {
+	var text strings.Builder
+	encoder := json.NewEncoder(&text)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(text.String())
 }
 
 // itemDisp is the per-item forwarding/drop disposition produced by the
@@ -801,7 +879,7 @@ func forwardImages(content []Content) ([]zeroruntime.ImageBlock, []itemDisp, ima
 	inspected := 0
 	var limitReason imageLimitReason
 	for i, item := range content {
-		if item.Type == "text" {
+		if blockText(item) != nil {
 			disp[i] = dispText
 			continue
 		}

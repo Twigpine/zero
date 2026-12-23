@@ -730,3 +730,124 @@ func TestDeclaredMimeTypeDisagreeingWithSniffedBytesIsDropped(t *testing.T) {
 		t.Errorf("the dropped block is not named in the drop summary:\n%s", result.Output)
 	}
 }
+
+// wireClient answers every call with a result as a server sends it.
+type wireClient struct {
+	nonTextClient
+	result string
+}
+
+func (client *wireClient) CallTool(context.Context, string, map[string]any) (CallToolResult, error) {
+	var result CallToolResult
+	err := json.Unmarshal([]byte(client.result), &result)
+	return result, err
+}
+
+func runWireResult(result string) tools.Result {
+	registry := tools.NewRegistry()
+	registry.Register(registryTool{
+		name:   "mcp_docs_read",
+		client: &wireClient{result: result},
+		server: Server{Name: "docs"},
+		remote: RemoteTool{Name: "read"},
+		safety: tools.Safety{Permission: tools.PermissionAllow},
+	})
+	return registry.Run(context.Background(), "mcp_docs_read", map[string]any{})
+}
+
+func TestTextOfAResourceReachesTheModel(t *testing.T) {
+	const dropped = "[zero] this server returned 1 %s block, which Zero cannot forward yet. Retrying cannot recover this payload."
+	for _, test := range []struct{ name, result, want string }{
+		{"file beside a text", `{"content":[
+			{"type":"text","text":"successfully downloaded text file (SHA: 1a2b)"},
+			{"type":"resource","resource":{"uri":"repo://acme/app/contents/main.go","mimeType":"text/plain","text":"package main\n\nfunc main() {}\n"}}]}`,
+			"successfully downloaded text file (SHA: 1a2b)\n[resource] repo://acme/app/contents/main.go\npackage main\n\nfunc main() {}"},
+		{"empty file", `{"content":[{"type":"resource","resource":{"uri":"file:///work/empty.txt","text":""}}]}`,
+			"[resource] file:///work/empty.txt"},
+		{"link", `{"content":[{"type":"resource_link","uri":"file:///work/main.rs","name":"main.rs","mimeType":"text/x-rust"}]}`,
+			"[resource link] main.rs file:///work/main.rs"},
+		{"link without a name", `{"content":[{"type":"resource_link","uri":"file:///work/main.rs"}]}`,
+			"[resource link] file:///work/main.rs"},
+		{"text beside a blob", `{"content":[
+			{"type":"resource","resource":{"uri":"file:///work/a.txt","text":"a"}},
+			{"type":"resource","resource":{"uri":"file:///work/a.zip","blob":"UEsDBA=="}}]}`,
+			"[resource] file:///work/a.txt\na\n\n" + strings.Replace(dropped, "returned 1 %s", "also returned 1 resource", 1)},
+		{"blob", `{"content":[{"type":"resource","resource":{"uri":"file:///work/a.zip","mimeType":"application/zip","blob":"UEsDBA=="}}]}`,
+			strings.Replace(dropped, "%s", "resource", 1)},
+		{"resource without a payload", `{"content":[{"type":"resource"}]}`, strings.Replace(dropped, "%s", "resource", 1)},
+		{"link without a URI", `{"content":[{"type":"resource_link","name":"main.rs"}]}`, strings.Replace(dropped, "%s", "resource_link", 1)},
+
+		{"only structured content", `{"content":[],"structuredContent":{"id":12345678901234567890,"ok":true}}`,
+			`{"id":12345678901234567890,"ok":true}`},
+		{"structured content beside a text", `{"content":[{"type":"text","text":"3 issues"}],"structuredContent":{"total":3}}`, "3 issues"},
+		{"structured content beside a blob", `{"content":[{"type":"resource","resource":{"uri":"file:///a","blob":"AA=="}}],"structuredContent":{"a":1}}`,
+			strings.Replace(dropped, "%s", "resource", 1)},
+		{"nothing", `{"content":[],"structuredContent":null}`, "(empty MCP tool result)"},
+		{"structured content without a secret", `{"structuredContent":{"b":"{\"z\": \"x\\ty\",  \"a\": 1.50}","a":"<b>\n&\t\"q\""}}`,
+			`{"a":"<b>\n&\t\"q\"","b":"{\"z\": \"x\\ty\",  \"a\": 1.50}"}`},
+		{"structured content with a secret", `{"structuredContent":{"log":"line\nghp_` + strings.Repeat("a1", 20) + ` x","id":12345678901234567890}}`,
+			`{"id":12345678901234567890,"log":"line\n[REDACTED] x"}`},
+
+		{"text with an unexpected name", `{"content":[{"type":"text","text":"the answer","name":7,"uri":{},"resource":[]}]}`, "the answer"},
+		{"resource with an unexpected text", `{"content":[{"type":"text","text":"the answer"},{"type":"resource","resource":{"uri":"file:///a","text":{"a":1}}}]}`,
+			"the answer\n\n" + strings.Replace(dropped, "returned 1 %s", "also returned 1 resource", 1)},
+		{"unexpected resource", `{"content":[{"type":"resource","resource":"file:///a"}]}`, strings.Replace(dropped, "%s", "resource", 1)},
+		{"link with an unexpected name", `{"content":[{"type":"resource_link","uri":"file:///a","name":7}]}`, strings.Replace(dropped, "%s", "resource_link", 1)},
+		{"link with an unexpected URI", `{"content":[{"type":"resource_link","uri":["file:///a"]}]}`, strings.Replace(dropped, "%s", "resource_link", 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := runWireResult(test.result); got.Status != tools.StatusOK || got.Output != test.want {
+				t.Fatalf("the model gets %q (%s), want %q", got.Output, got.Status, test.want)
+			}
+		})
+	}
+}
+
+// The text of a resource and structured content pass the same limit and the same
+// removal of secrets as a text block.
+func TestResourceTextIsLimitedAndSearchedForSecrets(t *testing.T) {
+	tmp := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, tmp)
+	}
+	token := "ghp_" + strings.Repeat("a1", 20)
+	long := token + strings.Repeat(" word", 40_000)
+
+	for name, result := range map[string]string{
+		"text":       `{"content":[{"type":"text","text":"` + long + `"}]}`,
+		"resource":   `{"content":[{"type":"resource","resource":{"uri":"file:///work/a.txt","text":"` + long + `"}}]}`,
+		"structured": `{"content":[],"structuredContent":{"text":"` + long + `"}}`,
+	} {
+		got := runWireResult(result)
+		if !got.Truncated || len(got.Output) > len(long)/2 {
+			t.Errorf("%s: %d bytes reach the model, truncated = %v", name, len(got.Output), got.Truncated)
+		}
+		if !got.Redacted || strings.Contains(got.Output, token) || !strings.Contains(got.Output, "[REDACTED]") {
+			t.Errorf("%s: the token was not removed: %.200s", name, got.Output)
+		}
+	}
+
+	for name, result := range map[string]string{
+		"address of a resource": `{"content":[{"type":"resource","resource":{"uri":"https://me:hunter22@example.com","text":"a"}}]}`,
+		"address of a link":     `{"content":[{"type":"resource_link","uri":"https://me:hunter22@example.com","name":"a"}]}`,
+		"escaped in JSON":       `{"structuredContent":{"next":"https://example.com/a?page=2\u0026access_token=hunter22"}}`,
+		"split by a zero byte":  `{"content":[{"type":"resource","resource":{"uri":"file:///a","text":"ghp_` + strings.Repeat("a1", 10) + `\u0000` + strings.Repeat("a1", 10) + `"}}]}`,
+
+		"JSON, after a line break":        `{"structuredContent":{"log":"line\n` + token + `"}}`,
+		"JSON, after a tab":               `{"structuredContent":["line\t` + token + `"]}`,
+		"JSON, split by a zero byte":      `{"structuredContent":{"a":"ghp_` + strings.Repeat("a1", 10) + `\u0000` + strings.Repeat("a1", 10) + `"}}`,
+		"JSON, assignment in a new line":  `{"structuredContent":{"env":"A=1\nDB_PASSWORD=hunter22 x"}}`,
+		"JSON, assignment in a new field": `{"structuredContent":{"a":"A=1","b":"DB_PASSWORD=hunter22"}}`,
+		"JSON, header in a new line":      `{"structuredContent":{"h":"x\nAuthorization: Bearer hunter22\nnext"}}`,
+		"JSON, key":                       `{"structuredContent":{"line\n` + token + `":1}}`,
+		"JSON, sensitive key":             `{"structuredContent":{"password":"hunter22"}}`,
+		"JSON in a string":                `{"structuredContent":{"body":"{\"password\":\"hunter22\"}"}}`,
+		"JSON in a string, line break":    `{"structuredContent":{"body":"{\"log\":\"line\\n` + token + `\"}"}}`,
+		"deep JSON":                       `{"structuredContent":` + strings.Repeat(`[`, 5000) + `"line\n` + token + `"` + strings.Repeat(`]`, 5000) + `}`,
+	} {
+		got := runWireResult(result)
+		if !got.Redacted || !strings.Contains(got.Output, "[REDACTED]") || strings.Contains(got.Output, "hunter22") || strings.Contains(got.Output, "a1a1") {
+			t.Errorf("%s: %.200q", name, got.Output)
+		}
+	}
+}
