@@ -244,15 +244,25 @@ func (provider *Provider) stream(ctx context.Context, mapped messagesRequest, bo
 			response, err = send(changed)
 		}
 	}
-	if err == nil && mapped.effort != "" && refusesThinkingType(response) {
-		// The guess from the name was wrong. Keep the answer, so that later
-		// requests are right the first time.
-		adaptive := mapped.Thinking.Type != "adaptive"
-		provider.adaptiveThinking.Store(adaptive)
-		provider.setThinking(&mapped, mapped.effort, adaptive)
-		resend()
-	}
-	if err == nil && provider.maxTokensAssumed && refusesRequest(response.StatusCode) && mapped.lowerMaxTokens() {
+	// A server names one problem at a time, in an order of its own. Each of the two
+	// is corrected at most once.
+	typeChanged, lowered := false, false
+	for err == nil {
+		if !typeChanged && mapped.effort != "" && refusesThinkingType(response) {
+			// The guess from the name was wrong. Keep the answer, so that later
+			// requests are right the first time.
+			adaptive := mapped.Thinking.Type != "adaptive"
+			provider.adaptiveThinking.Store(adaptive)
+			provider.setThinking(&mapped, mapped.effort, adaptive)
+			typeChanged = true
+			if lowered {
+				mapped.lowerMaxTokens()
+			}
+		} else if provider.maxTokensAssumed && refusesRequest(response.StatusCode) && mapped.lowerMaxTokens() {
+			lowered = true
+		} else {
+			break
+		}
 		resend()
 	}
 	if err != nil {

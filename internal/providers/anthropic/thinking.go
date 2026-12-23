@@ -69,8 +69,9 @@ func (provider *Provider) setThinking(request *messagesRequest, effort string, a
 	switch effort {
 	case "xhigh", "max", "ultra":
 		// There is no larger budget than the one for high. For other vendors'
-		// models these levels are left out, as before.
-		if _, _, native := modelVersion(provider.model); native || adaptive {
+		// models these levels are left out, as before. The official endpoint has
+		// none of those, only aliases.
+		if _, _, native := modelVersion(provider.model); native || adaptive || provider.baseURL == defaultBaseURL {
 			roomFor = "high"
 		}
 	}

@@ -268,6 +268,24 @@ func TestRefusedThinkingTypeIsCorrectedOnce(t *testing.T) {
 			last: sentRequest{Thinking: "adaptive", Effort: "high", MaxOutTokens: 28_096},
 		},
 		{
+			name:    "limit refused first",
+			options: Options{BaseURL: customURL, Model: "team-default", MaxTokens: 32_000, MaxTokensListed: true}, effort: "high",
+			refuse: func(sent sentRequest) (int, string) {
+				if sent.MaxOutTokens > 30_000 {
+					return http.StatusBadRequest, "max_tokens is too large"
+				}
+				return adaptiveOnly(sent)
+			},
+			first: []string{"enabled", "enabled", "adaptive"}, second: []string{"adaptive", "adaptive"},
+			last: sentRequest{Thinking: "adaptive", Effort: "high", MaxOutTokens: 28_096},
+		},
+		{
+			name:    "old model behind an alias, highest level",
+			options: Options{Model: "team-default"}, effort: "max", refuse: budgetOnly,
+			first: []string{"adaptive", "enabled"}, second: []string{"enabled"},
+			last: sentRequest{Thinking: "enabled", Budget: 24_000, MaxOutTokens: 32_000},
+		},
+		{
 			name:    "both types refused",
 			options: Options{BaseURL: customURL, Model: "claude-opus-5-5"}, effort: "high",
 			refuse: refuseAll(http.StatusBadRequest, "thinking.type is not supported here"),
