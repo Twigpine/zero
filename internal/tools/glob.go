@@ -218,7 +218,10 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 func compileSearchGlob(folder string, pattern string, exclude readExcluder) (*regexp.Regexp, error) {
 	const hint = "Name the folder to search and use a pattern relative to it"
 	slashed := filepath.ToSlash(pattern)
-	// Asked first, because filepath.Rel drops such an ending.
+	// These two are asked first, because filepath.Clean and filepath.Rel remove what they look for.
+	if slices.Contains(strings.Split(slashed, "/"), "..") {
+		return nil, fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
+	}
 	namesFolder := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
 	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(pattern) {
 		// folder is resolved. The pattern may name it by any path that leads there. Links
@@ -231,9 +234,6 @@ func compileSearchGlob(folder string, pattern string, exclude readExcluder) (*re
 	}
 
 	names := strings.Split(slashed, "/")
-	if slices.Contains(names, "..") {
-		return nil, fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
-	}
 	last := names[len(names)-1]
 	if namesFolder || last == "." {
 		return nil, fmt.Errorf("the pattern %s names a folder and not the files in it. %s", pattern, hint)
