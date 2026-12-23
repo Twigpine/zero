@@ -166,6 +166,7 @@ func TestRunExecLeavesTheDefaultMCPServerAloneWhenItsToolsAreHidden(t *testing.T
 		{"--auto", "low", "hello"},
 		{"--permission-mode", "spec-draft", "hello"},
 		{"--disabled-tools", "grep", "hello"},
+		{"--auto", "medium", "--disabled-tools", "tool_search", "hello"},
 		{"--auto", "high", "--enabled-tools", "read_file,grep", "hello"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {

@@ -371,6 +371,16 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	} else if notice != "" {
 		_, _ = fmt.Fprintln(stderr, "[zero] "+notice)
 	}
+	// tool_search is the only way to reach a hidden deferred tool, so if the
+	// operator explicitly disables it, deferral must not activate at all —
+	// otherwise a positive threshold would hide tools behind a loader the run
+	// rejects (a dead-end). Force the effective threshold to 0 so the
+	// choice about the default MCP server, the registration gate and agent.Run's
+	// partition gate agree the run is inactive.
+	effectiveDeferThreshold := resolved.Tools.DeferThreshold
+	if toolListContains(options.disabledTools, tools.ToolSearchToolName) {
+		effectiveDeferThreshold = 0
+	}
 	// Before any tool runs, and before the MCP servers and plugins below start
 	// through the same sandbox, so a run that goes ahead with reduced isolation
 	// says so where its output starts, not only when someone runs `zero doctor`.
@@ -386,7 +396,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if permissionMode != agent.PermissionModePlan {
 		mcpRuntime, mcpSkip, err = registerMCPToolsForWorkspaceWithOptions(context.Background(), workspaceRoot, registry, deps, execMCPAutonomy(options), trustRoot, mcp.RegisterOptions{
 			Execution:   executionRunner,
-			SkipDefault: skipDefaultMCPServer(options, permissionMode, registry, resolved.Tools.DeferThreshold, deps),
+			SkipDefault: skipDefaultMCPServer(options, permissionMode, registry, effectiveDeferThreshold, deps),
 		})
 		if err != nil {
 			return writeExecProviderError(stdout, stderr, options.outputFormat, "mcp_error", err.Error())
@@ -433,15 +443,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// permission mode and operator tool filters MUST match the values passed to
 	// agent.Run below so this registration gate counts the same population the
 	// loop's partition gate counts.
-	// tool_search is the only way to reach a hidden deferred tool, so if the
-	// operator explicitly disables it, deferral must not activate at all —
-	// otherwise a positive threshold would hide tools behind a loader the run
-	// rejects (a dead-end). Force the effective threshold to 0 so this
-	// registration gate and agent.Run's partition gate agree the run is inactive.
-	effectiveDeferThreshold := resolved.Tools.DeferThreshold
-	if toolListContains(options.disabledTools, tools.ToolSearchToolName) {
-		effectiveDeferThreshold = 0
-	}
 	registerToolSearchIfEligible(registry, effectiveDeferThreshold, permissionMode, options.enabledTools, options.disabledTools)
 	images, err := resolveExecImages(options.imagePaths, workspaceRoot)
 	if err != nil {
