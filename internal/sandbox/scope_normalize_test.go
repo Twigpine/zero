@@ -65,12 +65,19 @@ func TestNormalizePrefixForRootLeavesWhatIsBelowAJunction(t *testing.T) {
 		t.Fatal(err)
 	}
 	junction := filepath.Join(base, "Junction")
-	if output, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", junction, target).CombinedOutput(); err != nil {
+	mklink := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "Junction", "Target")
+	mklink.Dir = base
+	if output, err := mklink.CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, output)
 	}
-	path := filepath.Join(base, "JUNCTION", "INNER", "deep")
-	if got, want := NormalizePrefixForRoot(path, t.TempDir()), filepath.Join(junction, "INNER", "deep"); got != want {
-		t.Errorf("got %q, want %q", got, want)
+	folders := []string{filepath.Join(base, "JUNCTION")}
+	if link := filepath.Join(base, "Link"); os.Symlink(junction, link) == nil {
+		folders = append(folders, link)
+	}
+	for _, folder := range folders {
+		if got, want := NormalizePrefixForRoot(filepath.Join(folder, "INNER", "deep"), t.TempDir()), filepath.Join(junction, "INNER", "deep"); got != want {
+			t.Errorf("in %q: got %q, want %q", folder, got, want)
+		}
 	}
 }
 

@@ -556,6 +556,9 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
 			current = resolved
+			// The link can lead to a junction, see below.
+			target, err := os.Lstat(resolved)
+			resolvable = err == nil && target.IsDir()
 			continue
 		}
 		// Regular component outside root — resolve it.
