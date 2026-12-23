@@ -711,7 +711,7 @@ func TestEditFileToolEmitsUnifiedDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := NewScopedEditFileTool(root, nil).Run(context.Background(), map[string]any{
+	res := runForFileDiffs(NewScopedEditFileTool(root, nil), map[string]any{
 		"path": "code.go", "old_string": "const a = 1", "new_string": "const a = 42",
 	})
 	if res.Status != StatusOK {
@@ -737,7 +737,7 @@ func TestEditFileToolEmitsUnifiedDiff(t *testing.T) {
 
 func TestWriteFileToolEmitsAdditionsDiff(t *testing.T) {
 	root := t.TempDir()
-	res := NewScopedWriteFileTool(root, nil).Run(context.Background(), map[string]any{
+	res := runForFileDiffs(NewScopedWriteFileTool(root, nil), map[string]any{
 		"path": "new.txt", "content": "line one\nline two\n",
 	})
 	if res.Status != StatusOK {
@@ -794,7 +794,7 @@ func TestWriteFileToolRejectsOverwriteWhenPreimageCannotBeRead(t *testing.T) {
 	registry.Register(tool)
 	result := registry.RunWithOptions(context.Background(), tool.Name(), map[string]any{
 		"path": "private.txt", "content": "after\n", "overwrite": true,
-	}, RunOptions{PermissionGranted: true})
+	}, RunOptions{PermissionGranted: true, FileDiffs: true})
 	if result.Status != StatusError {
 		t.Fatalf("unreadable preimage must reject overwrite: %s", result.Output)
 	}
@@ -948,7 +948,7 @@ func TestApplyPatchToolAppliesStructuredAddAndMove(t *testing.T) {
 		"",
 	}, "\n")
 
-	result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+	result := runForFileDiffs(NewScopedApplyPatchTool(root, nil), map[string]any{"patch": patch})
 	if result.Status != StatusOK {
 		t.Fatalf("structured patch should apply, got %s: %s", result.Status, result.Output)
 	}
@@ -1335,7 +1335,7 @@ func TestStructuredPatchUpdatePreservesCompetingWriteBeforeRename(t *testing.T) 
 			}
 			t.Cleanup(func() { structuredPatchBeforeRename = nil })
 
-			result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+			result := runForFileDiffs(NewScopedApplyPatchTool(root, nil), map[string]any{"patch": patch})
 			if !hookRan {
 				t.Fatal("pre-rename hook did not run")
 			}

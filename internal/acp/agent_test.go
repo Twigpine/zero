@@ -2119,6 +2119,76 @@ func TestACPLoadDisambiguatesRepeatedStoredToolIDs(t *testing.T) {
 	}
 }
 
+// writeOnceProvider plays a model that creates one file and then stops.
+type writeOnceProvider struct{ requests int }
+
+func (p *writeOnceProvider) StreamCompletion(context.Context, zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
+	p.requests++
+	events := []zeroruntime.StreamEvent{{Type: zeroruntime.StreamEventText, Content: "done"}}
+	if p.requests == 1 {
+		events = []zeroruntime.StreamEvent{
+			{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "call", ToolName: "write_file"},
+			{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: "call", ArgumentsFragment: `{"path":"new.txt","content":"hello\n"}`},
+			{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: "call"},
+		}
+	}
+	ch := make(chan zeroruntime.StreamEvent, len(events)+1)
+	for _, event := range append(events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone}) {
+		ch <- event
+	}
+	close(ch)
+	return ch, nil
+}
+
+// The file tools return the text of a change only to a run that asks for it, and
+// an editor needs that text to show the change.
+func TestACPPromptSendsTheTextOfAChange(t *testing.T) {
+	deps := testDeps(t)
+	deps.BuildWorkspace = func(_ context.Context, root string, _ config.ResolvedConfig, _ agent.PermissionMode) (*Workspace, error) {
+		registry := tools.NewRegistry()
+		registry.Register(tools.NewScopedWriteFileTool(root, nil))
+		return &Workspace{Registry: registry}, nil
+	}
+	deps.RunAgent = func(ctx context.Context, prompt string, _ zeroruntime.Provider, opts agent.Options) (agent.Result, error) {
+		opts.PermissionMode = agent.PermissionModeFullAuto
+		return agent.Run(ctx, prompt, &writeOnceProvider{}, opts)
+	}
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, deps)
+	defer h.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var created NewSessionResult
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: workspace}, &created); err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+	if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{
+		SessionID: created.SessionID,
+		Prompt:    []ContentBlock{{Type: "text", Text: "write the file"}},
+	}, &PromptResult{}); err != nil {
+		t.Fatalf("session/prompt: %v", err)
+	}
+	for {
+		select {
+		case update := <-h.tools:
+			if update.SessionUpdate != UpdateToolCallUpdate {
+				continue
+			}
+			content := update.Content
+			if len(content) != 2 || content[1].Type != "diff" || content[1].Path != filepath.Join(workspace, "new.txt") ||
+				content[1].OldText != nil || content[1].NewText == nil || *content[1].NewText != "hello\n" {
+				t.Fatalf("tool result content = %+v, want the output and the text of the new file", content)
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("the editor got no tool result")
+		}
+	}
+}
+
 // Drive the callback-to-store boundary through session/prompt rather than
 // seeding replay-shaped events by hand. A fresh agent must then reconstruct the
 // same call/result pair and changed-file locations from the durable log.

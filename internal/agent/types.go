@@ -397,6 +397,9 @@ type Options struct {
 	// can detect a file changed on disk outside Zero since it was last read. nil
 	// disables the check. Created once per session and threaded into every tool run.
 	FileTracker *tools.FileTracker
+	// FileDiffs fills ToolResult.FileDiffs for the tools that write files. Set it
+	// only where the diffs are passed on, see tools.RunOptions.FileDiffs.
+	FileDiffs bool
 	// Hooks, when set, runs configured beforeTool (blocking) and afterTool
 	// (advisory) commands around each tool call. nil disables hooks entirely; a
 	// dispatcher built from an empty config is also a safe no-op.
