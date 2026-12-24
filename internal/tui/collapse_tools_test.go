@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestCollapseRepeatedStatusCardDropsDuplicate(t *testing.T) {
@@ -67,6 +69,32 @@ func TestToolResultCollapsesLongOutputByDefault(t *testing.T) {
 	expanded := plainRender(t, m.renderRow(row, m.width, rc))
 	if !strings.Contains(expanded, "line-005") {
 		t.Errorf("expanded card must show the body, got:\n%s", expanded)
+	}
+}
+
+func TestExpandedCommandCardCountsHiddenLines(t *testing.T) {
+	m := transcriptViewTestModel()
+	details := map[string]string{
+		"bash":         "stdout:\n%s\nexit_code: 0",
+		"exec_command": "exit_code: 0\noutput:\n%s",
+		"mcp_tool":     "%s",
+	}
+	for tool, detail := range details {
+		for total, want := range map[int]string{
+			cardBodyMaxLines:       "",
+			cardBodyMaxLines + 1:   "… 1 more lines",
+			cardBodyMaxLines + 2:   "… 2 more lines",
+			cardBodyMaxLines + 984: "… 984 more lines",
+		} {
+			row := transcriptRow{kind: rowToolResult, id: "t", tool: tool, status: tools.StatusOK, detail: fmt.Sprintf(detail, numberedLines(total)), expanded: true}
+			out := plainRender(t, m.renderRow(row, m.width, buildRowContext(nil)))
+			if got := regexp.MustCompile(`… \d+ more lines`).FindString(out); got != want {
+				t.Errorf("%s with %d lines of output says %q, want %q", tool, total, got, want)
+			}
+			if last := fmt.Sprintf("line-%03d", cardBodyMaxLines); !strings.Contains(out, last) {
+				t.Errorf("%s with %d lines of output does not show %s", tool, total, last)
+			}
+		}
 	}
 }
 

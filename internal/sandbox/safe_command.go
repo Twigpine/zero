@@ -120,6 +120,14 @@ var infoExitFlags = map[string]bool{
 	"--help":    true,
 }
 
+// stdinPrograms read a script, queries or remote commands from standard input
+// and exit at its end. They wait for a person only when nothing gives them input.
+var stdinPrograms = map[string]bool{
+	"python": true, "python3": true, "node": true, "ruby": true, "php": true,
+	"psql": true, "mysql": true, "sqlite3": true, "redis-cli": true,
+	"mongo": true, "mongosh": true, "ssh": true,
+}
+
 // interactiveSegments are multi-word interactive invocations. The detector
 // matches them as substrings (after normalizing whitespace) so flags like
 // `git rebase -i` or `tail -f` are caught even mid-pipeline.
@@ -168,6 +176,7 @@ func detectInteractiveCommandAt(command string, goos string, depth int) Interact
 	}
 
 	normalized := normalizeWhitespace(command)
+	input := &commandInput{command: command, goos: goos}
 
 	// Multi-word interactive invocations (flags/subcommands) take priority so
 	// the more specific message wins. Match only at a real command boundary —
@@ -194,7 +203,8 @@ func detectInteractiveCommandAt(command string, goos string, depth int) Interact
 
 	// Inspect each shell segment (split on &&, ||, ;, |) so an interactive
 	// program hidden behind an operator is still caught.
-	for _, segment := range splitShellSegments(normalized) {
+	segments, piped := splitPipedSegments(normalized)
+	for i, segment := range segments {
 		fields := strings.Fields(segment)
 		first := firstProgram(fields)
 		if first == "" {
@@ -207,9 +217,8 @@ func detectInteractiveCommandAt(command string, goos string, depth int) Interact
 			if inner := detectInteractiveCommandAt(payload, goos, depth+1); inner.Interactive {
 				return inner
 			}
-			// strings.Fields cannot preserve a quoted multi-word payload. If its
-			// best-effort read is clean, keep going so the AST pass below can
-			// inspect the actual payload rather than treating truncation as safe.
+			// The payload put together from strings.Fields is a best effort. If it
+			// is clean, keep going so the AST pass below can inspect the real one.
 		}
 		program, ok := interactivePrograms[first]
 		if !ok {
@@ -219,6 +228,9 @@ func detectInteractiveCommandAt(command string, goos string, depth int) Interact
 			continue
 		}
 		if hasNonInteractiveFlag(first, fields) {
+			continue
+		}
+		if input.given(first, piped[i]) {
 			continue
 		}
 		suggestion := program.suggestion
@@ -243,7 +255,7 @@ func detectInteractiveCommandAt(command string, goos string, depth int) Interact
 	// the parser cannot handle (Windows cmd.exe, obfuscation) yields no commands
 	// and falls through unchanged — the guard never hard-blocks on a parse error.
 	for _, fields := range astCommandFields(command) {
-		if result, ok := inspectCommandFields(fields, goos, depth); ok {
+		if result, ok := inspectCommandFields(fields, goos, depth, input); ok {
 			return result
 		}
 	}
@@ -257,7 +269,8 @@ func detectInteractiveCommandAt(command string, goos string, depth int) Interact
 // non-interactive suppressions (hasNonInteractiveFlag covers REPL flags and
 // trailing-command clients like ssh). It mirrors the hand-written passes above
 // so an AST-extracted command is classified identically to a plainly-split one.
-func inspectCommandFields(fields []string, goos string, depth int) (InteractiveCommandResult, bool) {
+// input belongs to the command the fields come from.
+func inspectCommandFields(fields []string, goos string, depth int, input *commandInput) (InteractiveCommandResult, bool) {
 	body := strings.ToLower(commandBody(fields))
 	for _, seg := range interactiveSegments {
 		if body == seg.match || strings.HasPrefix(body, seg.match+" ") {
@@ -288,7 +301,7 @@ func inspectCommandFields(fields []string, goos string, depth int) (InteractiveC
 	if !ok || (program.windowsOnly && goos != "windows") {
 		return InteractiveCommandResult{}, false
 	}
-	if hasNonInteractiveFlag(first, fields) {
+	if hasNonInteractiveFlag(first, fields) || input.given(first, false) {
 		return InteractiveCommandResult{}, false
 	}
 	suggestion := program.suggestion
@@ -323,7 +336,6 @@ var wrapperValueOptionsByProg = map[string]map[string]bool{
 	"ionice":  {"-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true},
 	"stdbuf":  {"-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true},
 	"xargs":   {"-a": true, "--arg-file": true, "-d": true, "--delimiter": true, "-E": true, "-I": true, "--replace": true, "-L": true, "--max-lines": true, "-n": true, "--max-args": true, "-P": true, "--max-procs": true, "-s": true, "--max-chars": true},
-	"exec":    {"-a": true, "--argv0": true},
 }
 
 // wrapperConsumesValue reports whether option is a value-consuming flag of the
@@ -334,6 +346,11 @@ var wrapperValueOptionsByProg = map[string]map[string]bool{
 func wrapperConsumesValue(wrapper, option string) bool {
 	if strings.Contains(option, "=") {
 		return false
+	}
+	if wrapper == "exec" {
+		// The name for -a is the next word when -a ends the option, as in -cla.
+		letters, isName := strings.CutSuffix(option, "a")
+		return option == "--argv0" || isName && strings.Trim(letters, "-cl") == ""
 	}
 	opts, ok := wrapperValueOptionsByProg[wrapper]
 	return ok && opts[option]
@@ -972,7 +989,21 @@ func shellDashCPayload(program string, fields []string) string {
 	}
 	args := fields[start+1:]
 	if payloadIndex, found := shellCommandPayloadIndex(program, args); found && payloadIndex < len(args) {
-		return strings.Trim(args[payloadIndex], `"'`)
+		payload := args[payloadIndex]
+		if payload == "" || !strings.ContainsRune(`"'`, rune(payload[0])) {
+			return payload
+		}
+		// The fields split a quoted payload at its spaces. Take all of it up to the
+		// closing quote, or "mysql < dump.sql" would lose the redirection that gives
+		// it input.
+		quote := payload[:1]
+		for _, arg := range args[payloadIndex+1:] {
+			if len(payload) > 1 && strings.HasSuffix(payload, quote) && !strings.HasSuffix(payload, `\`+quote) {
+				break
+			}
+			payload += " " + arg
+		}
+		return strings.TrimSuffix(payload[1:], quote)
 	}
 	return ""
 }
@@ -1180,13 +1211,24 @@ func programIndex(program string, fields []string) int {
 // Real, unquoted operators still split, so a genuinely interactive command behind
 // a separator is still caught (no new false negatives).
 func splitShellSegments(command string) []string {
+	segments, _ := splitPipedSegments(command)
+	return segments
+}
+
+// splitPipedSegments is splitShellSegments that also reports, for each segment,
+// whether it directly follows a single |.
+func splitPipedSegments(command string) ([]string, []bool) {
 	segments := make([]string, 0)
+	piped := make([]bool, 0)
+	afterPipe := false
 	var current strings.Builder
 	flush := func() {
 		if seg := strings.TrimSpace(current.String()); seg != "" {
 			segments = append(segments, seg)
+			piped = append(piped, afterPipe)
 		}
 		current.Reset()
+		afterPipe = false
 	}
 
 	inSingle := false
@@ -1274,8 +1316,16 @@ func splitShellSegments(command string) []string {
 		// also covers ||), and && — never a lone & (background).
 		if !inDouble {
 			switch {
-			case c == ';' || c == '|':
+			case c == ';':
 				flush()
+				continue
+			case c == '|':
+				flush()
+				if i+1 < len(runes) && runes[i+1] == '|' {
+					i++
+				} else {
+					afterPipe = true
+				}
 				continue
 			case c == '&' && i+1 < len(runes) && runes[i+1] == '&':
 				flush()
@@ -1287,7 +1337,7 @@ func splitShellSegments(command string) []string {
 		current.WriteRune(c)
 	}
 	flush()
-	return segments
+	return segments, piped
 }
 
 func normalizeWhitespace(value string) string {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -232,4 +233,102 @@ func TestInstallBinaryCleansUpWhenStagingFails(t *testing.T) {
 		t.Fatal("installBinary with an unreadable source succeeded, want error")
 	}
 	assertNoStagingLeftovers(t, dir)
+}
+
+func TestRollbackRefusesExistingBackupAndSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "zero")
+	if err := os.WriteFile(target, []byte("original"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := createStagedBinary(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.discard()
+	suffix := strings.TrimPrefix(filepath.Base(staged.dir), stagingDirPrefix)
+	backup := target + ".zero-update-" + suffix + ".old"
+	if err := os.WriteFile(backup, []byte("existing backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := staged.prepareRollback(target); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing backup must prevent replacement, got %v", err)
+	}
+	for name, want := range map[string]string{backup: "existing backup", target: "original"} {
+		if data, err := os.ReadFile(name); err != nil || string(data) != want {
+			t.Fatalf("unexpected change to %s: %v", name, err)
+		}
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := staged.prepareRollback(link); err == nil || !strings.Contains(err.Error(), "regular executable") {
+		t.Fatalf("expected rejection of symlink target, got %v", err)
+	}
+}
+
+func TestRollbackUsesBoundInstallDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir, moved := filepath.Join(root, "bin"), filepath.Join(root, "moved")
+	target := filepath.Join(dir, "zero")
+	writeInstall := func(data string) {
+		t.Helper()
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInstall("original")
+	staged, err := createStagedBinary(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.discard()
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	writeInstall("replacement")
+	backup, err := staged.prepareRollback(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(moved, filepath.Base(backup))); err != nil || string(data) != "original" {
+		t.Fatalf("backup did not preserve the original: %v", err)
+	}
+	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected backup in substituted directory: %v", err)
+	}
+}
+
+func TestPromoteRefusesReplacedRollbackCopy(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "zero")
+	if err := os.WriteFile(target, []byte("original"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := createStagedBinary(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.discard()
+	backup, err := staged.prepareRollback(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The helper refresh runs between preparing the backup and promoting Zero.
+	if err := os.Remove(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backup, []byte("unrelated"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := staged.promoteMain(target); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("expected rollback identity failure, got %v", err)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "original" {
+		t.Fatalf("lost original binary: %v", err)
+	}
 }

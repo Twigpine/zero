@@ -7,14 +7,18 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/Gitlawb/zero/internal/acp"
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/mcp"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/redaction"
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/acp"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/mcp"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const acpUsage = `zero acp — serve the Agent Client Protocol (ACP) over stdio
@@ -46,6 +50,14 @@ func runACP(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) int
 		}
 	}
 
+	// Refresh the cached models.dev list in the background when it is old. Like
+	// zero exec and the TUI, this process keeps the list it started with.
+	modelregistry.StartModelsDevRefresh()
+
+	// All sessions count together, because the limit is per model. The config is read
+	// again for every message, so the limits can differ from one to the next.
+	modelRPM := zeroruntime.NewModelRPMWindows()
+
 	// The process's own stdin belongs exclusively to this Conn for the life of
 	// the command, so cancellation may close it to interrupt an idle read.
 	conn := acp.NewOwnedConn(deps.stdin, stdout)
@@ -54,11 +66,23 @@ func runACP(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) int
 		DiscoverModels: func(ctx context.Context, profile config.ProviderProfile) ([]providermodeldiscovery.Model, error) {
 			return defaultDiscoverProviderModels(ctx, discoveryCredentialProfile(profile))
 		},
+		ContextWindow: func(ctx context.Context, profile config.ProviderProfile) int {
+			registry, _ := modelregistry.DefaultRegistry()
+			return resolveAgentContextWindow(ctx, registry, profile)
+		},
 		// deps.newProvider is wrapped in fillAppDeps to apply the stored API key,
 		// so ACP is authenticated for apiKeyStored profiles like every other
 		// surface — no ACP-specific credential handling needed.
 		NewProvider: deps.newProvider,
-		RunAgent:    agent.Run,
+		TurnSessions: func(resolved config.ResolvedConfig, provider zeroruntime.Provider) zeroruntime.TurnSessionProvider {
+			limiter := modelRPM.Limiter(resolved.ModelRPM)
+			if limiter == nil {
+				return nil
+			}
+			turnSessions, _ := providers.ConfiguredTurnSessions(resolved.Provider, provider, providers.Options{ModelRPM: limiter})
+			return turnSessions
+		},
+		RunAgent: agent.Run,
 		BuildWorkspace: func(ctx context.Context, workspaceRoot string, resolved config.ResolvedConfig, mode agent.PermissionMode) (*acp.Workspace, error) {
 			return buildACPWorkspace(ctx, workspaceRoot, resolved, mode, deps)
 		},
@@ -90,17 +114,26 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 		return nil, err
 	}
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
+	matchShellToSandbox(registry, resolved.Sandbox)
+	// Runs beside the MCP servers below.
+	defer tools.StartShellCheck(registry)()
 
+	runner := execution.NewRunner(engine)
+	// A turn is one run, as with zero exec, so it gets the hooks and the trust that
+	// are on disk when it starts, like the rest of its setup. Plan mode has them as
+	// well: a beforeTool hook also protects files from being read.
+	hookDispatcher, hookSkip := newHookDispatcher(workspaceRoot, workspaceRoot, runner)
 	workspace := &acp.Workspace{
-		Registry: registry, Sandbox: engine,
+		Registry: registry, Sandbox: engine, Hooks: hookDispatcher,
 		DeferThreshold: resolved.Tools.DeferThreshold,
+		Notices:        acpTrustNotices("hooks", hookSkip),
 	}
 	if mode != agent.PermissionModePlan {
 		// MCP stdio servers are subprocesses. Passing the engine to their runner
 		// keeps them inside the exact sandbox / lifecycle path used by zero exec.
 		runtime, trustSkip, err := registerMCPToolsForWorkspaceWithOptions(
 			ctx, workspaceRoot, registry, deps, mcp.AutonomyLow, workspaceRoot,
-			mcp.RegisterOptions{Execution: execution.NewRunner(engine), AdvertiseInAuto: true},
+			mcp.RegisterOptions{Execution: runner, AdvertiseInAuto: true},
 		)
 		if err != nil {
 			// RegisterTools may have connected an earlier server before reporting a
@@ -111,7 +144,7 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 			return nil, err
 		}
 		workspace.Cleanup = runtime.Close
-		workspace.Notices = acpMCPSetupNotices(trustSkip, runtime)
+		workspace.Notices = append(workspace.Notices, acpMCPSetupNotices(trustSkip, runtime)...)
 	}
 	registerLocalControlTools(registry, workspaceRoot, resolved.LocalControl)
 	// MCP tools are deferred-eligible. Register their loader only after every
@@ -120,15 +153,21 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 	return workspace, nil
 }
 
-func acpMCPSetupNotices(skip trustSkip, runtime mcpToolRuntime) []string {
-	var notices []string
-	if skip.excludedProjectConfig {
-		if skip.trustCheckErrored {
-			notices = append(notices, "The workspace-trust store could not be read; project MCP servers were ignored (fail-closed). Run 'zero trust' to enable them.")
-		} else {
-			notices = append(notices, "Project MCP servers were ignored in this untrusted workspace. Run 'zero trust' to enable them.")
-		}
+// acpTrustNotices tells the client which part of the project configuration was left
+// out because the workspace is not trusted. An editor does not show stderr, where
+// the other surfaces say it.
+func acpTrustNotices(part string, skip trustSkip) []string {
+	if !skip.excludedProjectConfig {
+		return nil
 	}
+	if skip.trustCheckErrored {
+		return []string{"The workspace-trust store could not be read; project " + part + " were ignored (fail-closed). Run 'zero trust' to enable them."}
+	}
+	return []string{"Project " + part + " were ignored in this untrusted workspace. Run 'zero trust' to enable them."}
+}
+
+func acpMCPSetupNotices(skip trustSkip, runtime mcpToolRuntime) []string {
+	notices := acpTrustNotices("MCP servers", skip)
 	if runtime == nil {
 		return notices
 	}

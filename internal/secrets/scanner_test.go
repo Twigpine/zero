@@ -302,3 +302,22 @@ func TestScanDetectsAlphabetOnlyKnownOpenAIPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func TestScanBareProviderKeys(t *testing.T) {
+	for typ, prefix := range map[string]string{"xai_key": "xai-", "groq_key": "gsk_", "huggingface_token": "hf_"} {
+		t.Run(typ, func(t *testing.T) {
+			key := prefix + strings.Repeat("aBcD", 10)
+			got, findings := Redact("before " + key + ", " + key + ".")
+			if len(findings) != 1 || findings[0].Type != typ || findings[0].Match != key {
+				t.Fatal("expected one finding covering the full bare key")
+			}
+			marker := "[REDACTED:" + typ + "]"
+			if got != "before "+marker+", "+marker+"." {
+				t.Error("expected typed redaction with surrounding punctuation intact")
+			}
+			if len(Scan("prefix"+key+" "+prefix+"short")) != 0 {
+				t.Error("matched a mid-word prefix or a short identifier")
+			}
+		})
+	}
+}
