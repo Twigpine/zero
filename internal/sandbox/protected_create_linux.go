@@ -155,6 +155,9 @@ func openProtectedCreateInotify(targets []string) (int, map[int]string) {
 func (monitor *protectedCreateMonitor) start(onViolation func()) {
 	go func() {
 		defer close(monitor.done)
+		if len(monitor.targets) == 0 {
+			return
+		}
 		for {
 			monitor.scanAndRemove(onViolation)
 			monitor.wait(onViolation)

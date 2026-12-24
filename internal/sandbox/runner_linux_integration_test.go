@@ -442,6 +442,55 @@ func TestLinuxHelperPreservesAbsentProtectedMetadata(t *testing.T) {
 	}
 }
 
+func TestLinuxHelperRemovesGitMountPoints(t *testing.T) {
+	if os.Getenv("ZERO_SANDBOX_REAL_SMOKE") != "1" {
+		t.Skip("set ZERO_SANDBOX_REAL_SMOKE=1 to run real sandbox smoke tests")
+	}
+	backend := SelectBackend(BackendOptions{})
+	if !backend.Available || backend.Name != BackendLinuxBwrap {
+		t.Skipf("Linux sandbox backend unavailable: %s", backend.Message)
+	}
+
+	root := t.TempDir()
+	engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: backend})
+	run := func(script string) error {
+		output, err := runLinuxSandboxSmokeCommand(t, engine, CommandSpec{Name: "/bin/sh", Args: []string{"-c", script}, Dir: root})
+		if err != nil {
+			t.Logf("%s: %v\n%s", script, err, output)
+		}
+		return err
+	}
+	if output, err := runLinuxSandboxSmokeCommand(t, engine, CommandSpec{Name: "/bin/sh", Args: []string{"-c", "true"}, Dir: root}); err != nil && linuxSandboxLaunchUnsupported(string(output)) {
+		t.Skipf("Linux sandbox launch is unsupported in this environment: %v\n%s", err, output)
+	}
+	// The second command still runs after the first one has ended, and hooks must
+	// stay closed for it all the time.
+	second := make(chan error, 1)
+	go func() {
+		second <- run("touch started; while test ! -e first-done; do sleep 0.05; done; sleep 0.2; ! mkdir -p .git/hooks/x && ! touch .git/config")
+	}()
+	for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(root, "started")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the second command did not start")
+		}
+	}
+	if err := run("! touch .git/hooks/x"); err != nil {
+		t.Errorf("first command could write to hooks: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "first-done"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Errorf("second command could write to hooks or config: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".git")); !os.IsNotExist(err) {
+		t.Errorf(".git is still there after both commands: %v", err)
+	}
+}
+
 func runLinuxSandboxSmokeCommand(t *testing.T, engine *Engine, spec CommandSpec) ([]byte, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
