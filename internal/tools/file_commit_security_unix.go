@@ -30,6 +30,13 @@ type extendedAttribute struct {
 	value []byte
 }
 
+// maxCarriedAttributes bounds what is held in memory for one file. Linux allows
+// 64 KiB per attribute, but a macOS resource fork is one too and has no such
+// limit.
+const maxCarriedAttributes = 16 << 20
+
+var errAttributesTooLarge = errors.New("the file's extended attributes are too large to carry")
+
 // captureFileSecurity reads the owner, group and extended attributes through
 // the handle whose identity the caller has already validated.
 func captureFileSecurity(file *os.File) (*fileSecurity, error) {
@@ -52,17 +59,19 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 		}
 		return nil, fmt.Errorf("listing extended attributes: %w", err)
 	}
+	remaining := maxCarriedAttributes
 	for _, name := range names {
 		if !carriesExtendedAttribute(name) {
 			continue
 		}
-		value, err := readExtendedAttribute(fd, name)
+		value, err := readExtendedAttribute(fd, name, remaining)
 		if errors.Is(err, errNoExtendedAttribute) {
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("reading extended attribute %s: %w", name, err)
 		}
+		remaining -= len(value)
 		security.attributes = append(security.attributes, extendedAttribute{name: name, value: value})
 	}
 	return security, nil
@@ -104,7 +113,7 @@ func applyFileSecurity(staged *os.File, security *fileSecurity) error {
 	}
 	for _, attribute := range security.attributes {
 		// A label the staged file already has needs no permission to change.
-		if current, err := readExtendedAttribute(fd, attribute.name); err == nil && bytes.Equal(current, attribute.value) {
+		if current, err := readExtendedAttribute(fd, attribute.name, len(attribute.value)); err == nil && bytes.Equal(current, attribute.value) {
 			continue
 		}
 		if err := unix.Fsetxattr(fd, attribute.name, attribute.value, 0); err != nil {
@@ -125,24 +134,27 @@ func carriedPermissions(mode os.FileMode, security *fileSecurity) os.FileMode {
 }
 
 func listExtendedAttributes(fd int) ([]string, error) {
-	buffer, err := readSized(func(dest []byte) (int, error) { return unix.Flistxattr(fd, dest) })
+	buffer, err := readSized(maxCarriedAttributes, func(dest []byte) (int, error) { return unix.Flistxattr(fd, dest) })
 	if err != nil {
 		return nil, err
 	}
 	return strings.FieldsFunc(string(buffer), func(r rune) bool { return r == 0 }), nil
 }
 
-func readExtendedAttribute(fd int, name string) ([]byte, error) {
-	return readSized(func(dest []byte) (int, error) { return unix.Fgetxattr(fd, name, dest) })
+func readExtendedAttribute(fd int, name string, limit int) ([]byte, error) {
+	return readSized(limit, func(dest []byte) (int, error) { return unix.Fgetxattr(fd, name, dest) })
 }
 
 // readSized asks for the size, then for the data, and starts again when the
-// data grew in between.
-func readSized(read func([]byte) (int, error)) ([]byte, error) {
+// data grew in between. It allocates nothing for data over the limit.
+func readSized(limit int, read func([]byte) (int, error)) ([]byte, error) {
 	for {
 		size, err := read(nil)
 		if err != nil || size == 0 {
 			return nil, err
+		}
+		if size > limit {
+			return nil, errAttributesTooLarge
 		}
 		buffer := make([]byte, size)
 		size, err = read(buffer)
