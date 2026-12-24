@@ -179,7 +179,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 		return nil
 	}
 	if err != nil {
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
+		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: providerio.ScanErrorMessage(err, provider.redact)})
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -204,9 +204,9 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 	}
 	if payload.Error != nil {
 		message := firstNonEmpty(payload.Error.Message, payload.Error.Status, "Gemini stream error")
-		status := payload.Error.Code
-		if status == 0 {
-			status = http.StatusInternalServerError
+		status := http.StatusInternalServerError
+		if code, _ := payload.Error.Code.(float64); code != 0 {
+			status = int(code)
 		}
 		event := zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,

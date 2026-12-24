@@ -3,8 +3,10 @@ package providerio
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math"
 	"net/http"
@@ -16,13 +18,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const maxSSELineBytes = 16 * 1024 * 1024
+
+const (
+	// maxForeignText is how much is kept of an answer that is not an event stream.
+	maxForeignText = 64 * 1024
+	// maxForeignQuote is how many characters of it an error shows.
+	maxForeignQuote = 300
+)
 
 // ErrStreamIdle reports that a streaming upstream stopped sending data without
 // closing the connection. Callers surface it as an idle-timeout error.
@@ -328,8 +339,12 @@ func SendEvent(ctx context.Context, events chan<- zeroruntime.StreamEvent, event
 // onComment (optional) fires for ":"-prefixed comment lines — SSE keep-alive
 // heartbeats (e.g. OpenRouter's ": OPENROUTER PROCESSING") that carry no data
 // but prove the upstream is alive; returning false stops the scan.
+// A body that has other text and no data line is a foreignAnswerError, except for an
+// error as plain JSON, which handle gets like an error inside the stream.
 func scanSSEPayloads(scanner *bufio.Scanner, handle func(data string) bool, onComment func() bool) error {
 	dataLines := []string{}
+	sawData := false
+	var foreign strings.Builder
 	flush := func() bool {
 		if len(dataLines) == 0 {
 			return true
@@ -357,14 +372,118 @@ func scanSSEPayloads(scanner *bufio.Scanner, handle func(data string) bool, onCo
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
+			sawData = true
 			dataLines = append(dataLines, strings.TrimLeft(strings.TrimPrefix(line, "data:"), " \t"))
+			continue
+		}
+		switch field, _, _ := strings.Cut(line, ":"); field {
+		case "data", "event", "id", "retry":
+		default:
+			if room := maxForeignText - foreign.Len(); !sawData && room > 0 {
+				foreign.WriteString(line[:min(len(line), room)])
+				foreign.WriteByte('\n')
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
+	if text := withoutControls(foreign.String()); !sawData && strings.TrimSpace(text) != "" {
+		if payload := errorPayload(text); payload != "" {
+			handle(payload)
+			return nil
+		}
+		return &foreignAnswerError{text: readable(text)}
+	}
 	flush()
 	return nil
+}
+
+// errorPayload returns the error of a JSON body in a form that every provider format
+// takes for an error inside the stream, or "" when the body has none. An error without
+// a message of its own gets the whole body as the message.
+func errorPayload(text string) string {
+	var body struct {
+		Error any `json:"error"`
+	}
+	if json.Unmarshal([]byte(text), &body) != nil {
+		return ""
+	}
+	message, _ := body.Error.(string)
+	detail, isObject := body.Error.(map[string]any)
+	if isObject {
+		message, _ = detail["message"].(string)
+		if strings.TrimSpace(message) == "" {
+			message = readable(text)
+		}
+	} else {
+		detail = map[string]any{}
+	}
+	if strings.TrimSpace(message) == "" {
+		return ""
+	}
+	detail["message"] = withoutControls(message)
+	payload, _ := json.Marshal(map[string]any{"type": "error", "error": detail})
+	return string(payload)
+}
+
+// foreignAnswerError reports an answer that is not an event stream, such as a web
+// page. text can repeat a credential, so only ScanErrorMessage shows it.
+type foreignAnswerError struct{ text string }
+
+func (err *foreignAnswerError) Error() string { return errhint.NotAStream }
+
+var jsonEscapes = regexp.MustCompile(`(?:\\u[0-9a-fA-F]{4}|\\["\\/bfnrt])+`)
+
+// readable decodes the escapes of JSON and HTML in text and removes its control
+// characters. A credential written with them would not be recognized. Without a
+// quote there is no JSON, and a backslash is more likely part of a Windows path.
+func readable(text string) string {
+	if strings.Contains(text, `"`) {
+		text = jsonEscapes.ReplaceAllStringFunc(text, func(run string) string {
+			_ = json.Unmarshal([]byte(`"`+run+`"`), &run)
+			return run
+		})
+	}
+	return withoutControls(html.UnescapeString(text))
+}
+
+// withoutControls removes control and format characters. Between the characters of a
+// credential they would keep it from being recognized.
+func withoutControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && r != '\n' && r != '\r' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+// IsWebPage reports whether body is HTML. A server answers with a page when the base
+// URL lacks the path of its API.
+func IsWebPage(body string) bool {
+	body = strings.TrimPrefix(body, "\ufeff")
+	return strings.HasPrefix(http.DetectContentType([]byte(body)), "text/html")
+}
+
+// ScanErrorMessage returns the message for an error of ScanSSEDataWithContext, with
+// credentials masked by redact. It quotes the beginning of an answer that is not an
+// event stream. That is cut after redact ran, which does not know a part of a
+// credential.
+func ScanErrorMessage(err error, redact func(string) string) string {
+	var foreign *foreignAnswerError
+	if !errors.As(err, &foreign) {
+		return redact("provider stream error: " + err.Error())
+	}
+	reason := errhint.NotAStream
+	if IsWebPage(foreign.text) {
+		reason += " but with a web page. Check the base URL"
+	}
+	quote := []rune(redact(foreign.text))
+	if len(quote) > maxForeignQuote {
+		quote = append(quote[:maxForeignQuote], '…')
+	}
+	return "provider stream error: " + reason + ". It sent: " + string(quote)
 }
 
 // ScanSSEDataWithContext parses SSE data payloads while enforcing an idle
@@ -374,6 +493,7 @@ func scanSSEPayloads(scanner *bufio.Scanner, handle func(data string) bool, onCo
 // goes silent for idleTimeout, cancel is invoked to abort the in-flight request
 // (unblocking the reader) and ErrStreamIdle is returned. On ctx cancellation
 // ctx.Err() is returned. A non-positive idleTimeout disables the watchdog.
+// ScanErrorMessage turns the other errors into the text to show.
 func ScanSSEDataWithContext(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -604,7 +724,10 @@ func credentialHeaderName(name string) bool {
 func bearerTokens(message string) []string {
 	var tokens []string
 	seen := map[string]bool{}
-	words := strings.Fields(message)
+	// The message can be JSON or HTML, where a quote or a bracket ends a word.
+	words := strings.FieldsFunc(message, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("\"'`(){}[]<>", r)
+	})
 	for index := 0; index < len(words)-1; index++ {
 		// Only redact the word after "Bearer" when it is actually token-shaped, so the
 		// provider's own help text ("use Bearer authentication", "Bearer token") is no

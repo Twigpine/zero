@@ -341,7 +341,7 @@ func isContextLimitError(message string) bool {
 // tolerate the prefixed "provider stream error: …" wrapping.
 func isStreamTimeoutError(message string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" {
+	if lowered == "" || errhint.IsNotAStream(lowered) {
 		return false
 	}
 	for _, needle := range []string{"idle timeout after", "no output for", "stream stalled"} {

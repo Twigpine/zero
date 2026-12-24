@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -65,7 +66,7 @@ func isImageRejectionError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "400") {
+	if !strings.Contains(msg, "400") || errhint.IsNotAStream(msg) {
 		return false
 	}
 	for _, keyword := range []string{"image", "vision", "multimodal", "unsupported content type", "does not support"} {
