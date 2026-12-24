@@ -120,9 +120,6 @@ func listDirectoryEntries(path string, depth int, maxDepth int, exclude readExcl
 
 	results := make([]string, 0, len(dirEntries))
 	for _, entry := range dirEntries {
-		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {
-			continue
-		}
 		entryPath := filepath.Join(path, entry.Name())
 		if entry.IsDir() && exclude.dirExcluded(entryPath) {
 			continue
@@ -130,12 +127,18 @@ func listDirectoryEntries(path string, depth int, maxDepth int, exclude readExcl
 
 		indent := strings.Repeat("  ", depth)
 		if entry.IsDir() {
+			// A folder like node_modules is not opened here, but it is there.
+			skip := shouldSkipDirectory(entry.Name())
 			// A denied directory with a nested AllowRead cannot be pruned, but the
 			// denied directory entry itself must still stay out of the listing.
 			if !exclude.fileExcluded(entryPath) {
-				results = append(results, indent+entry.Name()+"/")
+				name := indent + entry.Name() + "/"
+				if skip && depth < maxDepth {
+					name += " (not listed)"
+				}
+				results = append(results, name)
 			}
-			if depth < maxDepth {
+			if depth < maxDepth && !skip {
 				children, err := listDirectoryEntries(entryPath, depth+1, maxDepth, exclude)
 				if err == nil {
 					results = append(results, children...)
