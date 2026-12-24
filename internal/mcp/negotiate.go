@@ -17,8 +17,6 @@ const legacyProtocolVersion = "2024-11-05"
 
 var protocolVersionPattern = regexp.MustCompile(`\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b`)
 var supportedVersionLabel = regexp.MustCompile(`(?i)\bsupported(?:[\s_-]+(?:protocol[\s_-]+)?versions?)?\s*(?::|=|\bare\b)\s*`)
-var protocolVersionPrefix = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}\b`)
-var protocolVersionConjunction = regexp.MustCompile(`(?i)^(?:and|or)\s+`)
 
 func negotiateProtocol(ctx context.Context, request func(context.Context, string, any, any) error) (string, error) {
 	version := clientProtocolVersions[0]
@@ -107,11 +105,12 @@ func negotiateProtocol(ctx context.Context, request func(context.Context, string
 // version. Explicit missing-field or authentication diagnostics are different:
 // changing the version cannot repair those failures.
 func unrelatedInitializeRejection(rejected *rpcError) bool {
-	message := strings.ToLower(rejected.Message)
-	for _, marker := range []string{"unauthorized", "unauthenticated", "authentication", "authorization", "forbidden", "invalid credential", "invalid api key"} {
-		if strings.Contains(message, marker) {
-			return true
-		}
+	if initializeAuthenticationFailure(rejected.Message) {
+		return true
+	}
+	var data any
+	if json.Unmarshal(rejected.Data, &data) == nil && initializeDataAuthenticationFailure(data) {
+		return true
 	}
 	var detail struct {
 		Missing string `json:"missing"`
@@ -119,6 +118,36 @@ func unrelatedInitializeRejection(rejected *rpcError) bool {
 	if json.Unmarshal(rejected.Data, &detail) == nil {
 		missing := strings.ReplaceAll(strings.ToLower(detail.Missing), "_", "")
 		return missing != "" && missing != "protocolversion" && missing != "version"
+	}
+	return false
+}
+
+func initializeAuthenticationFailure(message string) bool {
+	message = strings.ToLower(message)
+	for _, marker := range []string{"unauthorized", "unauthenticated", "authentication", "authorization", "forbidden", "invalid credential", "invalid api key"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func initializeDataAuthenticationFailure(value any) bool {
+	switch typed := value.(type) {
+	case string:
+		return initializeAuthenticationFailure(typed)
+	case []any:
+		for _, item := range typed {
+			if initializeDataAuthenticationFailure(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range typed {
+			if initializeDataAuthenticationFailure(item) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -181,14 +210,21 @@ func advertisedProtocolVersions(rejected *rpcError) (map[string]bool, bool) {
 	}
 	for _, text := range texts {
 		for _, label := range supportedVersionLabel.FindAllStringIndex(text, -1) {
-			if strings.HasSuffix(strings.ToLower(strings.TrimSpace(text[:label[0]])), "not") {
+			prefix := strings.TrimSpace(text[:label[0]])
+			if len(prefix) >= 3 && strings.EqualFold(prefix[len(prefix)-3:], "not") {
 				continue
 			}
 			list := text[label[1]:]
 			for {
 				list = strings.TrimLeft(list, " \t\r\n,;|/[]()\"'`")
-				list = protocolVersionConjunction.ReplaceAllString(list, "")
-				version := protocolVersionPrefix.FindString(list)
+				for _, conjunction := range []string{"and", "or"} {
+					if len(list) > len(conjunction) && strings.EqualFold(list[:len(conjunction)], conjunction) &&
+						strings.ContainsRune(" \t\r\n\f", rune(list[len(conjunction)])) {
+						list = strings.TrimLeft(list[len(conjunction):], " \t\r\n\f")
+						break
+					}
+				}
+				version := protocolVersionAtStart(list)
 				if version == "" {
 					break
 				}
@@ -198,4 +234,25 @@ func advertisedProtocolVersions(rejected *rpcError) (map[string]bool, bool) {
 		}
 	}
 	return versions, true
+}
+
+// protocolVersionAtStart reads the fixed ASCII date and its word boundary.
+// Avoid a regexp per date: under -race its pooled scratch storage is frequently
+// discarded, which makes even a short match allocate substantially.
+func protocolVersionAtStart(text string) string {
+	if len(text) < 10 || text[4] != '-' || text[7] != '-' {
+		return ""
+	}
+	for _, index := range []int{0, 1, 2, 3, 5, 6, 8, 9} {
+		if text[index] < '0' || text[index] > '9' {
+			return ""
+		}
+	}
+	if len(text) > 10 {
+		next := text[10]
+		if next == '_' || next >= '0' && next <= '9' || next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z' {
+			return ""
+		}
+	}
+	return text[:10]
 }

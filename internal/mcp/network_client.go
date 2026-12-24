@@ -677,9 +677,14 @@ func httpRPCStatusError(server Server, response *http.Response, request rpcMessa
 	// The caller already deferred closing the original body. Restore these
 	// bytes for the ordinary status diagnostic if this is not a JSON-RPC error.
 	response.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil {
+		// A partial response is a transport failure, not a version rejection.
+		// Do not expose read-error text that may contain an injected key.
+		return scrubAIMLAPIKeyError(fmt.Errorf("%v (response body read failed)", httpStatusError(server, response)), keys...)
+	}
 	var rejected rpcMessage
 	expectedID, validID := rpcMessageID(request.ID)
-	if readErr == nil && len(body) <= maxErrorBytes && json.Unmarshal(body, &rejected) == nil &&
+	if len(body) <= maxErrorBytes && json.Unmarshal(body, &rejected) == nil &&
 		rejected.JSONRPC == "2.0" && !rejected.isRequestOrNotification() && rejected.Error != nil &&
 		(rejected.ID == nil || (validID && rpcIDMatches(rejected.ID, expectedID))) {
 		if omitBody {
