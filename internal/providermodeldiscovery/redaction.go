@@ -65,14 +65,10 @@ func damagesSecret(message, raw string, offsets []int, secrets []string) bool {
 				break
 			}
 			start += at
-			// An escape introducer right in front of the match can consume its first
-			// bytes, so the part to display starts behind the byte before the match.
-			from := 0
-			if start > 0 {
-				from = offsets[start-1] + 1
-			}
+			// The text in front decides what an escape sequence consumes, so the
+			// display of all of it up to here has to end with the whole secret.
 			to := offsets[start+len(secret)-1] + 1
-			if !strings.Contains(displayedErrorText(message[from:to]), secret) {
+			if !strings.HasSuffix(displayedErrorText(message[:to]), secret) {
 				return true
 			}
 		}

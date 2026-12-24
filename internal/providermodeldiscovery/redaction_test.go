@@ -32,6 +32,8 @@ func TestRedactErrorWithholdsDamagedCredentialBesideAWholeOne(t *testing.T) {
 		"opaque-\x1b[new-subscription and opaque-\x1b[31mold-subscription",
 		"opaque-\x1b[31mnew-subscription and opaque-\x1b[new-subscription",
 		"opaque-\x1b[31mold-subscription and \x1b[opaque-new-subscription",
+		// A string that starts in front of the secret and ends inside it.
+		"opaque-\x1b[31mold-subscription and \x1b]0;opaque-new-\asubscription",
 	} {
 		if err := RedactError(errors.New(message), before, after); !errors.Is(err, errWithheldDiscoveryDetails) {
 			t.Errorf("RedactError(%q) = %q, want withheld", message, err)
