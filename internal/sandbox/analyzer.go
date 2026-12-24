@@ -160,7 +160,7 @@ func astCommandFields(command string) [][]string {
 // that the program stands behind a pipe in the text. That counts when the command
 // cannot be parsed, as with some for PowerShell or cmd.exe, or when the parser
 // does not find the program.
-func inputGiven(command, program string, piped bool) bool {
+func inputGiven(command, program string, piped bool, goos string) bool {
 	if !stdinPrograms[program] {
 		return false
 	}
@@ -175,10 +175,10 @@ func inputGiven(command, program string, piped bool) bool {
 			switch typed := child.(type) {
 			case *syntax.Stmt:
 				call, ok := typed.Cmd.(*syntax.CallExpr)
-				if ok && len(call.Args) > 0 && firstProgram(wordTexts(call.Args)) == "" && !redirectedInput(typed, true) {
+				if ok && len(call.Args) > 0 && firstProgram(wordTexts(call.Args)) == "" && !redirectedInput(typed, true, goos) {
 					waiting = true
 				}
-				if redirected := redirectedInput(typed, hasInput); redirected != hasInput {
+				if redirected := redirectedInput(typed, hasInput, goos); redirected != hasInput {
 					walk(typed, redirected)
 					return false
 				}
@@ -217,7 +217,7 @@ func inputGiven(command, program string, piped bool) bool {
 // redirectedInput reports whether stmt still has input, or has it now, after its
 // own redirections. The last one of standard input counts. Only a file, a heredoc
 // and a here-string are input, because another open file may be the terminal.
-func redirectedInput(stmt *syntax.Stmt, hasInput bool) bool {
+func redirectedInput(stmt *syntax.Stmt, hasInput bool, goos string) bool {
 	for _, redirect := range stmt.Redirs {
 		if redirect.N != nil && strings.Trim(redirect.N.Value, "0") != "" {
 			continue
@@ -228,7 +228,7 @@ func redirectedInput(stmt *syntax.Stmt, hasInput bool) bool {
 			case "/dev/stdin", "/dev/fd/0":
 				// This is the input it already has.
 			default:
-				hasInput = !mayBeTerminal(redirect.Word)
+				hasInput = !mayBeTerminal(redirect.Word, goos)
 			}
 		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
 			hasInput = true
@@ -241,10 +241,20 @@ func redirectedInput(stmt *syntax.Stmt, hasInput bool) bool {
 	return hasInput
 }
 
+// consoleInputs are the Windows names of the console, which count in every folder
+// and with a colon behind them.
+var consoleInputs = map[string]bool{"con": true, "conin$": true}
+
 // mayBeTerminal reports whether the text of a file name points to the terminal or
 // to a device that may be one. A variable or a link can hide it. Then the command
 // waits until its time limit.
-func mayBeTerminal(file *syntax.Word) bool {
+func mayBeTerminal(file *syntax.Word, goos string) bool {
+	if goos == "windows" {
+		parts := strings.FieldsFunc(wordText(file), func(r rune) bool { return strings.ContainsRune("/\\:", r) })
+		if len(parts) > 0 && consoleInputs[strings.ToLower(parts[len(parts)-1])] {
+			return true
+		}
+	}
 	name := path.Clean(strings.ReplaceAll(wordText(file), "\\", ""))
 	switch {
 	case name == "dev/tty" || strings.HasSuffix(name, "/dev/tty"):

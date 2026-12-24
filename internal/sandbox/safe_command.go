@@ -216,7 +216,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 		if hasNonInteractiveFlag(first, fields) {
 			continue
 		}
-		if inputGiven(command, first, piped[i]) {
+		if inputGiven(command, first, piped[i], goos) {
 			continue
 		}
 		suggestion := program.suggestion
@@ -281,7 +281,7 @@ func inspectCommandFields(command string, fields []string, goos string) (Interac
 	if !ok || (program.windowsOnly && goos != "windows") {
 		return InteractiveCommandResult{}, false
 	}
-	if hasNonInteractiveFlag(first, fields) || inputGiven(command, first, false) {
+	if hasNonInteractiveFlag(first, fields) || inputGiven(command, first, false, goos) {
 		return InteractiveCommandResult{}, false
 	}
 	suggestion := program.suggestion
@@ -311,6 +311,7 @@ var wrapperValueOptionsByProg = map[string]map[string]bool{
 	"sudo":    {"-u": true, "--user": true, "-g": true, "--group": true, "-p": true, "--prompt": true, "-C": true, "--close-from": true, "-r": true, "--role": true, "-T": true, "--command-timeout": true, "-U": true, "--other-user": true, "-h": true, "--host": true, "-D": true, "--chdir": true, "-R": true, "--chroot": true},
 	"doas":    {"-u": true, "-C": true},
 	"env":     {"-u": true, "--unset": true, "-S": true, "--split-string": true, "-C": true, "--chdir": true},
+	"exec":    {"-a": true, "-ca": true, "-la": true},
 	"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
 	"nice":    {"-n": true, "--adjustment": true},
 	"ionice":  {"-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true},

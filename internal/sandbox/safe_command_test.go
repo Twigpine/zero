@@ -102,6 +102,9 @@ func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
 		"mysql < \"$DIR/dev/seed.sql\"",
 		"cat x.sql | psql --dbname=\"$DB\" > out.txt 2>&1",
 		"cat x.py | python3 0>&0",
+		"cat x.py | python3 >&1",
+		"python3 < con", // a console only on Windows
+		"cat x.py | exec -a reader python3 -",
 		"run() { python3 < x.py; }; run",
 		"cat x.py | { exec 2> err.txt; python3; }",
 		"cat x.py | (exec python3 -)",
@@ -138,6 +141,9 @@ func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
 	for _, command := range []string{
 		"@'\nprint('hello')\n'@ | python -",         // the example in the tool description
 		`[IO.File]::ReadAllText("x.py") | python -`, // the parser cannot read this
+		"python < NUL",
+		`python < con\x.py`,
+		"python < icon",
 	} {
 		if got := DetectInteractiveCommand(command, "windows"); got.Interactive {
 			t.Errorf("DetectInteractiveCommand(%q, windows) = interactive (%q), want allowed", command, got.Command)
@@ -188,6 +194,8 @@ func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 		{"cat x.py | { exec < /dev/tty; python3; }", "python3"},
 		{"cat x.py | (cd app && exec <> /dev/tty && python3)", "python3"},
 		{"cat x.py | { command exec <&3\npython3; }", "python3"},
+		{"cat x.py | { exec -a reader < /dev/tty; python3; }", "python3"},
+		{"exec -a reader python3", "python3"},
 		{"sqlite3 app.db", "sqlite3"},
 		{"ssh host", "ssh"},
 		// Input does not help a program that takes keys from the terminal.
@@ -202,6 +210,13 @@ func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 		got := DetectInteractiveCommand(tc.command, "linux")
 		if !got.Interactive || got.Command != tc.wantCmd {
 			t.Errorf("DetectInteractiveCommand(%q) = (%v, %q), want interactive %q", tc.command, got.Interactive, got.Command, tc.wantCmd)
+		}
+	}
+	for _, console := range []string{"CON", "con", "CON:", "CONIN$", "/dev/tty", `'C:\work\CON'`, `'\\.\CONIN$'`} {
+		for _, command := range []string{"python<" + console, "type x.py | python < " + console} {
+			if got := DetectInteractiveCommand(command, "windows"); got.Command != "python" {
+				t.Errorf("DetectInteractiveCommand(%q, windows) = (%v, %q), want interactive python", command, got.Interactive, got.Command)
+			}
 		}
 	}
 }
