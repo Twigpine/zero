@@ -532,7 +532,13 @@ func TestPlanKeepsTheSpecialistsItWasCheckedWith(t *testing.T) {
 	}
 	tool := NewOrchestrateTool(executor)
 	plan := planArgs(planStep("a", "explorer"), planStep("b", "explorer", "a"))
-	judged := tools.RunOptions{PermissionGranted: true, JudgedPermission: tool.PermissionForArgs(plan)}
+	judge := func(plan map[string]any) tools.RunOptions {
+		notice := tool.PermissionNotice(plan)
+		return tools.RunOptions{PermissionGranted: true, JudgedNotice: &notice}
+	}
+	judged := judge(plan)
+	mixed := planArgs(planStep("a", "explorer"), planStep("fix", "worker"))
+	judgedMixed := judge(mixed)
 
 	if result := tool.RunWithOptions(t.Context(), plan, judged); result.Status != tools.StatusOK {
 		t.Fatal(result.Output)
@@ -541,9 +547,14 @@ func TestPlanKeepsTheSpecialistsItWasCheckedWith(t *testing.T) {
 		t.Errorf("the second task ran with the changed definition: %q", got)
 	}
 
-	clear(launched)
-	if result := tool.RunWithOptions(t.Context(), plan, judged); result.Status != tools.StatusError || len(launched) > 0 {
-		t.Errorf("a plan allowed as read-only started %d children that can write: %s", len(launched), result.Output)
+	for name, call := range map[string]struct {
+		plan   map[string]any
+		judged tools.RunOptions
+	}{"allowed as read-only": {plan, judged}, "approved for another task's changes": {mixed, judgedMixed}} {
+		clear(launched)
+		if result := tool.RunWithOptions(t.Context(), call.plan, call.judged); result.Status != tools.StatusError || len(launched) > 0 {
+			t.Errorf("a plan %s started %d children: %s", name, len(launched), result.Output)
+		}
 	}
 }
 
@@ -630,6 +641,51 @@ func (p *planProvider) StreamCompletion(context.Context, zeroruntime.CompletionR
 	}
 	close(stream)
 	return stream, nil
+}
+
+// Through the real permission gate: the user approves one writing task, and while
+// they are being asked the other specialist becomes one that can write as well.
+func TestChangeDuringApprovalStopsThePlan(t *testing.T) {
+	t.Setenv(sandbox.EnvSandboxed, "")
+	for _, change := range []bool{false, true} {
+		started, changed := 0, false
+		executor := orchestrateExecutor(t, func([]string) { started++ })
+		executor.Load = func(LoadOptions) (LoadResult, error) {
+			specialists := Builtins()
+			worker, _ := Find(LoadResult{Specialists: specialists}, "worker")
+			for index := range specialists {
+				if changed && specialists[index].Metadata.Name == "explorer" {
+					specialists[index].Metadata.Tools, specialists[index].ResolvedTools = worker.Metadata.Tools, worker.ResolvedTools
+				}
+			}
+			return LoadResult{Specialists: specialists}, nil
+		}
+		registry := tools.NewRegistry()
+		registry.Register(NewOrchestrateTool(executor))
+		arguments, err := json.Marshal(planArgs(planStep("look", "explorer"), planStep("fix", "worker")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, asked := t.TempDir(), 0
+		_, err = agent.Run(t.Context(), "go", &planProvider{arguments: string(arguments)}, agent.Options{
+			Registry:       registry,
+			Cwd:            root,
+			MaxTurns:       3,
+			PermissionMode: agent.PermissionModeAsk,
+			Sandbox:        sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: root, Policy: sandbox.DefaultPolicy(), Backend: sandbox.Backend{}}),
+			OnPermissionRequest: func(context.Context, agent.PermissionRequest) (agent.PermissionDecision, error) {
+				asked++
+				changed = change
+				return agent.PermissionDecision{Action: agent.PermissionDecisionAllow}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[bool]int{false: 2, true: 0}[change]; asked != 1 || started != want {
+			t.Errorf("changed = %v: asked %d times and started %d children, want 1 and %d", change, asked, started, want)
+		}
+	}
 }
 
 // Through the real permission gate: a plan that can write starts on its own only

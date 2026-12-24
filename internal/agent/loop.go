@@ -1450,11 +1450,13 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 	}
 
 	permissionGranted := permissionMode == PermissionModeFullAuto
-	var judgedPermission tools.Permission
-	if toolFound {
-		judgedPermission = effectivePermission(tool, args)
+	// Taken before the decision, so that a change while the user is being asked shows.
+	var judgedNotice *string
+	if provider, ok := tool.(tools.PermissionNoticeProvider); toolFound && ok {
+		notice := provider.PermissionNotice(args)
+		judgedNotice = &notice
 	}
-	if judgedPermission == tools.PermissionAllow {
+	if toolFound && effectivePermission(tool, args) == tools.PermissionAllow {
 		permissionGranted = true
 	}
 
@@ -1658,7 +1660,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 
 	result := registry.RunWithOptions(ctx, call.Name, args, tools.RunOptions{
 		PermissionGranted: permissionGranted,
-		JudgedPermission:  judgedPermission,
+		JudgedNotice:      judgedNotice,
 		PermissionMode:    string(permissionMode),
 		Autonomy:          options.Autonomy,
 		Sandbox:           options.Sandbox,

@@ -28,18 +28,19 @@ type RegistrySnapshot struct {
 
 type RunOptions struct {
 	PermissionGranted bool
-	// JudgedPermission is what the tool asked for when the caller decided about this
-	// call. A tool whose answer depends on files can compare it when it runs.
-	JudgedPermission Permission
-	PermissionMode   string
-	Autonomy         string
-	Sandbox          *sandbox.Engine
-	ToolCallID       string
-	SessionID        string
-	Model            string
-	ReasoningEffort  string
-	Depth            int
-	Cwd              string
+	// JudgedNotice is the tool's PermissionNotice from before the caller decided
+	// about this call, nil if there was none. A tool whose notice depends on files
+	// can compare it when it runs.
+	JudgedNotice    *string
+	PermissionMode  string
+	Autonomy        string
+	Sandbox         *sandbox.Engine
+	ToolCallID      string
+	SessionID       string
+	Model           string
+	ReasoningEffort string
+	Depth           int
+	Cwd             string
 	// FileTracker, when set, records the version of each file read or written this
 	// session so write_file/edit_file can refuse to clobber a file that changed on
 	// disk outside Zero since it was last read. nil disables the feature entirely

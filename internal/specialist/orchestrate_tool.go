@@ -2,6 +2,7 @@ package specialist
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -97,11 +98,21 @@ func (tool *OrchestrateTool) PermissionNotice(args map[string]any) string {
 	if err != nil {
 		return ""
 	}
+	manifests := map[string]Manifest{}
+	for _, task := range parsed.tasks {
+		if manifest, err := tool.executor.loadManifest(task.agent); err == nil {
+			manifests[task.id] = manifest
+		}
+	}
+	return planNotice(parsed, manifests)
+}
+
+func planNotice(parsed plan, manifests map[string]Manifest) string {
 	var writers []string
 	project := false
 	for _, task := range parsed.tasks {
-		manifest, err := tool.executor.loadManifest(task.agent)
-		if err != nil {
+		manifest, ok := manifests[task.id]
+		if !ok {
 			continue
 		}
 		if !manifestIsReadOnly(manifest) {
@@ -144,12 +155,14 @@ func (tool *OrchestrateTool) RunWithOptions(ctx context.Context, args map[string
 			return taskError(fmt.Errorf("task %q: %w", task.id, err))
 		}
 		manifests[task.id], readOnly[task.id] = manifest, manifestIsReadOnly(manifest)
-		if !readOnly[task.id] && options.JudgedPermission == tools.PermissionAllow {
-			return taskError(fmt.Errorf("task %q: the specialist %q could only read when this plan was allowed, and now it can make changes. Run the plan again to have it checked again", task.id, task.agent))
-		}
 		if task.retries > 0 && !readOnly[task.id] {
 			return taskError(fmt.Errorf("task %q: only a read-only specialist can have retries, because a second attempt would start on top of the first one's changes", task.id))
 		}
+	}
+
+	// The approval was for the notice, which names every task that can write.
+	if options.JudgedNotice != nil && *options.JudgedNotice != planNotice(parsed, manifests) {
+		return taskError(errors.New("a specialist of this plan changed while the plan was being approved. Run the plan again to have it checked again"))
 	}
 
 	budget := &tokenBudget{limit: parsed.maxTokens}
