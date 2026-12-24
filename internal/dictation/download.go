@@ -23,8 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/fsutil"
-	"github.com/Gitlawb/zero/internal/lockutil"
+	"github.com/Twigpine/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/lockutil"
 )
 
 // Auto-download of the local engine + a default model (opt-in, behind a confirm

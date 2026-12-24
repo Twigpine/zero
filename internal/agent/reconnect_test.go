@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // flakyProvider fails the first failBefore connect attempts with failErr, then
@@ -161,6 +161,25 @@ func TestReconnectNoticeRoutesThroughReasoning(t *testing.T) {
 	}
 	if reconnectNoticeFor(Options{}) != nil {
 		t.Fatal("expected nil notifier when OnReasoning is unset")
+	}
+}
+
+// These messages are not from the model, so a surface that has a place for
+// notices does not get them as reasoning.
+func TestRetryNoticesGoToOnNoticeWhenSet(t *testing.T) {
+	for name, build := range map[string]func(Options) reconnectNotifier{
+		"connection lost — reconnecting 1/2…":      reconnectNoticeFor,
+		"no output — model stalled; retrying 1/2…": stallRetryNoticeFor,
+	} {
+		var notices, reasoning []string
+		notify := build(Options{
+			OnNotice:    func(s string) { notices = append(notices, s) },
+			OnReasoning: func(s string) { reasoning = append(reasoning, s) },
+		})
+		notify(1, 2)
+		if len(notices) != 1 || notices[0] != name || len(reasoning) != 0 {
+			t.Errorf("notices %q and reasoning %q, want only the notice %q", notices, reasoning, name)
+		}
 	}
 }
 

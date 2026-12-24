@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/background"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/streamjson"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/background"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/streamjson"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestTaskToolRunsForegroundSpecialist(t *testing.T) {
@@ -105,6 +105,7 @@ func TestTaskToolRunsResumeSpecialist(t *testing.T) {
 		SessionStore: store,
 		Load: func(LoadOptions) (LoadResult, error) {
 			return LoadResult{Specialists: []Manifest{{
+				Location:      LocationProject,
 				Metadata:      Metadata{Name: "worker", Description: "Does focused work"},
 				SystemPrompt:  "Work carefully.",
 				ResolvedTools: []string{"read_file"},
@@ -116,10 +117,12 @@ func TestTaskToolRunsResumeSpecialist(t *testing.T) {
 		},
 	}
 
-	result := NewTaskTool(executor).RunWithOptions(context.Background(), map[string]any{
-		"prompt": "follow up",
-		"resume": "child_task",
-	}, tools.RunOptions{Depth: 2})
+	tool := NewTaskTool(executor)
+	args := map[string]any{"prompt": "follow up", "resume": "child_task"}
+	if !strings.Contains(tool.PermissionNotice(args), ".zero/specialists") {
+		t.Fatal("resume prompt missing project origin")
+	}
+	result := tool.RunWithOptions(context.Background(), args, tools.RunOptions{Depth: 2})
 
 	if result.Status != tools.StatusOK {
 		t.Fatalf("Task status = %s, output=%s", result.Status, result.Output)

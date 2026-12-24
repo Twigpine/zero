@@ -22,9 +22,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/daemon"
-	"github.com/Gitlawb/zero/internal/fsutil"
-	"github.com/Gitlawb/zero/internal/lockutil"
+	"github.com/Twigpine/zero/internal/daemon"
+	"github.com/Twigpine/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/lockutil"
 )
 
 // gitTimeout bounds a single git invocation (bundle create/verify, clone) so a

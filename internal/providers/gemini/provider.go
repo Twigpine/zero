@@ -12,12 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/providers/providerio"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com"
-const defaultMaxTokens = 8192
 
 // thinkingBudgetForEffort maps a requested reasoning effort to a Gemini thinking
 // token budget, capped at 24576 (the lowest per-model ceiling among 2.5 models).
@@ -39,9 +38,11 @@ func thinkingBudgetForEffort(effort string) int {
 
 // Options configures a Gemini streamGenerateContent provider.
 type Options struct {
-	APIKey          string
-	BaseURL         string
-	Model           string
+	APIKey  string
+	BaseURL string
+	Model   string
+	// MaxTokens caps the output, thinking included. Zero leaves the cap out of the
+	// request, and the API then uses the model's own output limit.
 	MaxTokens       int
 	AuthHeader      string
 	AuthScheme      string
@@ -81,7 +82,7 @@ func New(options Options) (*Provider, error) {
 	if model == "" {
 		return nil, errors.New("gemini provider requires a model")
 	}
-	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, defaultMaxTokens, "zero Gemini provider maxTokens")
+	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, 0, "zero Gemini provider maxTokens")
 	if err != nil {
 		return nil, err
 	}
@@ -122,12 +123,16 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		provider.stream(ctx, body, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return provider.stream(ctx, body, events)
+		})
 	}()
 	return events, nil
 }
 
-func (provider *Provider) stream(ctx context.Context, body []byte, events chan<- zeroruntime.StreamEvent) {
+// stream sends the request and passes the answer on. It returns the error of a
+// request that the server refused inside the stream, see providerio.RetryRefused.
+func (provider *Provider) stream(ctx context.Context, body []byte, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
 	// the request, which unblocks the SSE reader goroutine.
 	streamCtx, cancelStream := context.WithCancel(ctx)
@@ -150,8 +155,8 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 			}
 		}, 0)
 	if err != nil {
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
+		return nil
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -159,7 +164,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		provider.emitHTTPError(ctx, response, events)
-		return
+		return nil
 	}
 
 	state := streamState{}
@@ -171,19 +176,20 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 			Type:  zeroruntime.StreamEventError,
 			Error: provider.redact("provider stream error: " + providerio.StreamTimeoutMessage(err, provider.streamIdleTimeout)),
 		})
-		return
+		return nil
 	}
 	if err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		return nil
 	}
 	if !state.done {
 		provider.emitDone(ctx, &state, events)
 	}
+	return state.refusal
 }
 
 func (provider *Provider) emitPayload(ctx context.Context, data string, state *streamState, events chan<- zeroruntime.StreamEvent) bool {
@@ -202,11 +208,16 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		if status == 0 {
 			status = http.StatusInternalServerError
 		}
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+		event := zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
 			Error: provider.classifiedError(status, message),
-		})
+		}
 		state.done = true
+		if !state.answered && providerio.ShouldRetryStatus(status) && !payload.Error.dailyQuotaSpent() {
+			state.refusal = &event
+			return false
+		}
+		providerio.SendEvent(ctx, events, event)
 		return false
 	}
 	if payload.PromptFeedback != nil && payload.PromptFeedback.BlockReason != "" {
@@ -233,6 +244,7 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 			continue
 		}
 		for _, part := range candidate.Content.Parts {
+			state.answered = true
 			// Skip thought summary parts: their text is reasoning, not the answer.
 			if part.Thought {
 				continue
@@ -259,6 +271,7 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		}
 	}
 	for _, functionCall := range payload.FunctionCalls {
+		state.answered = true
 		if functionCall.Name == "" {
 			// Nameless top-level functionCall: signal a drop once rather than
 			// silently skipping it.
@@ -285,6 +298,11 @@ func (provider *Provider) emitDone(ctx context.Context, state *streamState, even
 		if err == nil {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventUsage, Usage: usage})
 		}
+	}
+	switch state.finishReason {
+	case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
+		// The API leaves out a call that it could not use. Only the reason tells of it.
+		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallDropped})
 	}
 	providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: state.finishReason})
 	state.done = true
@@ -549,11 +567,15 @@ func (provider *Provider) streamURL() string {
 }
 
 func (provider *Provider) classifiedError(statusCode int, message string) string {
-	return providerio.ClassifiedError(statusCode, message, provider.apiKey, provider.authHeaderValue)
+	return providerio.ClassifiedError(statusCode, message, provider.credentialValues()...)
 }
 
 func (provider *Provider) redact(message string) string {
-	return providerio.Redact(message, provider.apiKey, provider.authHeaderValue)
+	return providerio.Redact(message, provider.credentialValues()...)
+}
+
+func (provider *Provider) credentialValues() []string {
+	return providerio.CredentialValues(provider.apiKey, provider.authHeaderValue, provider.customHeaders)
 }
 
 func normalizeModel(model string) string {
@@ -590,6 +612,12 @@ type streamState struct {
 	syntheticToolIndex int
 	finishReason       string // normalized terminal stop reason (empty for normal stop)
 	done               bool
+	// answered is set with the first part of an answer, also when nothing of it is
+	// shown. From then on the request must not be sent again.
+	answered bool
+	// refusal is the error of a request that was refused before that. It has not
+	// been passed on.
+	refusal *zeroruntime.StreamEvent
 }
 
 // mapFinishReason maps a Gemini candidate finishReason onto the runtime's

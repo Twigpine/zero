@@ -7,9 +7,9 @@ import (
 	"io/fs"
 	"path/filepath"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
-	"github.com/Gitlawb/zero/internal/dictation"
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/dictation"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 // runKeptBackups implements `zero kept-backups`, the only way a copy recovery

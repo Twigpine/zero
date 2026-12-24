@@ -5,6 +5,8 @@ package sandbox
 import (
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 )
 
 func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writer) int {
@@ -77,6 +79,13 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 	// WSL service: Bash/Service/CreateInstance/E_ACCESSDENIED). Like Schannel,
 	// this has no in-token fix; preflight blocking and output hints live in
 	// internal/tools/shell_runtime.go.
+	//
+	// KNOWN LIMITATION: PowerShell does not start under this token. Windows
+	// PowerShell 5.1 stops with "Starting the CLR failed with HRESULT 80070005",
+	// like other .NET Framework programs, and PowerShell 7 cannot load
+	// BCrypt.dll. Both start with Everyone in the restricted list, and
+	// createWindowsRestrictedTokenFromBase says why it is not there.
+	// internal/tools/shell_runtime.go falls back to cmd.exe.
 	tokenSIDs := windowsRuntimeTokenSIDs(capabilitySIDs, offlineSID, config.PermissionProfile.Network.Mode)
 	// WRITE_RESTRICTED keeps reads unrestricted so sandboxed commands can load
 	// Users-granted executables. It is only used when DenyRead is empty (#612:
@@ -108,21 +117,57 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 // re-apply; like the elevated setup, grants are left in place (the rollback is
 // deliberately discarded) because they only name synthetic capability SIDs
 // that no other token carries.
+//
+// Commands that start together wait for one of them to do the setup instead of
+// each doing all of it, and the marker keeps every plan they record.
 func ensureWindowsUnelevatedSetup(config WindowsSandboxCommandConfig) error {
-	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
+	_, _, done, err := windowsUnelevatedSetupState(config)
+	if err != nil || done {
+		return err
+	}
+	lock, err := lockWindowsUnelevatedSetup(config.SandboxHome)
 	if err != nil {
 		return err
 	}
-	marker, err := loadWindowsUnelevatedSetupMarker(config.SandboxHome)
-	if err != nil {
+	defer lock.release()
+	// Look again: the command that held the lock may have done this setup, or
+	// have given a shared root the identity this plan has to name.
+	applied, plan, done, err := windowsUnelevatedSetupState(config)
+	if err != nil || done {
 		return err
 	}
-	if marker.contains(applied) {
-		return nil
-	}
-	if _, err := applyWindowsACLPlan(plan); err != nil {
+	if err := applyMissingWindowsACLs(plan); err != nil {
 		return fmt.Errorf("apply unelevated workspace ACLs: %w — the workspace may be on a filesystem the current user does not own; "+
 			"run `zero sandbox setup` from an elevated (Administrator) terminal, or re-run with `--sandbox forbid` to skip OS sandboxing", err)
 	}
 	return recordWindowsUnelevatedAppliedPlan(config.SandboxHome, applied)
+}
+
+// windowsUnelevatedSetupState returns the plan config needs and whether the
+// marker says it is already applied.
+func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUnelevatedAppliedPlan, WindowsACLPlan, bool, error) {
+	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
+	if err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
+	}
+	marker, err := loadWindowsUnelevatedSetupMarker(config.SandboxHome)
+	if err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
+	}
+	return applied, plan, marker.contains(applied), nil
+}
+
+// lockWindowsUnelevatedSetup waits until no other process is setting up under
+// sandboxHome. Windows drops the lock when its holder exits, so a killed command
+// cannot leave it behind.
+func lockWindowsUnelevatedSetup(sandboxHome string) (runtimeLeaseHandle, error) {
+	path := WindowsUnelevatedSetupMarkerPath(sandboxHome) + ".lock"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return runtimeLeaseHandle{}, fmt.Errorf("create windows unelevated setup lock dir: %w", err)
+	}
+	lock, err := acquireExclusiveRuntimeLease(path)
+	if err != nil {
+		return runtimeLeaseHandle{}, fmt.Errorf("lock windows unelevated setup: %w", err)
+	}
+	return lock, nil
 }

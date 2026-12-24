@@ -2,11 +2,13 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 func TestCompactionModelIDResolutionOrder(t *testing.T) {
@@ -62,6 +64,38 @@ func TestCompactionModelIDCuratedDefaults(t *testing.T) {
 	}
 	if got := CompactionModelID(compatible, ""); got != "" {
 		t.Fatalf("openai-compatible must have no default, got %q", got)
+	}
+}
+
+// OpenAI shuts the gpt-4.1 family down on 2027-01-14, so the summarizer must ask
+// for a model that outlives it.
+func TestOpenAICompactionDefaultSurvivesTheGPT41Shutdown(t *testing.T) {
+	t.Setenv(CompactionModelEnv, "")
+	transport := &captureTransport{responseBody: "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"}}]}\n\ndata: [DONE]\n\n"}
+	base := config.ProviderProfile{Name: "openai", ProviderKind: config.ProviderKindOpenAI, APIKey: "test-key", Model: "gpt-4.1"}
+	factory := CompactionSummarizerFactory(base, "", func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
+		return New(profile, Options{HTTPClient: &http.Client{Transport: transport}})
+	})
+	summarizer, err := factory(context.Background(), "gpt-4.1")
+	if err != nil || summarizer == nil {
+		t.Fatalf("summarizer = %v, err = %v", summarizer, err)
+	}
+	stream, err := summarizer.StreamCompletion(context.Background(), zeroruntime.CompletionRequest{
+		Messages: []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: "Summarize this conversation"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if collected := zeroruntime.CollectStreamWithOptions(context.Background(), stream, zeroruntime.CollectOptions{}); collected.Error != "" || collected.Text != "summary" {
+		t.Fatalf("summary = %q, error = %q", collected.Text, collected.Error)
+	}
+
+	var body map[string]any
+	if err := json.NewDecoder(transport.body()).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["model"] != "gpt-6-luna" {
+		t.Errorf("summarizer model = %v, want gpt-6-luna", body["model"])
 	}
 }
 

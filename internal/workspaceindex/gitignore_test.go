@@ -2,6 +2,7 @@ package workspaceindex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/gitsafe"
+	"github.com/Twigpine/zero/internal/testutil"
 )
 
 // isolateGitConfig keeps the git child processes away from the developer's real global and
@@ -17,6 +21,7 @@ import (
 // XDG_CONFIG_HOME cover older git and macOS/Windows home resolution.
 func isolateGitConfig(t *testing.T) {
 	t.Helper()
+	testutil.ClearGitLocation(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -160,7 +165,7 @@ func TestScanSkipsBuildCacheDirsOutsideGit(t *testing.T) {
 	isolateGitConfig(t)
 	root := t.TempDir()
 	stopGitDiscoveryAbove(t, root)
-	if _, ok := gitIgnoredPaths(root); ok {
+	if _, ok := gitIgnoredPaths(context.Background(), root); ok {
 		t.Fatalf("gitIgnoredPaths(non-repo) reported a work tree")
 	}
 
@@ -189,6 +194,50 @@ func TestScanSkipsBuildCacheDirsOutsideGit(t *testing.T) {
 	}
 }
 
+// A repository whose own config defines a filter or diff command is refused by gitsafe,
+// and Scan then takes the non-git path, as it does when git cannot run: .gitignore is
+// not consulted and the fixed list applies. How gitsafe detects such a repository is
+// covered by its own tests; this pins what Scan does with the refusal.
+func TestScanFallsBackWhenGitsafeRefusesTheRepository(t *testing.T) {
+	root := t.TempDir()
+	initGitRepo(t, root, ".locust_env/\n")
+	writeFile(t, root, "main.go", "package main\n")
+	writeFile(t, root, ".locust_env/lib/x.py", "skipped by .gitignore, kept once git is refused")
+	writeFile(t, root, "target/debug/app.d", "kept by git, skipped by the fixed list")
+
+	// Inside a work tree git decides, so the fixed list does not apply.
+	honored, err := Scan(root, Options{MaxDepth: DefaultMaxDepth})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if want := []string{".gitignore", "main.go", "target/debug/app.d"}; !reflect.DeepEqual(pathsOf(honored.Files), want) {
+		t.Fatalf("Files=%v want %v with git consulted", pathsOf(honored.Files), want)
+	}
+
+	refusals := 0
+	previous := checkRepository
+	checkRepository = func(context.Context, string) (*gitsafe.Checked, error) {
+		refusals++
+		return nil, gitsafe.ErrRepositoryDefinesCommands
+	}
+	t.Cleanup(func() { checkRepository = previous })
+
+	if paths, ok := gitIgnoredPaths(context.Background(), root); ok || paths != nil {
+		t.Fatalf("gitIgnoredPaths for a refused repository = (%v, %v), want (nil, false)", paths, ok)
+	}
+	before := refusals
+	got, err := Scan(root, Options{MaxDepth: DefaultMaxDepth})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if refusals == before {
+		t.Fatal("Scan never asked gitsafe about the repository")
+	}
+	if want := []string{".gitignore", ".locust_env/lib/x.py", "main.go"}; !reflect.DeepEqual(pathsOf(got.Files), want) {
+		t.Fatalf("Files=%v want %v from the fixed list", pathsOf(got.Files), want)
+	}
+}
+
 // When git cannot run at all, Scan must not error and must behave exactly as outside a
 // repository, even inside one: .gitignore is not consulted, the fixed list applies.
 func TestScanFallsBackWhenGitUnavailable(t *testing.T) {
@@ -199,7 +248,7 @@ func TestScanFallsBackWhenGitUnavailable(t *testing.T) {
 	writeFile(t, root, "target/debug/app.d", "skipped by the fixed list")
 
 	t.Setenv("PATH", t.TempDir())
-	if paths, ok := gitIgnoredPaths(root); ok || paths != nil {
+	if paths, ok := gitIgnoredPaths(context.Background(), root); ok || paths != nil {
 		t.Fatalf("gitIgnoredPaths without git = (%v, %v), want (nil, false)", paths, ok)
 	}
 	got, err := Scan(root, Options{MaxDepth: DefaultMaxDepth})
@@ -219,18 +268,18 @@ func TestShouldSkipDirLeavesScanOnlyDirsVisibleToTools(t *testing.T) {
 		if ShouldSkipDir(name) {
 			t.Fatalf("ShouldSkipDir(%q)=true: tools would stop seeing it", name)
 		}
-		if !isScanOnlySkipDir(name) {
-			t.Fatalf("isScanOnlySkipDir(%q)=false want true", name)
+		if !IsScanOnlySkipDir(name) {
+			t.Fatalf("IsScanOnlySkipDir(%q)=false want true", name)
 		}
 	}
 	for _, name := range []string{"Target", " target ", "__PYCACHE__", ".VENV"} {
-		if !isScanOnlySkipDir(name) {
-			t.Fatalf("isScanOnlySkipDir(%q)=false want true (case/whitespace-insensitive)", name)
+		if !IsScanOnlySkipDir(name) {
+			t.Fatalf("IsScanOnlySkipDir(%q)=false want true (case/whitespace-insensitive)", name)
 		}
 	}
 	for _, name := range []string{"src", "targets", "venv2", "internal"} {
-		if isScanOnlySkipDir(name) {
-			t.Fatalf("isScanOnlySkipDir(%q)=true want false", name)
+		if IsScanOnlySkipDir(name) {
+			t.Fatalf("IsScanOnlySkipDir(%q)=true want false", name)
 		}
 	}
 }
@@ -266,7 +315,7 @@ func TestGitIgnoredPathsDisablesRepoFsmonitor(t *testing.T) {
 		t.Fatalf("remove marker: %v", err)
 	}
 
-	if _, ok := gitIgnoredPaths(root); !ok {
+	if _, ok := gitIgnoredPaths(context.Background(), root); !ok {
 		t.Fatal("gitIgnoredPaths failed")
 	}
 	if _, err := os.Stat(marker); err == nil {
@@ -330,23 +379,6 @@ func TestScanIgnoresInheritedRepositoryLocation(t *testing.T) {
 	}
 }
 
-// The ignored-path lookup runs every turn, often next to a git command the user or agent
-// is running in the same repository. It must not take the optional index lock, and a
-// GIT_OPTIONAL_LOCKS value inherited from the environment must not re-enable it.
-func TestGitCommandDisablesOptionalLocks(t *testing.T) {
-	t.Setenv("GIT_OPTIONAL_LOCKS", "1")
-	cmd := gitCommand(context.Background(), t.TempDir(), "status")
-	value := ""
-	for _, entry := range cmd.Env {
-		if after, ok := strings.CutPrefix(entry, "GIT_OPTIONAL_LOCKS="); ok {
-			value = after
-		}
-	}
-	if value != "0" {
-		t.Fatalf("effective GIT_OPTIONAL_LOCKS=%q want \"0\"", value)
-	}
-}
-
 // A rename or copy record carries its original path in the next NUL field, with no XY
 // prefix. An original name that starts with "!! " must not be read as an ignored entry.
 func TestParseIgnoredStatusSkipsRenameAndCopyOrigPaths(t *testing.T) {
@@ -383,5 +415,77 @@ func TestScanKeepsFileNamedLikeRenameOrigPath(t *testing.T) {
 	}
 	if want := []string{"a", "b"}; !reflect.DeepEqual(pathsOf(got.Files), want) {
 		t.Fatalf("Files=%v want %v", pathsOf(got.Files), want)
+	}
+}
+
+func TestScanUsesAnEarlierLookupOfTheSameRoot(t *testing.T) {
+	root := t.TempDir()
+	initGitRepo(t, root, "skipped/\n")
+	writeFile(t, root, "main.go", "package main\n")
+	writeFile(t, root, "skipped/x.py", "x\n")
+	lookup := LookUpIgnored(context.Background(), root)
+
+	asked := 0
+	previous := checkRepository
+	checkRepository = func(ctx context.Context, dir string) (*gitsafe.Checked, error) {
+		asked++
+		return previous(ctx, dir)
+	}
+	t.Cleanup(func() { checkRepository = previous })
+
+	got, err := Scan(root, Options{MaxDepth: DefaultMaxDepth, Ignored: lookup})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if want := []string{".gitignore", "main.go"}; !reflect.DeepEqual(pathsOf(got.Files), want) {
+		t.Errorf("Files=%v want %v", pathsOf(got.Files), want)
+	}
+	if asked != 0 {
+		t.Errorf("Scan asked git %d times with a lookup in hand", asked)
+	}
+
+	other := t.TempDir()
+	initGitRepo(t, other, "elsewhere/\n")
+	writeFile(t, other, "elsewhere/x.py", "x\n")
+	writeFile(t, other, "skipped/x.py", "x\n")
+	got, err = Scan(other, Options{MaxDepth: DefaultMaxDepth, Ignored: lookup})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if want := []string{".gitignore", "skipped/x.py"}; !reflect.DeepEqual(pathsOf(got.Files), want) {
+		t.Errorf("Files=%v want %v: the lookup of another root was used", pathsOf(got.Files), want)
+	}
+}
+
+// doneAfter is a context that ends after its error was looked at a few times.
+type doneAfter struct {
+	context.Context
+	looks int
+}
+
+func (ctx *doneAfter) Err() error {
+	if ctx.looks--; ctx.looks < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// The file limit does not end the walk of a tree of directories without files.
+func TestScanEndsWithTheContextOfItsLookup(t *testing.T) {
+	root := t.TempDir()
+	for i := range 20 {
+		if err := os.Mkdir(filepath.Join(root, fmt.Sprintf("dir%02d", i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ignored := LookUpIgnored(t.Context(), root)
+	ignored.ctx = &doneAfter{Context: t.Context(), looks: 5}
+
+	got, err := Scan(root, Options{MaxDepth: DefaultMaxDepth, Ignored: ignored})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Scan returned %v, want %v", err, context.Canceled)
+	}
+	if got.DirectoryCount >= 5 {
+		t.Errorf("the walk went on through %d of 20 directories", got.DirectoryCount)
 	}
 }

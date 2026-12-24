@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/workspaceindex"
+	"github.com/Twigpine/zero/internal/workspaceindex"
 )
 
 const (
@@ -44,6 +44,9 @@ type GitInfo struct {
 	Branch  string
 	Dirty   *bool
 	Summary string
+	// Ignored is a finished ignored-path lookup for the workspace. nil makes
+	// BuildFromWorkspace do its own.
+	Ignored *workspaceindex.Ignored
 }
 
 // Seed is the compact workspace context model ready for rendering.
@@ -85,11 +88,12 @@ func Build(input Input) Seed {
 // BuildFromWorkspace scans the local filesystem with workspaceindex and builds
 // a seed from the resulting file list. Its only git operation is the read-only
 // ignored-path lookup inside workspaceindex.Scan; branch and dirty state come
-// from the caller's GitInfo.
+// from the caller's GitInfo, and so does the lookup when it is already done.
 func BuildFromWorkspace(root string, git GitInfo) (Seed, error) {
 	summary, err := workspaceindex.Scan(root, workspaceindex.Options{
 		MaxFiles: workspaceindex.DefaultMaxFiles,
 		MaxDepth: workspaceindex.DefaultMaxDepth,
+		Ignored:  git.Ignored,
 	})
 	if err != nil {
 		return Seed{}, err

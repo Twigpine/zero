@@ -9,8 +9,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/pathjail"
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/pathjail"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 const (
@@ -161,7 +161,9 @@ func applyPatchOperations(applyRoot, relativeRoot string, operations []structure
 	if err != nil {
 		result := errorResult("Error applying patch: " + err.Error())
 		result.ChangedFiles = changedFilesFromStructuredPatch(relativeRoot, applyOutcome.committed)
-		result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, applyOutcome.committed)
+		if options.FileDiffs {
+			result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, applyOutcome.committed)
+		}
 		result.Redacted = structuredPatchContainsObfuscatedSecret(applyOutcome.committed)
 		result.Display = Display{Summary: result.Output, Kind: "diff", Preview: structuredPatchPreview(applyOutcome.committed)}
 		return result
@@ -190,7 +192,9 @@ func applyPatchOperations(applyRoot, relativeRoot string, operations []structure
 	}
 	result := okResult(summary)
 	result.ChangedFiles = changedFilesFromStructuredPatch(relativeRoot, changes)
-	result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, changes)
+	if options.FileDiffs {
+		result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, changes)
+	}
 	result.Redacted = structuredPatchContainsObfuscatedSecret(changes)
 	result.Display = Display{Summary: summary, Kind: "diff", Preview: structuredPatchPreview(changes)}
 	return result

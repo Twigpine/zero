@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/lockutil"
+	"github.com/Twigpine/zero/internal/lockutil"
 )
 
 // initTestRepo creates a temp git work tree with one committed file and returns

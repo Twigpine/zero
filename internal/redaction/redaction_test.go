@@ -600,3 +600,20 @@ func TestRedactString_UnicodeFoldedHeaderNames(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactStringBareProviderKeys(t *testing.T) {
+	for _, prefix := range []string{"xai-", "gsk_", "hf_"} {
+		t.Run(prefix, func(t *testing.T) {
+			key := prefix + strings.Repeat("aB3d", 12)
+			for _, input := range []string{key, key[:1] + "\x00" + key[1:], key[:12] + "\u200b" + key[12:]} {
+				if got := RedactString("("+input+")", Options{Replacement: "<hidden>"}); got != "(<hidden>)" {
+					t.Error("bare or split key was not fully redacted")
+				}
+			}
+			clean := "prefix" + key + " " + prefix + "short xai-grok-model-description hf_hub_download"
+			if RedactString(clean, Options{}) != clean {
+				t.Error("redacted a non-credential identifier")
+			}
+		})
+	}
+}

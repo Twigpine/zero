@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/lockutil"
+	"github.com/Twigpine/zero/internal/lockutil"
 )
 
 // Tiny tar.bz2 fixtures (generated in-repo): the engine has top/bin/sherpa-onnx-

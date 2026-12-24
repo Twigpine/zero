@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
-	"github.com/Gitlawb/zero/internal/dictation"
+	"github.com/Twigpine/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/dictation"
 )
 
 // plantKeptTxn writes the transaction marker both install sites read: the kind

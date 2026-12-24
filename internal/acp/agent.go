@@ -13,18 +13,20 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodelcatalog"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/redaction"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/usage"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/hooks"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodelcatalog"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/usage"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Deps are the ZERO capabilities the ACP Agent drives. The CLI fills these with
@@ -35,8 +37,12 @@ import (
 type Deps struct {
 	ResolveConfig  func(workspaceRoot string, overrides config.Overrides) (config.ResolvedConfig, error)
 	DiscoverModels func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
-	NewProvider    func(profile config.ProviderProfile) (zeroruntime.Provider, error)
-	RunAgent       func(ctx context.Context, prompt string, provider zeroruntime.Provider, opts agent.Options) (agent.Result, error)
+	// ContextWindow returns the longest prompt the profile's model accepts. It may
+	// have to ask the provider, so a session asks once for each model it uses. nil
+	// turns compaction off.
+	ContextWindow func(ctx context.Context, profile config.ProviderProfile) int
+	NewProvider   func(profile config.ProviderProfile) (zeroruntime.Provider, error)
+	RunAgent      func(ctx context.Context, prompt string, provider zeroruntime.Provider, opts agent.Options) (agent.Result, error)
 	// BuildWorkspace creates the per-turn scoped tool workspace for a validated
 	// workspace root. Its Close method releases any resources the registry owns
 	// (notably MCP server connections) after the turn completes or is cancelled.
@@ -61,6 +67,7 @@ type Deps struct {
 type Workspace struct {
 	Registry       *tools.Registry
 	Sandbox        *sandbox.Engine
+	Hooks          *hooks.Dispatcher // nil runs no hooks
 	DeferThreshold int
 	Notices        []string
 	Cleanup        func() error
@@ -89,6 +96,8 @@ type Agent struct {
 type turnRecord struct {
 	user      string
 	assistant string
+	// summary marks assistant as the summary of the turns before this one.
+	summary bool
 }
 
 type acpSession struct {
@@ -109,6 +118,12 @@ type acpSession struct {
 	cancel         context.CancelFunc
 	history        []turnRecord
 
+	// window is the context window of windowModel, or 0 before the first turn and
+	// after one that failed. Only the running turn touches them, so turnMu guards
+	// both.
+	window      int
+	windowModel windowModel
+
 	// readOnly marks a session published by session/load for a kind that is
 	// not resumable (a child, side or spec sub-run). Load still replays its
 	// transcript, which is the render-only use a client needs, but a prompt
@@ -116,6 +131,17 @@ type acpSession struct {
 	// other resume path refuses (sessions.IsResumableKind). Set once when the
 	// session is first registered and never changed, so it is read without mu.
 	readOnly bool
+
+	// files remembers what the tools read and wrote, so that a later turn does not
+	// overwrite a file that was changed in the editor in between.
+	files *tools.FileTracker
+}
+
+// windowModel names what a context window belongs to. The same model ID can have
+// another window at another provider, and the configured provider can change
+// while a session is open.
+type windowModel struct {
+	catalogID, baseURL, model string
 }
 
 // NewAgent builds the ACP server and registers its method handlers on conn.
@@ -528,8 +554,6 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	queue := func(input sessions.AppendEventInput) {
 		pendingEvents = append(pendingEvents, input)
 	}
-	queue(messageEvent("user", userText))
-
 	visionCache := make(map[string]bool)
 	var visionCacheMu sync.Mutex
 	supportsVision := func(modelID string) bool {
@@ -553,21 +577,41 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		effectivePrompt = fmt.Sprintf("[Note: %s]\n\n%s", msg, userText)
 		images = nil
 	}
+	// Match the TUI: only images actually sent to the model enter history.
+	attachments := sessions.MessageAttachments{Images: len(images)}
+	queue(messageEvent("user", userText, attachments))
 
+	window := a.contextWindow(ctx, sess, resolved.Provider)
+	started := false // the model answered: some text, some reasoning or a tool call
 	opts := agent.Options{
+		ContextWindow:  window,
+		Summarizer:     providers.CompactionSummarizerFactory(resolved.Provider, resolved.Preferences.CompactionModel, a.deps.NewProvider),
 		Cwd:            sess.cwd,
 		SessionID:      sess.id,
 		ProviderName:   resolved.Provider.Name,
 		Model:          resolved.Provider.Model,
 		Registry:       registry,
 		Sandbox:        sandboxEngine,
+		Hooks:          workspace.Hooks,
+		FileTracker:    sess.files,
+		FileDiffs:      true,
 		PermissionMode: mode,
 		DeferThreshold: workspace.DeferThreshold,
 		MaxTurns:       resolved.MaxTurns,
 		Images:         images,
 		SupportsVision: supportsVision,
-		OnText:         note.text,
-		OnReasoning:    note.thought,
+		OnText: func(text string) {
+			started = true
+			note.text(text)
+		},
+		OnReasoning: func(text string) {
+			started = true
+			note.thought(text)
+		},
+		// Not from the model, so the turn has not started to answer.
+		OnNotice: func(text string) {
+			note.thought("\n[" + text + "]\n")
+		},
 		// Persist token usage the same way `zero exec` does, so `zero usage report`
 		// sees ACP sessions too. It joins the turn's buffered batch: a hard run
 		// failure that aborts the turn drops its usage together with its history.
@@ -575,6 +619,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 			queue(usageEvent(u))
 		},
 		OnToolCall: func(call agent.ToolCall) {
+			started = true
 			queue(toolCallEvent(call))
 			note.toolCall(call)
 		},
@@ -590,13 +635,32 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		},
 	}
 
-	agentPrompt := buildPrompt(sess.snapshotHistory(), effectivePrompt)
+	history := sess.snapshotHistory()
+	agentPrompt := turnPrompt(sess.id, history, effectivePrompt, window)
 	result, runErr := a.deps.RunAgent(ctx, agentPrompt, provider, opts)
+	for !started && ctx.Err() == nil && agent.IsContextLimitError(runErr) {
+		// The window was a guess, or the provider takes less than the model could.
+		// No tool has run yet and the editor got nothing, so the turn can start
+		// again with a shorter conversation. The size of the refused prompt is a
+		// better guess. This ends when nothing is left to shorten.
+		shorter := shortenedPrompt(sess.id, history, effectivePrompt, agent.ApproxTextTokens(agentPrompt))
+		if len(shorter) >= len(agentPrompt) {
+			break
+		}
+		agentPrompt = shorter
+		result, runErr = a.deps.RunAgent(ctx, agentPrompt, provider, opts)
+	}
+	if runErr != nil && ctx.Err() != nil {
+		// A cancel that interrupts a compaction comes back as a failed summary.
+		runErr = ctx.Err()
+	}
 	if result.FinalAnswer != "" {
-		queue(messageEvent("assistant", result.FinalAnswer))
+		queue(messageEvent("assistant", result.FinalAnswer, sessions.MessageAttachments{}))
 	}
 	reason, stopErr := stopReasonFor(result, runErr)
 	if stopErr != nil {
+		// The provider may have been down when it was asked for the window as well.
+		sess.window = 0
 		return "", RPCError(codeInternalError, stopErr.Error())
 	}
 	// ONE BATCH, ONE LOCK. The outcome gate above decides WHETHER the turn is
@@ -614,7 +678,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	// one file write, which is the contiguity restored here — not a disk
 	// transaction, and not a promise about crashes mid-fsync. Reported by @jatmn.
 	persistenceErr := a.persistTurn(sess.id, pendingEvents)
-	sess.appendHistory(turnRecord{user: userText, assistant: result.FinalAnswer})
+	sess.appendHistory(turnRecord{user: attachments.WithContent(userText), assistant: result.FinalAnswer})
 	a.warnPersistence(
 		note,
 		"save session history",
@@ -623,6 +687,25 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		true,
 	)
 	return reason, nil
+}
+
+// contextWindow returns the context window for a turn on profile. The answer is
+// kept, also when the provider did not know the model, so that only the first
+// turn on a model and one after a failed turn can be held up by the question.
+// The caller holds turnMu.
+func (a *Agent) contextWindow(ctx context.Context, sess *acpSession, profile config.ProviderProfile) int {
+	if a.deps.ContextWindow == nil {
+		return 0
+	}
+	model := windowModel{catalogID: profile.CatalogID, baseURL: profile.BaseURL, model: profile.Model}
+	if sess.window > 0 && sess.windowModel == model {
+		return sess.window
+	}
+	window := a.deps.ContextWindow(ctx, profile)
+	if ctx.Err() == nil {
+		sess.window, sess.windowModel = window, model
+	}
+	return window
 }
 
 func stopReasonFor(result agent.Result, err error) (string, error) {
@@ -642,7 +725,7 @@ func stopReasonFor(result agent.Result, err error) (string, error) {
 		}
 		return "", err
 	}
-	if result.FinishReason == "length" {
+	if result.FinishReason == zeroruntime.FinishReasonLength || result.FinishReason == zeroruntime.FinishReasonContextWindow {
 		return StopMaxTokens, nil
 	}
 	if result.FinishReason == "content_filter" {
@@ -699,7 +782,13 @@ func (a *Agent) handleSetMode(_ context.Context, params json.RawMessage) (any, e
 	}
 	sess.turnMu.Lock()
 	defer sess.turnMu.Unlock()
-	mode := agent.PermissionMode(p.ModeID)
+	// Normalized before the switch, for the same reason the TUI normalizes at its
+	// own boundary: the mode arrives as data, so the accepted legacy "unsafe"
+	// spelling reaches this switch unrewritten and falls through to default. The
+	// client that asks for the disallowed mode by its documented old name is then
+	// told it does not exist, which reads as "try another spelling" rather than
+	// "this door is closed over ACP".
+	mode := agent.NormalizePermissionMode(agent.PermissionMode(p.ModeID))
 	switch mode {
 	case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan:
 		if err := a.updateMode(sess, mode); err != nil {
@@ -707,7 +796,7 @@ func (a *Agent) handleSetMode(_ context.Context, params json.RawMessage) (any, e
 		}
 		(&notifier{conn: a.conn, sessionID: sess.id}).currentMode(string(mode))
 		return SetSessionModeResult{}, nil
-	case agent.PermissionModeUnsafe:
+	case agent.PermissionModeFullAuto:
 		// Unsafe = run every tool with no prompt. The TUI gates this behind an
 		// explicit --skip-permissions-unsafe operator flag; an editor client must
 		// not be able to grant itself unconfined, no-prompt access over the wire.
@@ -737,14 +826,17 @@ func (a *Agent) handleSetConfigOption(_ context.Context, params json.RawMessage)
 		// set_mode and set_config_option) serialize mode flips consistently.
 		sess.turnMu.Lock()
 		defer sess.turnMu.Unlock()
-		mode := agent.PermissionMode(p.Value)
+		// Normalized like handleSetMode above: this is the second advertised mode
+		// door, and an alias that only one of them rewrites is a difference
+		// between two paths that are meant to be the same contract.
+		mode := agent.NormalizePermissionMode(agent.PermissionMode(p.Value))
 		switch mode {
 		case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan:
 			if err := a.updateMode(sess, mode); err != nil {
 				return nil, err
 			}
 			(&notifier{conn: a.conn, sessionID: sess.id}).currentMode(string(mode))
-		case agent.PermissionModeUnsafe:
+		case agent.PermissionModeFullAuto:
 			return nil, RPCError(codeInvalidParams, "mode not permitted over ACP: "+p.Value)
 		default:
 			return nil, RPCError(codeInvalidParams, "unknown mode: "+p.Value)
@@ -930,10 +1022,14 @@ func (a *Agent) persistTurn(sessionID string, inputs []sessions.AppendEventInput
 	return err
 }
 
-func messageEvent(role, content string) sessions.AppendEventInput {
+func messageEvent(role, content string, attachments sessions.MessageAttachments) sessions.AppendEventInput {
+	payload := map[string]any{"role": role, "content": content}
+	if role == "user" && (attachments.Images > 0 || attachments.Documents > 0) {
+		payload["attachments"] = attachments
+	}
 	return sessions.AppendEventInput{
 		Type:    sessions.EventMessage,
-		Payload: map[string]any{"role": role, "content": content},
+		Payload: payload,
 	}
 }
 
@@ -1051,7 +1147,7 @@ func (a *Agent) loadHistory(sessionID string, requireHistoryLog bool) ([]turnRec
 				role:    "assistant",
 				content: payload.Summary,
 			})
-			records = append(records, turnRecord{user: pendingUser, assistant: payload.Summary})
+			records = append(records, turnRecord{user: pendingUser, assistant: payload.Summary, summary: true})
 			pendingUser = ""
 			havePending = false
 			continue
@@ -1094,14 +1190,16 @@ func (a *Agent) loadHistory(sessionID string, requireHistoryLog bool) ([]turnRec
 			continue
 		}
 		var msg struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role        string                      `json:"role"`
+			Content     string                      `json:"content"`
+			Attachments sessions.MessageAttachments `json:"attachments"`
 		}
 		if json.Unmarshal(raw, &msg) != nil {
 			continue
 		}
 		switch msg.Role {
 		case "user":
+			msg.Content = msg.Attachments.WithContent(msg.Content)
 			messages = append(messages, persistedMessage{eventID: persistedMessageIdentity(sessionID, e), role: msg.Role, content: msg.Content})
 			if havePending {
 				records = append(records, turnRecord{user: pendingUser})
@@ -1214,6 +1312,43 @@ func (a *Agent) warnPersistence(note *notifier, action string, message string, e
 	}
 }
 
+// turnPrompt puts the earlier conversation in front of the request. Both are one
+// message, which a run cannot compact before it took some steps. So once they
+// fill more than half of the window, the conversation is shortened.
+func turnPrompt(sessionID string, history []turnRecord, userText string, window int) string {
+	prompt := buildPrompt(history, userText)
+	if len(history) == 0 || window <= 0 || agent.ApproxTextTokens(prompt) <= window/2 {
+		return prompt
+	}
+	return shortenedPrompt(sessionID, history, userText, window)
+}
+
+// shortenedPrompt shortens the earlier conversation the way zero exec and the TUI
+// shorten the session they continue.
+func shortenedPrompt(sessionID string, history []turnRecord, userText string, window int) string {
+	var events []sessions.Event
+	add := func(eventType sessions.EventType, payload map[string]string) {
+		raw, _ := json.Marshal(payload) // a map of strings always encodes
+		events = append(events, sessions.Event{Sequence: len(events) + 1, Type: eventType, Payload: raw})
+	}
+	for _, turn := range history {
+		if turn.user != "" {
+			add(sessions.EventMessage, map[string]string{"role": "user", "content": turn.user})
+		}
+		if turn.summary {
+			add(sessions.EventCompaction, map[string]string{"summary": turn.assistant})
+		} else if turn.assistant != "" {
+			add(sessions.EventMessage, map[string]string{"role": "assistant", "content": turn.assistant})
+		}
+	}
+	return sessions.FormatExecPrompt(userText, sessions.PreparedExec{
+		Mode:          sessions.ModeResume,
+		Session:       sessions.Metadata{SessionID: sessionID},
+		ContextEvents: events,
+		ContextWindow: window,
+	})
+}
+
 // buildPrompt prepends prior conversation as context, since agent.Run drives a
 // single seeded turn. Mirrors how headless resume folds history into the prompt.
 func buildPrompt(history []turnRecord, userText string) string {
@@ -1267,7 +1402,7 @@ func (a *Agent) registerSession(id, cwd string, history []turnRecord, model stri
 	if existing := a.sessions[id]; existing != nil {
 		return existing, true
 	}
-	sess := &acpSession{id: id, cwd: cwd, mode: mode, model: model, models: models, restrictModels: restrictModels, history: history, readOnly: readOnly}
+	sess := &acpSession{id: id, cwd: cwd, mode: mode, model: model, models: models, restrictModels: restrictModels, history: history, readOnly: readOnly, files: tools.NewFileTracker()}
 	a.sessions[id] = sess
 	return sess, false
 }
