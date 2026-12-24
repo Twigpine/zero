@@ -839,8 +839,10 @@ func redactJSONStrings(text string) string {
 			}
 		}
 
+		// A quotation mark in value can be a part of the key or stand before it.
 		key := value[strings.LastIndexByte(value, '"')+1:]
-		if colon := jsonColon.FindString(rest); colon != "" && redaction.IsSensitiveKey(key, redaction.Options{}) {
+		if colon := jsonColon.FindString(rest); colon != "" &&
+			(redaction.IsSensitiveKey(value, redaction.Options{}) || redaction.IsSensitiveKey(key, redaction.Options{})) {
 			if length := secretLength(rest[len(colon):]); length > 0 {
 				clean.WriteString(quoted + colon + jsonText(redaction.RedactedSecret))
 				text = rest[len(colon)+length:]

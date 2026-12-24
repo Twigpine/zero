@@ -796,6 +796,8 @@ func TestTextOfAResourceReachesTheModel(t *testing.T) {
 			`{"log":"ok \"\n{\"pass\\u0077ord\" : \"[REDACTED]\",  \"n\": 1}\n{\"n\": 2}"}`},
 		{"JSON after a quotation mark", `{"structuredContent":{"a":"5\" {\"password\":123456,\"n\":1}","b":"\"C:\\work {\"password\":123456}","c":"\"C:\\\"password\":[1]"}}`,
 			`{"a":"5\" {\"password\":\"[REDACTED]\",\"n\":1}","b":"\"C:\\work {\"password\":\"[REDACTED]\"}","c":"\"C:\\\"password\":\"[REDACTED]\""}`},
+		{"quotation mark in a key", `{"structuredContent":{"password\"hint":123456,"a\"api_key":[1],"n\"m":2}}`,
+			`{"a\"api_key":"[REDACTED]","n\"m":2,"password\"hint":"[REDACTED]"}`},
 		{"quotation marks without a secret", `{"structuredContent":{"a":"5\" {\"n\":\"\",\"m\":\"x\\ty\"} \\ \""}}`,
 			`{"a":"5\" {\"n\":\"\",\"m\":\"x\\ty\"} \\ \""}`},
 
