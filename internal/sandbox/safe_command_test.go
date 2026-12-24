@@ -107,6 +107,8 @@ func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
 		"cat x.py | exec -a reader python3 -",
 		"run() { python3 < x.py; }; run",
 		"cat x.py | { exec 2> err.txt; python3; }",
+		"cat x.py | { env < /dev/tty; python3; }", // only exec keeps the redirection
+		"cat x.py | exec -cla reader python3 -",
 		"cat x.py | (exec python3 -)",
 		"< script.py python3",
 		"mysql < dump.sql",
@@ -195,7 +197,12 @@ func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 		{"cat x.py | (cd app && exec <> /dev/tty && python3)", "python3"},
 		{"cat x.py | { command exec <&3\npython3; }", "python3"},
 		{"cat x.py | { exec -a reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { exec -cla reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { exec -lca reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { exec -llca reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { \\exec -aca < /dev/tty; python3; }", "python3"},
 		{"exec -a reader python3", "python3"},
+		{"exec -aca python3", "python3"},
 		{"sqlite3 app.db", "sqlite3"},
 		{"ssh host", "ssh"},
 		// Input does not help a program that takes keys from the terminal.

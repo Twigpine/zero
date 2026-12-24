@@ -311,7 +311,6 @@ var wrapperValueOptionsByProg = map[string]map[string]bool{
 	"sudo":    {"-u": true, "--user": true, "-g": true, "--group": true, "-p": true, "--prompt": true, "-C": true, "--close-from": true, "-r": true, "--role": true, "-T": true, "--command-timeout": true, "-U": true, "--other-user": true, "-h": true, "--host": true, "-D": true, "--chdir": true, "-R": true, "--chroot": true},
 	"doas":    {"-u": true, "-C": true},
 	"env":     {"-u": true, "--unset": true, "-S": true, "--split-string": true, "-C": true, "--chdir": true},
-	"exec":    {"-a": true, "-ca": true, "-la": true},
 	"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
 	"nice":    {"-n": true, "--adjustment": true},
 	"ionice":  {"-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true},
@@ -327,6 +326,11 @@ var wrapperValueOptionsByProg = map[string]map[string]bool{
 func wrapperConsumesValue(wrapper, option string) bool {
 	if strings.Contains(option, "=") {
 		return false
+	}
+	if wrapper == "exec" {
+		// The name for -a is the next word when -a ends the option, as in -cla.
+		letters, isName := strings.CutSuffix(option, "a")
+		return isName && strings.Trim(letters, "-cl") == ""
 	}
 	opts, ok := wrapperValueOptionsByProg[wrapper]
 	return ok && opts[option]

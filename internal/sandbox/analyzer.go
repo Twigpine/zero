@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"path"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -175,7 +176,7 @@ func inputGiven(command, program string, piped bool, goos string) bool {
 			switch typed := child.(type) {
 			case *syntax.Stmt:
 				call, ok := typed.Cmd.(*syntax.CallExpr)
-				if ok && len(call.Args) > 0 && firstProgram(wordTexts(call.Args)) == "" && !redirectedInput(typed, true, goos) {
+				if ok && execWithoutProgram(wordTexts(call.Args)) && !redirectedInput(typed, true, goos) {
 					waiting = true
 				}
 				if redirected := redirectedInput(typed, hasInput, goos); redirected != hasInput {
@@ -212,6 +213,14 @@ func inputGiven(command, program string, piped bool, goos string) bool {
 	}
 	walk(file, false)
 	return given && !waiting
+}
+
+// execWithoutProgram reports whether fields call exec with no program to run. Its
+// redirections stay in effect for the rest of the shell, unlike those of env.
+func execWithoutProgram(fields []string) bool {
+	return firstProgram(fields) == "" && slices.ContainsFunc(fields, func(field string) bool {
+		return normalizeProgramToken(field) == "exec"
+	})
 }
 
 // redirectedInput reports whether stmt still has input, or has it now, after its
