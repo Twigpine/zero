@@ -215,11 +215,7 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	result := okResult(summary)
 	result.ChangedFiles = []string{relativePath}
 	if finalContentKnown {
-		if diff, ok := boundedFileDiff(absolutePath, content, updated, true, true); ok {
-			result.FileDiffs = []FileDiff{diff}
-		} else if diffTextRevealsObfuscatedSecret(content) || diffTextRevealsObfuscatedSecret(updated) {
-			result.Redacted = true
-		}
+		result.setFileDiff(options, absolutePath, content, updated, true)
 	}
 	// Card-only preview (Display.Preview): the model's Output stays the one-line
 	// summary, so the red/green diff costs zero model tokens.

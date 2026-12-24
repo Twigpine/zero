@@ -11,7 +11,7 @@ const DefaultModelID = "gpt-4.1"
 // model that isn't in the curated registry and wasn't resolved from live provider
 // discovery — e.g. proxy/custom models like the GPT-5 Codex, xAI, or Ollama-cloud
 // variants. A positive value here is what enables agent-loop compaction (both the
-// proactive ~80% trigger and the reactive post-overflow recovery) for those models;
+// proactive 70% trigger and the reactive post-overflow recovery) for those models;
 // without it compaction stays disabled and long sessions overflow. It is only a
 // backstop: an exact window from the registry or live discovery always wins.
 const FallbackContextWindow = 200_000

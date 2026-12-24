@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Go 1.26.11+" src="https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go&logoColor=white">
+  <img alt="Go 1.26.12+" src="https://img.shields.io/badge/Go-1.26.12+-00ADD8?logo=go&logoColor=white">
   <img alt="25+ providers" src="https://img.shields.io/badge/providers-25+-34E2EA">
   <a href="https://discord.gg/CaQDS6wdFn"><img alt="Discord" src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white"></a>
   <a href="https://vercel.com/open-source-program"><img alt="Vercel OSS Program" src="https://vercel.com/oss/program-badge-2026.svg"></a>
@@ -154,21 +154,13 @@ Bun, pnpm, and yarn, see [docs/INSTALL.md](docs/INSTALL.md#moving-from-gitlawbze
 
 ### Install scripts
 
-Linux/macOS:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.sh | bash
-```
-
-Windows PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/Twigpine/zero/main/scripts/install.ps1 | iex
-```
+Follow the [Linux and macOS](docs/INSTALL.md#linux-and-macos) or
+[Windows PowerShell](docs/INSTALL.md#windows-powershell) instructions to
+verify the installer before running it and install the matching release.
 
 ### From source
 
-Source builds require Go 1.26.11+.
+Source builds require Go 1.26.12+.
 
 ```bash
 git clone https://github.com/Twigpine/zero.git

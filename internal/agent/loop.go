@@ -110,11 +110,28 @@ func (state *permissionRunState) cleanup() {
 const abortedToolResultNotice = "aborted: run halted by the repeated-failure guard"
 
 // droppedToolCallNotice tells the model a tool call it attempted was malformed
-// (missing a tool name) and dropped before execution, so it re-issues a valid
-// call instead of assuming the call ran. It is surfaced both when a turn yields
-// ONLY a dropped call and when a turn mixes valid calls with a dropped one.
-const droppedToolCallNotice = "Your previous tool call was malformed (it was missing a tool name) and was not executed. " +
+// and dropped before execution, so it re-issues a valid call instead of assuming
+// the call ran. It is surfaced both when a turn yields ONLY a dropped call and
+// when a turn mixes valid calls with a dropped one.
+const droppedToolCallNotice = "Your previous tool call was malformed and was not executed. " +
 	"Re-issue the tool call with a valid tool name and JSON arguments, or reply with your final answer."
+
+// splitWorkAdvice ends every message about an answer that was cut off.
+const splitWorkAdvice = "Put less into one answer: for example, write the first part of a file now " +
+	"and add the rest with edits in your next answers."
+
+// cutOffBy names the limit that ended an answer early, or is "" for any other end.
+// The last tool call of such an answer can be incomplete.
+func cutOffBy(finishReason string) string {
+	switch finishReason {
+	case zeroruntime.FinishReasonLength:
+		return "by the output limit"
+	case zeroruntime.FinishReasonContextWindow:
+		return "because the context window was full"
+	default:
+		return ""
+	}
+}
 
 // escalationFailedNoticePrefix introduces the brief, user-role note recorded
 // when a requested mid-run model switch could not be performed (the
@@ -188,7 +205,11 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		registry = tools.NewRegistry()
 	}
 
-	permissionMode := options.PermissionMode
+	// Normalized once, here, because this is the single place the run's mode is
+	// read off Options; every comparison downstream takes it as a parameter from
+	// this local. Normalizing at the individual comparison sites instead would
+	// leave the next one added to be found by whoever it breaks.
+	permissionMode := NormalizePermissionMode(options.PermissionMode)
 	if permissionMode == "" {
 		permissionMode = PermissionModeAuto
 	}
@@ -270,6 +291,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 	// turns (a tool's advertised schema is stable for the run), so partitionTools
 	// doesn't re-run the recursive schema→map conversion for every tool every turn.
 	toolDefCache := map[string]zeroruntime.ToolDefinition{}
+
+	outage := &outageWaiter{options: options}
 
 	result = Result{Messages: copyMessages(messages)}
 	dispatchSessionStart(ctx, options)
@@ -433,18 +456,14 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				if retryStreamErr != nil {
 					return collected, retryStreamErr
 				}
-				genSpan := options.Trace.Span(trace.SpanGeneration)
-				collected = zeroruntime.CollectStreamWithOptions(ctx, retryStream, zeroruntime.CollectOptions{
+				collected = outage.collect(ctx, provider, retryRequest, retryStream, zeroruntime.CollectOptions{
 					OnUsage: options.OnUsage,
 				})
-				genSpan.End()
 			}
 			return collected, nil
 		}
 
-		generationSpan := options.Trace.Span(trace.SpanGeneration)
-		collected := zeroruntime.CollectStreamWithOptions(ctx, stream, forwardingOpts)
-		generationSpan.End()
+		collected := outage.collect(ctx, provider, request, stream, forwardingOpts)
 		if collected.Error != "" {
 			updated, stop := recoverStreamError(collected)
 			collected = updated
@@ -516,9 +535,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				}
 				return result, retryErr
 			}
-			stallGenSpan := options.Trace.Span(trace.SpanGeneration)
-			collected = zeroruntime.CollectStreamWithOptions(ctx, retryStream, forwardingOpts)
-			stallGenSpan.End()
+			collected = outage.collect(ctx, provider, retryRequest, retryStream, forwardingOpts)
 		}
 		// Recheck ctx after a retried CollectStream: helpers.go stores
 		// ctx.Err().Error() in collected.Error, and errors.New of that string
@@ -571,12 +588,15 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			Reasoning: collected.ReasoningBlocks,
 		})
 
+		limit := cutOffBy(collected.FinishReason)
+		cutOff := limit != ""
 		if len(collected.ToolCalls) == 0 {
 			// The model intended a tool call but it was malformed and dropped.
 			// Tell it to retry rather than silently treating text as the answer.
 			// This path is handled before the no-output guard so a dropped-call
-			// turn is never counted as a runaway empty turn.
-			if collected.DroppedToolCalls > 0 {
+			// turn is never counted as a runaway empty turn. An answer that did not end
+			// normally is counted: the next one tends to end the same way.
+			if collected.DroppedToolCalls > 0 && collected.FinishReason == "" {
 				messages = append(messages, zeroruntime.Message{
 					Role:    zeroruntime.MessageRoleUser,
 					Content: droppedToolCallNotice,
@@ -586,7 +606,12 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// No-output guard: a turn with visible text is a real final answer.
 			// A truly-empty turn (no text, no tool calls, no dropped calls) is
 			// counted toward the runaway cap so we stop before burning maxTurns.
-			if guards.observeTurn(collected) {
+			// So is text that only announces a call lost in an answer that ended early.
+			counted := collected
+			if collected.DroppedToolCalls > 0 {
+				counted.Text = ""
+			}
+			if guards.observeTurn(counted) {
 				result.FinalAnswer = noOutputStopAnswer(result.Turns)
 				// Under the headless completion gate this stop is unfinished work,
 				// not a successful final answer: the guard exists precisely because
@@ -599,13 +624,20 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				result.Messages = copyMessages(messages)
 				return result, nil
 			}
-			if strings.TrimSpace(collected.Text) == "" {
+			if strings.TrimSpace(collected.Text) == "" || collected.DroppedToolCalls > 0 {
 				// Empty-but-under-cap turn: nudge the model to make progress
 				// rather than treating the empty response as a final answer.
+				nudge := "Your previous response had no visible output and no tool calls. " +
+					"Continue the task by using a tool or reply with your final answer."
+				if cutOff {
+					nudge = "Your answer was cut off " + limit + " before it contained a complete tool call, " +
+						"so nothing was run. " + splitWorkAdvice
+				} else if collected.DroppedToolCalls > 0 {
+					nudge = droppedToolCallNotice
+				}
 				messages = append(messages, zeroruntime.Message{
-					Role: zeroruntime.MessageRoleUser,
-					Content: "Your previous response had no visible output and no tool calls. " +
-						"Continue the task by using a tool or reply with your final answer.",
+					Role:    zeroruntime.MessageRoleUser,
+					Content: nudge,
 				})
 				continue
 			}
@@ -671,8 +703,20 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// A turn with tool calls is progress: update guard counters before
 		// executing so the empty-turn counter resets and plan-tracking signals
 		// stay current.
-		guards.observeTurn(collected)
-		for _, call := range collected.ToolCalls {
+		//
+		// The last call of an answer that was cut off is not run. It can be
+		// incomplete even when its arguments parse: a server may close the JSON
+		// itself, and a raw patch can end between two files. It counts as a call
+		// here, but a plan in it was never set.
+		complete, observed := collected.ToolCalls, collected
+		if cutOff {
+			last := len(complete) - 1
+			complete = complete[:last]
+			observed.ToolCalls = append([]ToolCall(nil), collected.ToolCalls...)
+			observed.ToolCalls[last].Name = ""
+		}
+		guards.observeTurn(observed)
+		for _, call := range complete {
 			if call.Name == planToolName {
 				task.observe(taskStateEvent{kind: taskStateEventPlan, arguments: call.Arguments})
 			}
@@ -748,6 +792,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				if options.OnToolCall != nil {
 					options.OnToolCall(nextCall)
 				}
+				for _, event := range precomputed[next-precomputedStart].permissions {
+					options.OnPermission(event)
+				}
 				options.Trace.Counter(trace.CounterToolCalls, 1)
 				recordOutputBudgetTrace(options.Trace, sibling)
 				task.observe(taskStateEvent{kind: taskStateEventToolResult, arguments: nextCall.Arguments, toolResult: sibling})
@@ -775,14 +822,19 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			}
 		}
 		for index, call := range collected.ToolCalls {
+			// Before the run below, so the first call shows while it executes.
+			if options.OnToolCall != nil {
+				options.OnToolCall(call)
+			}
+			options.Trace.StampFirstUsefulAction()
 			// When this call starts a consecutive run of >= 2 auto-allowed read-only
 			// calls, execute the whole run concurrently now (see parallel_tools.go).
 			// The scan happens lazily at the run's first index — never ahead of a
 			// pending mutating call — so read-after-write ordering is preserved.
-			if index >= precomputedEnd {
+			if index >= precomputedEnd && index+1 < len(complete) {
 				// Capability-safe consecutive run (ReadOnly+ThreadSafe, no
 				// resource-key conflicts). See extendParallelRun.
-				runEnd := extendParallelRun(registry, collected.ToolCalls, index, options)
+				runEnd := extendParallelRun(registry, complete, index, options)
 				if runEnd-index >= 2 {
 					batchSpan := options.Trace.Span(trace.SpanToolExecution)
 					precomputed = executeParallelReadBatch(ctx, registry, collected.ToolCalls, index, runEnd, permissionMode, options)
@@ -790,14 +842,16 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					precomputedStart, precomputedEnd = index, runEnd
 				}
 			}
-			if options.OnToolCall != nil {
-				options.OnToolCall(call)
-			}
-			options.Trace.StampFirstUsefulAction()
 			var toolResult ToolResult
 			var abortErr error
 			if index >= precomputedStart && index < precomputedEnd {
-				toolResult, abortErr = precomputed[index-precomputedStart].result, precomputed[index-precomputedStart].abortErr
+				entry := precomputed[index-precomputedStart]
+				toolResult, abortErr = entry.result, entry.abortErr
+				for _, event := range entry.permissions {
+					options.OnPermission(event)
+				}
+			} else if index >= len(complete) {
+				toolResult = cutOffToolResult(call, limit)
 			} else {
 				toolSpan := options.Trace.Span(trace.SpanToolExecution)
 				toolResult, abortErr = executeToolCall(ctx, registry, call, permissionMode, options)
@@ -870,7 +924,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// and cleared the record they were supposed to accumulate.
 			policyRefusal := isPolicyRefusal(toolResult)
 			countedFailure := retriableFailure || policyRefusal
-			outcome := guards.observeToolResult(call.Name, countedFailure, retriableFailure, toolResult.ModelOutput(), toolResult.DenialReason)
+			// The schema hint is no help for a call that was only too long.
+			hintable := retriableFailure && index < len(complete)
+			outcome := guards.observeToolResult(call.Name, countedFailure, hintable, toolResult.ModelOutput(), toolResult.DenialReason)
 			// The profile's failure-streak trigger is for RETRIABLE failures: it
 			// restores the displaced turn budget and reasoning effort on the theory
 			// that the tool is struggling and needs room. A policy refusal is not a
@@ -982,6 +1038,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					session = newSession
 					_ = session.Prewarm(ctx)
 					provider = sessionProvider{session: session}
+					outage.reached = false
 					options.Model = turnRequestedModel
 					// Service tiers are model capabilities. A successful escalation may
 					// target a model that does not support the tier selected before the
@@ -1018,7 +1075,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// calls executed above; surface the dropped call too so it is never
 		// silently ignored just because the turn also did real work. This is
 		// independent of (and additive to) the failure-hint / plan-reminder nudges.
-		if collected.DroppedToolCalls > 0 {
+		// After a cut-off the last result already says what to do, and sending the
+		// lost call again as it was is not it.
+		if collected.DroppedToolCalls > 0 && !cutOff {
 			messages = append(messages, zeroruntime.Message{
 				Role:    zeroruntime.MessageRoleUser,
 				Content: droppedToolCallNotice,
@@ -1073,7 +1132,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		})
 	}
 	finalExposed, _ := partitionToolsCached(registry, permissionMode, options, loaded, toolDefCache)
-	if answer, finalMessages, finishReason := finalAnswerAfterMaxTurns(ctx, provider, planner, messages, finalExposed, options); strings.TrimSpace(answer) != "" {
+	if answer, finalMessages, finishReason := finalAnswerAfterMaxTurns(ctx, provider, planner, messages, finalExposed, options, outage); strings.TrimSpace(answer) != "" {
 		result.FinalAnswer = answer
 		result.FinishReason = finishReason
 		result.Messages = copyMessages(finalMessages)
@@ -1155,7 +1214,7 @@ func recordContextPlanTrace(recorder *trace.Recorder, plan contextPlan) {
 	})
 }
 
-func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *contextPlanner, messages []zeroruntime.Message, toolDefs []zeroruntime.ToolDefinition, options Options) (string, []zeroruntime.Message, string) {
+func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *contextPlanner, messages []zeroruntime.Message, toolDefs []zeroruntime.ToolDefinition, options Options, outage *outageWaiter) (string, []zeroruntime.Message, string) {
 	finalMessages := copyMessages(messages)
 	finalMessages = append(finalMessages, zeroruntime.Message{
 		Role:    zeroruntime.MessageRoleUser,
@@ -1170,15 +1229,13 @@ func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *c
 	if err != nil {
 		return "", messages, ""
 	}
-	finalGenSpan := options.Trace.Span(trace.SpanGeneration)
-	collected := zeroruntime.CollectStreamWithOptions(ctx, stream, zeroruntime.CollectOptions{
+	collected := outage.collect(ctx, provider, plan.Request, stream, zeroruntime.CollectOptions{
 		OnText:          options.OnText,
 		OnReasoning:     options.OnReasoning,
 		OnUsage:         options.OnUsage,
 		OnToolCallStart: options.OnToolCallStart,
 		OnToolCallDelta: options.OnToolCallDelta,
 	})
-	finalGenSpan.End()
 	if ctx.Err() != nil || collected.Error != "" || strings.TrimSpace(collected.Text) == "" {
 		return "", messages, ""
 	}
@@ -1187,6 +1244,18 @@ func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *c
 		Content: collected.Text,
 	})
 	return collected.Text, finalMessages, collected.FinishReason
+}
+
+// cutOffToolResult answers the last call of an answer that was cut off.
+// The text is the same each time, so the repeated-failure guard counts repeats.
+func cutOffToolResult(call ToolCall, limit string) ToolResult {
+	return ToolResult{
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		Status:     tools.StatusError,
+		Output: "Error: Your answer was cut off " + limit + ", so this " + call.Name +
+			" call may be incomplete and was not run. " + splitWorkAdvice,
+	}
 }
 
 func historySafeToolCalls(calls []ToolCall) []ToolCall {
@@ -1378,7 +1447,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 		return executeRequestPermissions(ctx, call, args, permissionMode, options)
 	}
 
-	permissionGranted := permissionMode == PermissionModeUnsafe
+	permissionGranted := permissionMode == PermissionModeFullAuto
 	if toolFound && effectivePermission(tool, args) == tools.PermissionAllow {
 		permissionGranted = true
 	}
@@ -1595,6 +1664,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 		// Per-session file version tracker so write_file/edit_file refuse to clobber
 		// a file that changed on disk outside Zero since it was last read.
 		FileTracker:                options.FileTracker,
+		FileDiffs:                  options.FileDiffs,
 		DeferFileObservationCommit: true,
 		// Post-edit diagnostics are NOT forwarded to the tools: they used to run
 		// synchronously inside edit_file/write_file and block every mutating tool
@@ -1732,10 +1802,10 @@ func maybeRetryUnsandboxedAfterSandboxRestriction(ctx context.Context, registry 
 	}
 	requestEvent := sandboxRestrictionRetryEvent(call, tool, args, permissionMode, options, result)
 	request := permissionRequestFromEvent(requestEvent, args, options)
-	if permissionMode == PermissionModeUnsafe {
+	if permissionMode == PermissionModeFullAuto {
 		retryArgs := unsandboxedRetryArgs(args)
 		retry := runToolForUnsandboxedRetry(ctx, registry, call.Name, call.ID, retryArgs, permissionMode, options, progressCallback)
-		return retry, nil, true, PermissionDecisionAllow, "unsafe permission mode permits unsandboxed retry", nil, nil
+		return retry, nil, true, PermissionDecisionAllow, "full-auto permission mode permits unsandboxed retry", nil, nil
 	}
 	decision, err := requestPermission(ctx, request, options)
 	if err != nil {
@@ -1786,9 +1856,9 @@ func maybeRetryWithNetworkAfterSandboxDenial(ctx context.Context, registry *tool
 	}
 	requestEvent := sandboxDeniedNetworkRetryEvent(call, tool, args, permissionMode, options, result)
 	request := permissionRequestFromEvent(requestEvent, args, options)
-	if permissionMode == PermissionModeUnsafe {
+	if permissionMode == PermissionModeFullAuto {
 		retry := runToolForNetworkRetry(ctx, registry, call.Name, call.ID, args, permissionMode, options, progressCallback)
-		return retry, nil, true, PermissionDecisionAllow, "unsafe permission mode permits sandbox network retry", nil
+		return retry, nil, true, PermissionDecisionAllow, "full-auto permission mode permits sandbox network retry", nil
 	}
 	decision, err := requestPermission(ctx, request, options)
 	if err != nil {
@@ -2970,6 +3040,11 @@ func buildPermissionEvent(call ToolCall, tool tools.Tool, args map[string]any, p
 	}
 	decisionReason := strings.TrimSpace(reason)
 	reason = userFacingPermissionReason(call.Name, args, reason, safety.Reason)
+	if provider, ok := tool.(tools.PermissionNoticeProvider); ok && action == PermissionActionPrompt {
+		if notice := provider.PermissionNotice(args); notice != "" {
+			reason = strings.TrimSpace(notice + " " + reason)
+		}
+	}
 
 	return PermissionEvent{
 		ToolCallID:        call.ID,

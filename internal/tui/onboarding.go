@@ -884,6 +884,7 @@ func (m model) completeSetup() (tea.Model, tea.Cmd) {
 		m.providerProfile = result.Provider
 		m.providerName = result.Provider.Name
 		m.modelName = result.Provider.Model
+		m, _ = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 		// Export ZERO_PROVIDER alongside the committed profile fields (and the
 		// config setupSave already persisted as active). Unlike command_center's
 		// switch — which commits everything only after a successful build — setup
