@@ -168,26 +168,27 @@ func brokenMessage(line string) bool {
 	if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "[")), "{") {
 		return false
 	}
+	outer := 1 // the depth of an object to look at
+	if line[0] == '[' {
+		outer = 2
+	}
 	names, open := map[string]bool{}, []byte{}
-	for i := strings.IndexByte(line, '{'); i < len(line); i++ {
+	for i := 0; i < len(line); i++ {
 		switch c := line[i]; c {
 		case '{', '[':
 			open = append(open, c)
 		case '}', ']':
-			if len(open) == 0 && c == ']' {
-				continue // the end of the array around the objects
-			}
 			// In ASCII an opening bracket is two before its closing one.
 			if len(open) == 0 || open[len(open)-1] != c-2 {
-				return maybeAnswer(line, names)
+				return maybeAnswer(line)
 			}
-			if open = open[:len(open)-1]; len(open) > 0 {
-				continue
+			if len(open) == outer {
+				if names["jsonrpc"] || names["id"] && !names["method"] && (names["result"] || names["error"]) {
+					return true
+				}
+				clear(names)
 			}
-			if names["jsonrpc"] || names["id"] && !names["method"] && (names["result"] || names["error"]) {
-				return true
-			}
-			clear(names)
+			open = open[:len(open)-1]
 		case '"':
 			start := i
 			for i++; i < len(line) && line[i] != '"'; i++ {
@@ -196,26 +197,37 @@ func brokenMessage(line string) bool {
 				}
 			}
 			if i >= len(line) {
-				return maybeAnswer(line, names)
-			}
-			if len(open) == 1 && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
+				open = append(open, c)
+			} else if len(open) == outer && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
 				var name string
 				_ = json.Unmarshal([]byte(line[start:i+1]), &name)
 				names[name] = true
 			}
 		}
 	}
-	return len(open) > 0 && maybeAnswer(line, names)
+	if names["method"] && outer == 1 {
+		return false // a log that is cut off is still known by its method
+	}
+	return len(open) > 0 && maybeAnswer(line)
 }
 
 // maybeAnswer is for a line whose brackets or quotation marks do not match, so that
 // nobody can tell what is inside what. A name counts wherever it is then: it is
 // better to end a call than to let it wait for an answer that has already come.
-// Only a method that was seen before, in names, still makes the line a log.
-func maybeAnswer(line string, names map[string]bool) bool {
+func maybeAnswer(line string) bool {
+	line = escapedLetters.Replace(line)
 	has := func(name string) bool { return strings.Contains(line, `"`+name+`"`) }
-	return has("jsonrpc") || !names["method"] && has("id") && (has("result") || has("error"))
+	return has("jsonrpc") || has("id") && (has("result") || has("error"))
 }
+
+// escapedLetters replaces the letters a to z that are written as escapes in JSON.
+var escapedLetters = func() *strings.Replacer {
+	var pairs []string
+	for c := 'a'; c <= 'z'; c++ {
+		pairs = append(pairs, fmt.Sprintf(`\u%04x`, c), string(c), fmt.Sprintf(`\u%04X`, c), string(c))
+	}
+	return strings.NewReplacer(pairs...)
+}()
 
 // headerValue returns the value of a header line with this name.
 func headerValue(line, header string) (string, bool) {
