@@ -2,7 +2,6 @@ package sandbox
 
 import (
 	"path"
-	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -216,11 +215,19 @@ func inputGiven(command, program string, piped bool, goos string) bool {
 }
 
 // execWithoutProgram reports whether fields call exec with no program to run. Its
-// redirections stay in effect for the rest of the shell, unlike those of env.
+// redirections stay in effect for the rest of the shell, unlike those of env. In
+// front of exec there can be "command", or a variable that may be empty.
 func execWithoutProgram(fields []string) bool {
-	return firstProgram(fields) == "" && slices.ContainsFunc(fields, func(field string) bool {
-		return normalizeProgramToken(field) == "exec"
-	})
+	for _, field := range fields {
+		switch normalizeProgramToken(field) {
+		case "exec":
+			return firstProgram(fields) == ""
+		case "", "command", "-p", "--":
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // redirectedInput reports whether stmt still has input, or has it now, after its
