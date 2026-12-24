@@ -216,9 +216,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 		if hasNonInteractiveFlag(first, fields) {
 			continue
 		}
-		// The parser cannot read every PowerShell or cmd.exe command, so a pipe
-		// found by the split counts too.
-		if (piped[i] && stdinPrograms[first]) || inputGiven(command, first) {
+		if inputGiven(command, first, piped[i]) {
 			continue
 		}
 		suggestion := program.suggestion
@@ -283,7 +281,7 @@ func inspectCommandFields(command string, fields []string, goos string) (Interac
 	if !ok || (program.windowsOnly && goos != "windows") {
 		return InteractiveCommandResult{}, false
 	}
-	if hasNonInteractiveFlag(first, fields) || inputGiven(command, first) {
+	if hasNonInteractiveFlag(first, fields) || inputGiven(command, first, false) {
 		return InteractiveCommandResult{}, false
 	}
 	suggestion := program.suggestion

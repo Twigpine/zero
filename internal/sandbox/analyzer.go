@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"path"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -153,19 +154,21 @@ func astCommandFields(command string) [][]string {
 
 // inputGiven reports whether program is one of stdinPrograms and every call of
 // it in command that would open a prompt gets its input from a pipe or a
-// redirection, its own or that of a group around it. A command substitution
-// counts as without input, and so does the whole command when an exec without a
-// program takes the input of the shell away. It is false when the command cannot
-// be parsed.
-func inputGiven(command, program string) bool {
+// redirection, its own or that of a group around it. A command substitution and
+// the body of a function count as without input, and so does the whole command
+// when an exec without a program takes the input of the shell away. piped tells
+// that the program stands behind a pipe in the text. That counts when the command
+// cannot be parsed, as with some for PowerShell or cmd.exe, or when the parser
+// does not find the program.
+func inputGiven(command, program string, piped bool) bool {
 	if !stdinPrograms[program] {
 		return false
 	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
 	if err != nil {
-		return false
+		return piped
 	}
-	given, waiting := false, false
+	given, waiting := piped, false
 	var walk func(node syntax.Node, hasInput bool)
 	walk = func(node syntax.Node, hasInput bool) {
 		syntax.Walk(node, func(child syntax.Node) bool {
@@ -185,7 +188,7 @@ func inputGiven(command, program string) bool {
 					walk(typed.Y, true)
 					return false
 				}
-			case *syntax.CmdSubst, *syntax.ProcSubst:
+			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.FuncDecl:
 				if hasInput {
 					walk(typed, false)
 					return false
@@ -212,27 +215,46 @@ func inputGiven(command, program string) bool {
 }
 
 // redirectedInput reports whether stmt still has input, or has it now, after its
-// own redirections. The last one of standard input counts. The terminal is no input,
-// and a device or another open file may be the terminal.
+// own redirections. The last one of standard input counts. Only a file, a heredoc
+// and a here-string are input, because another open file may be the terminal.
 func redirectedInput(stmt *syntax.Stmt, hasInput bool) bool {
 	for _, redirect := range stmt.Redirs {
-		if redirect.N != nil && redirect.N.Value != "0" {
+		if redirect.N != nil && strings.Trim(redirect.N.Value, "0") != "" {
 			continue
 		}
 		switch redirect.Op {
 		case syntax.RdrIn, syntax.RdrInOut:
-			source := wordText(redirect.Word)
-			if source == "/dev/stdin" || source == "/dev/fd/0" {
-				continue // This is the input it already has.
+			switch path.Clean(wordText(redirect.Word)) {
+			case "/dev/stdin", "/dev/fd/0":
+				// This is the input it already has.
+			default:
+				hasInput = !mayBeTerminal(redirect.Word)
 			}
-			hasInput = !strings.HasPrefix(source, "/dev/") || source == "/dev/null" || strings.HasPrefix(source, "/dev/shm/")
-		case syntax.DplIn:
-			hasInput = hasInput && wordText(redirect.Word) == "0"
 		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
 			hasInput = true
+		case syntax.DplIn:
+			hasInput = hasInput && wordText(redirect.Word) == "0"
+		default: // The others are for output, unless they name descriptor 0 as in 0>&3.
+			hasInput = hasInput && (redirect.N == nil || wordText(redirect.Word) == "0")
 		}
 	}
 	return hasInput
+}
+
+// mayBeTerminal reports whether the text of a file name points to the terminal or
+// to a device that may be one. A variable or a link can hide it. Then the command
+// waits until its time limit.
+func mayBeTerminal(file *syntax.Word) bool {
+	name := path.Clean(strings.ReplaceAll(wordText(file), "\\", ""))
+	switch {
+	case name == "dev/tty" || strings.HasSuffix(name, "/dev/tty"):
+		return true
+	case !isLiteralWord(file): // such as "$DIR/dev/seed.sql"
+		return false
+	case strings.HasPrefix(name, "/proc/"):
+		return strings.Contains(name, "/fd/")
+	}
+	return strings.HasPrefix(name, "/dev/") && name != "/dev/null" && !strings.HasPrefix(name, "/dev/shm/")
 }
 
 func wordTexts(words []*syntax.Word) []string {
