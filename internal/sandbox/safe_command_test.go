@@ -204,6 +204,8 @@ func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 		{"cat x.py | { exec -llca reader < /dev/tty; python3; }", "python3"},
 		{"cat x.py | { \\exec -aca < /dev/tty; python3; }", "python3"},
 		{"cat x.py | { command -p -- exec < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { command -pp exec < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { time -- exec < /dev/tty; python3; }", "python3"},
 		{"cat x.py | { $MAYBE_EMPTY exec < /dev/tty; python3; }", "python3"},
 		{"exec -a reader python3", "python3"},
 		{"exec -aca python3", "python3"},

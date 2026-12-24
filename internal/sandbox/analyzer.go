@@ -218,12 +218,15 @@ func inputGiven(command, program string, piped bool, goos string) bool {
 // redirections stay in effect for the rest of the shell, unlike those of env. In
 // front of exec there can be "command", or a variable that may be empty.
 func execWithoutProgram(fields []string) bool {
-	for _, field := range fields {
-		switch normalizeProgramToken(field) {
-		case "exec":
+	for i, field := range fields {
+		token := normalizeProgramToken(field)
+		if token == "exec" {
 			return firstProgram(fields) == ""
-		case "", "command", "-p", "--":
-		default:
+		}
+		// The options of command are -p, also as -pp, and --. The parser drops the
+		// word time, so the -- of "time -- exec" comes first.
+		isOption := token == "--" || i > 0 && strings.HasPrefix(token, "-") && strings.Trim(token, "-p") == ""
+		if token != "" && token != "command" && !isOption {
 			return false
 		}
 	}
