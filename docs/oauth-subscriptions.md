@@ -29,8 +29,19 @@ zero auth status
 When a login exists for a provider, the **OpenAI and Anthropic** providers send
 `Authorization: Bearer <fresh-token>` (auto-refreshed; one refresh-and-retry on a
 `401`) instead of the API key. With no login they use the API key exactly as
-before. Tokens are stored 0600 (or the OS keyring with
-`ZERO_OAUTH_STORAGE=keyring`) and never logged. See `zero auth --help`.
+before.
+
+Provider and MCP logins share an encrypted file by default. On first use,
+Zero encrypts an existing plaintext `oauth-tokens.json` in place. It uses
+AES-256-GCM and keeps the key in a sibling `.secret` file. Protect both files.
+Anyone with both can decrypt the tokens. Losing the key requires signing in
+again. Check older backups, including any `mcp-oauth-tokens.json.migrated`
+from a previous MCP import, which may still contain plaintext.
+
+Leave `ZERO_OAUTH_STORAGE` unset for automatic migration. Set it to
+`encrypted-file` to require encrypted input, `keyring` to use the OS keyring,
+or `file` to explicitly store plaintext. Changing backends does not copy
+logins between the keyring and disk or decrypt an existing file into plaintext.
 
 Provider OAuth login validates the persisted user configuration before opening
 authorization and revalidates it immediately before replacing a stored token.

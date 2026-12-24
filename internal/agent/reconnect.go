@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/errhint"
-	"github.com/Gitlawb/zero/internal/trace"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Mid-stream reconnect: a long autonomous task (a big refactor, a swarm member,
@@ -39,32 +39,40 @@ var streamReconnectBase = 500 * time.Millisecond
 // fine.
 type reconnectNotifier func(attempt, max int)
 
-// reconnectNoticeFor builds a notifier that surfaces reconnect attempts through
-// OnReasoning — a non-content channel that is never folded into the answer
-// text, so the user sees "Reconnecting…" without corrupting streamed output.
-// Returns nil when there is no reasoning sink (the reconnect still happens
-// silently).
+// reconnectNoticeFor builds a notifier that surfaces reconnect attempts as a
+// notice, which is never folded into the answer text, so the user sees
+// "Reconnecting…" without corrupting streamed output. Returns nil when nobody
+// shows notices (the reconnect still happens silently).
 func reconnectNoticeFor(options Options) reconnectNotifier {
-	if options.OnReasoning == nil {
+	if options.OnNotice == nil && options.OnReasoning == nil {
 		return nil
 	}
 	return func(attempt, max int) {
-		options.OnReasoning(fmt.Sprintf("\n[connection lost — reconnecting %d/%d…]\n", attempt, max))
+		options.notice(fmt.Sprintf("connection lost — reconnecting %d/%d…", attempt, max))
 	}
 }
 
 // stallRetryNoticeFor builds a notifier for the loop's content-stall retry (a
 // stream that connected and produced only transient output, then went silent).
 // Distinct wording from reconnectNoticeFor's "connection lost" because the
-// connection was fine — the model stalled. Surfaced through OnReasoning, the
-// non-content channel, so it never folds into the answer text. Nil when there
-// is no reasoning sink (the retry still happens silently).
+// connection was fine — the model stalled. Nil when nobody shows notices (the
+// retry still happens silently).
 func stallRetryNoticeFor(options Options) reconnectNotifier {
-	if options.OnReasoning == nil {
+	if options.OnNotice == nil && options.OnReasoning == nil {
 		return nil
 	}
 	return func(attempt, max int) {
-		options.OnReasoning(fmt.Sprintf("\n[no output — model stalled; retrying %d/%d…]\n", attempt, max))
+		options.notice(fmt.Sprintf("no output — model stalled; retrying %d/%d…", attempt, max))
+	}
+}
+
+// notice hands a message about the run to OnNotice, or to OnReasoning when the
+// surface has no place of its own for it.
+func (options Options) notice(message string) {
+	if options.OnNotice != nil {
+		options.OnNotice(message)
+	} else if options.OnReasoning != nil {
+		options.OnReasoning("\n[" + message + "]\n")
 	}
 }
 
@@ -116,7 +124,7 @@ func shouldReconnect(ctx context.Context, err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if isContextLimitError(msg) || isImageRejectionError(err) {
+	if isContextLimitError(msg) || isImageRejectionError(err) || errhint.IsNotAStream(msg) {
 		return false
 	}
 	// HTTP 5xx statuses are non-reconnectable and must be excluded BEFORE the
@@ -197,7 +205,7 @@ var classifiedNonTransportPrefixes = []string{
 // tools, so a bounded re-issue is safe (same safety rules as the stall path).
 func isMidStreamTransportAbort(message string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" || isContextLimitError(lowered) {
+	if lowered == "" || isContextLimitError(lowered) || errhint.IsNotAStream(lowered) {
 		return false
 	}
 	for _, prefix := range classifiedNonTransportPrefixes {

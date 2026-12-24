@@ -42,7 +42,7 @@ const (
 	StreamEventToolCallDelta StreamEventType = "tool-call-delta"
 	StreamEventToolCallEnd   StreamEventType = "tool-call-end"
 	// StreamEventToolCallDropped signals the model attempted a tool call that
-	// was malformed (no usable name/id) and could not be dispatched. The agent
+	// was malformed (e.g. no usable name/id) and could not be dispatched. The agent
 	// uses this to ask the model to retry instead of silently ending the turn.
 	StreamEventToolCallDropped StreamEventType = "tool-call-dropped"
 	StreamEventUsage           StreamEventType = "usage"
@@ -63,6 +63,9 @@ const (
 	// content/safety filter (OpenAI finish_reason=="content_filter",
 	// Gemini finishReason=="SAFETY").
 	FinishReasonContentFilter = "content_filter"
+	// FinishReasonContextWindow means the response was cut off because the
+	// conversation filled the model's context window.
+	FinishReasonContextWindow = "model_context_window_exceeded"
 )
 
 // ToolCall is a normalized assistant request to run a tool.
@@ -212,6 +215,21 @@ type StreamEvent struct {
 	// available. Stateful turn sessions use it to chain a later compatible
 	// request; ordinary providers and consumers leave it empty.
 	ResponseID string
+	// StatusCode is the HTTP status code behind Error, when the failure came from
+	// an HTTP response (0 for transport-level/context errors that never received
+	// one). Providers set it alongside Error on a StreamEventError so the status
+	// survives past the flattened error string (#674).
+	StatusCode int
+	// Cause is the raw, secret-redacted upstream detail behind Error — the
+	// provider's own error message or response body — kept separate from Error's
+	// curated/classified wording so both are preserved rather than one
+	// overwriting the other. Always passed through the same redaction already
+	// applied to Error (see provider.redact); never stored unredacted.
+	Cause string
+	// NotSent reports that the failure behind Error proves the request never
+	// reached the provider (no DNS answer, no connection), so sending it again
+	// cannot duplicate billable work. False means unknown, not "it was sent".
+	NotSent bool
 	// FinishReason carries the provider's normalized terminal stop reason when a
 	// response did not end normally (e.g. FinishReasonLength when the output hit
 	// the token cap, or FinishReasonContentFilter when it was filtered). It is
@@ -222,6 +240,20 @@ type StreamEvent struct {
 	// them to the terminal/done event; the collector accumulates them.
 	ReasoningBlocks []ReasoningBlock
 }
+
+// StreamError is the terminal error returned for a failed provider stream. It
+// implements error via Message, so existing `err.Error()` call sites are
+// unaffected by this type; callers that need the underlying HTTP status code or
+// upstream cause recover them with errors.As instead of re-parsing the message
+// string. This is what lets a session's "error" event persist real diagnostic
+// detail instead of only the flattened message (#674).
+type StreamError struct {
+	Message    string
+	StatusCode int
+	Cause      string
+}
+
+func (e *StreamError) Error() string { return e.Message }
 
 // CompletionRequest groups provider input messages and available tools.
 type CompletionRequest struct {

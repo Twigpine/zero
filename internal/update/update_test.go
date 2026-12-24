@@ -187,7 +187,7 @@ func TestCheckRejectsInvalidLatestVersion(t *testing.T) {
 func TestCheckFallsBackReleaseURL(t *testing.T) {
 	result, err := Check(context.Background(), Options{
 		CurrentVersion: "0.1.0",
-		Repository:     "Gitlawb/zero",
+		Repository:     "Twigpine/zero",
 		GOOS:           "linux",
 		GOARCH:         "amd64",
 		Fetch: func(context.Context, string) (Release, error) {
@@ -200,7 +200,7 @@ func TestCheckFallsBackReleaseURL(t *testing.T) {
 		t.Fatalf("Check returned error: %v", err)
 	}
 
-	wantURL := "https://github.com/Gitlawb/zero/releases/tag/v0.2.0"
+	wantURL := "https://github.com/Twigpine/zero/releases/tag/v0.2.0"
 	if result.ReleaseURL != wantURL {
 		t.Fatalf("ReleaseURL = %q, want %q", result.ReleaseURL, wantURL)
 	}
@@ -426,7 +426,7 @@ func TestFormatResult(t *testing.T) {
 	output := Format(Result{
 		CurrentVersion:  "0.1.0",
 		LatestVersion:   "0.2.0",
-		ReleaseURL:      "https://github.com/Gitlawb/zero/releases/tag/v0.2.0",
+		ReleaseURL:      "https://github.com/Twigpine/zero/releases/tag/v0.2.0",
 		TagName:         "v0.2.0",
 		ReleaseAsset:    assetCheckForTest(t, "v0.2.0", "linux", "amd64"),
 		UpdateAvailable: true,
@@ -451,7 +451,7 @@ func TestFormatResult(t *testing.T) {
 	local := Format(Result{
 		CurrentVersion:  "0.1.0",
 		LatestVersion:   "0.2.0",
-		ReleaseURL:      "https://github.com/Gitlawb/zero/releases/tag/v0.2.0",
+		ReleaseURL:      "https://github.com/Twigpine/zero/releases/tag/v0.2.0",
 		TagName:         "v0.2.0",
 		ReleaseAsset:    assetCheckForTest(t, "v0.2.0", runtime.GOOS, runtime.GOARCH),
 		UpdateAvailable: true,
@@ -463,7 +463,7 @@ func TestFormatResult(t *testing.T) {
 	output = Format(Result{
 		CurrentVersion:  "0.2.0",
 		LatestVersion:   "0.2.0",
-		ReleaseURL:      "https://github.com/Gitlawb/zero/releases/tag/v0.2.0",
+		ReleaseURL:      "https://github.com/Twigpine/zero/releases/tag/v0.2.0",
 		TagName:         "v0.2.0",
 		ReleaseAsset:    assetCheckForTest(t, "v0.2.0", "linux", "amd64"),
 		UpdateAvailable: false,
@@ -587,7 +587,7 @@ func TestFormatNpmCustomSourceExplainsInstallSource(t *testing.T) {
 		SourceFlag: "--repo someone/fork", installMethod: InstallMethodNpm,
 	}
 	output := Format(result)
-	if strings.Contains(output, "zero upgrade --repo") || !strings.Contains(output, "npm install -g @twigpine/zero@latest") || !strings.Contains(output, "only affects the release check and update gating") {
+	if strings.Contains(output, "zero upgrade --repo") || !strings.Contains(output, "npm install -g @twigpine/zero@0.2.0") || !strings.Contains(output, "selects the version") {
 		t.Fatalf("npm custom-source guidance is misleading: %q", output)
 	}
 }
@@ -626,7 +626,7 @@ func TestFormatCrossTargetCustomSourceKeepsAccurateGuidance(t *testing.T) {
 		ReleaseAsset: assetCheckForTest(t, "v0.2.0", goos, goarch), UpdateAvailable: true,
 		SourceFlag: "--repo someone/fork",
 	})
-	if strings.Contains(output, "Run `zero upgrade") || !strings.Contains(output, "Download the verified") || !strings.Contains(output, "custom source selected by `--repo someone/fork`") || !strings.Contains(output, "bare `zero upgrade` does not repeat that source") {
+	if strings.Contains(output, "Run `zero upgrade") || !strings.Contains(output, "Download and verify the") || !strings.Contains(output, "custom source selected by `--repo someone/fork`") || !strings.Contains(output, "bare `zero upgrade` does not repeat that source") {
 		t.Fatalf("cross-target custom-source guidance is misleading: %q", output)
 	}
 }
@@ -646,7 +646,7 @@ func TestFormatCrossTargetCheckDoesNotRecommendLocalUpgrade(t *testing.T) {
 	output := Format(Result{
 		CurrentVersion:  "0.1.0",
 		LatestVersion:   "0.2.0",
-		ReleaseURL:      "https://github.com/Gitlawb/zero/releases/tag/v0.2.0",
+		ReleaseURL:      "https://github.com/Twigpine/zero/releases/tag/v0.2.0",
 		TagName:         "v0.2.0",
 		ReleaseAsset:    other,
 		UpdateAvailable: true,
@@ -655,7 +655,7 @@ func TestFormatCrossTargetCheckDoesNotRecommendLocalUpgrade(t *testing.T) {
 		t.Fatalf("a cross-target check must not recommend the local upgrade: %q", output)
 	}
 	target := other.Platform + "-" + other.Arch
-	if !strings.Contains(output, "Download the verified "+target+" release asset") {
+	if !strings.Contains(output, "Download and verify the "+target+" release asset") {
 		t.Fatalf("cross-target check lost its target-specific guidance: %q", output)
 	}
 	if localReleaseTarget() != "" && !strings.Contains(output, "installs onto this machine") {
@@ -685,7 +685,7 @@ func releaseForTarget(t *testing.T, tag string, goos string, goarch string) Rele
 	check := assetCheckForTest(t, tag, goos, goarch)
 	return Release{
 		TagName: tag,
-		HTMLURL: "https://github.com/Gitlawb/zero/releases/tag/" + tag,
+		HTMLURL: "https://github.com/Twigpine/zero/releases/tag/" + tag,
 		Assets: []Asset{
 			{Name: check.ArchiveName, BrowserDownloadURL: "https://example.test/" + check.ArchiveName},
 			{Name: check.ChecksumName, BrowserDownloadURL: "https://example.test/" + check.ChecksumName},

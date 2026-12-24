@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/browser"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/browser"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/oauth"
 )
 
 func preflightOAuthLogin(configPath string) error {

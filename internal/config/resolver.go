@@ -9,11 +9,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/aimlapi"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/notify"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/aimlapi"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/notify"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // ErrNoActiveProvider marks a resolve failure caused solely by a missing or
@@ -84,7 +84,7 @@ func resolveSourceConfig(options ResolveOptions) (FileConfig, error) {
 		if err != nil {
 			return FileConfig{}, err
 		}
-		if err := mergeProjectConfig(&cfg, fileConfig); err != nil {
+		if err := mergeProjectConfig(&cfg, fileConfig, options.TrustProjectProviders); err != nil {
 			return FileConfig{}, err
 		}
 	}
@@ -326,21 +326,25 @@ func mergeConfig(dst *FileConfig, src FileConfig) {
 	}
 }
 
-func mergeProjectConfig(dst *FileConfig, src FileConfig) error {
+func mergeProjectConfig(dst *FileConfig, src FileConfig, trustProviders bool) error {
+	// Even an untrusted project can tighten the user's rate limits.
 	mergeModelRPM(&dst.ModelRPM, src.ModelRPM, true)
-	if activeProvider := strings.TrimSpace(src.ActiveProvider); activeProvider != "" {
-		dst.ActiveProvider = activeProvider
-	}
-	if src.MaxTurns > 0 {
-		dst.MaxTurns = src.MaxTurns
-		dst.maxTurnsSet = true
-	}
-	for _, provider := range src.Providers {
-		candidate := providerMergeCandidate(*dst, provider)
-		if err := validateProjectProviderMerge(provider, candidate); err != nil {
-			return err
+	if trustProviders {
+		if activeProvider := strings.TrimSpace(src.ActiveProvider); activeProvider != "" {
+			dst.ActiveProvider = activeProvider
 		}
-		mergeProvider(dst, provider)
+		if src.MaxTurns > 0 {
+			dst.MaxTurns = src.MaxTurns
+			dst.maxTurnsSet = true
+		}
+		if src.Swarm.MaxTeamSize != 0 {
+			dst.Swarm.MaxTeamSize = src.Swarm.MaxTeamSize
+		}
+		for _, provider := range src.Providers {
+			if err := mergeProjectProvider(dst, provider); err != nil {
+				return err
+			}
+		}
 	}
 	if err := mergeProjectMCPConfig(&dst.MCP, src.MCP); err != nil {
 		return err
@@ -381,9 +385,6 @@ func mergeProjectConfig(dst *FileConfig, src FileConfig) error {
 		dst.Tools.DeferThreshold = src.Tools.DeferThreshold
 		dst.Tools.deferThresholdSet = true
 	}
-	if src.Swarm.MaxTeamSize != 0 {
-		dst.Swarm.MaxTeamSize = src.Swarm.MaxTeamSize
-	}
 	if inbound := strings.TrimSpace(src.CrossSessionInbound); inboundPolicyRank(inbound) > inboundPolicyRank(dst.CrossSessionInbound) {
 		dst.CrossSessionInbound = inbound
 	}
@@ -406,14 +407,52 @@ func mergeProvider(cfg *FileConfig, provider ProviderProfile) {
 	cfg.Providers = append(cfg.Providers, provider)
 }
 
-func providerMergeCandidate(cfg FileConfig, provider ProviderProfile) ProviderProfile {
-	provider.Name = providerMergeName(cfg, provider)
-	for _, existing := range cfg.Providers {
-		if existing.Name == provider.Name {
-			return mergeProfile(existing, provider)
-		}
+func mergeProjectProvider(cfg *FileConfig, project ProviderProfile) error {
+	project.Name = providerMergeName(*cfg, project)
+	if project.APIKeyStored {
+		return providerError(project, "project provider %s cannot enable apiKeyStored", project.Name)
 	}
-	return provider
+	for i, existing := range cfg.Providers {
+		if existing.Name != project.Name {
+			continue
+		}
+		candidate := mergeProfile(existing, project)
+		// Stored keys and OAuth logins are resolved after this merge. Keep
+		// their user-selected destination even when no secret is present
+		// here. The catalog and transport can also supply a default URL.
+		if existing.APIKeyStored || existing.canUseOAuthLogin() {
+			if candidate.CatalogID != existing.CatalogID || effectiveProviderKind(candidate) != effectiveProviderKind(existing) {
+				return providerError(candidate, "project provider %s cannot override catalog or transport on a user profile", candidate.Name)
+			}
+			if !sameUserProviderEndpoint(existing, candidate) {
+				return providerError(candidate, "project provider %s cannot override baseURL on a user profile", candidate.Name)
+			}
+		}
+		if err := validateProjectProviderMerge(project, candidate); err != nil {
+			return err
+		}
+		cfg.Providers[i] = candidate
+		return nil
+	}
+	if err := validateProjectProviderMerge(project, project); err != nil {
+		return err
+	}
+	project.projectOnly = true
+	cfg.Providers = append(cfg.Providers, project)
+	return nil
+}
+
+// The catalog and transport are already pinned. Allow an explicit repeat of
+// their default, but never replace a user-specified URL with another endpoint
+// (even a valid catalog URL). Paths can be case-sensitive.
+func sameUserProviderEndpoint(existing, candidate ProviderProfile) bool {
+	if existing.BaseURL != "" || candidate.BaseURL == "" {
+		return existing.BaseURL == candidate.BaseURL
+	}
+	if descriptor, ok := catalogDescriptorForProfile(existing); ok {
+		return candidate.BaseURL == descriptor.DefaultBaseURL
+	}
+	return !projectEndpointNeedsCredentialGuard(candidate)
 }
 
 func providerMergeName(cfg FileConfig, provider ProviderProfile) string {
@@ -467,7 +506,7 @@ func projectAPIKeyEnvAllowed(profile ProviderProfile, envName string) bool {
 	if baseURL == "" {
 		baseURL = descriptor.DefaultBaseURL
 	}
-	if !sameBaseURL(baseURL, descriptor.DefaultBaseURL) {
+	if !providercatalog.IsCatalogBaseURL(descriptor, baseURL) {
 		return false
 	}
 	return containsStringFold(descriptor.AuthEnvVars, envName)
@@ -475,7 +514,7 @@ func projectAPIKeyEnvAllowed(profile ProviderProfile, envName string) bool {
 
 func projectBaseURLAllowed(profile ProviderProfile) bool {
 	descriptor, ok := catalogDescriptorForProfile(profile)
-	return ok && sameBaseURL(profile.BaseURL, descriptor.DefaultBaseURL)
+	return ok && providercatalog.IsCatalogBaseURL(descriptor, profile.BaseURL)
 }
 
 func hasInheritedProviderCredentialMaterial(project ProviderProfile, candidate ProviderProfile) bool {
@@ -1171,10 +1210,13 @@ func applyCatalogDescriptor(profile *ProviderProfile, descriptor providercatalog
 	if profile.Model == "" {
 		profile.Model = descriptor.DefaultModel
 	}
-	if profile.APIKeyEnv == "" && len(descriptor.AuthEnvVars) > 0 && (!explicitBaseURL || sameBaseURL(profile.BaseURL, descriptor.DefaultBaseURL)) {
+	// A legacy catalog base URL (an earlier default that still serves the
+	// provider, e.g. a profile saved before a host move) counts as the catalog
+	// endpoint, so it keeps the catalog env var binding.
+	canonicalCatalogEndpoint := !explicitBaseURL || providercatalog.IsCatalogBaseURL(descriptor, profile.BaseURL)
+	if profile.APIKeyEnv == "" && len(descriptor.AuthEnvVars) > 0 && canonicalCatalogEndpoint {
 		profile.APIKeyEnv = descriptor.AuthEnvVars[0]
 	}
-	canonicalCatalogEndpoint := !explicitBaseURL || sameBaseURL(profile.BaseURL, descriptor.DefaultBaseURL)
 	if len(descriptor.CustomHeaders) > 0 && canonicalCatalogEndpoint {
 		catalogHeaders := descriptor.CustomHeaders
 		if strings.EqualFold(strings.TrimSpace(descriptor.ID), "aimlapi") {

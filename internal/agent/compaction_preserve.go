@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Compaction preservation.
@@ -730,11 +730,15 @@ func formatPreservedState(plan string, task *preservedTaskState, edits, tools, s
 }
 
 func parsePreservedStateBlock(summaryContent string) preservedState {
-	idx := strings.LastIndex(summaryContent, preservedStateLabel)
+	// The label has to be a line of its own: user text that quotes it can also be
+	// inside the JSON, where a newline is always escaped.
+	heading := "\n" + preservedStateLabel + "\n"
+	summaryContent = "\n" + summaryContent
+	idx := strings.LastIndex(summaryContent, heading)
 	if idx < 0 {
 		return preservedState{}
 	}
-	rest := strings.TrimPrefix(summaryContent[idx+len(preservedStateLabel):], "\n")
+	rest := summaryContent[idx+len(heading):]
 	// The JSON is a single line (json.Marshal escapes newlines).
 	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 		rest = rest[:nl]

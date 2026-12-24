@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/credstore"
-	"github.com/Gitlawb/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/credstore"
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 // ProviderKeyStoreAt opens the encrypted credential store whose file backend lives
@@ -357,6 +357,12 @@ func firstNonEmptyTrimmed(values ...string) string {
 	return ""
 }
 
+// A project can define a provider, but cannot bind its name or catalog ID to
+// the user's OAuth store. Decide eligibility without reading the store.
+func (profile ProviderProfile) canUseOAuthLogin() bool {
+	return !profile.projectOnly && !profile.HasConfiguredCredential()
+}
+
 // OAuthLoginCandidates returns the login names to try, in order, when resolving
 // this profile's OAuth token — used by the runtime bearer resolver, the Codex
 // account-header resolver, and the onboarding presence check so all three agree.
@@ -380,7 +386,7 @@ func firstNonEmptyTrimmed(values ...string) string {
 // OAuth token store is a case-sensitive map, so "ChatGPT" and "chatgpt" are
 // distinct keys and both must survive.
 func (profile ProviderProfile) OAuthLoginCandidates() []string {
-	if profile.HasConfiguredCredential() {
+	if !profile.canUseOAuthLogin() {
 		return nil
 	}
 	var names []string

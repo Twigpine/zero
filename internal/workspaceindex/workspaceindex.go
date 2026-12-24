@@ -3,6 +3,7 @@
 package workspaceindex
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"path"
@@ -24,6 +25,9 @@ type Options struct {
 	// files only; negative values use DefaultMaxDepth.
 	MaxDepth            int
 	MaxBytesPerFileName int
+	// Ignored is a lookup to use instead of asking git again. nil, or one made for
+	// another root, makes Scan do its own.
+	Ignored *Ignored
 }
 
 type Summary struct {
@@ -47,12 +51,20 @@ type File struct {
 	Important bool
 }
 
+// absoluteRoot is the form of root that paths are compared against.
+func absoluteRoot(root string) (string, error) {
+	absolute, err := filepath.Abs(strings.TrimSpace(root))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(absolute), nil
+}
+
 func Scan(root string, options Options) (Summary, error) {
-	cleanRoot, err := filepath.Abs(strings.TrimSpace(root))
+	cleanRoot, err := absoluteRoot(root)
 	if err != nil {
 		return Summary{}, err
 	}
-	cleanRoot = filepath.Clean(cleanRoot)
 
 	maxFiles := options.MaxFiles
 	if maxFiles <= 0 {
@@ -67,12 +79,16 @@ func Scan(root string, options Options) (Summary, error) {
 	// (or when git is unavailable or too old), a fixed list of build/cache directory names
 	// stands in. Both apply to Scan only: ShouldSkipDir is shared with glob, grep,
 	// list_directory and path autocomplete, which must keep seeing these directories.
-	ignored, hasIgnored := gitIgnoredPaths(cleanRoot)
+	lookup := options.Ignored
+	if lookup == nil || lookup.root != cleanRoot {
+		lookup = LookUpIgnored(context.Background(), cleanRoot)
+	}
+	ignored, hasIgnored := lookup.paths, lookup.fromGit
 	skipScanDir := func(rel, name string) bool {
 		if hasIgnored {
 			return ignored[rel]
 		}
-		return isScanOnlySkipDir(name)
+		return IsScanOnlySkipDir(name)
 	}
 
 	files := []File{}
@@ -80,6 +96,9 @@ func Scan(root string, options Options) (Summary, error) {
 	maxDepthSeen := 0
 	truncated := false
 	walkErr := filepath.WalkDir(cleanRoot, func(current string, entry fs.DirEntry, walkErr error) error {
+		if err := lookup.ctx.Err(); err != nil {
+			return err
+		}
 		if handled, err := HandleWalkError(cleanRoot, current, entry, walkErr, &truncated); handled {
 			return err
 		}
@@ -187,10 +206,11 @@ func ShouldSkipDir(name string) bool {
 	}
 }
 
-// isScanOnlySkipDir names build and cache directories Scan skips when it cannot ask git
+// IsScanOnlySkipDir names build and cache directories Scan skips when it cannot ask git
 // what is ignored. It is deliberately separate from ShouldSkipDir: a tracked package named
 // "target" or a question about a dependency inside .venv must stay visible to the tools.
-func isScanOnlySkipDir(name string) bool {
+// Path autocomplete lists these directories last.
+func IsScanOnlySkipDir(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "target", "__pycache__", ".venv", "venv", ".pytest_cache", ".terraform", ".mypy_cache", ".ruff_cache":
 		return true

@@ -2,12 +2,10 @@ package agent
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/tools"
-	"mvdan.cc/sh/v3/syntax"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func proposedCommandPrefix(toolName string, args map[string]any) []string {
@@ -18,7 +16,7 @@ func proposedCommandPrefix(toolName string, args map[string]any) []string {
 	if !ok {
 		return nil
 	}
-	segments, ok := safeShellCommandSegments(command)
+	segments, ok := tools.SafeShellCommandSegments(command)
 	if !ok {
 		return nil
 	}
@@ -35,7 +33,7 @@ func proposedCommandPrefix(toolName string, args map[string]any) []string {
 	// prefix that leaves an MSYS-prone (or otherwise unsafe) segment uncovered
 	// would let that segment run unsandboxed without ever being reviewed.
 	for index, tokens := range segments {
-		if knownSafeCommandSegment(tokens) {
+		if tools.KnownSafeCommandSegment(tokens) {
 			continue
 		}
 		if !sandbox.ValidCommandPrefix(tokens) || !otherSegmentsKnownSafe(segments, index) {
@@ -56,7 +54,7 @@ func otherSegmentsKnownSafe(segments [][]string, skip int) bool {
 		if index == skip {
 			continue
 		}
-		if !knownSafeCommandSegment(tokens) {
+		if !tools.KnownSafeCommandSegment(tokens) {
 			return false
 		}
 	}
@@ -74,7 +72,7 @@ func matchCommandPrefix(toolName string, args map[string]any, options Options) (
 	if !ok {
 		return sandbox.CommandPrefixGrant{}, false, false
 	}
-	segments, ok := safeShellCommandSegments(command)
+	segments, ok := tools.SafeShellCommandSegments(command)
 	if !ok {
 		return sandbox.CommandPrefixGrant{}, false, false
 	}
@@ -97,7 +95,7 @@ func matchCommandPrefix(toolName string, args map[string]any, options Options) (
 			matchedSession = true
 			continue
 		}
-		if knownSafeCommandSegment(tokens) {
+		if tools.KnownSafeCommandSegment(tokens) {
 			continue
 		}
 		return sandbox.CommandPrefixGrant{}, false, false
@@ -200,7 +198,7 @@ func safeRequestedPrefixForSegments(prefix []string, segments [][]string) bool {
 	matched := false
 	for _, command := range segments {
 		if len(prefix) > len(command) {
-			if knownSafeCommandSegment(command) {
+			if tools.KnownSafeCommandSegment(command) {
 				continue
 			}
 			return false
@@ -209,285 +207,12 @@ func safeRequestedPrefixForSegments(prefix []string, segments [][]string) bool {
 			matched = true
 			continue
 		}
-		if knownSafeCommandSegment(command) {
+		if tools.KnownSafeCommandSegment(command) {
 			continue
 		}
 		return false
 	}
 	return matched
-}
-
-func safeShellCommandSegments(command string) ([][]string, bool) {
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return nil, false
-	}
-	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
-	if err != nil || len(file.Stmts) == 0 {
-		return nil, false
-	}
-	segments := make([][]string, 0, len(file.Stmts))
-	for _, stmt := range file.Stmts {
-		if !collectSafeShellStatement(stmt, &segments) {
-			return nil, false
-		}
-	}
-	if len(segments) == 0 {
-		return nil, false
-	}
-	return segments, true
-}
-
-func collectSafeShellStatement(stmt *syntax.Stmt, segments *[][]string) bool {
-	if stmt == nil || stmt.Negated || stmt.Background || stmt.Coprocess || stmt.Disown || len(stmt.Redirs) > 0 {
-		return false
-	}
-	return collectSafeShellCommand(stmt.Cmd, segments)
-}
-
-func collectSafeShellCommand(cmd syntax.Command, segments *[][]string) bool {
-	switch node := cmd.(type) {
-	case *syntax.CallExpr:
-		tokens, ok := literalCallTokens(node)
-		if !ok {
-			return false
-		}
-		*segments = append(*segments, tokens)
-		return true
-	case *syntax.BinaryCmd:
-		switch node.Op {
-		case syntax.AndStmt, syntax.OrStmt, syntax.Pipe:
-		default:
-			return false
-		}
-		return collectSafeShellStatement(node.X, segments) && collectSafeShellStatement(node.Y, segments)
-	default:
-		return false
-	}
-}
-
-func literalCallTokens(call *syntax.CallExpr) ([]string, bool) {
-	if call == nil || len(call.Assigns) > 0 || len(call.Args) == 0 {
-		return nil, false
-	}
-	tokens := make([]string, 0, len(call.Args))
-	for _, word := range call.Args {
-		if len(word.Parts) != 1 {
-			return nil, false
-		}
-		lit, ok := word.Parts[0].(*syntax.Lit)
-		if !ok || strings.ContainsAny(lit.Value, "*?[]{}") {
-			return nil, false
-		}
-		tokens = append(tokens, lit.Value)
-	}
-	return tokens, true
-}
-
-func knownSafeCommandSegment(command []string) bool {
-	if len(command) == 0 {
-		return false
-	}
-	name := commandName(command[0])
-	if runtime.GOOS == "windows" && tools.MsysProneCommandName(name) {
-		return false
-	}
-	switch name {
-	case "cat", "cd", "cut", "echo", "expr", "false", "grep", "head", "id",
-		"ls", "nl", "paste", "pwd", "rev", "seq", "stat", "tail", "tr",
-		"true", "uname", "uniq", "wc", "which", "whoami":
-		return true
-	case "base64":
-		return safeBase64Command(command[1:])
-	case "find":
-		return safeFindCommand(command[1:])
-	case "rg":
-		return safeRipgrepCommand(command[1:])
-	case "sed":
-		return safeSedCommand(command[1:])
-	case "git":
-		return safeGitCommand(command)
-	default:
-		return false
-	}
-}
-
-func safeBase64Command(args []string) bool {
-	for _, arg := range args {
-		if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") || (strings.HasPrefix(arg, "-o") && arg != "-o") {
-			return false
-		}
-	}
-	return true
-}
-
-func safeFindCommand(args []string) bool {
-	unsafe := map[string]bool{
-		"-exec": true, "-execdir": true, "-ok": true, "-okdir": true,
-		"-delete": true,
-		"-fls":    true, "-fprint": true, "-fprint0": true, "-fprintf": true,
-	}
-	for _, arg := range args {
-		if unsafe[arg] {
-			return false
-		}
-	}
-	return true
-}
-
-func safeRipgrepCommand(args []string) bool {
-	for _, arg := range args {
-		if arg == "--search-zip" || arg == "-z" || arg == "--pre" || arg == "--hostname-bin" ||
-			strings.HasPrefix(arg, "--pre=") || strings.HasPrefix(arg, "--hostname-bin=") {
-			return false
-		}
-	}
-	return true
-}
-
-func safeSedCommand(args []string) bool {
-	if len(args) < 2 || len(args) > 3 || args[0] != "-n" {
-		return false
-	}
-	return validSedPrintArg(args[1])
-}
-
-func validSedPrintArg(arg string) bool {
-	if !strings.HasSuffix(arg, "p") {
-		return false
-	}
-	body := strings.TrimSuffix(arg, "p")
-	if body == "" {
-		return false
-	}
-	for _, part := range strings.Split(body, ",") {
-		if part == "" {
-			return false
-		}
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func safeGitCommand(command []string) bool {
-	subIndex, subcommand, ok := gitSubcommand(command)
-	if !ok {
-		return false
-	}
-	if gitHasUnsafeGlobalOption(command[1:subIndex]) {
-		return false
-	}
-	args := command[subIndex+1:]
-	switch subcommand {
-	case "status", "log", "diff", "show":
-		return gitArgsReadOnly(args)
-	case "branch":
-		return gitArgsReadOnly(args) && gitBranchReadOnly(args)
-	default:
-		return false
-	}
-}
-
-func gitSubcommand(command []string) (int, string, bool) {
-	for index := 1; index < len(command); index++ {
-		arg := command[index]
-		if gitOptionConsumesValue(arg) {
-			index++
-			continue
-		}
-		if gitOptionHasInlineValue(arg) || arg == "--" || strings.HasPrefix(arg, "-") {
-			continue
-		}
-		switch arg {
-		case "status", "log", "diff", "show", "branch":
-			return index, arg, true
-		default:
-			return 0, "", false
-		}
-	}
-	return 0, "", false
-}
-
-func gitOptionConsumesValue(arg string) bool {
-	switch arg {
-	case "-C", "-c", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree":
-		return true
-	default:
-		return false
-	}
-}
-
-func gitOptionHasInlineValue(arg string) bool {
-	return strings.HasPrefix(arg, "--config-env=") ||
-		strings.HasPrefix(arg, "--exec-path=") ||
-		strings.HasPrefix(arg, "--git-dir=") ||
-		strings.HasPrefix(arg, "--namespace=") ||
-		strings.HasPrefix(arg, "--super-prefix=") ||
-		strings.HasPrefix(arg, "--work-tree=") ||
-		((strings.HasPrefix(arg, "-C") || strings.HasPrefix(arg, "-c")) && len(arg) > 2)
-}
-
-func gitHasUnsafeGlobalOption(args []string) bool {
-	for index := 0; index < len(args); index++ {
-		arg := args[index]
-		switch {
-		case strings.HasPrefix(arg, "--upload-pack"):
-			return true
-		case arg == "-C" || strings.HasPrefix(arg, "-C"):
-			return true
-		case gitOptionConsumesValue(arg):
-			index++
-		}
-	}
-	return false
-}
-
-func gitArgsReadOnly(args []string) bool {
-	for _, arg := range args {
-		switch {
-		case strings.HasPrefix(arg, "--output="), strings.HasPrefix(arg, "--exec="):
-			return false
-		case arg == "--output", arg == "--exec":
-			return false
-		}
-	}
-	return true
-}
-
-func gitBranchReadOnly(args []string) bool {
-	if len(args) == 0 {
-		return true
-	}
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "--format=") {
-			continue
-		}
-		switch arg {
-		case "--list", "-l", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose":
-			continue
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func commandName(raw string) string {
-	name := strings.TrimSpace(raw)
-	if index := strings.LastIndexAny(name, `/\`); index >= 0 {
-		name = name[index+1:]
-	}
-	name = strings.ToLower(name)
-	for _, suffix := range []string{".exe", ".cmd", ".bat", ".com"} {
-		if strings.HasSuffix(name, suffix) {
-			return strings.TrimSuffix(name, suffix)
-		}
-	}
-	return name
 }
 
 func hasStringPrefix(values []string, prefix []string) bool {

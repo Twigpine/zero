@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/oauth"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/provideroauth"
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/provideroauth"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 // ensureLoginProviderProfile makes a freshly stored OAuth login visible as a
@@ -377,15 +377,10 @@ func validateAuthFlags(sub string, a authArgs) error {
 	return nil
 }
 
-// newAuthManager builds an oauth.Manager backed by the file store, printing the
-// authorization URL / device code to stdout. The store path honors
-// ZERO_OAUTH_TOKENS_PATH (env), so callers/tests can redirect it. Setting
-// ZERO_OAUTH_STORAGE=encrypted-file selects the AES-256-GCM encrypted-at-rest
-// backend (a per-user secret is created beside the token file).
+// newAuthManager uses the shared OAuth store and prints the authorization
+// URL or device code to stdout. ZERO_OAUTH_TOKENS_PATH overrides the file path.
 func newAuthManager(deps appDeps, out io.Writer) (*oauth.Manager, error) {
-	// Validate ZERO_OAUTH_STORAGE up front: a mistyped value must fail fast rather
-	// than silently change the backend. Empty = default (plaintext 0600 file);
-	// "encrypted-file" = AES-256-GCM; "keyring" = the OS keyring.
+	// Reject misspelled backend names before starting an authorization flow.
 	storage := strings.ToLower(strings.TrimSpace(os.Getenv("ZERO_OAUTH_STORAGE")))
 	switch storage {
 	case "", "file", "encrypted-file", "keyring":
@@ -694,11 +689,11 @@ Any preset field is overridable via the env vars below. For a custom provider na
   ZERO_OAUTH_<NAME>_SCOPES          ZERO_OAUTH_<NAME>_FLOW (loopback|device)
 Endpoint URLs must be https (loopback exempt).
 
-Storage: tokens are written 0600 under $XDG_CONFIG_HOME/zero (override with
-ZERO_OAUTH_TOKENS_PATH). Set ZERO_OAUTH_STORAGE=encrypted-file to encrypt them at
-rest with AES-256-GCM (a per-user secret beside the file), or
-ZERO_OAUTH_STORAGE=keyring to use the OS keyring (macOS Keychain / Linux
-secret-tool). MCP server tokens share the same store.
+Provider and MCP tokens use an encrypted file by default (AES-256-GCM, 0600
+under $XDG_CONFIG_HOME/zero, with a sibling .secret key). Existing plaintext
+stores migrate on first use. ZERO_OAUTH_TOKENS_PATH overrides the file path.
+Set ZERO_OAUTH_STORAGE=keyring to use the OS keyring, encrypted-file to require
+encrypted input, or file to explicitly store plaintext.
 
 Flags:
       --device   Use the device-code flow (headless/SSH; no browser)

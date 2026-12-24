@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
 )
 
 type Location string
@@ -41,6 +41,14 @@ type Manifest struct {
 	FilePath      string    `json:"filePath"`
 	LastModified  time.Time `json:"lastModified,omitempty"`
 	Warnings      []string  `json:"warnings,omitempty"`
+
+	inheritsProject bool
+}
+
+// UsesProject reports whether the specialist or any of its bases came from
+// the project. A user manifest can inherit a project prompt via extends.
+func (m Manifest) UsesProject() bool {
+	return m.Location == LocationProject || m.inheritsProject
 }
 
 type Summary struct {
@@ -63,12 +71,29 @@ type Paths struct {
 
 type LoadOptions struct {
 	Paths Paths
+	// IncludeProject is opt-in. Runtime callers need workspace trust. The
+	// specialist list/show commands may also inspect files before trust.
+	IncludeProject bool
 }
 
 type LoadResult struct {
 	Paths       Paths      `json:"paths"`
 	Specialists []Manifest `json:"specialists"`
 	Warnings    []string   `json:"warnings,omitempty"`
+	// Unavailable lists the user specialists Load left out because their base
+	// was not loaded. Each one is in Warnings too.
+	Unavailable []UnavailableSpecialist `json:"-"`
+}
+
+// UnavailableSpecialist is a specialist whose extends chain ends at a base that
+// was not loaded.
+type UnavailableSpecialist struct {
+	Name        string
+	MissingBase string
+}
+
+func (u UnavailableSpecialist) String() string {
+	return fmt.Sprintf("specialist %q is unavailable: its base %q is not a built-in or user specialist, and project specialists were not loaded", u.Name, u.MissingBase)
 }
 
 var namePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
@@ -156,12 +181,14 @@ func Load(options LoadOptions) (LoadResult, error) {
 
 	manifests := Builtins()
 	warnings := []string{}
-	projectManifests, projectWarnings, err := loadDirectory(paths.ProjectDir, LocationProject)
-	if err != nil {
-		return LoadResult{}, err
+	if options.IncludeProject {
+		projectManifests, projectWarnings, err := loadDirectory(paths.ProjectDir, LocationProject)
+		if err != nil {
+			return LoadResult{}, err
+		}
+		warnings = append(warnings, projectWarnings...)
+		manifests = append(manifests, projectManifests...)
 	}
-	warnings = append(warnings, projectWarnings...)
-	manifests = append(manifests, projectManifests...)
 	userManifests, userWarnings, err := loadDirectory(paths.UserDir, LocationUser)
 	if err != nil {
 		return LoadResult{}, err
@@ -170,11 +197,18 @@ func Load(options LoadOptions) (LoadResult, error) {
 	manifests = append(manifests, userManifests...)
 
 	merged := mergeByName(manifests)
+	var unavailable []UnavailableSpecialist
+	if !options.IncludeProject && strings.TrimSpace(paths.ProjectDir) != "" {
+		merged, unavailable = dropMissingBases(merged)
+		for _, dropped := range unavailable {
+			warnings = append(warnings, dropped.String())
+		}
+	}
 	resolved, err := resolveExtends(merged)
 	if err != nil {
 		return LoadResult{}, err
 	}
-	return LoadResult{Paths: paths, Specialists: resolved, Warnings: warnings}, nil
+	return LoadResult{Paths: paths, Specialists: resolved, Warnings: warnings, Unavailable: unavailable}, nil
 }
 
 func Find(result LoadResult, name string) (Manifest, bool) {
@@ -539,6 +573,49 @@ func mergeByName(manifests []Manifest) []Manifest {
 	return merged
 }
 
+// dropMissingBases removes every manifest whose extends chain ends at a name
+// that was not loaded, and reports what it removed. Load uses it only when it was
+// told not to read a workspace's project specialists: the missing base may be one
+// of them, and failing the whole load would take the built-ins and every
+// unrelated user specialist down with it. The project directory stays
+// unread, so a misspelled base looks the same and is reported the same way.
+// Cycles are kept for resolveExtends to reject.
+func dropMissingBases(manifests []Manifest) ([]Manifest, []UnavailableSpecialist) {
+	byName := make(map[string]Manifest, len(manifests))
+	for _, manifest := range manifests {
+		byName[manifest.Metadata.Name] = manifest
+	}
+	kept := make([]Manifest, 0, len(manifests))
+	var dropped []UnavailableSpecialist
+	for _, manifest := range manifests {
+		if missing := missingBase(manifest, byName); missing != "" {
+			dropped = append(dropped, UnavailableSpecialist{Name: manifest.Metadata.Name, MissingBase: missing})
+			continue
+		}
+		kept = append(kept, manifest)
+	}
+	return kept, dropped
+}
+
+// missingBase follows manifest's extends chain and returns the first base that
+// is not in byName, or "" when the chain ends or repeats.
+func missingBase(manifest Manifest, byName map[string]Manifest) string {
+	seen := map[string]bool{}
+	for !seen[manifest.Metadata.Name] {
+		seen[manifest.Metadata.Name] = true
+		baseName := strings.TrimSpace(manifest.Metadata.Extends)
+		if baseName == "" {
+			return ""
+		}
+		base, ok := byName[baseName]
+		if !ok {
+			return baseName
+		}
+		manifest = base
+	}
+	return ""
+}
+
 func resolveExtends(manifests []Manifest) ([]Manifest, error) {
 	byName := map[string]Manifest{}
 	for _, manifest := range manifests {
@@ -593,6 +670,7 @@ func resolveManifestExtends(name string, byName map[string]Manifest, cache map[s
 
 func mergeExtends(base Manifest, child Manifest) Manifest {
 	merged := child
+	merged.inheritsProject = base.UsesProject()
 	if merged.Metadata.Description == "" {
 		merged.Metadata.Description = base.Metadata.Description
 	}

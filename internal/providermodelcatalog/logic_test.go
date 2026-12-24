@@ -2,12 +2,16 @@ package providermodelcatalog
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 func TestLooksLikeCodingModelID(t *testing.T) {
@@ -54,8 +58,21 @@ func TestDefaultedOpenGatewayURL(t *testing.T) {
 	if got := defaultedOpenGatewayURL(providercatalog.Descriptor{DefaultBaseURL: "https://gw.example.com/v1"}, ""); got != "https://gw.example.com/v1/models" {
 		t.Fatalf("derived = %q", got)
 	}
-	if got := defaultedOpenGatewayURL(providercatalog.Descriptor{DefaultBaseURL: "::not a url"}, ""); got != "https://opengateway.gitlawb.com/v1/models" {
+	if got := defaultedOpenGatewayURL(providercatalog.Descriptor{DefaultBaseURL: "::not a url"}, ""); got != "https://api.twigpine.com/v1/models" {
 		t.Fatalf("fallback = %q", got)
+	}
+	// The catalog descriptor points at the Twigpine API host.
+	descriptor, ok := providercatalog.Get("gitlawb-opengateway")
+	if !ok {
+		t.Fatal("gitlawb-opengateway missing from catalog")
+	}
+	if got := defaultedOpenGatewayURL(descriptor, ""); got != "https://api.twigpine.com/v1/models" {
+		t.Fatalf("catalog descriptor = %q, want https://api.twigpine.com/v1/models", got)
+	}
+	// A descriptor still carrying the legacy host keeps deriving from it, so
+	// old-host configs resolve unchanged (the old host still serves clients).
+	if got := defaultedOpenGatewayURL(providercatalog.Descriptor{DefaultBaseURL: "https://opengateway.gitlawb.com/v1"}, ""); got != "https://opengateway.gitlawb.com/v1/models" {
+		t.Fatalf("legacy host = %q, want https://opengateway.gitlawb.com/v1/models", got)
 	}
 }
 
@@ -111,6 +128,68 @@ func TestFetchJSON(t *testing.T) {
 	defer bad.Close()
 	if _, err := fetchJSON(context.Background(), bad.URL, bad.Client()); err == nil {
 		t.Fatal("expected an error for a 500 response")
+	}
+}
+
+// The whole answer goes into the error, so it must not grow with ListSizeLimit.
+func TestFetchJSONKeepsTheErrorOfALongRefusalShorter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("x", 5<<20)))
+	}))
+	defer srv.Close()
+	_, err := fetchJSON(context.Background(), srv.URL, srv.Client())
+	if err == nil || !strings.Contains(err.Error(), "502 Bad Gateway: xxx") || len(err.Error()) >= 5<<20 {
+		t.Fatalf("error = %.80v, want one with less than the 5 MiB of the answer", err)
+	}
+}
+
+func TestFetchJSONNamesTheLimitOfATooLargeCatalog(t *testing.T) {
+	size := ListSizeLimit
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("{}" + strings.Repeat(" ", size-2)))
+	}))
+	defer srv.Close()
+
+	if body, err := fetchJSON(context.Background(), srv.URL, srv.Client()); err != nil || len(body) != size {
+		t.Fatalf("a catalog at the limit gave %d bytes and error %v", len(body), err)
+	}
+	size++
+	if _, err := fetchJSON(context.Background(), srv.URL, srv.Client()); err == nil || !strings.Contains(err.Error(), "larger than the limit of 16 MiB") {
+		t.Fatalf("error = %v, want one that names the limit", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (send roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return send(request)
+}
+
+// models.dev is larger than what a provider's own list may be, and Zero has it
+// on disk already.
+func TestFetchModelsDevUsesTheListOnDisk(t *testing.T) {
+	list := `{"groq":{"models":{"coder-1":{"tool_call":true,"limit":{"context":131072}}}},
+		"other":{"models":{"coder-2":{"tags":"not a list"}}},"padding":{"name":"` +
+		strings.Repeat("x", ListSizeLimit) + `"}}`
+	path := filepath.Join(t.TempDir(), "modelsdev.json")
+	if err := os.WriteFile(path, []byte(list), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_MODELS_CACHE_PATH", path)
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+	requests := 0
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(list))}, nil
+	})}
+
+	models, err := FetchModelsDev(context.Background(), "groq", FetchOptions{HTTPClient: client})
+	if err != nil || len(models) != 1 || models[0].ID != "coder-1" || models[0].ContextWindow != 131_072 {
+		t.Fatalf("models = %+v, error: %v", models, err)
+	}
+	if requests != 0 {
+		t.Fatalf("the list was downloaded %d times, want it read from disk", requests)
 	}
 }
 

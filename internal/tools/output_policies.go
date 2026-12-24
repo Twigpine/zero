@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,23 +147,56 @@ func budgetTestLines(output string, budget outputBudget) string {
 
 func budgetProcessLines(output string, budget outputBudget) string {
 	lines := collapseConsecutiveDuplicateLines(outputLines(output))
-	priorities := make([]int, 0, len(lines))
+	// The exit code or session id is in one of the last two lines, so nothing
+	// may take their place.
+	priorities := []int{len(lines) - 1, len(lines) - 2}
 	for index := 0; index < min(10, len(lines)); index++ {
 		priorities = append(priorities, index)
 	}
-	seenDiagnostic := map[string]bool{}
-	for index, line := range lines {
-		lower := strings.ToLower(line)
-		if containsAny(lower, "error", "warning", "warn:", "fatal", "panic", "failed", "denied") && !seenDiagnostic[line] {
-			seenDiagnostic[line] = true
-			priorities = append(priorities, index)
-		}
-	}
-	for index := max(0, len(lines)-16); index < len(lines); index++ {
+	for index := len(lines) - 1; index >= max(0, len(lines)-16); index-- {
 		priorities = append(priorities, index)
+	}
+	seenDiagnostic := map[string]bool{}
+	for _, matches := range []func(string) bool{isProcessErrorLine, isProcessWarningLine} {
+		for index, line := range lines {
+			if matches(strings.ToLower(line)) && !seenDiagnostic[line] {
+				seenDiagnostic[line] = true
+				priorities = append(priorities, index)
+			}
+		}
 	}
 	priorities = append(priorities, sequence(len(lines))...)
 	return retainPrioritizedLines(lines, priorities, budget)
+}
+
+var (
+	// processLinePath matches a path with a folder, or a file with a line
+	// number. A backslash alone can also be an escaped newline in a log.
+	processLinePath = regexp.MustCompile(`[\w./\\@~+-]*(?:/[\w./\\@~+-]*|\\[\w./\\@~+-]*\.\w+|\.\w+[:(]\d)`)
+	// processLineWarning does not match "warnings being treated as errors",
+	// "1 warning, 1 error" or the name of a test, as in "test_warning ... ERROR".
+	// With a colon the word may end the name of a Python class. The whole name is
+	// the label then: "FitFailedWarning: " is not an error. An escape sequence for
+	// a colour ends with a letter.
+	processLineWarning = regexp.MustCompile(`(?:\b|\x1b\[[\d;]*m)warning(?:[^\w.,]|$)|[\w.]*warning:|warn:`)
+)
+
+// isProcessErrorLine takes a line in lower case. A path with "error" in it does
+// not count, and neither does an error that a warning mentions.
+func isProcessErrorLine(line string) bool {
+	words := []string{"error", "fatal", "panic", "failed", "denied"}
+	if !containsAny(line, words...) {
+		return false
+	}
+	line = processLinePath.ReplaceAllString(line, "")
+	if warning := processLineWarning.FindStringIndex(line); warning != nil {
+		line = line[:warning[0]]
+	}
+	return containsAny(line, words...)
+}
+
+func isProcessWarningLine(line string) bool {
+	return containsAny(line, "warning", "warn:")
 }
 
 func budgetWorkerLines(output string, budget outputBudget) string {

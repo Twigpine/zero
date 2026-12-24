@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 func tempDirOutsideDefaultTemp(t *testing.T) string {
@@ -175,6 +175,7 @@ func toolNames(toolset []Tool) []string {
 func TestCoreNetworkToolsExposeSafetyMetadata(t *testing.T) {
 	// web_search is only registered when a backend is configured.
 	t.Setenv("ZERO_WEBSEARCH_BASE_URL", "https://search.example/api")
+	t.Setenv("ZERO_WEBSEARCH_PROVIDER", "")
 	byName := map[string]Tool{}
 	for _, tool := range CoreNetworkTools() {
 		byName[tool.Name()] = tool
@@ -213,6 +214,7 @@ func TestCoreNetworkToolsOmitWebSearchWhenUnconfigured(t *testing.T) {
 	// No backend configured → don't offer web_search (it could only error, which
 	// makes the model waste calls + prompts before falling back to an MCP search).
 	t.Setenv("ZERO_WEBSEARCH_BASE_URL", "")
+	t.Setenv("ZERO_WEBSEARCH_PROVIDER", "")
 	names := map[string]bool{}
 	for _, tool := range CoreNetworkTools() {
 		names[tool.Name()] = true
@@ -324,7 +326,7 @@ func TestRegistryAppliesSandboxBeforeToolExecution(t *testing.T) {
 	}, RunOptions{
 		PermissionGranted: true,
 		Sandbox:           engine,
-		PermissionMode:    string(sandbox.PermissionUnsafe),
+		PermissionMode:    string(sandbox.PermissionFullAuto),
 		Autonomy:          "high",
 	})
 
@@ -354,7 +356,7 @@ func TestRegistrySandboxGatesPathAliasKeys(t *testing.T) {
 		}, RunOptions{
 			PermissionGranted: true,
 			Sandbox:           engine,
-			PermissionMode:    string(sandbox.PermissionUnsafe),
+			PermissionMode:    string(sandbox.PermissionFullAuto),
 			Autonomy:          "high",
 		})
 
@@ -742,5 +744,20 @@ func TestOptionalBuiltinsUseDeferredDiscovery(t *testing.T) {
 	}
 	for missing := range wantDeferred {
 		t.Errorf("deferred builtin %s missing from catalog", missing)
+	}
+}
+
+func TestRunWithOptionsScrubsBareProviderKeys(t *testing.T) {
+	body := strings.Repeat("Ab3d", 10)
+	reg := NewRegistry()
+	reg.Register(secretTool{
+		out:     "xai-" + body,
+		display: "gsk_" + body,
+		meta:    map[string]string{"pattern": "hf_" + body},
+	})
+	res := reg.RunWithOptions(t.Context(), "secret_tool", nil, RunOptions{PermissionGranted: true})
+	if res.Status != StatusOK || !res.Redacted || res.Output != "[REDACTED]" ||
+		res.Display.Summary != "[REDACTED]" || res.Meta["pattern"] != "[REDACTED]" {
+		t.Fatal("bare provider keys reached the transcript boundary without redaction")
 	}
 }

@@ -6,7 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/redaction"
 	udiff "github.com/aymanbagabas/go-udiff"
 )
 
@@ -51,6 +51,22 @@ func boundedFileDiff(path, oldText, newText string, oldExists, newExists bool) (
 		return FileDiff{}, false
 	}
 	return FileDiff{Path: path, OldExists: oldExists, NewExists: newExists, OldText: oldText, NewText: newText}, true
+}
+
+// setFileDiff adds the text of one written file before and after the change if
+// the caller asked for it. A file that hides a credential marks the result as
+// redacted with or without the diff: zero exec and saved sessions report that
+// mark, and they never ask for the diff.
+func (result *Result) setFileDiff(options RunOptions, path, oldText, newText string, oldExists bool) {
+	if options.FileDiffs {
+		if diff, ok := boundedFileDiff(path, oldText, newText, oldExists, true); ok {
+			result.FileDiffs = []FileDiff{diff}
+			return
+		}
+	}
+	if diffTextRevealsObfuscatedSecret(oldText) || diffTextRevealsObfuscatedSecret(newText) {
+		result.Redacted = true
+	}
 }
 
 func unsafeDiffText(text string) bool {

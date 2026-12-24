@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/credstore"
-	"github.com/Gitlawb/zero/internal/notify"
-	"github.com/Gitlawb/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/credstore"
+	"github.com/Twigpine/zero/internal/notify"
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 // ValidatePersistedProviderNames rejects empty names and user-config rows that

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/provideronboarding"
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/provideronboarding"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 type providerUseOptions struct {
@@ -621,6 +621,9 @@ func resolveProviderMutationName(path, name string, deps appDeps) (string, error
 	}
 	// Use the same user file the mutation will write, including injected paths.
 	options.UserConfigPath = path
+	// A project's rows only count where they are in use, as in resolveConfig.
+	excludeProject, _ := resolveTrust(root)
+	options.TrustProjectProviders = !excludeProject
 	names, err := config.ResolveProviderSourceNames(options)
 	if err != nil {
 		return "", err

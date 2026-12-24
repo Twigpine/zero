@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/config"
+	"github.com/Twigpine/zero/internal/config"
 )
 
 func TestRunReportRedactsProviderSecretsAndWarnsWithoutConnectivity(t *testing.T) {

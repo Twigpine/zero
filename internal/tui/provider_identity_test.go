@@ -3,7 +3,7 @@ package tui
 import (
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/config"
+	"github.com/Twigpine/zero/internal/config"
 )
 
 func TestSavedProviderByNameDistinguishesUnicodeCredentialIdentities(t *testing.T) {

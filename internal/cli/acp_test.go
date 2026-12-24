@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/mcp"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/workspacetrust"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/mcp"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
 type acpTestReader func([]byte) (int, error)
@@ -43,6 +43,7 @@ func installACPTestContext(t *testing.T) context.CancelFunc {
 }
 
 func TestRunACPCancellationPreservesTerminalReadError(t *testing.T) {
+	isolateCLIUserState(t)
 	cancel := installACPTestContext(t)
 	wantErr := errors.New("transport read failed")
 	reader := acpTestReader(func(p []byte) (int, error) {
@@ -86,6 +87,7 @@ func TestRunACPCancellationPreservesTerminalReadError(t *testing.T) {
 }
 
 func TestRunACPIdleCancellationExitsCleanly(t *testing.T) {
+	isolateCLIUserState(t)
 	cancel := installACPTestContext(t)
 	pipeReader, pipeWriter := io.Pipe()
 	t.Cleanup(func() { _ = pipeWriter.Close() })

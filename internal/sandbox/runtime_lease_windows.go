@@ -15,12 +15,20 @@ type runtimeLeaseHandle struct {
 }
 
 func acquireSharedRuntimeLease(path string) (runtimeLeaseHandle, error) {
+	return waitForRuntimeLease(path, 0)
+}
+
+func acquireExclusiveRuntimeLease(path string) (runtimeLeaseHandle, error) {
+	return waitForRuntimeLease(path, windows.LOCKFILE_EXCLUSIVE_LOCK)
+}
+
+func waitForRuntimeLease(path string, flags uint32) (runtimeLeaseHandle, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return runtimeLeaseHandle{}, err
 	}
 	handle := runtimeLeaseHandle{file: file}
-	if err := windows.LockFileEx(windows.Handle(file.Fd()), 0, 0, 1, 0, &handle.overlapped); err != nil {
+	if err := windows.LockFileEx(windows.Handle(file.Fd()), flags, 0, 1, 0, &handle.overlapped); err != nil {
 		_ = file.Close()
 		return runtimeLeaseHandle{}, err
 	}

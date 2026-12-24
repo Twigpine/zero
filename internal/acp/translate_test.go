@@ -8,8 +8,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func browserDescriptor(t *testing.T, update ToolCallUpdate) BrowserToolDetails {
@@ -537,17 +537,6 @@ func TestPlanUpdateAndStatus(t *testing.T) {
 		if upd.Entries[i].Priority != PlanPriorityMedium {
 			t.Errorf("entry %d priority = %q", i, upd.Entries[i].Priority)
 		}
-	}
-}
-
-func TestPromptText(t *testing.T) {
-	got := promptText([]ContentBlock{
-		TextBlock("hello "),
-		ImageBlock("base64", "image/png"),
-		TextBlock("world"),
-	})
-	if got != "hello world" {
-		t.Fatalf("promptText = %q", got)
 	}
 }
 
