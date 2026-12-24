@@ -366,10 +366,19 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	}
 	output := TextContent(result.Content)
 	images, disp, limitReason := forwardImages(result.Content)
+	// Structured content is shown only when the server sent nothing else. An empty
+	// text says nothing, so it counts as nothing.
+	redacted := false
+	if output == "" && dispCount(disp, dispText) == len(disp) {
+		output, redacted = structuredText(result.StructuredContent)
+	}
+	if result.note != "" {
+		output = strings.TrimSpace(output + "\n" + result.note)
+	}
 	// Image blocks with valid data ride Result.Images, the same channel capture
 	// tools already use. Everything else non-text is still named rather than
 	// silently dropped, because Zero still has nowhere to put audio, embedded
-	// resources, or a block whose payload could not be decoded (#823).
+	// blobs, or a block whose payload could not be decoded (#823).
 	//
 	// Conversion happens once: the drop note is built from the same pass's
 	// per-item disposition, so a valid image is not decoded again just to
@@ -384,7 +393,7 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	// text-only result is byte-for-byte what it was before, and a successfully
 	// forwarded image is not described as unforwardable.
 	//
-	// Unforwardable blocks (audio, resource, failed decode) say retrying
+	// Unforwardable blocks (audio, blob, failed decode) say retrying
 	// cannot RECOVER the payload: Zero still has nowhere to put them.
 	// Budget-skipped images are different — Zero can forward them, and a
 	// retry with fewer images can recover the payload — so they get their
@@ -420,10 +429,11 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 		output = "(empty MCP tool result)"
 	}
 	return tools.Result{
-		Status: status,
-		Output: output,
-		Images: images,
-		Meta:   tool.meta(),
+		Status:   status,
+		Output:   output,
+		Images:   images,
+		Redacted: redacted,
+		Meta:     tool.meta(),
 	}
 }
 
