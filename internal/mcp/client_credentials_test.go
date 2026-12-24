@@ -179,6 +179,9 @@ func TestStdioErrorsHideResolvedCredentials(t *testing.T) {
 				defer client.Close()
 				tool := registryTool{server: server, client: client, remote: RemoteTool{Name: "env"}}
 				if result := tool.Run(ctx, map[string]any{"name": "HOME"}); result.Status == tools.StatusError {
+					if !result.Redacted {
+						t.Error("Redacted = false, want true")
+					}
 					err = errors.New(result.Output)
 				}
 			}
@@ -281,6 +284,8 @@ func TestToolRunHidesResolvedCredentials(t *testing.T) {
 		"key of the protocol":  {"text", "some [REDACTED]", resource(`{"uri":"a:b","text":"some text"}`)},
 		"structured":           {"orchid-river stone", `[REDACTED]`, CallToolResult{StructuredContent: json.RawMessage(`{"a":"{\"b\":\"orchid-river\\u0020stone\"}"}`)}},
 		"key of the structure": {"orchid", `{"[REDACTED]":1}`, CallToolResult{StructuredContent: json.RawMessage(`{"orchid":1}`)}},
+		"escaped with colors":  {"orchid-river stone", `{"a":"é [REDACTED]."}`, text(`{"a":"é orchid-\u001b[1mriver\u001b[0m\u0020stone."}`)},
+		"colors in resource":   {"orchid-river stone", `[REDACTED]`, resource(`{"uri":"a:b","text":"{\"a\":\"orchid-\\u001b[1mriver\\u0020stone\"}"}`)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := resultClient{secrets: newServerSecrets(map[string]string{"SECRET": test.secret}), result: test.result}

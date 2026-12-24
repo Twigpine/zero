@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Twigpine/zero/internal/redaction"
 )
@@ -101,6 +102,7 @@ func (secrets serverSecrets) replaceEscaped(text string) string {
 			}
 			plain, starts = withoutEscapes(plain, starts)
 		}
+		plain, starts = withoutColorsFrom(plain, starts)
 		var clean strings.Builder
 		copied := 0
 		for at := 0; at < len(plain); {
@@ -152,6 +154,32 @@ func withoutEscapes(text string, from []int) (string, []int) {
 		end = from[len(text)]
 	}
 	return string(plain), append(starts, end)
+}
+
+// withoutColorsFrom is withoutColors for text with the starts of its bytes.
+func withoutColorsFrom(text string, from []int) (string, []int) {
+	plain := make([]byte, 0, len(text))
+	starts := make([]int, 0, len(from))
+	keep := func(begin, end int) {
+		for at, r := range text[begin:end] {
+			size := utf8.RuneLen(r)
+			if r == utf8.RuneError {
+				_, size = utf8.DecodeRuneInString(text[begin+at : end])
+			}
+			if r != '\n' && r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) {
+				continue
+			}
+			plain = append(plain, text[begin+at:begin+at+size]...)
+			starts = append(starts, from[begin+at:begin+at+size]...)
+		}
+	}
+	done := 0
+	for _, color := range terminalSequence.FindAllStringIndex(text, -1) {
+		keep(done, color[0])
+		done = color[1]
+	}
+	keep(done, len(text))
+	return string(plain), append(starts, from[len(text)])
 }
 
 // jsonEscape matches one escape, or the two that together write one character.

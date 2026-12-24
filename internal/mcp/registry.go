@@ -356,10 +356,12 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 			reason = fmt.Sprintf("no answer within %s, so Zero stopped waiting. The call may still take effect on the server; check before calling it again. "+
 				"To wait longer, set \"toolTimeoutSeconds\" for this MCP server in config.json.", limit)
 		}
+		var hidden *hiddenError
 		return tools.Result{
-			Status: tools.StatusError,
-			Output: "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + reason,
-			Meta:   tool.meta(),
+			Status:   tools.StatusError,
+			Output:   "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + reason,
+			Redacted: errors.As(err, &hidden) && strings.Contains(reason, hidden.text),
+			Meta:     tool.meta(),
 		}
 	}
 	status := tools.StatusOK
