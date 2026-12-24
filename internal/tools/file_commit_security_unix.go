@@ -71,7 +71,7 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading extended attribute %s: %w", name, err)
 		}
-		remaining -= len(value)
+		remaining -= cap(value) // what is held, also when the value shrank while it was read
 		security.attributes = append(security.attributes, extendedAttribute{name: name, value: value})
 	}
 	return security, nil
