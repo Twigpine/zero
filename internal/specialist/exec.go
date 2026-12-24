@@ -13,6 +13,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -199,6 +200,9 @@ type TaskRunOptions struct {
 	// sandboxed shell in the workspace (see BuildArgsInput.MemberAutonomy). Off
 	// for Task-tool specialists.
 	MemberAutonomy bool
+	// DisabledTools are the tools the parent run was told to hide. The child does
+	// not get them either.
+	DisabledTools []string
 	// Progress, when set, is called with each stream-json event emitted by the
 	// child process while it runs. nil is a no-op.
 	Progress func(streamjson.Event)
@@ -483,6 +487,9 @@ func (executor Executor) runFresh(ctx context.Context, params TaskParameters, op
 	if err != nil {
 		return ExecResult{}, err
 	}
+	if manifest, err = withoutDisabledTools(manifest, options.DisabledTools); err != nil {
+		return ExecResult{}, err
+	}
 	built, err := executor.BuildArgs(BuildArgsInput{
 		Manifest:              manifest,
 		Prompt:                params.Prompt,
@@ -520,6 +527,25 @@ func (executor Executor) freshManifest(params TaskParameters) (Manifest, error) 
 	return executor.loadManifest(params.Name)
 }
 
+// withoutDisabledTools takes the parent run's disabled tools away from a
+// specialist, and refuses one that would be left with none.
+func withoutDisabledTools(manifest Manifest, disabled []string) (Manifest, error) {
+	if len(disabled) == 0 {
+		return manifest, nil
+	}
+	allowed, err := resolvedToolAllowlist(manifest)
+	if err != nil {
+		return Manifest{}, err
+	}
+	manifest.ResolvedTools = slices.DeleteFunc(allowed, func(name string) bool {
+		return slices.Contains(disabled, name)
+	})
+	if len(manifest.ResolvedTools) == 0 {
+		return Manifest{}, fmt.Errorf("specialist %q has no tools left: this run's --disabled-tools covers all of them", manifest.Metadata.Name)
+	}
+	return manifest, nil
+}
+
 func (executor Executor) resumeManifest(params TaskParameters) (Manifest, error) {
 	session, err := executor.resumeSession(params.Resume)
 	if err != nil {
@@ -538,6 +564,9 @@ func (executor Executor) resumeManifest(params TaskParameters) (Manifest, error)
 func (executor Executor) runResume(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
 	manifest, err := executor.resumeManifest(params)
 	if err != nil {
+		return ExecResult{}, err
+	}
+	if manifest, err = withoutDisabledTools(manifest, options.DisabledTools); err != nil {
 		return ExecResult{}, err
 	}
 	built, err := executor.BuildResumeArgs(BuildResumeArgsInput{
