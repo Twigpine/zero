@@ -5,15 +5,16 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // TestNewTurnSessionProviderForEveryKind asserts every current provider kind
 // wraps into the default TurnSessionProvider: construction succeeds, a session
 // opens, and Compact reports unsupported (the default adapter contract).
 func TestNewTurnSessionProviderForEveryKind(t *testing.T) {
+	t.Parallel()
 	kinds := []config.ProviderKind{
 		config.ProviderKindOpenAI,
 		config.ProviderKindOpenAICompatible,
@@ -65,6 +66,7 @@ func TestNewTurnSessionProviderForEveryKind(t *testing.T) {
 // projects the model-registry entry (context limits, capability flags,
 // reasoning efforts) into the flat ProviderCapabilities.
 func TestNewTurnSessionProviderProjectsRegistryCapabilities(t *testing.T) {
+	t.Parallel()
 	registry, err := modelregistry.NewRegistry([]modelregistry.ModelEntry{{
 		ID:          "pr7-caps-model",
 		DisplayName: "PR7 Capability Probe",
@@ -72,6 +74,7 @@ func TestNewTurnSessionProviderProjectsRegistryCapabilities(t *testing.T) {
 		Provider:    modelregistry.ProviderOpenAI,
 		ContextLimits: modelregistry.ContextLimits{
 			ContextWindow:   200_000,
+			MaxInputTokens:  136_000,
 			MaxOutputTokens: 64_000,
 		},
 		ReasoningEfforts: []modelregistry.ReasoningEffort{
@@ -118,8 +121,8 @@ func TestNewTurnSessionProviderProjectsRegistryCapabilities(t *testing.T) {
 	if caps.Model != "pr7-caps-api-model" {
 		t.Fatalf("Model = %q, want the registry APIModel", caps.Model)
 	}
-	if caps.ContextWindow != 200_000 || caps.MaxOutputTokens != 64_000 {
-		t.Fatalf("limits = (%d, %d), want (200000, 64000)", caps.ContextWindow, caps.MaxOutputTokens)
+	if caps.ContextWindow != 136_000 || caps.MaxOutputTokens != 64_000 {
+		t.Fatalf("limits = (%d, %d), want (136000, 64000)", caps.ContextWindow, caps.MaxOutputTokens)
 	}
 	if !caps.SupportsVision || !caps.SupportsReasoning || !caps.SupportsPromptCache {
 		t.Fatalf("capability flags = %+v, want vision/reasoning/prompt-cache all true", caps)
@@ -137,6 +140,7 @@ func TestNewTurnSessionProviderProjectsRegistryCapabilities(t *testing.T) {
 // entry that enumerates no efforts of its own still reports the name-inferred
 // effective tiers the /effort picker and run-time resolver advertise.
 func TestNewTurnSessionProviderUsesEffectiveReasoningEfforts(t *testing.T) {
+	t.Parallel()
 	registry, err := modelregistry.NewRegistry([]modelregistry.ModelEntry{{
 		// A gpt-5-family id with NO ReasoningEfforts listed: the effective
 		// efforts come from name inference, differing from the raw entry.

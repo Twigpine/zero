@@ -2,14 +2,15 @@ package agent
 
 import (
 	"context"
+	"strings"
 
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/hooks"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/streamjson"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/trace"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/hooks"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/streamjson"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 type Message = zeroruntime.Message
@@ -22,10 +23,24 @@ type PermissionAction string
 type PermissionDecisionAction string
 
 const (
-	PermissionModeAuto      PermissionMode = "auto"
-	PermissionModeAsk       PermissionMode = "ask"
-	PermissionModeUnsafe    PermissionMode = "unsafe"
-	PermissionModeSpecDraft PermissionMode = "spec-draft"
+	PermissionModeAuto     PermissionMode = "auto"
+	PermissionModeAsk      PermissionMode = "ask"
+	PermissionModeFullAuto PermissionMode = "full-auto"
+	// PermissionModeUnsafe is the former name of PermissionModeFullAuto.
+	//
+	// Kept as an alias rather than deleted because this constant is referenced
+	// across packages and by code that lands independently of this branch, so
+	// removing it turns an ordinary merge into a compile failure for whoever
+	// merges second. It is the same value, so behaviour is identical either way.
+	//
+	// Deprecated: use PermissionModeFullAuto.
+	PermissionModeUnsafe = PermissionModeFullAuto
+	// legacyFullAutoPermissionMode is the raw string full-auto used to be. The
+	// Go alias above keeps SOURCE compatible, but a value that arrives as data
+	// rather than as an identifier is unaffected by it, so it still needs
+	// mapping. See NormalizePermissionMode.
+	legacyFullAutoPermissionMode PermissionMode = "unsafe"
+	PermissionModeSpecDraft      PermissionMode = "spec-draft"
 	// PermissionModePlan is an interactive, read-only planning mode. It applies
 	// to the CURRENT session (unlike spec-draft, which drafts in a separate
 	// session): the agent may inspect the workspace and shape the plan with
@@ -50,6 +65,9 @@ type StopReason string
 
 const (
 	StopReasonSpecReviewRequired StopReason = "spec_review_required"
+	// StopReasonMaxTurns means the run used all its turns. There can still be a
+	// final answer: the model is asked for a closing one without tools.
+	StopReasonMaxTurns StopReason = "max_turns"
 )
 
 const (
@@ -84,6 +102,7 @@ type ToolResult struct {
 	Images       []zeroruntime.ImageBlock
 	Redacted     bool
 	ChangedFiles []string
+	FileDiffs    []tools.FileDiff
 	// ChangeSummaries are non-selectable generated-tree summaries emitted by
 	// command execution; callers must not schedule per-file work from them.
 	ChangeSummaries []execution.Change
@@ -328,6 +347,10 @@ type Options struct {
 	ServiceTier      string
 	Cwd              string
 	SystemPrompt     string
+	// WorkspaceScan is a scan of Cwd the caller started earlier, so that it runs
+	// while something else is slow. nil, or a scan of another directory, makes Run
+	// do its own.
+	WorkspaceScan *WorkspaceScan
 	// TransientSystemPrompt adds trusted runtime guidance for this run only.
 	// Empty preserves the ordinary system prompt byte-for-byte.
 	TransientSystemPrompt string
@@ -340,6 +363,11 @@ type Options struct {
 	// nil for text-only runs (the seeded message then carries no images, exactly
 	// as before).
 	Images []zeroruntime.ImageBlock
+	// SupportsVision, when set, reports whether the effective model accepts
+	// image input. Tool-produced images are dropped at the shared delivery
+	// boundary when this is false. nil uses the curated catalog plus the
+	// name heuristic via modelregistry.SupportsVision.
+	SupportsVision func(modelID string) bool
 	// ContextWindow is the model's maximum input token budget. When > 0 the agent
 	// loop compacts long conversations once the estimated size crosses a fraction
 	// of this window. 0 DISABLES compaction entirely (every existing caller/test
@@ -372,6 +400,9 @@ type Options struct {
 	// can detect a file changed on disk outside Zero since it was last read. nil
 	// disables the check. Created once per session and threaded into every tool run.
 	FileTracker *tools.FileTracker
+	// FileDiffs fills ToolResult.FileDiffs for the tools that write files. Set it
+	// only where the diffs are passed on, see tools.RunOptions.FileDiffs.
+	FileDiffs bool
 	// Hooks, when set, runs configured beforeTool (blocking) and afterTool
 	// (advisory) commands around each tool call. nil disables hooks entirely; a
 	// dispatcher built from an empty config is also a safe no-op.
@@ -380,7 +411,12 @@ type Options struct {
 	DisabledTools []string
 	OnText        func(string)
 	OnReasoning   func(string)
-	OnToolCall    func(ToolCall)
+	// OnNotice receives a one-line message about the run that is not model
+	// output, such as waiting for the network to come back. When it is nil the
+	// message goes to OnReasoning, so a surface that shows reasoning needs no
+	// extra wiring.
+	OnNotice   func(string)
+	OnToolCall func(ToolCall)
 	// OnToolCallStart / OnToolCallDelta stream a tool call's arguments LIVE as the
 	// model generates them — OnToolCallStart on open (id, tool name), then
 	// OnToolCallDelta for each argument fragment. A surface can render the
@@ -503,7 +539,7 @@ func (result Result) TruncationNotice() string {
 	switch result.FinishReason {
 	case zeroruntime.FinishReasonLength:
 		return "Response was cut off at the output token limit and may be incomplete. " +
-			"Raise the model's max output tokens or ask zero to continue."
+			"Ask zero to continue, or to do the work in smaller parts."
 	case zeroruntime.FinishReasonContentFilter:
 		return "Response was withheld or cut off by the provider's content filter and may be incomplete."
 	case "":
@@ -511,4 +547,25 @@ func (result Result) TruncationNotice() string {
 	default:
 		return "Response ended early (" + result.FinishReason + ") and may be incomplete."
 	}
+}
+
+// NormalizePermissionMode maps a permission mode that arrived as data onto its
+// canonical value.
+//
+// full-auto was renamed from "unsafe", and a Go alias only covers callers that
+// name the constant. A value that travels as a string does not go through the
+// alias: it comes off a command line, out of a swarm member spec, or across a
+// protocol, and after the rename "unsafe" stops matching the comparisons the
+// loop makes against PermissionModeFullAuto. The mode then reads as unrecognized
+// and the run silently behaves as though full-auto was never requested.
+//
+// Only the legacy spelling is rewritten. Unknown values are returned unchanged
+// rather than folded to a default, because this package has modes the sandbox
+// layer does not know about (spec-draft, member-auto) and quietly rewriting one
+// of those would be a worse bug than the one being fixed.
+func NormalizePermissionMode(mode PermissionMode) PermissionMode {
+	if PermissionMode(strings.ToLower(strings.TrimSpace(string(mode)))) == legacyFullAutoPermissionMode {
+		return PermissionModeFullAuto
+	}
+	return mode
 }

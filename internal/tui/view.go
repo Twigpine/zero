@@ -11,8 +11,9 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/alecthomas/chroma/v2"
+	"github.com/charmbracelet/x/ansi"
 
-	"github.com/Gitlawb/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/agent"
 )
 
 const (
@@ -24,6 +25,10 @@ const (
 	pickerOverlayMinWidth       = 56
 	modelPickerOverlayMaxWidth  = 76
 	modelPickerOverlayMinWidth  = 58
+	// modelPickerOwnerMaxWidth caps the owner prefix on Recent/Favorites rows so
+	// even a favorite ("* ") at the maximum overlay width keeps over 40 cells for
+	// the model name.
+	modelPickerOwnerMaxWidth = 20
 )
 
 // layoutTier buckets the terminal width into the spec's adaptive tiers. It
@@ -191,6 +196,56 @@ func (m model) composerDividerLine(width int) string {
 // chip (permission mode + effort/fast tier) on the left, a flexible gap, then the
 // context-fill gauge and token/cost usage on the right. The provider lives in the
 // title bar and is NOT duplicated here. Groups drop with the width tier.
+// offerOwnsStatusChip reports whether a live full-auto offer holds the left
+// chip. The offer is a question the user must be able to READ before ctrl+g
+// accepts it, so it outranks the statuses that merely REPORT what is happening
+// - a recording mic, a model download - while the two confirmations that ask
+// their own question still win, because those are what the user just pressed a
+// key for. Reported by @jatmn.
+//
+// offerConfirmable is the same rule taking the armed flag as an argument,
+// because the key handler captures and clears m.unsafeArmed before its switch
+// runs. Sharing one expression is the point: the renderer and the confirm key
+// must never disagree about whether an offer is live, or ctrl+g accepts an
+// offer the footer did not show.
+func (m model) offerOwnsStatusChip() bool {
+	return m.offerConfirmable(m.unsafeArmed)
+}
+
+func (m model) offerConfirmable(armed bool) bool {
+	return armed && !m.exitConfirmActive && !m.cancelConfirmActive && m.offerKeyVisible()
+}
+
+// unsafeOfferLabel is the offer as the footer words it. One string, because the
+// fit decision below renders exactly what the footer renders.
+const unsafeOfferLabel = "full-auto? ctrl+g to confirm"
+
+// offerChip is the left chip the footer draws for a live offer.
+func (m model) offerChip() string {
+	btwChip := ""
+	if m.btw.active {
+		btwChip = zeroTheme.amber.Render("BTW") + zeroTheme.muted.Render(" · ")
+	}
+	return "  " + btwChip + zeroTheme.accent.Render("●") + " " + zeroTheme.modeUnsafe.Render(unsafeOfferLabel)
+}
+
+// offerKeyVisible reports whether the footer, at the width it actually has
+// after the pet reservation, shows the offer far enough for its confirmation
+// key to be read. The armed flag says an offer exists; it does not say the
+// layout put it in front of the user. With a docked pet at 24 or 30 columns the
+// chip came out as `  ● full-aut…` and `  ● full-auto? ctr…`, no key in either,
+// while ctrl+g still confirmed. The decision is made on the same truncation the
+// footer applies, so the two cannot disagree. Before the first WindowSizeMsg
+// there is no layout to judge and the offer is taken at its word.
+// Reported by @jatmn.
+func (m model) offerKeyVisible() bool {
+	if m.width <= 0 {
+		return true
+	}
+	available := m.width - m.petComposerReservedColumns(m.width)
+	return strings.Contains(ansi.Strip(fitStyledLine(m.offerChip(), available)), "ctrl+g")
+}
+
 func (m model) statusLine(width int) string {
 	tier := widthTier(width)
 	separator := zeroTheme.line.Render(" │ ")
@@ -213,6 +268,15 @@ func (m model) statusLine(width int) string {
 		if m.cancelConfirmActive {
 			return fitStyledLine(prefix+btwChip+zeroTheme.amber.Render("●")+" "+zeroTheme.amber.Render(escCancelConfirmText), width)
 		}
+		// A LIVE OFFER OUTRANKS A STATUS THAT MERELY REPORTS.
+		//
+		// left already carries the offer, because modeLabel renders it, and the
+		// takeover below discards left entirely. Arming while the mic was live
+		// therefore showed REC while ctrl+g would still confirm, so the user was
+		// asked to confirm something the footer never put in front of them.
+		if m.offerOwnsStatusChip() {
+			return fitStyledLine(left, width)
+		}
 		if dictation := m.dictationStatusChip(); dictation != "" {
 			return fitStyledLine(prefix+btwChip+dictation, width)
 		}
@@ -233,10 +297,10 @@ func (m model) statusLine(width int) string {
 		left = prefix + btwChip + zeroTheme.amber.Render("●") + " " + zeroTheme.amber.Render(ctrlCExitConfirmText)
 	} else if m.cancelConfirmActive {
 		left = prefix + btwChip + zeroTheme.amber.Render("●") + " " + zeroTheme.amber.Render(escCancelConfirmText)
-	} else if m.dictation.downloading && m.dictation.downloadStatus != "" {
+	} else if !m.offerOwnsStatusChip() && m.dictation.downloading && m.dictation.downloadStatus != "" {
 		// A model download in progress takes over the left chip with a live percentage.
 		left = prefix + btwChip + zeroTheme.accent.Render("⬇ ") + zeroTheme.muted.Render(m.dictation.downloadStatus)
-	} else if dictation := m.dictationStatusChip(); dictation != "" && m.dictation.active() {
+	} else if dictation := m.dictationStatusChip(); !m.offerOwnsStatusChip() && dictation != "" && m.dictation.active() {
 		// An active recording/transcription takes over the left chip — it is the
 		// most time-sensitive thing on screen (the mic is live).
 		left = prefix + btwChip + dictation
@@ -311,39 +375,79 @@ func providerDisplayNameIsGenericCustom(name string) bool {
 	}
 }
 
-// nextPermissionMode toggles between the two prompt-respecting modes:
-// Auto ⇄ Ask. Unsafe (which disables permission prompts entirely) is
-// deliberately NOT reachable by a casual keypress — a single shift+tab landing
-// on it would let prompt-required tools run with no decision. Unsafe stays an
-// explicit opt-in (the launch/--skip-permissions-unsafe path), not a UI toggle.
-// Unsafe is folded back to Ask so the toggle always lands somewhere safe.
-// Plan is left untouched: folding it to Ask would be a LESS strict landing
-// (Ask allows write/shell tools with a prompt; Plan hides them entirely), so
-// the read-only guarantee must only be given up through the explicit /plan
-// off exit, never a stray shift+tab.
-func nextPermissionMode(mode agent.PermissionMode) agent.PermissionMode {
+// advancePermissionMode is one shift+tab press. It returns the mode to land on
+// and whether unsafe is being OFFERED after this press.
+//
+// shift+tab always advances the cycle and never commits unsafe. That is the
+// property worth protecting: unsafe turns permission prompts off entirely, so
+// no repeat of a navigation key may land on it. Committing takes a separate,
+// deliberate key (see confirmUnsafePermissionMode).
+//
+// The cycle stays complete. From Ask the first press OFFERS unsafe while
+// staying on Ask, and a second press declines the offer and continues to Auto,
+// so every mode is still reachable with shift+tab alone. An earlier draft of
+// this made the second press commit unsafe, which silently removed Ask -> Auto
+// from the cycle entirely.
+//
+// Leaving unsafe is one press and never gated. Getting stricter should never
+// need confirming.
+//
+// Plan is outside the cycle in both directions: it is stricter than Ask, so
+// shift+tab neither leaves it nor offers unsafe from it. Only /plan off exits.
+func advancePermissionMode(mode agent.PermissionMode, offered bool) (agent.PermissionMode, bool) {
 	switch mode {
 	case agent.PermissionModeAuto:
-		return agent.PermissionModeAsk
+		return agent.PermissionModeAsk, false
 	case agent.PermissionModeAsk:
-		return agent.PermissionModeAuto
+		if offered {
+			return agent.PermissionModeAuto, false
+		}
+		return agent.PermissionModeAsk, true
+	case agent.PermissionModeFullAuto:
+		return agent.PermissionModeAuto, false
 	case agent.PermissionModePlan:
-		return agent.PermissionModePlan
+		// Plan stays put, and never carries an offer.
+		//
+		// Folding it to Ask would be a LESS strict landing: Ask allows write and
+		// shell tools behind a prompt, Plan hides them entirely. The read-only
+		// guarantee is given up only through the explicit /plan off exit, never a
+		// stray shift+tab, and certainly not by offering unsafe from it.
+		return agent.PermissionModePlan, false
 	default:
-		// Anything else (incl. an externally-set Unsafe) folds to Ask — the stricter
-		// landing, so toggling never makes an Unsafe session less strict.
-		return agent.PermissionModeAsk
+		// Anything else folds to Ask, the stricter landing, so an unrecognized
+		// mode can never resolve into a less strict one.
+		return agent.PermissionModeAsk, false
 	}
 }
 
+// confirmUnsafePermissionMode commits unsafe, but only from a live offer.
+//
+// The offer is cleared by every keypress that is not this one, so confirming
+// has to immediately follow the shift+tab that raised it. Without a live offer
+// this does nothing at all, which is what stops the confirm key from being a
+// standalone shortcut into unsafe.
+func confirmUnsafePermissionMode(mode agent.PermissionMode, offered bool) (agent.PermissionMode, bool) {
+	if !offered {
+		return mode, false
+	}
+	return agent.PermissionModeFullAuto, true
+}
+
 func (m model) modeLabel() (string, lipgloss.Style) {
+	// The offer renders in the unsafe style rather than the current mode's, so
+	// it is unmistakable before it is accepted, and it names the exact key. It
+	// reads as a question because nothing has changed yet: the session is still
+	// in whatever mode it was, and any other key declines.
+	if m.unsafeArmed {
+		return unsafeOfferLabel, zeroTheme.modeUnsafe
+	}
 	switch m.permissionMode {
 	case agent.PermissionModeAuto:
 		return "auto-approve", zeroTheme.modeAuto
 	case agent.PermissionModeAsk:
 		return "ask", zeroTheme.modeAsk
-	case agent.PermissionModeUnsafe:
-		return "unsafe", zeroTheme.modeUnsafe
+	case agent.PermissionModeFullAuto:
+		return "full-auto", zeroTheme.modeUnsafe
 	case agent.PermissionModePlan:
 		return "plan", zeroTheme.modePlan
 	default:
@@ -395,7 +499,7 @@ func (m model) usageCostSegment() string {
 // (green <75% → amber ≥75% → red ≥90%). ok is false until a usage event lands or
 // when the model's window is unknown. Shared by the status-line gauge and the
 // sidebar context chip so they grade identically. This is the "you're at X% of
-// context" reading the compaction trigger already reasons about at ~80%.
+// context" reading the compaction trigger already reasons about at 70%.
 func (m model) contextFillPercent() (pct, used, window int, style lipgloss.Style, ok bool) {
 	if m.usageTracker == nil {
 		return 0, 0, 0, lipgloss.Style{}, false
@@ -543,6 +647,7 @@ func (m model) suggestionOverlay(width int) string {
 	title := "Commands"
 	query := commandSuggestionQuery(m.input.Value())
 	footer := "↑/↓ move   Enter run   Esc close"
+	noMatch := "no matching commands"
 	if m.selectedCommandSuggestionRequiresInput() {
 		footer = "↑/↓ move   Enter insert   Esc close"
 	}
@@ -550,8 +655,12 @@ func (m model) suggestionOverlay(width int) string {
 		title = "Files"
 		query = fileSuggestionQuery(m.input.Value())
 		footer = "↑/↓ move   Enter insert   Esc close"
+		noMatch = "no matching files"
+		if m.fileListTruncated {
+			noMatch = fmt.Sprintf("no matching files, the list stops after %d entries", maxFileWalk)
+		}
 	}
-	return centerRenderedBlock(renderSuggestionPalette(selectableItems(m.suggestions, m.suggestionsAreFiles), m.suggestionIdx, width, title, query, footer), width)
+	return centerRenderedBlock(renderSuggestionPalette(selectableItems(m.suggestions, m.suggestionsAreFiles), m.suggestionIdx, width, title, query, noMatch, footer), width)
 }
 
 func commandSuggestionQuery(value string) string {
@@ -572,7 +681,7 @@ func fileSuggestionQuery(value string) string {
 	return ""
 }
 
-func renderSuggestionPalette(items []selectableListItem, selected, width int, title, query, footer string) string {
+func renderSuggestionPalette(items []selectableListItem, selected, width int, title, query, noMatch, footer string) string {
 	if width <= 0 {
 		width = defaultStartupWidth
 	}
@@ -626,11 +735,9 @@ func renderSuggestionPalette(items []selectableListItem, selected, width int, ti
 		lines = append(lines, fillPaletteLine(line, innerWidth, surface))
 	}
 	if len(visible) == 0 {
-		message := "no matching commands"
-		if strings.EqualFold(strings.TrimSpace(title), "Files") {
-			message = "no matching files"
+		for _, line := range wrapPlainText(noMatch, innerWidth-searchInset) {
+			lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(line), innerWidth, transparentSurface))
 		}
-		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(message), innerWidth, transparentSurface))
 	}
 
 	if footer = strings.TrimSpace(footer); footer != "" {
@@ -773,7 +880,7 @@ func (m model) pickerOverlay(width int) string {
 		overlayWidth = width
 	}
 	innerWidth := maxInt(1, overlayWidth-4)
-	maxVisible := minInt(pickerOverlayMaxVisible, len(m.picker.items))
+	maxVisible := pickerMaxVisible(m.picker, width)
 	start := 0
 	visible := []pickerItem{}
 	if len(m.picker.items) > 0 {
@@ -781,6 +888,7 @@ func (m model) pickerOverlay(width int) string {
 		start = selectableListStart(len(m.picker.items), maxVisible, m.picker.selected)
 		visible = m.picker.items[start : start+maxVisible]
 	}
+	showDetails := pickerShowsDetails(m.picker, width)
 
 	lines := make([]string, 0, len(visible)+7)
 	title := strings.TrimSpace(m.picker.title)
@@ -821,6 +929,16 @@ func (m model) pickerOverlay(width int) string {
 		gap := innerWidth - lipgloss.Width(left) - lipgloss.Width(right)
 		line := left + surface(zeroTheme.ink).Render(strings.Repeat(" ", maxInt(1, gap))) + right
 		lines = append(lines, fitStyledLine(line, innerWidth))
+		if showDetails && item.Detail != "" {
+			// The detail line sits under the row on the same selection band,
+			// indented to the label column so it reads as part of the item.
+			// Pad the remainder like the row above so the band is full-width.
+			detailText := "  " + item.Detail
+			detailGap := innerWidth - lipgloss.Width(detailText)
+			detail := surface(zeroTheme.faint).Render(detailText) +
+				surface(zeroTheme.faint).Render(strings.Repeat(" ", maxInt(0, detailGap)))
+			lines = append(lines, fitStyledLine(detail, innerWidth))
+		}
 	}
 	if len(visible) == 0 {
 		if m.picker.loading {
@@ -843,6 +961,36 @@ func (m model) pickerOverlay(width int) string {
 	}
 	lines = append(lines, footer)
 	return centerRenderedBlock(styledBlockFillTitle(overlayWidth, title, lines, zeroTheme.lineStrong, lipgloss.NewStyle()), width)
+}
+
+// pickerShowsDetails reports whether the overlay renders each row's optional
+// Detail line: only when a row actually carries one and the terminal is at
+// least medium width, where the two-line treatment reads cleanly. Narrower
+// tiers keep the single-line list fallback.
+func pickerShowsDetails(p *commandPicker, width int) bool {
+	if p == nil || widthTier(width) < tierMedium {
+		return false
+	}
+	for _, item := range p.items {
+		if item.Detail != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// pickerMaxVisible caps the visible window in items. When detail lines render,
+// each item costs two rows, so the budget halves to keep the overlay the same
+// height as the single-line list.
+func pickerMaxVisible(p *commandPicker, width int) int {
+	if p == nil {
+		return 0
+	}
+	budget := pickerOverlayMaxVisible
+	if pickerShowsDetails(p, width) {
+		budget = pickerOverlayMaxVisible / 2
+	}
+	return minInt(budget, len(p.items))
 }
 
 // themePickerOverlay keeps candidate rendering inside the picker. Moving through
@@ -982,22 +1130,44 @@ func joinThemePickerColumns(left, right []string, leftWidth, rightWidth int) []s
 }
 
 func (m model) modelPickerOverlay(width int) string {
+	overlay, _, _ := m.modelPickerOverlayLayout(width)
+	return overlay
+}
+
+// Share the fitted item window with mouse hit-testing. Rows and the selected
+// owner key can span multiple lines, so an item count alone cannot bound height.
+func (m model) modelPickerOverlayLayout(width int) (string, int, int) {
 	if m.picker == nil {
-		return ""
+		return "", 0, 0
 	}
 	if m.modelPickerLoading {
-		return m.modelPickerLoadingOverlay(width)
+		return m.modelPickerLoadingOverlay(width), 0, 0
 	}
-	overlayWidth := modelPickerOverlayWidth(width, m.picker)
-	innerWidth := maxInt(1, overlayWidth-4)
-	maxVisible := minInt(pickerOverlayMaxVisible, len(m.picker.items))
-	start := 0
-	visible := []pickerItem{}
+	height := normalizedStartupHeight(m.height)
+	if m.altScreen && m.height > 0 {
+		height = m.scrollableTranscriptFrame(m.pinnedTitleBar(width), m.footerView(width)).bodyHeight
+	}
 	if len(m.picker.items) > 0 {
 		m.picker.selected = clampInt(m.picker.selected, 0, len(m.picker.items)-1)
-		start = selectableListStart(len(m.picker.items), maxVisible, m.picker.selected)
-		visible = m.picker.items[start : start+maxVisible]
 	}
+	count := minInt(pickerOverlayMaxVisible, len(m.picker.items))
+	for {
+		start := selectableListStart(len(m.picker.items), count, m.picker.selected)
+		if count > 0 {
+			start = maxInt(start, m.picker.selected-count+1)
+		}
+		overlay := m.renderModelPickerOverlay(width, start, count)
+		if len(viewLines(overlay)) <= height || count <= 1 {
+			return overlay, start, count
+		}
+		count--
+	}
+}
+
+func (m model) renderModelPickerOverlay(width, start, count int) string {
+	overlayWidth := modelPickerOverlayWidth(width, m.picker)
+	innerWidth := maxInt(1, overlayWidth-4)
+	visible := m.picker.items[start : start+count]
 
 	lines := make([]string, 0, len(visible)+6)
 	searchInset := lipgloss.Width("❯ ")
@@ -1013,12 +1183,20 @@ func (m model) modelPickerOverlay(width int) string {
 			lines = append(lines, fillPaletteLine(zeroTheme.accent.Bold(true).Render(item.Group), innerWidth, transparentSurface))
 			lastGroup = item.Group
 		}
-		lines = append(lines, renderModelPickerRow(innerWidth, start+index == m.picker.selected, item))
+		lines = append(lines, strings.Split(renderModelPickerRow(innerWidth, start+index == m.picker.selected, item), "\n")...)
 	}
 	if len(visible) == 0 {
 		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render("no matching models"), innerWidth, transparentSurface))
 	}
 	if item, ok := m.picker.current(); ok {
+		if item.OwnerNumber > 0 && !strings.Contains(ansi.Strip(renderModelPickerRow(innerWidth, true, item)), item.OwnerLabel) {
+			// Give abbreviated cues a full-name key before Enter, including on
+			// narrow terminals where the distinguishing part may not fit in a row.
+			owner := fmt.Sprintf("[%d] %s", item.OwnerNumber, item.OwnerLabel)
+			for _, line := range strings.Split(ansi.Hardwrap(owner, maxInt(1, innerWidth-searchInset), false), "\n") {
+				lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(line), innerWidth, transparentSurface))
+			}
+		}
 		if detail := modelPickerItemDetail(item); detail != "" {
 			lines = append(lines, zeroTheme.line.Render(strings.Repeat("─", innerWidth)))
 			lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(detail), innerWidth, transparentSurface))
@@ -1079,10 +1257,7 @@ func modelPickerOverlayWidth(terminalWidth int, picker *commandPicker) int {
 	target = maxInt(target, lipgloss.Width("  Using built-in model list"))
 	if picker != nil {
 		for _, item := range picker.items {
-			labelWidth := lipgloss.Width(item.Label)
-			if item.Favorite {
-				labelWidth += lipgloss.Width("* ")
-			}
+			labelWidth := lipgloss.Width(modelPickerRowLabel(item, maxInt(0, available-6)))
 			target = maxInt(target, lipgloss.Width("❯ ")+labelWidth)
 			if detail := modelPickerItemDetail(item); detail != "" {
 				target = maxInt(target, lipgloss.Width("  "+detail))
@@ -1117,18 +1292,48 @@ func renderModelPickerRow(width int, selected bool, item pickerItem) string {
 		surface = zeroTheme.onSel
 		marker = surface(zeroTheme.accent).Render("❯ ")
 	}
+	lines := strings.Split(modelPickerRowLabel(item, maxInt(0, width-2)), "\n")
+	for i, line := range lines {
+		lines[i] = fillPaletteLine(marker+surface(zeroTheme.ink).Render(line), width, surface)
+		marker = surface(zeroTheme.ink).Render("  ")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func modelPickerRowLabel(item pickerItem, width int) string {
 	label := strings.TrimSpace(item.Label)
 	if label == "" {
 		label = strings.TrimSpace(item.Value)
 	}
-	prefix := ""
 	if item.Favorite {
-		prefix = "* "
+		width -= 2
 	}
-	left := marker + surface(zeroTheme.ink).Render(prefix+label)
-	// The provider is shown as a section header above each group, so rows no longer
-	// repeat it as a right-aligned tag (matches a grouped provider+model list).
-	return fillPaletteLine(left, width, surface)
+	// Reserve the model's cells against the actual terminal width, not just the
+	// overlay cap. If both cannot fit, give the owner its own line.
+	if owner := strings.TrimSpace(item.OwnerLabel); owner != "" {
+		budget := minInt(modelPickerOwnerMaxWidth, width-3-lipgloss.Width(label))
+		separateLine := budget < minInt(6, lipgloss.Width(owner))
+		if separateLine {
+			budget = maxInt(1, minInt(modelPickerOwnerMaxWidth, width))
+		}
+		if lipgloss.Width(owner) > budget {
+			prefix := ""
+			if item.OwnerNumber > 0 {
+				prefix = fmt.Sprintf("[%d]", item.OwnerNumber)
+			}
+			remove := lipgloss.Width(owner) - maxInt(1, budget-lipgloss.Width(prefix)) + 1
+			owner = prefix + ansi.TruncateLeft(owner, remove, "…")
+		}
+		if separateLine {
+			label += "\n" + owner
+		} else {
+			label = owner + " · " + label
+		}
+	}
+	if item.Favorite {
+		label = "* " + label
+	}
+	return label
 }
 
 func modelPickerItemDetail(item pickerItem) string {

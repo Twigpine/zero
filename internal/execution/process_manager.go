@@ -24,11 +24,15 @@ const (
 var (
 	ErrProcessNotFound      = errors.New("execution process not found")
 	ErrProcessStdinDisabled = errors.New("execution process does not accept stdin")
+	ErrProcessCapacity      = errors.New("execution process capacity reached; stop a running process before starting another")
 )
 
 type ProcessManagerOptions struct {
 	CompletedRetention time.Duration
-	MaxProcesses       int
+	// MaxProcesses bounds retained processes and in-flight launches. Completed
+	// history is pruned before rejecting a start; live processes are never evicted.
+	// Zero uses the default limit; a negative value disables the limit.
+	MaxProcesses int
 }
 
 // ProcessManager owns retained interactive-process identity, transport,
@@ -37,6 +41,7 @@ type ProcessManager struct {
 	mu                 sync.Mutex
 	nextID             int
 	processes          map[int]*managedProcess
+	starting           int
 	completedRetention time.Duration
 	maxProcesses       int
 	startTransport     processTransportStarter
@@ -49,6 +54,9 @@ type ProcessStart struct {
 	RelativeCwd string
 	TTY         bool
 	Metadata    map[string]string
+	// OnlyReads says that the command is certain to change no file, so the
+	// workspace is not compared before and after it.
+	OnlyReads bool
 	// AfterWait may append adapter diagnostics collected by a platform monitor.
 	AfterWait func() []byte
 }
@@ -120,18 +128,31 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 	if input.Prepared.Command == nil {
 		return ProcessResult{}, errors.New("prepared execution has no command")
 	}
-	command := input.Prepared.Command
-	buffer := newProcessOutputBuffer()
-	request := input.Request
-	observer := NewChangeObserver(request.WorkspaceRoots[0])
-	stdin, tty, transportCleanup, err := manager.startTransport(command, buffer, input.TTY)
-	if err != nil {
+	if err := manager.reserve(); err != nil {
 		if input.Prepared.Cleanup != nil {
 			input.Prepared.Cleanup()
 		}
 		return ProcessResult{}, err
 	}
-	if tty {
+	command := input.Prepared.Command
+	buffer := newProcessOutputBuffer()
+	request := input.Request
+	// A nil observer reports no changes.
+	var observer *ChangeObserver
+	if !input.OnlyReads {
+		observer = NewChangeObserver(request.WorkspaceRoots[0])
+	}
+	transport, err := manager.startTransport(command, buffer, input.TTY)
+	if err != nil {
+		manager.mu.Lock()
+		manager.starting--
+		manager.mu.Unlock()
+		if input.Prepared.Cleanup != nil {
+			input.Prepared.Cleanup()
+		}
+		return ProcessResult{}, err
+	}
+	if transport.tty {
 		request.Mode = ModeInteractive
 	} else {
 		request.Mode = ModeCaptured
@@ -144,17 +165,17 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		relativeCwd: input.RelativeCwd,
 		startedAt:   now,
 		lastUsedAt:  now,
-		tty:         tty,
+		tty:         transport.tty,
 		command:     command,
 		request:     request,
 		enforcement: input.Prepared.Enforcement,
 		report:      input.Prepared.Report,
 		cleanup:     input.Prepared.Cleanup,
-		stdin:       stdin,
+		stdin:       transport.stdin,
 		output:      buffer,
 		reaped:      make(chan struct{}),
 		done:        make(chan struct{}),
-		kill:        KillProcessTree,
+		kill:        transport.kill,
 		metadata:    cloneStringMap(input.Metadata),
 	}
 	manager.store(process)
@@ -167,8 +188,8 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 				_, _ = buffer.Write(diagnostic)
 			}
 		}
-		if transportCleanup != nil {
-			transportCleanup()
+		if transport.cleanup != nil {
+			transport.cleanup()
 		}
 		adapterReport, reportErr := AdapterReport{}, error(nil)
 		if process.report != nil {
@@ -222,6 +243,49 @@ func (manager *ProcessManager) Continue(ctx context.Context, input ProcessContin
 		manager.Remove(process.id)
 	}
 	return result, nil
+}
+
+// WriteInput writes bytes to a retained interactive process's stdin without
+// collecting output. Unlike Continue it never drains the pending output
+// buffer, so a concurrent write_stdin poll still sees everything the process
+// emitted; callers that only need the rolling tail use Snapshot instead.
+func (manager *ProcessManager) WriteInput(id int, data []byte) error {
+	process, ok := manager.get(id)
+	if !ok {
+		return ErrProcessNotFound
+	}
+	process.touch()
+	if len(data) == 0 {
+		return nil
+	}
+	if !process.tty || process.stdin == nil {
+		return ErrProcessStdinDisabled
+	}
+	if _, err := process.stdin.Write(data); err != nil && !process.doneClosed() {
+		return err
+	}
+	return nil
+}
+
+// ResizeInput updates the PTY window size of a retained interactive process
+// so an attached terminal can fill its viewport. Non-positive dimensions are
+// a no-op; platforms without PTY support report the transport's error.
+func (manager *ProcessManager) ResizeInput(id int, cols, rows int) error {
+	if cols <= 0 || rows <= 0 {
+		return nil
+	}
+	process, ok := manager.get(id)
+	if !ok {
+		return ErrProcessNotFound
+	}
+	process.touch()
+	if !process.tty || process.stdin == nil {
+		return ErrProcessStdinDisabled
+	}
+	if err := resizePTY(process.stdin, cols, rows); err != nil && !process.doneClosed() {
+		return err
+	}
+	return nil
 }
 
 func clampInitialProcessWait(wait time.Duration) time.Duration {
@@ -288,9 +352,13 @@ func (manager *ProcessManager) StopAll() []int {
 	return ids
 }
 
+// Remove forgets completed history only. A live process must remain tracked
+// until completion, even if a termination attempt fails.
 func (manager *ProcessManager) Remove(id int) {
 	manager.mu.Lock()
-	delete(manager.processes, id)
+	if process, ok := manager.processes[id]; ok && process.doneClosed() {
+		delete(manager.processes, id)
+	}
 	manager.mu.Unlock()
 }
 
@@ -315,22 +383,25 @@ func (manager *ProcessManager) get(id int) (*managedProcess, bool) {
 	return process, ok
 }
 
+func (manager *ProcessManager) reserve() error {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.maxProcesses > 0 && len(manager.processes)+manager.starting >= manager.maxProcesses {
+		completed := manager.processToPruneLocked()
+		if completed == nil {
+			return ErrProcessCapacity
+		}
+		delete(manager.processes, completed.id)
+	}
+	manager.starting++
+	return nil
+}
+
 func (manager *ProcessManager) store(process *managedProcess) {
 	manager.mu.Lock()
-	var evicted *managedProcess
-	if manager.maxProcesses > 0 && len(manager.processes) >= manager.maxProcesses {
-		evicted = manager.processToPruneLocked()
-		if evicted != nil && evicted.doneClosed() {
-			delete(manager.processes, evicted.id)
-			evicted = nil
-		}
-	}
+	manager.starting--
 	manager.processes[process.id] = process
 	manager.mu.Unlock()
-	if evicted != nil {
-		_, _ = evicted.output.Write([]byte("[zero] session evicted: too many background terminals\n"))
-		evicted.terminate()
-	}
 }
 
 func (manager *ProcessManager) processToPruneLocked() *managedProcess {
@@ -343,9 +414,6 @@ func (manager *ProcessManager) processToPruneLocked() *managedProcess {
 		if process.doneClosed() {
 			return process
 		}
-	}
-	if len(processes) > 8 {
-		return processes[0]
 	}
 	return nil
 }

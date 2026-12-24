@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,14 +18,14 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/notify"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/notify"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // execCmd runs a possibly-batched command synchronously and returns the first
@@ -356,7 +357,7 @@ func TestInitialRenderShowsLimeChatSurface(t *testing.T) {
 }
 
 func TestEmptyStateCollapsesAfterFirstPrompt(t *testing.T) {
-	m := newModel(context.Background(), Options{})
+	m := newViewTestModel(t, Options{})
 	m.width = 100
 	m.height = 30
 	m.input.SetValue("inspect the repo")
@@ -1087,16 +1088,16 @@ func TestResumeCommandListsRecentSessions(t *testing.T) {
 }
 
 func TestSessionPickerLabelAlignsTitles(t *testing.T) {
-	today := sessionPickerLabel("20:47:50", "Today title")
-	older := sessionPickerLabel("Jul 24 10:47", "Older title")
+	recent := sessionPickerLabel("2h ago", "Recent title")
+	older := sessionPickerLabel("2006-01-02", "Older title")
 
-	todayColumn := strings.Index(today, "Today title")
+	recentColumn := strings.Index(recent, "Recent title")
 	olderColumn := strings.Index(older, "Older title")
-	if todayColumn < 0 || olderColumn < 0 {
-		t.Fatalf("sessionPickerLabel omitted a title: today=%q older=%q", today, older)
+	if recentColumn < 0 || olderColumn < 0 {
+		t.Fatalf("sessionPickerLabel omitted a title: recent=%q older=%q", recent, older)
 	}
-	if todayColumn != olderColumn {
-		t.Fatalf("title columns differ: today=%d (%q), older=%d (%q)", todayColumn, today, olderColumn, older)
+	if recentColumn != olderColumn {
+		t.Fatalf("title columns differ: recent=%d (%q), older=%d (%q)", recentColumn, recent, olderColumn, older)
 	}
 }
 
@@ -1559,33 +1560,6 @@ func TestAgentResponseCompletesStuckPlan(t *testing.T) {
 	})
 }
 
-func TestAgentResponseSurfacesRunCompletionWarning(t *testing.T) {
-	m := newModel(context.Background(), Options{
-		RunCompletionWarning: func() string { return "scratch warning" },
-	})
-	m.pending = true
-	m.activeRunID = 7
-	updated, _ := m.Update(agentResponseMsg{runID: 7, rows: []transcriptRow{{kind: rowAssistant, text: "done", final: true}}})
-	next := updated.(model)
-	if !transcriptContains(next.transcript, "scratch warning") {
-		t.Fatalf("expected run completion warning in transcript, got %#v", next.transcript)
-	}
-}
-
-func TestBeginRunPreparesRunCompletionWarningEachTurn(t *testing.T) {
-	prepares := 0
-	m := newModel(context.Background(), Options{
-		PrepareRunCompletionWarning: func() { prepares++ },
-	})
-
-	m = m.beginRun(nil)
-	_ = m.beginRun(nil)
-
-	if prepares != 2 {
-		t.Fatalf("PrepareRunCompletionWarning called %d times, want once per run", prepares)
-	}
-}
-
 // TestToolResultDetailPrefersPreview: the card body uses the rich card-only
 // Display.Preview on a successful result, falls back to Output when there's no
 // preview, and always uses Output (the failure) on an error.
@@ -1907,7 +1881,7 @@ func TestPermissionRowRendersSandboxBlocks(t *testing.T) {
 		ToolName:       "write_file",
 		Action:         agent.PermissionActionDeny,
 		Permission:     "prompt",
-		PermissionMode: agent.PermissionModeUnsafe,
+		PermissionMode: agent.PermissionModeFullAuto,
 		Autonomy:       "high",
 		SideEffect:     "write",
 		Reason:         "workspace boundary enforced",
@@ -2087,11 +2061,18 @@ func TestShiftTabCyclesPermissionMode(t *testing.T) {
 	m := newModel(context.Background(), Options{PermissionMode: agent.PermissionModeAuto})
 	m.width = 96
 
-	// shift+tab toggles Auto<->Ask only; Unsafe is intentionally NOT reachable by
-	// a casual keypress (it disables permission prompts).
+	// The cycle has three positions now: Auto, Ask, and an unsafe OFFER that
+	// sits on Ask until it is either confirmed with the dedicated key or
+	// declined by pressing on. So returning to Auto costs two presses, which is
+	// simply what a third position means.
+	//
+	// shift+tab itself must still never land on Unsafe, however many times it is
+	// pressed; that is asserted inside the loop and again in
+	// TestHoldingShiftTabNeverCommitsUnsafe.
 	for _, want := range []agent.PermissionMode{
-		agent.PermissionModeAsk,
-		agent.PermissionModeAuto,
+		agent.PermissionModeAsk,  // Auto -> Ask
+		agent.PermissionModeAsk,  // offers unsafe, stays on Ask
+		agent.PermissionModeAuto, // declines the offer, completes the cycle
 	} {
 		updated, cmd := m.Update(testKeyShift(tea.KeyTab))
 		m = updated.(model)
@@ -2101,7 +2082,7 @@ func TestShiftTabCyclesPermissionMode(t *testing.T) {
 		if m.permissionMode != want {
 			t.Fatalf("expected permission mode %q after shift+tab, got %q", want, m.permissionMode)
 		}
-		if m.permissionMode == agent.PermissionModeUnsafe {
+		if m.permissionMode == agent.PermissionModeFullAuto {
 			t.Fatalf("shift+tab must never land on Unsafe")
 		}
 	}
@@ -2892,17 +2873,112 @@ func testSessionStore(t *testing.T) *sessions.Store {
 	})
 }
 
-func TestNextPermissionModeFoldsUnsafeToAsk(t *testing.T) {
-	if got := nextPermissionMode(agent.PermissionModeAuto); got != agent.PermissionModeAsk {
-		t.Fatalf("Auto -> %s, want Ask", got)
+// shift+tab alone must never reach unsafe, however many times it is pressed,
+// and the cycle must stay complete. An earlier draft made the second press
+// commit unsafe, which silently removed Ask -> Auto from the cycle: this walks
+// the whole loop so that cannot come back unnoticed.
+func TestPermissionModeCycleNeverReachesUnsafeOnItsOwn(t *testing.T) {
+	mode := agent.PermissionModeAuto
+	offered := false
+	seen := map[agent.PermissionMode]bool{mode: true}
+
+	for press := 0; press < 8; press++ {
+		mode, offered = advancePermissionMode(mode, offered)
+		if mode == agent.PermissionModeFullAuto {
+			t.Fatalf("press %d landed on Unsafe with shift+tab alone", press+1)
+		}
+		seen[mode] = true
 	}
-	if got := nextPermissionMode(agent.PermissionModeAsk); got != agent.PermissionModeAuto {
-		t.Fatalf("Ask -> %s, want Auto", got)
+	for _, want := range []agent.PermissionMode{agent.PermissionModeAuto, agent.PermissionModeAsk} {
+		if !seen[want] {
+			t.Errorf("%s is unreachable by cycling, so the toggle lost a mode", want)
+		}
 	}
-	// Unsafe must fold to the STRICTER Ask, never Auto (toggling an Unsafe session
-	// must not make it less strict).
-	if got := nextPermissionMode(agent.PermissionModeUnsafe); got != agent.PermissionModeAsk {
-		t.Fatalf("Unsafe -> %s, want Ask", got)
+}
+
+// Declining is what keeps the cycle whole: the press after an offer continues
+// to Auto rather than committing.
+func TestDecliningTheUnsafeOfferContinuesTheCycle(t *testing.T) {
+	mode, offered := advancePermissionMode(agent.PermissionModeAsk, false)
+	if mode != agent.PermissionModeAsk || !offered {
+		t.Fatalf("first press from Ask = (%s, offered=%v), want (Ask, true)", mode, offered)
+	}
+	mode, offered = advancePermissionMode(mode, offered)
+	if mode != agent.PermissionModeAuto || offered {
+		t.Fatalf("second press = (%s, offered=%v), want (Auto, false)", mode, offered)
+	}
+}
+
+// The confirm key is inert without a live offer. This is the property that
+// stops ctrl+g being a one-key shortcut into unsafe.
+func TestConfirmDoesNothingWithoutALiveOffer(t *testing.T) {
+	for _, mode := range []agent.PermissionMode{agent.PermissionModeAuto, agent.PermissionModeAsk} {
+		got, confirmed := confirmUnsafePermissionMode(mode, false)
+		if got != mode || confirmed {
+			t.Errorf("confirm with no offer from %s = (%s, %v), want unchanged", mode, got, confirmed)
+		}
+	}
+	got, confirmed := confirmUnsafePermissionMode(agent.PermissionModeAsk, true)
+	if got != agent.PermissionModeFullAuto || !confirmed {
+		t.Errorf("confirm with a live offer = (%s, %v), want (Unsafe, true)", got, confirmed)
+	}
+}
+
+// The legacy "unsafe" spelling never arrives as the Go constant. It comes off a
+// saved config, a launch script or a wrapper, and newModel is where the TUI
+// commits to a mode, so the alias has to be canonical HERE — one layer down,
+// agent.Run normalizes the same run to full-auto, and the two layers disagreeing
+// about one value is the whole bug. Both consequences are asserted because they
+// fail in opposite directions: the escape gate refuses a mode the user asked
+// for, and the footer names a mode the run is not in.
+func TestLegacyUnsafeAliasIsCanonicalAtTheTUIBoundary(t *testing.T) {
+	m := newModel(context.Background(), Options{PermissionMode: agent.PermissionMode("unsafe")})
+	// Reported rather than fatal, so the two consequences below are still
+	// exercised and named when the normalization goes missing.
+	if m.permissionMode != agent.PermissionModeFullAuto {
+		t.Errorf("newModel kept the legacy spelling: permissionMode = %q, want %q", m.permissionMode, agent.PermissionModeFullAuto)
+	}
+
+	// "!" shell escapes are gated on the canonical mode, so an unnormalized
+	// session refused the escapes its own mode is supposed to allow.
+	m.input.SetValue("!echo hi")
+	updated, cmd := m.handleSubmit()
+	if cmd == nil {
+		lastSystem := ""
+		rows := updated.(model).transcript
+		for i := len(rows) - 1; i >= 0; i-- {
+			if rows[i].kind == rowSystem {
+				lastSystem = rows[i].text
+				break
+			}
+		}
+		t.Errorf("legacy unsafe alias gated its own ! escape, got nil cmd and system text %q", lastSystem)
+	}
+
+	// modeLabel has a default arm that echoes whatever string it was given, so
+	// an unnormalized session rendered "unsafe" in the footer — the exact name
+	// this branch renamed away from.
+	label, _ := m.modeLabel()
+	if label != "full-auto" {
+		t.Fatalf("modeLabel = %q, want %q", label, "full-auto")
+	}
+}
+
+// Leaving unsafe must be one press and must never need confirming: getting
+// stricter is always allowed to be easy.
+func TestLeavingUnsafeIsOnePress(t *testing.T) {
+	mode, offered := advancePermissionMode(agent.PermissionModeFullAuto, false)
+	if mode != agent.PermissionModeAuto || offered {
+		t.Fatalf("Unsafe -> (%s, offered=%v), want (Auto, false)", mode, offered)
+	}
+}
+
+// An unrecognized mode folds to the stricter of the two prompt-respecting
+// modes, so a bad value can never resolve into something looser.
+func TestUnknownPermissionModeFoldsToAsk(t *testing.T) {
+	mode, offered := advancePermissionMode(agent.PermissionMode("nonsense"), false)
+	if mode != agent.PermissionModeAsk || offered {
+		t.Fatalf("unknown -> (%s, offered=%v), want (Ask, false)", mode, offered)
 	}
 }
 
@@ -3198,6 +3274,44 @@ func TestScrimViewportLine(t *testing.T) {
 	if !strings.Contains(scrimmed, "\x1b[2m") {
 		t.Fatalf("scrim must apply faint styling around semantic colors, got %q", scrimmed)
 	}
+	// SGR 22 clears faint just as 0 does, so the scrim has to be reapplied after
+	// it too. The fixture has to carry a non-markdown sequence as well: a line
+	// whose only sequences are bold and its 22 terminator is not "externally
+	// styled", so it takes the whole-line render path and never reaches
+	// sgrClearsFaint at all.
+	boldSpan := "\x1b[38;2;235;80;110mremoved\x1b[0m \x1b[1mbold\x1b[22m tail"
+	reapplied := scrimViewportLine(boldSpan, 40)
+	if ansi.Strip(reapplied) != "removed bold tail" {
+		t.Fatalf("scrim must preserve text around SGR 22, got %q", ansi.Strip(reapplied))
+	}
+	if !strings.Contains(reapplied, "\x1b[22m\x1b[2m") {
+		t.Fatalf("scrim must reapply faint after SGR 22, got %q", reapplied)
+	}
+}
+
+func TestEffectiveTUINotifyMode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want notify.Mode
+	}{
+		// Empty input falls through to the TUI's own effective default
+		// ("both": bell + OSC-9 desktop notification) so the needs-input
+		// alert works for users who never configured notify. The default
+		// lives here, NOT in config.Resolve — headless runs stay silent
+		// when unconfigured (maintainer review, PR #1001).
+		{"", notify.ModeBoth},
+		{"   ", notify.ModeBoth},
+		{"off", notify.ModeOff},
+		{"bell", notify.ModeBell},
+		{"notify", notify.ModeNotify},
+		{"both", notify.ModeBoth},
+		{" bell ", notify.ModeBell},
+	}
+	for _, c := range cases {
+		if got := effectiveTUINotifyMode(c.in); got != c.want {
+			t.Errorf("effectiveTUINotifyMode(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
 }
 
 func TestOverlayViewportLinesCompositesAndPreservesBackdropText(t *testing.T) {
@@ -3367,5 +3481,31 @@ func TestMultilineBurstSubmits(t *testing.T) {
 	}
 	if cmd == nil {
 		t.Fatal("multiline burst got nil cmd")
+	}
+}
+
+// Maintainer regression (PR #1001, rebase review): main's pickerTheme case ends
+// by appending the handler's text to the transcript, so a theme choice whose
+// preference cannot be saved still reports "could not save theme preference
+// (...)". A rebase accidentally dropped that line, leaving a failed save
+// completely silent when the theme was picked from the picker (the /theme text
+// path kept its line, so no test caught it). This pins the picker's failure
+// path: the config path sits under a regular file so the write must fail.
+func TestThemePickerAppendNoteOnFailedSave(t *testing.T) {
+	defer applyTheme(themeDark, true)
+	cfg := filepath.Join(t.TempDir(), "blocked", "zero.json")
+	if err := os.WriteFile(filepath.Dir(cfg), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(context.Background(), Options{UserConfigPath: cfg})
+	m.picker = &commandPicker{kind: pickerTheme, items: []pickerItem{{Label: "dracula", Value: "dracula"}}}
+	updated, _ := m.Update(testKey(tea.KeyEnter)) // choosePicker
+	next := updated.(model)
+	row, ok := findTranscriptRow(next.transcript, rowSystem)
+	if !ok {
+		t.Fatalf("picker theme save failure should append a transcript note, got rows %#v", next.transcript)
+	}
+	if !strings.Contains(row.text, "could not save theme preference") {
+		t.Fatalf("transcript note = %q, want the could-not-save note", row.text)
 	}
 }

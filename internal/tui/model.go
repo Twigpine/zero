@@ -2,11 +2,11 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -16,31 +16,32 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/doctor"
-	"github.com/Gitlawb/zero/internal/errhint"
-	"github.com/Gitlawb/zero/internal/lsp"
-	internalmcp "github.com/Gitlawb/zero/internal/mcp"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/notify"
-	"github.com/Gitlawb/zero/internal/peermsg"
-	"github.com/Gitlawb/zero/internal/providerhealth"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/providers"
-	"github.com/Gitlawb/zero/internal/providers/providerio"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/skills"
-	"github.com/Gitlawb/zero/internal/streamjson"
-	"github.com/Gitlawb/zero/internal/terminalpet"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/usage"
-	"github.com/Gitlawb/zero/internal/usercommands"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/doctor"
+	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/lsp"
+	internalmcp "github.com/Twigpine/zero/internal/mcp"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/notify"
+	"github.com/Twigpine/zero/internal/peermsg"
+	"github.com/Twigpine/zero/internal/providerhealth"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/skills"
+	"github.com/Twigpine/zero/internal/streamjson"
+	"github.com/Twigpine/zero/internal/terminalpet"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/usage"
+	"github.com/Twigpine/zero/internal/usercommands"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const tuiToolOutputLimit = 240
@@ -70,21 +71,26 @@ const dragEdgeScrollInterval = 70 * time.Millisecond
 const dragEdgeScrollStep = 1
 
 type model struct {
-	ctx                         context.Context
-	cwd                         string
-	appVersion                  string
-	userCommands                []usercommands.Command // file-sourced /commands (.zero/commands)
-	loadSkills                  func() []skills.Skill  // lazy installed-skills loader for /skills + /<skill-name>
-	userConfigPath              string
-	doctorUserConfigPath        string
-	projectConfigPath           string
-	gitBranch                   string
-	providerName                string
-	modelName                   string
-	modelCatalog                modelregistry.Registry
-	providerProfile             config.ProviderProfile
-	savedProviders              []config.ProviderProfile
-	provider                    zeroruntime.Provider
+	ctx                  context.Context
+	cwd                  string
+	appVersion           string
+	startupNotices       []string               // Options.StartupNotices, said again when a session is resumed
+	userCommands         []usercommands.Command // file-sourced /commands (.zero/commands)
+	loadSkills           func() []skills.Skill  // lazy installed-skills loader for /skills + /<skill-name>
+	userConfigPath       string
+	doctorUserConfigPath string
+	projectConfigPath    string
+	gitBranch            string
+	providerName         string
+	modelName            string
+	modelCatalog         modelregistry.Registry
+	providerProfile      config.ProviderProfile
+	savedProviders       []config.ProviderProfile
+	provider             zeroruntime.Provider
+	// allowEscalation mirrors Options.AllowEscalation: it gates the per-run model
+	// switchers, and the caller gates the escalate_model tool on the same flag.
+	allowEscalation             bool
+	modelRPM                    *zeroruntime.ModelRPMLimiter
 	newProvider                 func(config.ProviderProfile) (zeroruntime.Provider, error)
 	newTurnSessionProvider      func(config.ProviderProfile, zeroruntime.Provider) zeroruntime.TurnSessionProvider
 	probeProviderHealth         func(context.Context, providerhealth.Options) providerhealth.Result
@@ -137,8 +143,7 @@ type model struct {
 	prState                     PrState
 	prWatcherStop               func()
 	runtimeMessageSink          func(tea.Msg)
-	prepareRunCompletionWarning func()
-	runCompletionWarning        func() string
+	prepareRunCompletionWarning func(context.Context) func() string
 	agentOptions                agent.Options
 	notifier                    *notify.Notifier
 	permissionMode              agent.PermissionMode
@@ -146,9 +151,19 @@ type model struct {
 	// entered PermissionModePlan, so /plan off can restore it exactly (mirrors
 	// the execProfile displaced/applied pattern below).
 	permissionModeBeforePlan agent.PermissionMode
-	selfCorrectTests         bool
-	reasoningEffort          modelregistry.ReasoningEffort
-	serviceTier              string
+	// unsafeArmed means the last keypress was a shift+tab that offered unsafe
+	// mode, and the next one commits it. Unsafe turns permission prompts off
+	// entirely, so it is the one mode that must not be reachable by a single
+	// keypress landing on it.
+	//
+	// Cleared unconditionally at the top of the key handler and re-armed only by
+	// the shift+tab branch, so forgetting a path clears it rather than leaving it
+	// set. A stale flag would turn a later innocent shift+tab into a silent drop
+	// into unsafe, which is exactly the accident the arming exists to prevent.
+	unsafeArmed      bool
+	selfCorrectTests bool
+	reasoningEffort  modelregistry.ReasoningEffort
+	serviceTier      string
 	// Active execution profile (set by /profile; applies to the NEXT run).
 	// The displaced/applied pairs let a switch or /profile balanced restore
 	// exactly what the profile replaced while leaving later manual overrides
@@ -176,6 +191,7 @@ type model struct {
 	petPreview                    *terminalpet.Animation
 	petPreviewSlug                string
 	petPreviewError               string
+	petCatalogError               string
 	petPreviewLoading             bool
 	petPreviewSeq                 uint64
 	petPreviewCancel              context.CancelFunc
@@ -186,6 +202,8 @@ type model struct {
 	petClickAnimationIndex        int
 	petOutcome                    terminalpet.State
 	petOutcomeAt                  time.Time
+	petLastActiveAt               time.Time
+	petColorProfile               colorprofile.Profile
 	petLayoutRendering            bool
 	petPositionSet                bool
 	petPositionX                  int
@@ -212,16 +230,26 @@ type model struct {
 	keyBindings                   keyBindings
 	themeMode                     themeMode // palette preference: system (default) or named palette
 	hasDarkBg                     bool      // last terminal background-detection result, if one is delivered
-	userAgent                     string
-	compactRequests               int
-	compactInFlight               bool
-	compactFrame                  int
-	lastCompactResult             *CompactResult
-	lastCompactError              string
-	unpricedRequests              int
-	unpricedTokens                int
-	lastUsage                     usage.Normalized
-	lastUsageSeen                 bool
+	// notifyMode and notifyFocusMode track the user's in-session notify
+	// preference (from options.Notify, updated by /notify). The notifier built
+	// at startup is independent, so changes apply on the NEXT permission prompt.
+	notifyMode string
+	// notifyConfiguredMode holds the RAW configured mode ("" when the user
+	// never set one) so state output can label the effective default as
+	// "(default)" — mirroring the CLI's `mode: (default)` for the same state
+	// (maintainer review, PR #1001). Cleared once the user picks a mode.
+	notifyConfiguredMode string
+	notifyFocusMode      string
+	userAgent            string
+	compactRequests      int
+	compactInFlight      bool
+	compactFrame         int
+	lastCompactResult    *CompactResult
+	lastCompactError     string
+	unpricedRequests     int
+	unpricedTokens       int
+	lastUsage            usage.Normalized
+	lastUsageSeen        bool
 	// turnLatencySum / turnLatencyCount accumulate completed-run wall time so
 	// /context can show a rolling average turn latency (the "is it slow?" signal).
 	// Reset by /new.
@@ -250,6 +278,9 @@ type model struct {
 	composerSelection      composerSelectionState
 	dictation              dictationController
 	sttKeyPrompt           *sttKeyPromptState
+	terminalAttach         *terminalAttachState
+	terminalAutoAttach     *terminalAutoAttachState
+	terminalAttachSeen     map[int]bool
 	// plan holds the sticky plan panel state (steps, expansion, timings)
 	// synced from the update_plan tool. See plan_panel.go.
 	plan            planPanelState
@@ -330,7 +361,10 @@ type model struct {
 	// contaminate the new session's log with the old run's events. The
 	// agentResponseMsg handler persists each such run's session events (only) so
 	// the checkpoints stay referenced, then removes the id.
-	flushRunIDs     map[int]string
+	flushRunIDs map[int]string
+	// finishedAnswer is the answer of the active run once it has one and is only
+	// being checked for files it left behind (see agentAnswerMsg).
+	finishedAnswer  []transcriptRow
 	liveUsageCounts map[int]int
 	// swarmSessionMap maps a swarm task id to its member's durable child session
 	// id (carried up by swarm_collect's Meta), so the AGENTS sidebar rows can drill
@@ -418,7 +452,7 @@ type model struct {
 	// A []byte (not strings.Builder) because the model is copied by value on every
 	// Update, which would trip strings.Builder's copy check.
 	streamingText              []byte
-	streamingReasoning         string // live provider reasoning for the current segment
+	streamingReasoning         []byte // live provider reasoning for the current segment; []byte for the same O(1)-append reason as streamingText (see above) — read via streamingReasoningString()
 	streamingReasoningExpanded bool
 	// turnStreamedRunes accumulates every reasoning+answer rune streamed in the
 	// current turn so the working line can show a live, monotonic token estimate.
@@ -475,6 +509,9 @@ type model struct {
 	// rather than "/command" matches, so completion inserts a path token instead
 	// of replacing the whole input.
 	suggestionsAreFiles bool
+	// fileListTruncated is true when the "@file" list does not cover the whole
+	// project, so a search without a match can say so.
+	fileListTruncated bool
 	// suggestionsAreSpecialists is true when the overlay is showing leading
 	// "@specialist" matches; completion inserts "@name " and the submit path
 	// expands the mention into a Task-delegation directive (launchPrompt).
@@ -583,6 +620,11 @@ type model struct {
 	// with. Nil in production; used by tests to assert image threading without a
 	// real provider round-trip.
 	captureRunImages func([]zeroruntime.ImageBlock)
+
+	// captureRunSupportsVision, when set, is invoked with the vision-support
+	// predicate wired into the run's agent options. Nil in production; used by
+	// tests to assert snapshot isolation and discovery scoping.
+	captureRunSupportsVision func(func(string) bool)
 }
 
 type agentTextMsg struct {
@@ -658,10 +700,16 @@ type agentUsageMsg struct {
 }
 
 type agentResponseMsg struct {
-	runID         int
-	rows          []transcriptRow
-	usageEvents   []zeroruntime.Usage
+	runID       int
+	rows        []transcriptRow
+	usageEvents []zeroruntime.Usage
+	// usageModelID is the model in force when the run ended. usageModelIDs is
+	// the model in force when each usageEvents entry fired: a mid-run
+	// escalation changes it partway through the run, and billing the events
+	// before the switch to the escalated model would be as wrong as billing
+	// the ones after it to the starting model. Read through usageModelIDAt.
 	usageModelID  string
+	usageModelIDs []string
 	sessionEvents []pendingSessionEvent
 	specReview    *pendingSpecReviewPrompt
 	err           error
@@ -672,11 +720,23 @@ type agentResponseMsg struct {
 	// ttft is time-to-first-token for the turn (0 when nothing streamed — a
 	// tool-only or errored turn). Set only on the success path.
 	ttft time.Duration
+	// completionWarning is the notice about files the run left behind, or "".
+	completionWarning string
+}
+
+// usageModelIDAt is the model in force when usageEvents[index] fired. The
+// per-event record wins; usageModelID is the fallback for a message built
+// without one, which is what every constructor before escalation produced.
+func (msg agentResponseMsg) usageModelIDAt(index int) string {
+	if index < len(msg.usageModelIDs) && msg.usageModelIDs[index] != "" {
+		return msg.usageModelIDs[index]
+	}
+	return msg.usageModelID
 }
 
 type peerMessageMsg struct {
 	message peermsg.InboundMessage
-	admit   chan<- bool
+	admit   *peerAdmitGate
 }
 
 type peerStatusMsg struct{ event peermsg.StatusEvent }
@@ -694,9 +754,35 @@ type peerReceiptErrorMsg struct{ err error }
 
 type peerApprovalExpiredMsg struct{ messageID string }
 
+// isPeerDelivery reports whether msg is cross-session peer traffic: every
+// peer*Msg type declared above, and nothing else.
+//
+// The list is closed on purpose and a test reads this file to keep it honest. A
+// new peer message type that is not added here fails
+// TestEveryPeerMessageTypeEndsTheFullAutoOffer by name, because the thing this
+// decides (see updateModel) is a permission boundary, and a type that was merely
+// forgotten would keep a full-auto offer alive across traffic the user was
+// looking at.
+func isPeerDelivery(msg tea.Msg) bool {
+	switch msg.(type) {
+	case peerMessageMsg, peerStatusMsg, peerHeldReleasedMsg, peerDecisionMsg,
+		peerRuntimeErrorMsg, peerReceiptErrorMsg, peerApprovalExpiredMsg:
+		return true
+	}
+	return false
+}
+
 type agentRowMsg struct {
 	runID int
 	row   transcriptRow
+}
+
+// agentAnswerMsg carries the final answer of a run, and the notices below it, that
+// is only being checked for files it left behind. The run ends with its
+// agentResponseMsg as always; this one is for a cancel in between.
+type agentAnswerMsg struct {
+	runID int
+	rows  []transcriptRow
 }
 
 // planUpdateMsg carries a snapshot of plan items from the update_plan tool
@@ -739,6 +825,13 @@ type specialistCompleteMsg struct {
 	childSessionID string
 	status         specialistStatus
 	errorMsg       string
+}
+
+// unknownScopeMutationMsg carries the completion of a suppressed tool result
+// (e.g. TaskOutput) that may have mutated workspace files without reporting the
+// affected paths. It triggers the conservative file-view refresh.
+type unknownScopeMutationMsg struct {
+	runID int
 }
 
 // swarmSessionsMsg carries swarm task_id -> member session_id pairs (from
@@ -821,6 +914,11 @@ type permissionRequestMsg struct {
 type pendingPermissionPrompt struct {
 	request agent.PermissionRequest
 	decide  func(agent.PermissionDecision)
+	// decideCmd is the Update-safe alternative to decide for prompts the TUI
+	// itself raises: decide forwards through runtimeMessageSink, which blocks on
+	// the program's unbuffered message channel when called from Update, so these
+	// prompts return a command that yields the follow-up message instead.
+	decideCmd func(agent.PermissionDecision) tea.Cmd
 	// cursor is the highlighted option index (into permissionOptions): 0 is the
 	// resting approval choice. Moved by ↑/↓/Tab; confirmed by Enter or a click.
 	// Hotkeys resolve the matching request-provided option directly.
@@ -876,6 +974,22 @@ type tuiAgentRunOptions struct {
 	specDraft             bool
 }
 
+// effectiveTUINotifyMode returns the notification mode the TUI should use. An
+// empty/unconfigured mode falls back to the TUI's own effective default
+// ("both": terminal bell + OSC-9 desktop notification) so the needs-input
+// alert works for new users without requiring them to hand-edit config.json.
+// The default lives HERE, deliberately not in config.Resolve: the resolver is
+// shared with headless `zero exec`, which must stay byte-silent when
+// unconfigured (maintainer review, PR #1001). The /notify command persists
+// explicit choices; blank stays blank on disk.
+func effectiveTUINotifyMode(mode string) notify.Mode {
+	m := notify.Mode(strings.TrimSpace(mode))
+	if m == "" {
+		return notify.ModeBoth
+	}
+	return m
+}
+
 func newModel(ctx context.Context, options Options) model {
 	if ctx == nil {
 		ctx = context.Background()
@@ -927,6 +1041,14 @@ func newModel(ctx context.Context, options Options) model {
 	if permissionMode == "" {
 		permissionMode = agent.PermissionModeAuto
 	}
+	// Normalized HERE, not only inside agent.Run. The TUI makes its own
+	// mode-specific decisions before the run starts, and it tests for the
+	// canonical PermissionModeFullAuto. An entry point handed the accepted legacy
+	// "unsafe" spelling therefore rejected ! shell escapes, published a prompting
+	// peer identity and chose low self-correction, while agent.Run normalized the
+	// very same run to full-auto. One value, two behaviours, decided by which
+	// layer looked at it.
+	permissionMode = agent.NormalizePermissionMode(permissionMode)
 
 	input := textinput.New()
 	input.Prompt = "❯ "
@@ -947,7 +1069,7 @@ func newModel(ctx context.Context, options Options) model {
 	runSpinner.Spinner.FPS = activeAnimationFrameInterval
 
 	notifier := notify.New(os.Stderr, notify.Config{
-		Mode:      notify.Mode(strings.TrimSpace(options.Notify.Mode)),
+		Mode:      effectiveTUINotifyMode(options.Notify.Mode),
 		FocusMode: notify.FocusMode(strings.TrimSpace(options.Notify.FocusMode)),
 	})
 	// Opt-in webhook fan-out (ZERO_NOTIFY_WEBHOOK_URL). Delivery failures stay
@@ -962,6 +1084,7 @@ func newModel(ctx context.Context, options Options) model {
 		ctx:                         ctx,
 		cwd:                         cwd,
 		appVersion:                  strings.TrimSpace(options.Version),
+		startupNotices:              options.StartupNotices,
 		swarmDoneAt:                 map[string]time.Time{},
 		userCommands:                loadedUserCommands,
 		loadSkills:                  options.LoadSkills,
@@ -999,6 +1122,8 @@ func newModel(ctx context.Context, options Options) model {
 		mcpCommand:                  options.MCPCommand,
 		sandboxSetupCommand:         options.SandboxSetupCommand,
 		agentOptions:                options.AgentOptions,
+		allowEscalation:             options.AllowEscalation,
+		modelRPM:                    options.ModelRPM,
 		sessionCompactor:            options.SessionCompactor,
 		runtimeMessageSink:          options.RuntimeMessageSink,
 		permissionMode:              permissionMode,
@@ -1009,6 +1134,9 @@ func newModel(ctx context.Context, options Options) model {
 		keyBindings:                 resolvedKeyBindings,
 		themeMode:                   resolveThemeMode(options.Theme, os.Getenv("ZERO_THEME"), options.SavedTheme),
 		hasDarkBg:                   true,
+		notifyMode:                  string(effectiveTUINotifyMode(options.Notify.Mode)),
+		notifyConfiguredMode:        strings.TrimSpace(options.Notify.Mode),
+		notifyFocusMode:             strings.TrimSpace(options.Notify.FocusMode),
 		userAgent:                   options.UserAgent,
 		usageTracker:                usageTracker,
 		transcript:                  initialTranscript(),
@@ -1019,7 +1147,6 @@ func newModel(ctx context.Context, options Options) model {
 		input:                       input,
 		spinner:                     runSpinner,
 		prepareRunCompletionWarning: options.PrepareRunCompletionWarning,
-		runCompletionWarning:        options.RunCompletionWarning,
 		now:                         time.Now,
 		notifier:                    notifier,
 		altScreen:                   options.AltScreen,
@@ -1042,6 +1169,7 @@ func newModel(ctx context.Context, options Options) model {
 				if entry, entryErr := m.petClient.InstalledEntry(m.petID); entryErr == nil {
 					m.petName = entry.Label()
 				}
+				m.greetWithPet()
 			}
 		}
 	}
@@ -1072,7 +1200,26 @@ func newModel(ctx context.Context, options Options) model {
 	for _, warning := range keyBindingWarnings {
 		m = m.appendSystemNotice(warning)
 	}
+	m.transcript = m.withStartupNotices(m.transcript)
 	return m
+}
+
+// withStartupNotices appends the session's startup notices to rows as system
+// rows, in order, skipping blank ones so a caller can pass one unconditionally.
+//
+// EVERY SESSION THIS PROCESS OPENS IS TOLD. The notices describe the sandbox
+// every session here runs under, so they open the first session, and they come
+// back when /new or /resume rebuilds the transcript for another one; both
+// started from an empty transcript and dropped them. Rewind, compaction and
+// /clear stay in the same session and keep the notice in the scrollback above
+// their divider. Reported by CodeRabbit.
+func (m model) withStartupNotices(rows []transcriptRow) []transcriptRow {
+	for _, notice := range m.startupNotices {
+		if strings.TrimSpace(notice) != "" {
+			rows = appendRow(rows, rowSystem, notice)
+		}
+	}
+	return rows
 }
 
 func (m model) doctorOptions(connectivity bool) doctor.Options {
@@ -1225,7 +1372,7 @@ func (m *model) stopPRWatcher() {
 func (m model) noBlockingModal() bool {
 	return m.pendingPermission == nil && m.pendingAskUser == nil && m.pendingSpecReview == nil &&
 		m.providerWizard == nil && m.mcpAddWizard == nil && m.mcpManager == nil && m.picker == nil &&
-		m.sttKeyPrompt == nil && m.renamePrompt == nil
+		m.sttKeyPrompt == nil && m.renamePrompt == nil && m.terminalAttach == nil
 }
 
 func (m model) quit() (tea.Model, tea.Cmd) {
@@ -1355,13 +1502,38 @@ func batchCommands(cmds ...tea.Cmd) tea.Cmd {
 }
 
 func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var resizeCmd tea.Cmd
 	if size, ok := msg.(tea.WindowSizeMsg); ok {
-		m = m.resizeBTWParent(size)
+		m, resizeCmd = m.resizeBTWParent(size)
 	}
 	if next, cmd, routed := m.routeBTWParentMessage(msg); routed {
-		return next, cmd
+		return next, batchCommands(cmd, resizeCmd)
+	}
+	// CROSS-SESSION TRAFFIC ENDS A FULL-AUTO OFFER. BTW parent deliveries
+	// are handled by the router above. Peer deliveries continue here.
+	//
+	// The offer is valid only until the next user-visible input transition,
+	// whatever delivers it (see sttPartialMsg below). Paste, blur, mouse, the
+	// clipboard and dictation all honoured that; peer delivery did not. A peer
+	// message raises an approval prompt or lands in the inbox, a held message is
+	// released after a mode sync, a status line or a peer error is appended to the
+	// transcript, an approval expires and its prompt goes away. Each of those
+	// changes what the user is looking at, so shift+tab, then peer traffic, then
+	// ctrl+g entered full-auto with the confirmation several events behind them.
+	//
+	// Cleared HERE, for the whole family at the dispatch boundary, rather than in
+	// the three handlers the report named. Those were the ones that reproduced;
+	// the decision, expiry and error deliveries are the same kind of transition
+	// and were armed the same way, and a rule written per handler is a rule the
+	// next handler forgets. Reported by @jatmn.
+	if isPeerDelivery(msg) {
+		m.unsafeArmed = false
 	}
 	switch msg := msg.(type) {
+	case fileViewLoadedMsg:
+		return m.handleFileViewLoaded(msg)
+	case fileViewRevalidatedMsg:
+		return m.handleFileViewRevalidated(msg)
 	case uv.CellSizeEvent:
 		if msg.Width > 0 && msg.Height > 0 {
 			m.petCellPixelWidth = msg.Width
@@ -1370,8 +1542,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case peerMessageMsg:
 		admitted := m.canAcceptPeerMessage(msg.message)
-		if msg.admit != nil {
-			msg.admit <- admitted
+		// claim is the admission decision. Once the timeout has refused the
+		// sender, claim fails and this message must not run: the queue still
+		// holds it, but the service has already reported DeliveryRefused.
+		if msg.admit != nil && !msg.admit.claim(admitted) {
+			return m, nil
 		}
 		if !admitted {
 			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowError, text: "Dropped peer message because the inbound queue is full."})
@@ -1424,9 +1599,20 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.hasDarkBg = msg.IsDark()
 		if m.themeMode != themeSystem {
 			applyTheme(m.themeMode, m.hasDarkBg)
+			if m.fileView.active && m.fileView.mode == fileViewFull {
+				return m.startFileViewLoadCmd(m.chatColumnWidth())
+			}
 		}
 		return m, nil
 	case tea.MouseMsg:
+		// Any mouse event is input the user meant, so it answers a pending
+		// full-auto offer with "not now" before anything else looks at it.
+		m = m.cancelUnsafeOfferOnMouse(msg)
+		// Attached to a live terminal: the overlay owns the viewport, so mouse
+		// events go nowhere rather than hitting transcript selection below.
+		if m.terminalAttach != nil {
+			return m, nil
+		}
 		if m.setup.visible {
 			return m.handleSetupMouse(msg)
 		}
@@ -1488,6 +1674,19 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case providerManagerCleanupMsg:
 		return m.applyProviderManagerCleanup(msg)
 	case clipboardReadMsg:
+		// DEFERRED INPUT IS STILL INPUT, and it cancels the offer exactly as a
+		// synchronous paste does. tea.PasteMsg below clears the arm for this
+		// reason, but a right-click paste does not arrive that way: it starts
+		// pasteFromClipboardCmd, the OS clipboard read takes time, and Shift+Tab
+		// can reach the full-auto offer while it is in flight. The result then
+		// lands here, inserts text through routePaste, and left the arm alive, so
+		// an ordinary ctrl+g afterwards silently entered full-auto with the user
+		// several actions past the confirmation they were offered.
+		//
+		// Cleared before the branches rather than inside them, because a failed
+		// read and an empty-clipboard image probe are both still the completion
+		// of an input action the user started.
+		m.unsafeArmed = false
 		// Result of a right-click paste. Insert on success; surface a brief
 		// status if the clipboard couldn't be read (e.g. no clipboard utility on
 		// a remote session). An empty clipboard is a silent no-op.
@@ -1505,6 +1704,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.routePaste(msg.content)
 	case clipboardImageMsg:
+		// Same rule as clipboardReadMsg: this is the tail of a paste the user
+		// started, arriving late. Attaching an image is input.
+		m.unsafeArmed = false
 		if msg.err != nil {
 			return m.appendImageNotice("Clipboard image read failed: " + msg.err.Error()), nil
 		}
@@ -1513,6 +1715,16 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.attachClipboardImage(msg.data, msg.mediaType), nil
 	case tea.PasteMsg:
+		// A paste is input the user meant, so it answers the pending full-auto
+		// offer with "not now" exactly as any other key does. Without this the
+		// offer stays live across the paste and an unrelated ctrl+g afterwards
+		// silently enters full-auto.
+		m.unsafeArmed = false
+		// While attached to a live terminal, a paste forwards verbatim to the
+		// PTY stdin — never into the composer or transcript.
+		if m.terminalAttach != nil {
+			return m.handleTerminalAttachPaste(msg.Content)
+		}
 		// A paste into the cloud-STT key prompt fills the key (the common way to
 		// enter an API key), not the composer.
 		if m.sttKeyPrompt != nil {
@@ -1523,8 +1735,26 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dictationStartedMsg:
 		return m.handleDictationStarted(msg)
 	case dictationTranscribedMsg:
+		// Transcribed speech is committed into the composer, so it is deferred
+		// input on the same rule as the clipboard deliveries above. Starting
+		// dictation is a keypress and already clears the arm; this covers the
+		// delivery that lands afterwards.
+		m.unsafeArmed = false
 		return m.handleDictationTranscribed(msg)
 	case sttPartialMsg:
+		// A STREAMING PARTIAL IS AN INPUT TRANSITION TOO, and the note above about
+		// starting dictation being a keypress does not cover it. The offer can be
+		// armed AFTER dictation is already running: shift+tab offers full-auto,
+		// the next partial rewrites the composer, and active dictation is not a
+		// blocking modal, so an ordinary ctrl+g still confirmed. The user is
+		// several actions past the confirmation by then.
+		//
+		// Cleared at the dispatch boundary rather than inside
+		// handleDictationPartial, so a future partial-delivery path inherits the
+		// rule instead of having to remember it. The rule is not "these particular
+		// message types": an offer is valid only until the next user-visible input
+		// transition, whatever delivers it.
+		m.unsafeArmed = false
 		return m.handleDictationPartial(msg), nil
 	case sttDownloadProgressMsg:
 		return m.handleDictationDownloadProgress(msg), nil
@@ -1545,6 +1775,20 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleVoiceCaptureRelease()
 		}
 		return m, nil
+	case terminalAttachTickMsg:
+		return m.refreshTerminalAttach()
+	case interactiveExecStartMsg:
+		if msg.runID != m.activeRunID {
+			return m, nil
+		}
+		m.terminalAutoAttach = &terminalAutoAttachState{
+			runID:    msg.runID,
+			known:    msg.known,
+			deadline: m.now().Add(terminalAutoAttachTimeout),
+		}
+		return m, terminalAutoAttachTickCmd(msg.runID)
+	case terminalAutoAttachTickMsg:
+		return m.pollTerminalAutoAttach(msg)
 	case tea.KeyPressMsg:
 		if m.petDragActive {
 			pixelDrag := m.petPixelDrag
@@ -1568,9 +1812,19 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.burstCount = 0
 		}
 		m.lastKeyTime = now
+		m.petLastActiveAt = now
 		if !keyIs(msg, tea.KeyEnter) {
 			m.lastCharTime = now
 		}
+		// Disarm unsafe mode for EVERY keypress, before any branch can return,
+		// and let only the shift+tab branch below re-arm from this local. The
+		// inversion is deliberate: clearing in each of the many paths that should
+		// cancel would mean a missed one leaves the flag set, and a stale flag
+		// turns a later innocent shift+tab into a silent drop into unsafe. This
+		// way a path nobody thought about cancels the arm, which is the harmless
+		// direction to be wrong in.
+		unsafeWasArmed := m.unsafeArmed
+		m.unsafeArmed = false
 		// Enter the solid-while-typing state right away: only composerBlinkMsg
 		// evaluates the typing threshold, so if the blink phase had just hidden
 		// the caret, the typed character would render caret-less for up to a
@@ -1583,6 +1837,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// input) until Enter saves or Esc cancels.
 		if m.sttKeyPrompt != nil {
 			return m.handleSTTKeyPromptKey(msg)
+		}
+		// Attached to a live terminal session: keystrokes (including Ctrl+C,
+		// which maps to 0x03 for the process) go to the PTY until Esc detaches.
+		if m.terminalAttach != nil {
+			return m.handleTerminalAttachKey(msg)
 		}
 		if m.renamePrompt != nil {
 			return m.handleSessionRenameKey(msg)
@@ -1650,6 +1909,19 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.runDetailsOpen:
 			if keyIs(msg, tea.KeyEsc) || m.keyMatch(m.keyBindings.toggleSidebar, msg, func(tea.KeyMsg) bool { return keyCtrl(msg, 'b') }) {
 				m.runDetailsOpen = false
+				return m, nil
+			}
+			// Enter drills into the selected FILES row only while Run details is
+			// the overlay on screen, the same gate mouse picks use. The flag can
+			// outlive the visible overlay (e.g. a click entered a subchat).
+			if keyIs(msg, tea.KeyEnter) && m.selectedFile != "" && m.runDetailsVisible() {
+				layout := m.runDetailsLayout(m.runDetailsInnerWidth())
+				for _, h := range layout.fileHits {
+					if h.path == m.selectedFile {
+						return m.selectFile(m.selectedFile)
+					}
+				}
+				return m, nil
 			}
 			return m, nil
 		case m.keyMatch(m.keyBindings.toggleDetailed, msg, func(tea.KeyMsg) bool { return keyCtrl(msg, 'o') }):
@@ -1659,9 +1931,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// (so mid-sentence typing is never hijacked) and no modal is up (so a
 			// permission prompt / ask-user / wizard keeps its own key handling).
 			if keyText(msg) == "f" {
-				return m.setFileViewMode(fileViewFull), nil
+				return m.setFileViewMode(fileViewFull)
 			}
-			return m.setFileViewMode(fileViewDiff), nil
+			return m.setFileViewMode(fileViewDiff)
 		case m.keyMatch(m.keyBindings.toggleMouse, msg, func(tea.KeyMsg) bool { return keyCtrl(msg, 'e') }) && canFireComposerGatedToggle(m.keyBindings.toggleMouse, defaultToggleMouseChord, m.composerValue() == ""):
 			// Release/recapture the mouse so the user can drag-select and copy text
 			// natively (mouse capture otherwise intercepts terminal selection). The
@@ -1894,13 +2166,39 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.pendingAskUser != nil {
 				return m.moveAskUserTab(-1), nil
 			}
-			// shift+tab toggles the permission mode between Auto and Ask (Unsafe
-			// is intentionally not reachable by a casual keypress — see
-			// nextPermissionMode), but only when nothing modal is up: a permission
-			// prompt, ask_user questionnaire, or open picker all take precedence
-			// and let the key fall through to their own handlers below.
+			// shift+tab cycles the permission mode, but only when nothing modal is
+			// up: a permission prompt, ask_user questionnaire, or open picker all
+			// take precedence and let the key fall through to their own handlers.
+			//
+			// Unsafe is in the cycle but takes two presses to reach, because it
+			// turns permission prompts off entirely. See advancePermissionMode.
 			if m.noBlockingModal() {
-				m.permissionMode = nextPermissionMode(m.permissionMode)
+				m.permissionMode, m.unsafeArmed = advancePermissionMode(m.permissionMode, unsafeWasArmed)
+				// An offer the footer cannot show is not an offer. Raising it
+				// anyway would leave a truncated chip and a live confirmation
+				// nobody was asked for. Clearing the arm and staying on Ask
+				// made the next press offer again, so Shift+Tab never returned
+				// to Auto. Treat the hidden offer as declined: land on Auto
+				// and do not arm. Wide layouts still show the offer and wait
+				// for the next press.
+				if m.unsafeArmed && !m.offerKeyVisible() {
+					m.unsafeArmed = false
+					m.permissionMode = agent.PermissionModeAuto
+				}
+				// The peer record carries the permission class, so it has to be
+				// resynced wherever the mode changes. This branch and the ctrl+g
+				// confirm below are now two such places, not one.
+				m = m.syncPeerIdentity()
+				return m, nil
+			}
+		case keyCtrl(msg, 'g') && m.offerConfirmable(unsafeWasArmed):
+			// Confirms an unsafe offer raised by the shift+tab immediately before
+			// this. Guarded on unsafeWasArmed in the case itself rather than inside
+			// the body, so without a live offer this key is not consumed at all and
+			// falls through to whatever would normally handle it. That is what
+			// keeps ctrl+g from being a standalone shortcut into unsafe mode.
+			if m.noBlockingModal() {
+				m.permissionMode, _ = confirmUnsafePermissionMode(m.permissionMode, unsafeWasArmed)
 				m = m.syncPeerIdentity()
 				return m, nil
 			}
@@ -2231,6 +2529,16 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.BlurMsg:
+		// A focus loss ends the offer, for the same reason a paste or a click does:
+		// the offer is only valid for the keypress immediately after it, and leaving
+		// the terminal is a context switch, not that keypress. Without this, the
+		// sequence shift+tab, away, back, ctrl+g enters full-auto with no live
+		// offer in front of it and silently turns permission prompts off.
+		//
+		// Cleared here because a BlurMsg never reaches the tea.KeyPressMsg
+		// handler, so the keypress-wide reset that cancels the offer for every
+		// other key never runs for it.
+		m.unsafeArmed = false
 		var petMouseCmd tea.Cmd
 		if m.petDragActive {
 			pixelDrag := m.petPixelDrag
@@ -2334,7 +2642,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.runID != m.activeRunID {
 			return m, nil
 		}
-		m.streamingReasoning += msg.delta
+		m.streamingReasoning = append(m.streamingReasoning, msg.delta...)
 		m.turnStreamedRunes += utf8.RuneCountInString(msg.delta)
 		// Reasoning IS live provider output, so refresh the activity clock — else the
 		// quiet-generation hint can wrongly read "still generating…" mid-think.
@@ -2421,6 +2729,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resizeFreePetPosition(m.width, m.height, msg.Width, msg.Height)
 		m.width = msg.Width
 		m.height = msg.Height
+		// A live offer whose key the new width can no longer show is withdrawn
+		// rather than left confirmable behind a truncated chip.
+		if m.unsafeArmed && !m.offerKeyVisible() {
+			m.unsafeArmed = false
+		}
 		if msg.Width < runDetailsMinWidth {
 			m.runDetailsOpen = false
 		}
@@ -2437,6 +2750,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Size the composer so long input scrolls horizontally with the cursor
 		// visible instead of being clipped invisibly past the right edge.
 		m.input.SetWidth(maxInt(20, chatWidth(msg.Width)-14))
+		// An attached terminal fills the viewport, so the PTY tracks the
+		// live size instead of a fixed default.
+		m = m.resizeAttachedTerminalPTY()
 		// The title bar prints once into native scrollback when the inline
 		// renderer is active. In alt-screen mode it stays pinned inside View.
 		if !m.altScreen && !m.headerPrinted && msg.Width > 0 {
@@ -2445,7 +2761,12 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// A resumed/idle session may already hold agents; keep their short lifecycle
 		// fade alive. No-op when the loop is already running or nothing animates.
-		return m, m.ensureSpinnerTick()
+		if m.fileView.active && m.fileView.mode == fileViewFull {
+			var cmd tea.Cmd
+			m, cmd = m.startFileViewLoadCmd(m.chatColumnWidth())
+			return m, batchCommands(m.ensureSpinnerTick(), cmd, resizeCmd)
+		}
+		return m, batchCommands(m.ensureSpinnerTick(), resizeCmd)
 	case permissionRequestMsg:
 		// The agent goroutine that raised this request is BLOCKED waiting on the
 		// decision callback, so every branch below must resolve it exactly once —
@@ -2546,7 +2867,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 						continue
 					}
 					var usageRows []transcriptRow
-					m, usageRows = m.recordUsageEvent(msg.usageModelID, event)
+					m, usageRows = m.recordUsageEvent(msg.usageModelIDAt(index), event)
 					for _, row := range usageRows {
 						m.transcript = appendTranscriptRow(m.transcript, row)
 					}
@@ -2575,16 +2896,19 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.exiting && len(m.flushRunIDs) == 0 {
 					return m.quit()
 				}
+				// The cancelled run kept going until it finished, and agentRowMsg
+				// ignored its late tool results because the run is no longer active.
+				// A write that completed in that window reported nothing, so give an
+				// open file view the conservative unknown-scope refresh.
+				return m.invalidateFileViewForUnknownMutation()
 			}
 			return m, nil
 		}
 		m.clearStreamingToolCall() // active run finished — drop any lingering "writing" block
-		if msg.err != nil {
-			m.petOutcome = terminalpet.Failed
-		} else {
-			m.petOutcome = terminalpet.Review
-		}
-		m.petOutcomeAt = m.now()
+		finishedAt := m.now()
+		m.petOutcome = m.petTurnOutcome(msg.err, finishedAt)
+		m.petOutcomeAt = finishedAt
+		m.petLastActiveAt = finishedAt
 		m.pending = false
 		m = m.disarmCancelConfirmation() // the run finished on its own — nothing left to confirm cancelling
 		// A newline-triggered redraw deferred by the stream-clear throttle
@@ -2612,6 +2936,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runCancel = nil
 		m.activeRunID = 0
+		m.finishedAnswer = nil
+		m.terminalAutoAttach = nil
 		m.plan.frozenAt = m.now() // freeze the plan clock while idle (no run in flight)
 		// A fully successful turn means the task is done. Weaker models often
 		// forget the final update_plan, leaving the panel stuck mid-progress;
@@ -2633,7 +2959,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				continue
 			}
 			var usageRows []transcriptRow
-			m, usageRows = m.recordUsageEvent(msg.usageModelID, event)
+			m, usageRows = m.recordUsageEvent(msg.usageModelIDAt(index), event)
 			for _, row := range usageRows {
 				m.transcript = appendTranscriptRow(m.transcript, row)
 			}
@@ -2646,7 +2972,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		for _, row := range msg.rows {
 			if row.kind == rowReasoning {
-				m.streamingReasoning = ""
+				m.streamingReasoning = nil
 				m.streamingReasoningExpanded = false
 			}
 			m.transcript = appendTranscriptRow(m.transcript, row)
@@ -2655,7 +2981,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// A failed turn has no final answer row to supersede the streamed
 			// text the user already watched — keep the partial answer instead of
 			// letting it vanish from history.
-			if row, ok := reasoningTranscriptRow("", msg.runID, m.streamingReasoning); ok {
+			if row, ok := reasoningTranscriptRow("", msg.runID, m.streamingReasoningString()); ok {
 				m.transcript = appendTranscriptRow(m.transcript, row)
 			}
 			if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
@@ -2674,13 +3000,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				turnElapsed: msg.turnElapsed,
 			})
 		}
-		if m.runCompletionWarning != nil {
-			if notice := strings.TrimSpace(m.runCompletionWarning()); notice != "" {
-				m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
-			}
+		if notice := strings.TrimSpace(msg.completionWarning); notice != "" {
+			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
 		}
 		m.streamingText = nil
-		m.streamingReasoning = ""
+		m.streamingReasoning = nil
 		m.streamingReasoningExpanded = false
 		if msg.goalAware {
 			m = m.reconcileGoalAfterRun(msg.usageEvents, msg.err)
@@ -2722,6 +3046,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// complete once the turn settles.
 		var sweepCmd tea.Cmd
 		m, sweepCmd = m.maybeGitSweep()
+		// The sweep is a no-op outside a git workspace, so an open full-file view
+		// still needs the conservative invalidation to pick up mutations whose
+		// paths were never reported (e.g. a hidden TaskOutput success).
+		var fileRefreshCmd tea.Cmd
+		m, fileRefreshCmd = m.invalidateFileViewForUnknownMutation()
 		// If this run was a loop iteration, advance that loop (schedule its next wake
 		// or stop it). Done before launchQueuedMessageIfReady so a user's queued prompt
 		// still wins the immediate re-launch; the loop fires on the next idle tick.
@@ -2753,7 +3082,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.goalAware && !hadQueuedMessage && peerCmd == nil && next.pendingPermission == nil && msg.specReview == nil {
 			next, goalCmd = next.launchGoalContinuationIfReady()
 		}
-		return next, tea.Batch(pendingClearCmd, titleCmd, recapCmd, sweepCmd, queuedCmd, peerCmd, peerApprovalCmd, loopTickCmd, goalCmd)
+		return next, tea.Batch(pendingClearCmd, titleCmd, recapCmd, sweepCmd, fileRefreshCmd, queuedCmd, peerCmd, peerApprovalCmd, loopTickCmd, goalCmd)
 	case sessionTitleGeneratedMsg:
 		return m.handleSessionTitleGenerated(msg)
 	case recapIdleMsg:
@@ -2781,6 +3110,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.lastCompactResult = &msg.result
 		m = m.setCompactStatusRow(m.compactText(true))
+		if msg.hasSessionSnapshot {
+			return m.refreshFileViewMarkers()
+		}
 		return m, nil
 	case planUpdateMsg:
 		if msg.runID != m.activeRunID {
@@ -2859,7 +3191,13 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.transcript = appendTranscriptRow(m.transcript, cardRow)
 		}
-		return m, nil
+		// A specialist (Task) works in a separate workspace-visible process and
+		// its successful result is suppressed from the transcript, so this is the
+		// only boundary that sees the mutation. Conservatively invalidate the open
+		// snapshot: the child may have changed files without a path report.
+		var refresh tea.Cmd
+		m, refresh = m.invalidateFileViewForUnknownMutation()
+		return m, refresh
 	case specialistProgressMsg:
 		if msg.runID != m.activeRunID {
 			return m, nil
@@ -2871,12 +3209,17 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
 		return m, nil
+	case agentAnswerMsg:
+		if msg.runID == m.activeRunID {
+			m.finishedAnswer = msg.rows
+		}
+		return m, nil
 	case agentRowMsg:
 		if msg.runID != m.activeRunID {
 			return m, nil
 		}
 		if msg.row.kind == rowReasoning {
-			m.streamingReasoning = ""
+			m.streamingReasoning = nil
 			m.streamingReasoningExpanded = false
 		}
 		// A tool call ends the current streamed text segment. The segment is the
@@ -2884,9 +3227,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// non-final assistant row so it stays in history instead of silently
 		// vanishing when the tool card replaces the interim block.
 		if msg.row.kind == rowToolCall {
-			if row, ok := reasoningTranscriptRow("", msg.runID, m.streamingReasoning); ok {
+			if row, ok := reasoningTranscriptRow("", msg.runID, m.streamingReasoningString()); ok {
 				m.transcript = appendTranscriptRow(m.transcript, row)
-				m.streamingReasoning = ""
+				m.streamingReasoning = nil
 				m.streamingReasoningExpanded = false
 			}
 			if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
@@ -2914,10 +3257,65 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// A finished command tool may have mutated files git can see but no
 		// changedFiles reports (npm create, heredoc writes, subagent edits) —
 		// re-sweep so the FILES sidebar picks them up mid-turn.
-		if msg.row.kind == rowToolResult && isPlanCommandTool(msg.row.tool) {
-			var sweep tea.Cmd
-			m, sweep = m.maybeGitSweep()
-			return m, sweep
+		if msg.row.kind == rowToolResult {
+			var loadCmds []tea.Cmd
+			invalidated := false
+			selfNeedsRefresh := false
+			for _, p := range msg.row.changedFiles {
+				invalidated = true
+				target := p
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(m.cwd, target)
+				}
+				rev := defaultFileViewCache.invalidatePath(target)
+				if m.fileView.active && (p == m.fileView.path || target == m.fileView.path) {
+					m.fileView.requiredSourceRev = rev
+					if m.fileView.mode == fileViewFull {
+						selfNeedsRefresh = true
+					}
+				}
+			}
+			// A tool that can mutate files outside exact ChangedFiles (command
+			// tools, terminal sessions, swarm status/collect, or results with
+			// aggregated directory summaries) must also run the conservative
+			// unknown-scope refresh even when exact paths were reported.
+			unknownScope := isPlanCommandTool(msg.row.tool) ||
+				toolResultMayMutateUnknownScope(msg.row.tool) ||
+				len(msg.row.changeSummaries) > 0
+			if unknownScope {
+				var sweep tea.Cmd
+				m, sweep = m.maybeGitSweep()
+				if sweep != nil {
+					loadCmds = append(loadCmds, sweep)
+				}
+				var refresh tea.Cmd
+				m, refresh = m.invalidateFileViewForUnknownMutation()
+				if refresh != nil {
+					loadCmds = append(loadCmds, refresh)
+				}
+				selfNeedsRefresh = false
+			}
+			if selfNeedsRefresh {
+				var cmd tea.Cmd
+				m, cmd = m.startFileViewRefreshCmd(m.chatColumnWidth())
+				if cmd != nil {
+					loadCmds = append(loadCmds, cmd)
+				}
+			}
+			// The handler above only reloads the surface that received the result.
+			// A side mutation must also wake the hidden parent when that parent is
+			// showing the same path; the reverse direction is recovered after the
+			// parent message is routed. Neither wait depends on a git sweep.
+			if invalidated && !unknownScope {
+				var peerCmd tea.Cmd
+				m, peerCmd = m.refreshHiddenParentFileView()
+				if peerCmd != nil {
+					loadCmds = append(loadCmds, peerCmd)
+				}
+			}
+			if len(loadCmds) > 0 {
+				return m, batchCommands(loadCmds...)
+			}
 		}
 		return m, nil
 	case swarmSessionsMsg:
@@ -2933,6 +3331,13 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case unknownScopeMutationMsg:
+		// A suppressed mutating result (TaskOutput) completed. Its success row is
+		// hidden, so trigger the conservative refresh on the owning surface.
+		if msg.runID != m.activeRunID {
+			return m, nil
+		}
+		return m.invalidateFileViewForUnknownMutation()
 	case doctorCommandResultMsg:
 		if msg.id == 0 || msg.id == m.doctorCommandSeq {
 			m.doctorInFlight = false
@@ -2950,7 +3355,13 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.prState = msg.state
 		return m, nil
 	case gitSweepMsg:
-		return m.handleGitSweepMsg(msg), nil
+		m = m.handleGitSweepMsg(msg)
+		// The swept list is cumulative since the baseline, so it says nothing
+		// about what changed since the open snapshot, and each live sweep starts
+		// beside tool-result, turn-end, or BTW-return handling that already
+		// reloads or rechecks the open view. Revalidate the open view's content
+		// rather than force a second reload.
+		return m.revalidateFileView()
 	case prWatcherStartedMsg:
 		if msg.stop == nil {
 			return m, nil
@@ -2962,7 +3373,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case bashResultMsg:
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: msg.output})
-		return m, nil
+		// invalidateFileViewForUnknownMutation schedules startFileViewRefreshCmd when fileView is active
+		return m.invalidateFileViewForUnknownMutation()
 	case providerModelsDiscoveredMsg:
 		return m.applyProviderModelsDiscovered(msg), nil
 	case setupModelsDiscoveredMsg:
@@ -2973,6 +3385,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applySetupOAuthDeviceCode(msg)
 	case modelPickerModelsDiscoveredMsg:
 		return m.applyModelPickerModelsDiscovered(msg), nil
+	case tea.ColorProfileMsg:
+		m.petColorProfile = msg.Profile
+		return m, nil
 	case petCatalogLoadedMsg:
 		return m.applyPetCatalog(msg)
 	case petPreviewDebounceMsg:
@@ -3115,8 +3530,11 @@ func (m model) transcriptView() string {
 	mcpOverlay := m.mcpManagerOverlay(width)
 	pickerOverlay := m.pickerOverlay(width)
 	sttKeyOverlay := m.sttKeyPromptOverlay(width)
+	terminalAttachOverlay := m.terminalAttachOverlay(width)
 	viewportOverlay := ""
 	switch {
+	case terminalAttachOverlay != "":
+		viewportOverlay = terminalAttachOverlay
 	case sttKeyOverlay != "":
 		viewportOverlay = sttKeyOverlay
 	case helpOverlayContent != "":
@@ -3184,6 +3602,13 @@ func (m model) pinnedTitleBar(width int) string {
 
 func (m model) footerView(width int) string {
 	var footer strings.Builder
+	// An attached terminal owns the keyboard and the viewport; the composer is
+	// inert, so like the ask_user and permission modals only the status line
+	// renders. Frame math routes through footerView, so this also shrinks the
+	// footer rect the overlay's row budget is derived from.
+	if m.terminalAttach != nil {
+		return m.footerStatusLine(width)
+	}
 	if m.renamePrompt != nil {
 		footer.WriteString(m.sessionRenamePromptView(width))
 		footer.WriteString("\n")
@@ -3213,27 +3638,29 @@ func (m model) footerView(width int) string {
 	// a faint idle affordance — discoverable key hints on the left, a jump-to-bottom
 	// cue on the right when scrolled up. Always one line (blank when nothing shows),
 	// so the footer height is unchanged.
+	// A docked text companion stands beside these rows, so they end before it.
+	lineWidth := width - m.petTextReservedColumns(width)
 	if copyStatus := strings.TrimSpace(m.copyStatus); copyStatus != "" {
-		footer.WriteString(rightAlignedLine(zeroTheme.ink.Render(copyStatus), width))
-	} else if notice := m.transientNoticeLine(width); notice != "" {
+		footer.WriteString(rightAlignedLine(zeroTheme.ink.Render(copyStatus), lineWidth))
+	} else if notice := m.transientNoticeLine(lineWidth); notice != "" {
 		footer.WriteString(notice)
 	} else if recap := strings.TrimSpace(m.idleRecap); recap != "" {
-		footer.WriteString(fitStyledLine("  "+zeroTheme.faint.Render("※ "+recap), width))
+		footer.WriteString(fitStyledLine("  "+zeroTheme.faint.Render("※ "+recap), lineWidth))
 	} else if left, right := m.composerIdleHint(), m.jumpToBottomHint(); left != "" || right != "" {
-		footer.WriteString(fitStyledLine(joinHeaderLine("  "+left, right, width), width))
+		footer.WriteString(fitStyledLine(joinHeaderLine("  "+left, right, lineWidth), lineWidth))
 	}
 	footer.WriteString("\n")
 	// A message typed while a run is active is queued for the next turn; show its
 	// preview directly ABOVE the input box (not below), so it reads as "waiting to
 	// send" sitting on top of what you're currently typing.
-	if queued := renderQueuedMessagePreview(m.queuedMessage, width); queued != "" {
+	if queued := renderQueuedMessagePreview(m.queuedMessage, lineWidth); queued != "" {
 		footer.WriteString(queued)
 		footer.WriteString("\n")
 	}
 	footer.WriteString(m.composerBox(width))
 	footer.WriteString("\n")
 	footer.WriteString(m.footerStatusLine(width))
-	return footer.String()
+	return m.petTextShelf(footer.String())
 }
 
 // composerIdleHint returns a faint one-line key-shortcut hint shown above the
@@ -3588,6 +4015,16 @@ func (m model) scrollChat(delta int) model {
 	if !m.altScreen || delta == 0 {
 		return m
 	}
+	// A pending full-file reload renders a one-line placeholder whose geometry
+	// cannot represent the reader's position. Apply the delta to the pending
+	// intent against the last completed body instead, so a Page Down, arrow, or
+	// wheel during the reload is not discarded by the placeholder's zero height.
+	if m.fileView.active && m.fileView.mode == fileViewFull && m.fileView.loading {
+		maxOffset := maxInt(0, m.fileView.completedBodyLines-m.chatViewportHeight())
+		m.fileView.preservedScrollOffset = clampInt(m.fileView.preservedScrollOffset+delta, 0, maxOffset)
+		m.chatScrollOffset = m.fileView.preservedScrollOffset
+		return m
+	}
 	viewport, ok := m.chatTranscriptViewport()
 	if !ok {
 		return m
@@ -3595,6 +4032,28 @@ func (m model) scrollChat(delta int) model {
 	m.chatScrollOffset = viewport.scroll(delta).offset
 	if m.chatScrollOffset == 0 {
 		m.chatBodyLines = 0
+	}
+	return m
+}
+
+// chatViewportHeight returns the height of the transcript body viewport, or 0
+// when it cannot be measured. It lets pending-scroll math run against the last
+// completed body even while the visible body is the loading placeholder.
+func (m model) chatViewportHeight() int {
+	viewport, ok := m.chatTranscriptViewport()
+	if !ok {
+		return 0
+	}
+	return viewport.height
+}
+
+// resetChatScrollToBottom snaps the viewport to the tail for a real submission
+// and, if a full-file reload is pending, records the same intent so completion
+// cannot restore the reader's pre-submission position.
+func (m model) resetChatScrollToBottom() model {
+	m.chatScrollOffset = 0
+	if m.fileView.loading {
+		m.fileView.preservedScrollOffset = 0
 	}
 	return m
 }
@@ -3633,6 +4092,16 @@ func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
 // so the absolute view holds; at the bottom (offset 0) it follows normally. Only the
 // scrolled-up path renders the body, so the common case stays cheap.
 func (m model) syncChatScroll() model {
+	// A pending full-file reload temporarily renders a one-line loading
+	// placeholder. Measuring it would clamp the reader's offset to 0 and lose
+	// their place, so hold the pending intent — which scroll actions and prompt
+	// submission keep up to date — until handleFileViewLoaded reconciles it
+	// against the real body.
+	if m.altScreen && m.fileView.active && m.fileView.mode == fileViewFull &&
+		m.fileView.loading && m.fileView.preservedScrollOffset > 0 {
+		m.chatScrollOffset = m.fileView.preservedScrollOffset
+		return m
+	}
 	if !m.altScreen || m.chatScrollOffset <= 0 {
 		// At the bottom (or inline mode): follow the tail; reset the pin baseline.
 		m.chatBodyLines = 0
@@ -3682,8 +4151,16 @@ func (m model) liveReasoningBodyCap() int {
 }
 
 func (m model) interimBlock(width int) string {
+	return m.interimBlockWithReasoning(width, m.streamingReasoningString())
+}
+
+// interimBlockWithReasoning renders the live interim block from an already
+// converted reasoning string, so a render pass that also builds the streaming
+// reasoning's selectable lines converts the accumulated bytes once per frame
+// instead of once per consumer.
+func (m model) interimBlockWithReasoning(width int, reasoningRaw string) string {
 	text := strings.TrimRight(m.streamingTextString(), "\n")
-	reasoning := strings.TrimRight(m.streamingReasoning, "\n")
+	reasoning := strings.TrimRight(reasoningRaw, "\n")
 	blocks := []string{}
 	if strings.TrimSpace(reasoning) != "" {
 		blocks = append(blocks, renderReasoningBlock(reasoning, m.streamingReasoningExpanded, width, true, 0, m.liveReasoningBodyCap()))
@@ -3778,7 +4255,7 @@ func (m model) activeToolCall() (transcriptRow, bool) {
 	if !m.pending || m.activeRunID == 0 {
 		return transcriptRow{}, false
 	}
-	var resolved map[string]struct{}
+	var resolved map[rowKey]struct{}
 	for i, scanned := len(m.transcript)-1, 0; i >= 0 && scanned < activeToolCallScanLimit; i, scanned = i-1, scanned+1 {
 		row := m.transcript[i]
 		if row.runID != m.activeRunID || row.id == "" {
@@ -3788,7 +4265,7 @@ func (m model) activeToolCall() (transcriptRow, bool) {
 		switch row.kind {
 		case rowToolResult:
 			if resolved == nil {
-				resolved = make(map[string]struct{})
+				resolved = make(map[rowKey]struct{})
 			}
 			resolved[key] = struct{}{}
 		case rowToolCall:
@@ -3906,20 +4383,36 @@ func formatWorkingElapsed(d time.Duration) string {
 // stream as a dimmed preview so a long "Thinking" phase shows live, changing
 // content instead of a static header. Each line shows its TAIL (the most recent
 // text) so a single continuously-growing reasoning line still visibly moves as
-// tokens arrive. Returns nil when there is no reasoning text.
+// tokens arrive. Only the tail is ever shown, so it scans backwards from the end
+// instead of splitting the whole (continuously growing) string on every frame.
+// Returns nil when there is no reasoning text.
 func reasoningPreviewLines(reasoning string, width int) []string {
-	var lines []string
-	for _, raw := range strings.Split(strings.TrimSpace(reasoning), "\n") {
-		if t := strings.TrimSpace(raw); t != "" {
-			lines = append(lines, t)
+	// Collect up to the last 2 non-blank lines, walking backwards from the end.
+	var tail [2]string
+	count := 0
+	rest := reasoning
+	for count < 2 {
+		end := len(rest)
+		for end > 0 && rest[end-1] == '\n' {
+			end--
 		}
+		if end == 0 {
+			break
+		}
+		lineStart := strings.LastIndexByte(rest[:end], '\n') + 1
+		if t := strings.TrimSpace(rest[lineStart:end]); t != "" {
+			tail[1-count] = t
+			count++
+		}
+		if lineStart == 0 {
+			break
+		}
+		rest = rest[:lineStart-1]
 	}
-	if len(lines) == 0 {
+	if count == 0 {
 		return nil
 	}
-	if len(lines) > 2 {
-		lines = lines[len(lines)-2:]
-	}
+	lines := tail[2-count:]
 	avail := width - 2
 	if avail < 8 {
 		avail = 8
@@ -3933,16 +4426,37 @@ func reasoningPreviewLines(reasoning string, width int) []string {
 
 // previewTail returns the last `width` runes of s, prefixed with "…" when text
 // was dropped, so a streaming preview shows the newest content. s is plain text
-// (reasoning deltas carry no ANSI), so rune counting is a safe width proxy.
+// (reasoning deltas carry no ANSI), so rune counting is a safe width proxy. It
+// decodes only the last `width` runes instead of converting the whole line,
+// because a single growing reasoning line is re-previewed on every frame.
 func previewTail(s string, width int) string {
-	runes := []rune(s)
-	if width <= 0 || len(runes) <= width {
+	if width <= 0 || s == "" {
 		return s
 	}
 	if width == 1 {
-		return string(runes[len(runes)-1:])
+		_, size := utf8.DecodeLastRuneInString(s)
+		return s[len(s)-size:]
 	}
-	return "…" + string(runes[len(runes)-(width-1):])
+	// Walk back at most `width` runes, remembering where the last width-1 runes
+	// start. If fewer than width runes exist, nothing was dropped; if exactly
+	// width exist, the original whole-line return still applies. Only when a
+	// width+1-th rune exists do we truncate and prefix "…".
+	i := len(s)
+	cut := len(s)
+	for consumed := 0; i > 0 && consumed < width; consumed++ {
+		_, size := utf8.DecodeLastRuneInString(s[:i])
+		i -= size
+		if consumed == width-2 {
+			cut = i
+		}
+	}
+	if i == 0 {
+		return s
+	}
+	// Re-encode through []rune so invalid UTF-8 bytes in the tail become
+	// replacement characters, matching the whole-string rune conversion this
+	// truncation replaced.
+	return "…" + string([]rune(s[cut:]))
 }
 
 func (m model) appendStreamingCursor(lines []string, width int) []string {
@@ -4202,7 +4716,7 @@ func (m model) moveComposerVisualCursor(direction int) (model, bool) {
 	}
 	previews := validComposerPastePreviews(state, m.composerPastePreviews)
 	displayState := composerDisplayStateForPastePreviews(state, previews)
-	segments := composerWrappedVisualLines(input, displayState, maxInt(1, width-4))
+	segments := composerWrappedVisualLines(input, displayState, m.composerInnerWidth(width))
 	if len(segments) <= 1 {
 		return m, false
 	}
@@ -4297,13 +4811,21 @@ func commandArgumentHintForInput(value string) string {
 	return commandRequiredInputHint(command.name)
 }
 
+// composerInnerWidth is the width the composer wraps its text at: the box
+// less its borders and padding, and less the columns a docked companion
+// takes. Drawing, mouse hit-testing and Up/Down movement must all use it, or
+// a click or arrow lands on a different wrapped row than the one drawn.
+func (m model) composerInnerWidth(width int) int {
+	return maxInt(1, width-m.petComposerReservedColumns(width)-4)
+}
+
 func (m model) composerBox(width int) string {
 	if width < 8 {
 		return fitStyledLine(m.composerLine(width), width)
 	}
 	reserved := m.petComposerReservedColumns(width)
 	boxWidth := width - reserved
-	innerWidth := maxInt(1, boxWidth-4)
+	innerWidth := m.composerInnerWidth(width)
 	content := m.composerLine(innerWidth)
 	lines := strings.Split(content, "\n")
 	rightPad := strings.Repeat(" ", reserved)
@@ -4398,11 +4920,13 @@ func (m model) resolvePermissionWithReason(decision permissionDecision, reason s
 		return m, nil
 	}
 
+	resolved := agent.PermissionDecision{Action: decision, Reason: reason}
 	if pending.decide != nil {
-		pending.decide(agent.PermissionDecision{
-			Action: decision,
-			Reason: reason,
-		})
+		pending.decide(resolved)
+	}
+	var decideCmd tea.Cmd
+	if pending.decideCmd != nil {
+		decideCmd = pending.decideCmd(resolved)
 	}
 	m.pendingPermission = nil
 	// Time spent at the prompt is user wait, not provider silence. Restart the
@@ -4412,9 +4936,10 @@ func (m model) resolvePermissionWithReason(decision permissionDecision, reason s
 	if pending.request.ToolName == peerPermissionToolName {
 		// Receipt delivery completes asynchronously. That completion advances
 		// the peer queue after this prompt is fully settled.
-		return m, nil
+		return m, decideCmd
 	}
-	return m.openNextPeerApproval()
+	next, cmd := m.openNextPeerApproval()
+	return next, tea.Batch(decideCmd, cmd)
 }
 
 func permissionDecisionReason(decision permissionDecision) string {
@@ -4464,19 +4989,20 @@ func (m model) choosePicker() (tea.Model, tea.Cmd) {
 	case pickerModel:
 		previousProvider, previousModel := m.providerName, m.modelName
 		text := ""
-		owner := strings.TrimSpace(item.OwnerProvider)
-		_, ownerIsSavedProvider := m.savedProviderByName(owner)
-		if owner != "" && !strings.EqualFold(owner, strings.TrimSpace(m.providerName)) && ownerIsSavedProvider {
+		var switchPersistErr error
+		// The row's owner label is derived from the same decision, so it always
+		// names the provider used here.
+		if owner := m.modelPickerSwitchOwner(item); owner != "" {
 			// A model from another saved provider: switch provider + model together.
-			m, text, _, cmd = m.switchProviderModel(owner, item.Value)
+			m, text, _, cmd, switchPersistErr = m.switchProviderModel(owner, item.Value)
 		} else {
-			// OwnerProvider is blank, matches the active provider, or (registry-fallback
-			// / stale-history rows) doesn't resolve to any saved provider: apply against
-			// the active provider instead of attempting an unresolvable provider switch.
-			m, text = m.handleModelCommand(item.Value)
+			// Apply against the active provider instead of attempting an
+			// unresolvable provider switch.
+			m, text, switchPersistErr = m.handleModelCommand(item.Value)
 		}
 		if m.providerName != previousProvider || m.modelName != previousModel {
-			return m.showTransientNoticeInline(m.modelAppliedNotice(), transientNoticeSuccess), cmd
+			notice, tone := m.modelAppliedNoticeFor(switchPersistErr)
+			return m.showTransientNoticeInline(notice, tone), cmd
 		}
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
 	case pickerEffort:
@@ -4494,6 +5020,9 @@ func (m model) choosePicker() (tea.Model, tea.Cmd) {
 		m, text = m.handleResumeCommand(item.Value)
 		if text != "" {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
+		}
+		if text == "" {
+			m, cmd = m.refreshFileViewMarkers()
 		}
 	case pickerSkill:
 		// Fill the composer with "/name " so the user adds their request before
@@ -4520,9 +5049,28 @@ func (m model) choosePicker() (tea.Model, tea.Cmd) {
 		// local preview and never changes the active palette.
 		text := ""
 		m, text = m.handleThemeCommand(item.Value)
-		if validThemeMode(item.Value) && !strings.Contains(text, "could not save theme preference") {
-			return m.showTransientNotice(m.themeAppliedNotice(), transientNoticeSuccess)
+		var loadCmd tea.Cmd
+		if m.fileView.active && m.fileView.mode == fileViewFull {
+			m, loadCmd = m.startFileViewLoadCmd(m.chatColumnWidth())
 		}
+		if validThemeMode(item.Value) && !strings.Contains(text, "could not save theme preference") {
+			next, noticeCmd := m.showTransientNotice(m.themeAppliedNotice(), transientNoticeSuccess)
+			if loadCmd != nil {
+				return next, tea.Batch(noticeCmd, loadCmd)
+			}
+			return next, noticeCmd
+		}
+		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
+		if loadCmd != nil {
+			return m, loadCmd
+		}
+	case pickerNotify:
+		// The picker item's Value is "<mode> <focus>"; reusing the text handler
+		// keeps validation, persistence, and the user-facing message in one
+		// place. There is no live preview for notify, so no follow-up command
+		// is needed here.
+		text := ""
+		m, text = m.handleNotifyCommand(item.Value)
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
 	}
 	return m, cmd
@@ -4591,9 +5139,10 @@ func (m model) handleSubmit() (tea.Model, tea.Cmd) {
 	m.clearSuggestions()
 	// Snap the viewport back to the bottom for a real submission, but not for an
 	// empty Enter (a no-op) — that would yank the user away from wherever they
-	// had scrolled without anything actually being submitted.
+	// had scrolled without anything actually being submitted. A pending file
+	// reload records the same intent so its completion cannot undo the reset.
 	if command.kind != commandEmpty {
-		m.chatScrollOffset = 0
+		m = m.resetChatScrollToBottom()
 	}
 
 	return m.dispatchCommand(command)
@@ -4652,7 +5201,9 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		if m.loopActive() {
 			m = m.appendLoopSystem(m.loopFooterSummary() + " still running — /loop stop all to end them.")
 		}
-		return m, nil
+		var clearCmd tea.Cmd
+		m, clearCmd = m.refreshFileViewMarkers()
+		return m, clearCmd
 	case commandNew:
 		// A fresh session mid-run would strand the in-flight turn's events; make the
 		// user cancel first. Idle, /new saves the current session (already on disk)
@@ -4661,7 +5212,10 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: "A run is in progress. Press Esc to cancel it first, then /new."})
 			return m, nil
 		}
-		return m.startNewSession(), nil
+		next := m.startNewSession()
+		var newCmd tea.Cmd
+		next, newCmd = next.refreshFileViewMarkers()
+		return next, newCmd
 	case commandBTW:
 		return m.handleBTWCommand(command.text)
 	case commandLoop:
@@ -4717,6 +5271,8 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 	case commandStop:
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.stopBackgroundTerminalsText(command.text)})
 		return m, nil
+	case commandAttach:
+		return m.attachTerminalCommand(command.text)
 	case commandSandboxSetup:
 		return m.startSandboxSetupCommand(command.text)
 	case commandProvider:
@@ -4750,9 +5306,13 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		}
 		previousProvider, previousModel := m.providerName, m.modelName
 		text := ""
-		m, text = m.handleModelCommand(command.text)
+		var persistErr error
+		m, text, persistErr = m.handleModelCommand(command.text)
 		if m.providerName != previousProvider || m.modelName != previousModel {
-			return m.showTransientNoticeInline(m.modelAppliedNotice(), transientNoticeSuccess), nil
+			// The status text this branch drops is the only other place the failure
+			// appears, so the typed command needs the qualifier as much as the picker.
+			notice, tone := m.modelAppliedNoticeFor(persistErr)
+			return m.showTransientNoticeInline(notice, tone), nil
 		}
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
 		return m, nil
@@ -4817,7 +5377,11 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		} else if text != "" {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
 		}
-		return m, nil
+		var resumeCmd tea.Cmd
+		if text == "" {
+			m, resumeCmd = m.refreshFileViewMarkers()
+		}
+		return m, resumeCmd
 	case commandRename:
 		if title := strings.TrimSpace(command.text); title != "" {
 			return m.renameActiveSession(title), nil
@@ -4837,9 +5401,10 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		return m.toggleDetailedTranscript(), nil
 	case commandRewind:
 		text := ""
-		m, text = m.handleRewindCommand(command.text)
+		var rewindCmd tea.Cmd
+		m, text, rewindCmd = m.handleRewindCommand(command.text)
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
-		return m, nil
+		return m, rewindCmd
 	case commandEffort:
 		if strings.TrimSpace(command.text) == "" {
 			if m.pending {
@@ -4927,9 +5492,32 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		}
 		text := ""
 		m, text = m.handleThemeCommand(command.text)
-		if validThemeMode(command.text) && !strings.Contains(text, "could not save theme preference") {
-			return m.showTransientNotice(m.themeAppliedNotice(), transientNoticeSuccess)
+		var loadCmd tea.Cmd
+		if m.fileView.active && m.fileView.mode == fileViewFull {
+			m, loadCmd = m.startFileViewLoadCmd(m.chatColumnWidth())
 		}
+		if validThemeMode(command.text) && !strings.Contains(text, "could not save theme preference") {
+			next, noticeCmd := m.showTransientNotice(m.themeAppliedNotice(), transientNoticeSuccess)
+			if loadCmd != nil {
+				return next, tea.Batch(noticeCmd, loadCmd)
+			}
+			return next, noticeCmd
+		}
+		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
+		if loadCmd != nil {
+			return m, loadCmd
+		}
+		return m, nil
+	case commandNotify:
+		// Bare `/notify` opens the popup picker so the user can pick mode + focus
+		// with arrow keys, matching /model and /theme. An explicit
+		// `/notify off|bell|notify|both [unfocused|always]` runs the text handler.
+		if strings.TrimSpace(command.text) == "" {
+			m.picker = m.newNotifyPicker()
+			return m, nil
+		}
+		text := ""
+		m, text = m.handleNotifyCommand(command.text)
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
 		return m, nil
 	case commandImage:
@@ -4965,10 +5553,10 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		// the explicit unsafe permission mode. In auto/ask mode it is not executed;
 		// the user is told how to enable it. This keeps a sandbox-bypassing exec
 		// from running without a deliberate safety posture.
-		if m.permissionMode != agent.PermissionModeUnsafe {
+		if m.permissionMode != agent.PermissionModeFullAuto {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{
 				kind: actionAppendSystem,
-				text: "Shell escape (!) is disabled in " + string(m.permissionMode) + " mode — it bypasses the sandbox. Relaunch with --skip-permissions-unsafe to run shell commands directly.",
+				text: "Shell escape (!) is disabled in " + string(m.permissionMode) + " mode — it bypasses the sandbox. Press shift+tab to full-auto (then ctrl+g to confirm), or relaunch with --full-auto.",
 			})
 			return m, nil
 		}
@@ -5055,7 +5643,7 @@ func (m model) executeSlash(input string) (tea.Model, tea.Cmd) {
 	}
 	m.rememberInput(input)
 	m.clearSuggestions()
-	m.chatScrollOffset = 0
+	m = m.resetChatScrollToBottom()
 	return m.dispatchCommand(command)
 }
 
@@ -5209,11 +5797,9 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 // turnStartedAt previously dropped the elapsed timer on spec-mode runs.
 func (m model) beginRun(cancel context.CancelFunc) model {
 	m = m.cancelIdleRecap()
-	if m.prepareRunCompletionWarning != nil {
-		m.prepareRunCompletionWarning()
-	}
 	m.runID++
 	m.activeRunID = m.runID
+	m.terminalAutoAttach = nil
 	m.runCancel = cancel
 	m.pending = true
 	// Clear per-run tracking state so stale specialists and plans from the
@@ -5228,6 +5814,7 @@ func (m model) beginRun(cancel context.CancelFunc) model {
 	m.runDetailsOpen = false
 	m.turnStartedAt = m.now()
 	m.turnTimer = newActiveTurnTimer(m.turnStartedAt)
+	m.petLastActiveAt = m.turnStartedAt
 	m.lastStreamActivity = m.turnStartedAt
 	m.turnStreamedRunes = 0
 	m.spinnerTicking = true
@@ -5341,10 +5928,16 @@ func (m *model) cancelRun() {
 		// A cancelled run must terminate visibly in the transcript: first the
 		// partial streamed answer (if any), then the cancellation marker — the
 		// session log gets the same marker below.
-		if row, ok := reasoningTranscriptRow("", m.activeRunID, m.streamingReasoning); ok {
+		if row, ok := reasoningTranscriptRow("", m.activeRunID, m.streamingReasoningString()); ok {
 			m.transcript = appendTranscriptRow(m.transcript, row)
 		}
-		if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
+		// A run that already has its answer shows that instead: it holds all of the
+		// streamed text, and also exists when nothing was streamed.
+		if len(m.finishedAnswer) > 0 {
+			for _, row := range m.finishedAnswer {
+				m.transcript = appendTranscriptRow(m.transcript, row)
+			}
+		} else if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
 			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowAssistant, text: text})
 		}
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: "Run cancelled."})
@@ -5371,6 +5964,8 @@ func (m *model) cancelRun() {
 	m.pending = false
 	m.runCancel = nil
 	m.activeRunID = 0
+	m.finishedAnswer = nil
+	m.terminalAutoAttach = nil
 	m.cancelConfirmActive = false // whatever path got here, there's nothing left to confirm cancelling
 	m.plan.frozenAt = m.now()     // freeze the plan clock while idle (no run in flight)
 	m.pendingPermission = nil
@@ -5378,7 +5973,7 @@ func (m *model) cancelRun() {
 	// The interim block renders streamingText live; a cancelled run's partial
 	// answer must not leak into (and concatenate with) the next turn's stream.
 	m.streamingText = nil
-	m.streamingReasoning = ""
+	m.streamingReasoning = nil
 	m.streamingReasoningExpanded = false
 	// Hard-stop the fade and drop the per-line age map. The next turn's
 	// first agentTextMsg will seed a fresh lineAges slice and restart
@@ -5395,7 +5990,7 @@ func (m model) runAgent(runID int, runCtx context.Context, prompt string, images
 // while restrictive modes only surface the failure. Mirrors exec's --auto levels.
 func selfCorrectAutonomyForMode(mode agent.PermissionMode) string {
 	switch mode {
-	case agent.PermissionModeUnsafe:
+	case agent.PermissionModeFullAuto:
 		return "high"
 	case agent.PermissionModeAuto:
 		return "medium"
@@ -5405,10 +6000,58 @@ func selfCorrectAutonomyForMode(mode agent.PermissionMode) string {
 }
 
 func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt string, images []zeroruntime.ImageBlock, runOptions tuiAgentRunOptions) tea.Cmd {
-	return func() tea.Msg {
+	var activeDiscovered []providermodeldiscovery.Model
+	if models, ok := m.discoveredModelsForActiveRoute(); ok {
+		activeDiscovered = make([]providermodeldiscovery.Model, len(models))
+		for i, dm := range models {
+			copied := dm
+			if len(dm.InputModalities) > 0 {
+				copied.InputModalities = append([]string{}, dm.InputModalities...)
+			}
+			activeDiscovered[i] = copied
+		}
+	}
+	catalog := m.modelCatalog
+
+	return func() (msg tea.Msg) {
 		started := m.now()
 		if m.turnTimer != nil {
 			m.turnTimer.start(started)
+		}
+		// awaitStartingState has to be called before the run does anything that can
+		// change files, so that nothing it changes ends up in its own starting state.
+		awaitStartingState := func() {}
+		if m.prepareRunCompletionWarning != nil {
+			// This can take a while in a large repository, so the model request goes
+			// out meanwhile. The state stays with this run: a cancelled run that is
+			// still winding down cannot replace the one the next run compares against.
+			var completionWarning func() string
+			recorded := make(chan struct{})
+			go func() {
+				defer close(recorded)
+				completionWarning = m.prepareRunCompletionWarning(runCtx)
+			}()
+			awaitStartingState = func() { <-recorded }
+			defer func() {
+				response, ok := msg.(agentResponseMsg)
+				if !ok || runCtx.Err() != nil {
+					return
+				}
+				m.sendFinishedAnswer(runID, response.rows)
+				awaitStartingState()
+				if runCtx.Err() == nil {
+					response.completionWarning = completionWarning()
+				}
+				// The turn stays open during the check, so the time it settles on
+				// has to include it.
+				response.turnElapsed = m.activeTurnElapsed(started)
+				for index := range response.rows {
+					if response.rows[index].final {
+						response.rows[index].turnElapsed = response.turnElapsed
+					}
+				}
+				msg = response
+			}()
 		}
 		// firstTokenElapsed is stamped from the pause-aware turn timer when the
 		// first reasoning or text token streams, so TTFT and total elapsed use
@@ -5427,11 +6070,17 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		usageEvents := []zeroruntime.Usage{}
 		sessionEvents := []pendingSessionEvent{}
 		usageModelID := m.modelName
+		// usageModelIDs records, per usage event, the model in force when it
+		// fired; the escalation switcher reassigns usageModelID mid-run.
+		usageModelIDs := []string{}
 		var specReview *pendingSpecReviewPrompt
 		if m.awaitToolReadiness != nil {
 			m.awaitToolReadiness(runCtx)
 		}
 		options := m.agentOptions
+		if options.Hooks.HasHooks() {
+			awaitStartingState()
+		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
 			sessions.IsResumableKind(m.activeSession.SessionKind)
@@ -5495,6 +6144,46 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		// switch instead of keeping the original model's window.
 		options.ContextWindowFor = func(modelID string) int {
 			return modelregistry.AgentContextWindow(m.modelContextWindow(modelID))
+		}
+		// And make that switch reachable, when the operator asked for it. The
+		// consequences of an escalation were already handled here (the window
+		// above, and the summarizer resolved against the active profile) while
+		// nothing on this surface could cause one: escalate_model was registered
+		// only by exec.
+		//
+		// BUILT FROM THE ACTIVE PROFILE, NOT THE STARTUP ONE. A TUI session can
+		// change models with /model, so escalating from the profile captured at
+		// launch would switch from whatever the session began with rather than
+		// from what is in force now, and would carry that stale profile's base URL
+		// and credential with it. m.providerProfile tracks the switches, which is
+		// why this is built per turn rather than once in the caller.
+		if m.allowEscalation {
+			options.ModelSwitcher, options.ModelSessionSwitcher = providers.EscalationSwitchers(
+				m.providerProfile, m.provider, m.newProvider,
+				// Usage attribution follows the switch, as exec reassigns its
+				// currentModel: every usage event after a real escalation is billed
+				// to the escalated model, not the one the run started on.
+				func(modelID string) { usageModelID = modelID },
+				providers.Options{ModelRPM: m.modelRPM},
+			)
+		}
+		options.SupportsVision = func(modelID string) bool {
+			trimmed := strings.TrimSpace(modelID)
+			if trimmed == "" {
+				return false
+			}
+			if len(activeDiscovered) > 0 {
+				if supported, ok := discoveredVisionSupport(activeDiscovered, trimmed); ok {
+					return supported
+				}
+			}
+			if entry, known := catalog.Resolve(trimmed); known {
+				return entry.Supports(modelregistry.ModelCapabilityVision)
+			}
+			return modelregistry.SupportsVision(catalog, trimmed)
+		}
+		if m.captureRunSupportsVision != nil {
+			m.captureRunSupportsVision(options.SupportsVision)
 		}
 
 		// Post-edit self-correction is on by default in the TUI but kept FAST: it
@@ -5686,6 +6375,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 
 		onToolCall := options.OnToolCall
 		options.OnToolCall = func(call agent.ToolCall) {
+			if options.Registry.Capabilities(call.Name).Effect != tools.EffectReadOnly {
+				awaitStartingState()
+			}
 			flushReasoning(m.now())
 			toolCalls++
 			callSeq[call.ID]++
@@ -5710,6 +6402,18 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			// live status. The child session ID is not known yet (it's created
 			// inside the executor), so we use the tool call ID as a temporary
 			// key and reconcile on the result.
+			// A tty exec_command wants the attach overlay: the session registers
+			// with the process manager inside the tool's Run, so the update loop
+			// polls for it on a tick.
+			if call.Name == tools.ExecCommandToolName && execCallWantsTTY(call.Arguments) && m.runtimeMessageSink != nil {
+				known := map[int]bool{}
+				if controller, ok := m.execSessionController(); ok {
+					for _, session := range controller.ExecSessions() {
+						known[session.ID] = true
+					}
+				}
+				m.runtimeMessageSink(interactiveExecStartMsg{runID: runID, known: known})
+			}
 			if call.Name == "Task" {
 				name, desc := parseTaskCallArgs(call.Arguments)
 				if m.runtimeMessageSink != nil {
@@ -5737,11 +6441,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			// them is flushed at end-of-run AND on cancel (flushRunIDs), so the blobs
 			// never stay orphaned — see its contract in internal/sessions.
 			if m.sessionStore != nil && m.activeSession.SessionID != "" {
-				var args map[string]any
-				if call.Arguments != "" {
-					_ = json.Unmarshal([]byte(call.Arguments), &args)
-				}
-				if targets := tools.MutationTargets(m.cwd, call.Name, args); len(targets) > 0 {
+				if targets := agent.CheckpointTargets(m.cwd, options.Registry, call); len(targets) > 0 {
 					if payload, ok := m.sessionStore.SnapshotForCheckpoint(m.activeSession.SessionID, m.cwd, call.Name, targets); ok {
 						sessionEvents = append(sessionEvents, pendingSessionEvent{
 							Type:    sessions.EventSessionCheckpoint,
@@ -5791,6 +6491,11 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			if !toolResultCardSuppressedInTranscript(result.Name, result.Status) {
 				rows = append(rows, row)
 				m.sendAgentRow(runID, row)
+			} else if result.Name != "Task" && toolResultMayMutateUnknownScope(result.Name) && m.runtimeMessageSink != nil {
+				// A hidden successful mutating result (TaskOutput) still needs the
+				// conservative refresh; Task completion carries it via
+				// specialistCompleteMsg.
+				m.runtimeMessageSink(unknownScopeMutationMsg{runID: runID})
 			}
 			// Keep the latest plan state in sync for run details and step drill-in.
 			if result.Name == "update_plan" && m.registry != nil {
@@ -5861,9 +6566,20 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		onUsage := options.OnUsage
 		options.OnUsage = func(event zeroruntime.Usage) {
 			usageEvents = append(usageEvents, event)
+			usageModelIDs = append(usageModelIDs, usageModelID)
+			payload := usage.EventUsagePayload(event)
+			// AND ON THE PERSISTED EVENT TOO, not only the in-memory record: the
+			// report reconstructs cost from the payload, falling back to the
+			// session-wide model, so an escalated run would be priced entirely at
+			// the model it started on. Written only under escalation, which is the
+			// only way the model in force can change mid-run, matching what exec
+			// records under the same flag.
+			if m.allowEscalation {
+				payload["model"] = usageModelID
+			}
 			sessionEvents = append(sessionEvents, pendingSessionEvent{
 				Type:    sessions.EventUsage,
-				Payload: usage.EventUsagePayload(event),
+				Payload: payload,
 			})
 			m.sendAgentUsage(runID, usageModelID, event)
 			if onUsage != nil {
@@ -5876,9 +6592,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			flushReasoning(m.now())
 			sessionEvents = append(sessionEvents, pendingSessionEvent{
 				Type:    sessions.EventError,
-				Payload: map[string]any{"message": err.Error()},
+				Payload: sessions.ErrorEventPayload(err),
 			})
-			return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, sessionEvents: sessionEvents, err: err, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: m.activeTurnElapsed(started)}
+			return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, usageModelIDs: usageModelIDs, sessionEvents: sessionEvents, err: err, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: m.activeTurnElapsed(started)}
 		}
 		if runOptions.specDraft {
 			if result.StopReason != agent.StopReasonSpecReviewRequired || specReview == nil || specReview.SpecID == "" || specReview.SpecFilePath == "" {
@@ -5888,10 +6604,10 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 					Type:    sessions.EventError,
 					Payload: map[string]any{"message": err.Error()},
 				})
-				return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, sessionEvents: sessionEvents, err: err, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: m.activeTurnElapsed(started)}
+				return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, usageModelIDs: usageModelIDs, sessionEvents: sessionEvents, err: err, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: m.activeTurnElapsed(started)}
 			}
 			flushReasoning(m.now())
-			return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, sessionEvents: sessionEvents, specReview: specReview, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: m.activeTurnElapsed(started)}
+			return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, usageModelIDs: usageModelIDs, sessionEvents: sessionEvents, specReview: specReview, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: m.activeTurnElapsed(started)}
 		}
 		flushReasoning(m.now())
 		elapsed := m.activeTurnElapsed(started)
@@ -5912,7 +6628,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 				"content": result.FinalAnswer,
 			},
 		})
-		return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, sessionEvents: sessionEvents, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: elapsed, ttft: firstTokenElapsed}
+		return agentResponseMsg{runID: runID, rows: rows, usageEvents: usageEvents, usageModelID: usageModelID, usageModelIDs: usageModelIDs, sessionEvents: sessionEvents, goalAware: goalAwareRun, turnTools: toolCalls, turnElapsed: elapsed, ttft: firstTokenElapsed}
 	}
 }
 
@@ -5955,6 +6671,20 @@ func tuiPermissionEventType(event agent.PermissionEvent) sessions.EventType {
 	return sessions.EventPermission
 }
 
+// sendFinishedAnswer tells the screen about the final answer in rows, if there is
+// one, before the run is over. The rows are copied: the run still changes its own.
+func (m model) sendFinishedAnswer(runID int, rows []transcriptRow) {
+	if m.runtimeMessageSink == nil {
+		return
+	}
+	for index, row := range rows {
+		if row.final {
+			m.runtimeMessageSink(agentAnswerMsg{runID: runID, rows: slices.Clone(rows[index:])})
+			return
+		}
+	}
+}
+
 func (m model) sendAgentRow(runID int, row transcriptRow) {
 	if m.runtimeMessageSink == nil {
 		return
@@ -5974,6 +6704,15 @@ func (m model) sendAgentText(runID int, delta string) {
 // by the segment length, the same cost the renderer already pays.
 func (m model) streamingTextString() string {
 	return string(m.streamingText)
+}
+
+// streamingReasoningString returns the accumulated live reasoning. Like
+// streamingText it is stored as []byte so each reasoning delta is an O(1)
+// amortized append instead of the O(n²) that string += delta incurs across a
+// long thinking segment; the conversion here is bounded by the segment length,
+// the same cost the renderer already pays in interimBlock.
+func (m model) streamingReasoningString() string {
+	return string(m.streamingReasoning)
 }
 
 func (m model) sendToolCallStreamStart(runID int, id, name string) {
@@ -6061,4 +6800,24 @@ func toolResultRowText(result agent.ToolResult) string {
 		status = tools.StatusOK
 	}
 	return fmt.Sprintf("tool result: %s %s %s", result.Name, status, truncateTUIOutput(result.ModelOutput(), tuiToolOutputLimit))
+}
+
+// cancelUnsafeOfferOnMouse withdraws a pending full-auto offer when the user
+// acts with the mouse.
+//
+// Deliberate actions only. Passive motion is excluded because terminals report
+// it continuously once motion tracking is on (see the AllMotion/CellMotion
+// fallback in syncMouseCapture): treating a twitch as an answer would retract
+// the offer before anyone could accept it, and a gate that cannot be used gets
+// worked around rather than respected.
+//
+// A click, a release or a wheel turn is a real decision to do something else,
+// and the offer must not survive it. Otherwise a ctrl+g pressed later, for its
+// ordinary meaning, commits full-auto with nobody having agreed to it.
+func (m model) cancelUnsafeOfferOnMouse(msg tea.MouseMsg) model {
+	if _, motion := msg.(tea.MouseMotionMsg); motion {
+		return m
+	}
+	m.unsafeArmed = false
+	return m
 }

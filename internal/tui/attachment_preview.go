@@ -3,7 +3,7 @@ package tui
 import (
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/terminalpet"
+	"github.com/Twigpine/zero/internal/terminalpet"
 )
 
 const (
@@ -24,7 +24,7 @@ func (m model) attachmentThumbnailVisible(width int) bool {
 	}
 	if m.pendingPermission != nil || m.pendingAskUser != nil || m.pendingSpecReview != nil ||
 		m.providerWizard != nil || m.mcpAddWizard != nil || m.mcpManager != nil || m.picker != nil ||
-		m.sttKeyPrompt != nil || m.renamePrompt != nil || m.setup.visible || m.helpOverlay || m.leaderHelpOverlay {
+		m.sttKeyPrompt != nil || m.renamePrompt != nil || m.terminalAttach != nil || m.setup.visible || m.helpOverlay || m.leaderHelpOverlay {
 		return false
 	}
 	for index := 0; index < m.attachmentThumbnailSlots(width); index++ {
@@ -37,7 +37,7 @@ func (m model) attachmentThumbnailVisible(width int) bool {
 }
 
 func (m model) attachmentThumbnailSlots(width int) int {
-	innerWidth := maxInt(1, width-m.petComposerReservedColumns(width)-4)
+	innerWidth := m.composerInnerWidth(width)
 	slots := maxInt(1, innerWidth/(attachmentPreviewCols+1))
 	return min(attachmentPreviewMaxImages, min(slots, len(m.attachmentRenderers)))
 }

@@ -2,10 +2,9 @@ package tools
 
 // Fuzzy fallback matching for edit_file. When the model's old_string fails to
 // match byte-for-byte (drifted indentation, collapsed whitespace, escaped
-// characters, a slightly-misremembered middle line), these replacers propose
-// candidate spans that plausibly correspond to what the model intended. Only a
-// candidate that occurs literally in the file is accepted, so the replacement
-// itself is always exact even when the match was tolerant.
+// characters), these replacers propose candidate spans that differ only by the
+// normalization each strategy explicitly handles. They never infer a match
+// from similar but different content.
 //
 // Strategy cascade ported from opencode's edit tool, whose replacers were in
 // turn distilled from Cline's diff-apply evals and gemini-cli's edit corrector.
@@ -13,7 +12,6 @@ package tools
 import (
 	"errors"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -26,9 +24,6 @@ var (
 	errEditFuzzyAmbiguous = errors.New("fuzzy match for old_string is ambiguous")
 )
 
-// Minimum average middle-line similarity for block-anchor matches.
-const editAnchorSimilarityThreshold = 0.65
-
 // fuzzyEditMatch runs the replacer cascade and returns the exact span of
 // content to replace. When replaceAll is false the span must be unique in
 // content; an ambiguous candidate is skipped in favor of later candidates and
@@ -37,12 +32,10 @@ const editAnchorSimilarityThreshold = 0.65
 func fuzzyEditMatch(content, find string, replaceAll bool) (string, error) {
 	replacers := []editReplacer{
 		lineTrimmedReplacer,
-		blockAnchorReplacer,
 		whitespaceNormalizedReplacer,
 		indentationFlexibleReplacer,
 		escapeNormalizedReplacer,
 		trimmedBoundaryReplacer,
-		contextAwareReplacer,
 	}
 	found := false
 	for _, replacer := range replacers {
@@ -89,9 +82,8 @@ func fuzzyEditMatch(content, find string, replaceAll bool) (string, error) {
 	return "", errEditFuzzyAmbiguous
 }
 
-// isDisproportionateEditMatch guards against anchor-style replacers matching a
-// span far larger than the text the model asked to replace (e.g. first/last
-// line anchors bridging hundreds of unrelated lines).
+// isDisproportionateEditMatch guards against a fuzzy replacer matching a span
+// far larger than the text the model asked to replace.
 func isDisproportionateEditMatch(search, find string) bool {
 	findLines := strings.Count(find, "\n") + 1
 	searchLines := strings.Count(search, "\n") + 1
@@ -146,106 +138,6 @@ func lineTrimmedReplacer(content, find string) []string {
 		}
 	}
 	return candidates
-}
-
-// blockAnchorReplacer anchors on the first and last lines (trimmed) and
-// accepts the block when the middle lines average >= the similarity threshold
-// (Levenshtein-based), tolerating a slightly misremembered interior.
-func blockAnchorReplacer(content, find string) []string {
-	findLines := splitFindLines(find)
-	if len(findLines) < 3 {
-		return nil
-	}
-	contentLines := strings.Split(content, "\n")
-	firstAnchor := strings.TrimSpace(findLines[0])
-	lastAnchor := strings.TrimSpace(findLines[len(findLines)-1])
-	searchBlockSize := len(findLines)
-	maxLineDelta := searchBlockSize / 4
-	if maxLineDelta < 1 {
-		maxLineDelta = 1
-	}
-
-	type span struct{ start, end int }
-	var candidates []span
-	for i := 0; i < len(contentLines); i++ {
-		if strings.TrimSpace(contentLines[i]) != firstAnchor {
-			continue
-		}
-		// Only the first occurrence of the last anchor after this start counts,
-		// mirroring the reference implementation: a farther-away closing line is
-		// assumed to close a different block.
-		for j := i + 2; j < len(contentLines); j++ {
-			if strings.TrimSpace(contentLines[j]) != lastAnchor {
-				continue
-			}
-			actualBlockSize := j - i + 1
-			delta := actualBlockSize - searchBlockSize
-			if delta < 0 {
-				delta = -delta
-			}
-			if delta <= maxLineDelta {
-				candidates = append(candidates, span{start: i, end: j})
-			}
-			break
-		}
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	middleSimilarity := func(candidate span) float64 {
-		actualBlockSize := candidate.end - candidate.start + 1
-		linesToCheck := searchBlockSize - 2
-		if actualBlockSize-2 < linesToCheck {
-			linesToCheck = actualBlockSize - 2
-		}
-		if linesToCheck <= 0 {
-			return 1.0
-		}
-		similarity := 0.0
-		for j := 1; j < searchBlockSize-1 && j < actualBlockSize-1; j++ {
-			contentLine := strings.TrimSpace(contentLines[candidate.start+j])
-			findLine := strings.TrimSpace(findLines[j])
-			maxLen := len(contentLine)
-			if len(findLine) > maxLen {
-				maxLen = len(findLine)
-			}
-			if maxLen == 0 {
-				continue
-			}
-			distance := levenshtein(contentLine, findLine)
-			similarity += 1 - float64(distance)/float64(maxLen)
-		}
-		return similarity / float64(linesToCheck)
-	}
-
-	// Return EVERY candidate that clears the similarity threshold, best first.
-	// Picking only the best would hide competing blocks from fuzzyEditMatch's
-	// distinct-candidate ambiguity check and could silently edit the wrong
-	// block; with all qualifying spans surfaced, one clear winner still
-	// resolves (single candidate) while two plausible blocks are rejected as
-	// ambiguous. replaceAll consumers take the first (most similar) span.
-	type scoredSpan struct {
-		span       span
-		similarity float64
-	}
-	var qualifying []scoredSpan
-	for _, candidate := range candidates {
-		if s := middleSimilarity(candidate); s >= editAnchorSimilarityThreshold {
-			qualifying = append(qualifying, scoredSpan{span: candidate, similarity: s})
-		}
-	}
-	if len(qualifying) == 0 {
-		return nil
-	}
-	sort.SliceStable(qualifying, func(i, j int) bool {
-		return qualifying[i].similarity > qualifying[j].similarity
-	})
-	spans := make([]string, 0, len(qualifying))
-	for _, scored := range qualifying {
-		spans = append(spans, strings.Join(contentLines[scored.span.start:scored.span.end+1], "\n"))
-	}
-	return spans
 }
 
 var editWhitespaceRun = regexp.MustCompile(`\s+`)
@@ -407,47 +299,114 @@ func trimmedBoundaryReplacer(content, find string) []string {
 	return candidates
 }
 
-// contextAwareReplacer anchors on the first and last lines and accepts an
-// equal-length block when at least half of its non-empty middle lines match
-// after trimming — a cheaper, stricter cousin of blockAnchorReplacer.
-func contextAwareReplacer(content, find string) []string {
-	findLines := splitFindLines(find)
-	if len(findLines) < 3 {
-		return nil
+// matchUsesCRLF reports whether new lines at the match need CRLF. The line
+// breaks in the match decide, and those of the whole file when it has none.
+func matchUsesCRLF(content, match string) bool {
+	if !strings.Contains(match, "\n") {
+		match = content
 	}
-	contentLines := strings.Split(content, "\n")
-	firstAnchor := strings.TrimSpace(findLines[0])
-	lastAnchor := strings.TrimSpace(findLines[len(findLines)-1])
-	var candidates []string
-	for i := 0; i < len(contentLines); i++ {
-		if strings.TrimSpace(contentLines[i]) != firstAnchor {
-			continue
+	crlf, loneLF := lineEndingCounts([]byte(match))
+	return crlf > loneLF
+}
+
+// fitReplacement prepares the replacement for the place of a span that a
+// tolerant matcher resolved. deletesLines reports whether the line break behind
+// the span has to be deleted as well.
+//
+// adaptReplacementToSpan compares the lines of the span with those of find. Two
+// kinds of spans need a step before that:
+//
+//  1. A span with a blank line at its edge that find does not have there. The
+//     blank line is written back as it is.
+//  2. A span that starts behind the indentation of its line. That indentation is
+//     compared too, but it stays in the file, so the first line of the
+//     replacement must not bring it again.
+func fitReplacement(content, span, find, replacement string) (fitted string, deletesLines bool) {
+	before, after := extraBlankLine(content, span, find)
+	if replacement == "" && before+after != "" {
+		// The span has all the line breaks of find, so they are deleted with it.
+		return adaptReplacementToSpan(span, find, replacement), false
+	}
+	deletesLines = replacement == "" && spanLeavesLineBreak(span, find)
+
+	indent := ""
+	start := strings.Index(content, span)
+	inFront := content[strings.LastIndexByte(content[:start], '\n')+1 : start]
+	if old := firstIndent(find); inFront != "" && old != "" && firstIndent(span) == "" {
+		indent = old
+		// Behind other text, such as the dash of a list item, the indentation of
+		// the line says nothing about the one of old_string.
+		if strings.TrimSpace(inFront) == "" {
+			indent = inFront
 		}
-		for j := i + 2; j < len(contentLines); j++ {
-			if strings.TrimSpace(contentLines[j]) != lastAnchor {
-				continue
-			}
-			if j-i+1 == len(findLines) {
-				matching, nonEmpty := 0, 0
-				for k := 1; k < len(findLines)-1; k++ {
-					blockLine := strings.TrimSpace(contentLines[i+k])
-					findLine := strings.TrimSpace(findLines[k])
-					if blockLine == "" && findLine == "" {
-						continue
-					}
-					nonEmpty++
-					if blockLine == findLine {
-						matching++
-					}
-				}
-				if nonEmpty == 0 || float64(matching)/float64(nonEmpty) >= 0.5 {
-					candidates = append(candidates, strings.Join(contentLines[i:j+1], "\n"))
-				}
-			}
-			break
+		// Tabs and spaces have no difference that could be added or removed.
+		if !strings.HasSuffix(indent, old) && !strings.HasSuffix(old, indent) {
+			replacement = moveIndent(replacement, old, indent)
 		}
 	}
-	return candidates
+	lines := indent + span[len(before):len(span)-len(after)]
+	replacement = adaptReplacementToSpan(lines, find, replacement)
+	if rest, ok := strings.CutPrefix(replacement, indent); ok {
+		replacement = rest
+	} else {
+		replacement = strings.TrimLeft(replacement, " \t")
+	}
+	return before + replacement + after, deletesLines
+}
+
+// extraBlankLine returns the blank line at the start or at the end of the span
+// that find does not have there, together with its line break. The matchers that
+// compare windows of lines count the empty text behind the last line break of
+// find as a line, so the window takes in one line more.
+func extraBlankLine(content, span, find string) (before, after string) {
+	if !strings.HasSuffix(find, "\n") || strings.Count(span, "\n") != strings.Count(find, "\n") {
+		return "", ""
+	}
+	if strings.Count(leadingBlank(span), "\n") > strings.Count(leadingBlank(find), "\n") {
+		return span[:strings.IndexByte(span, '\n')+1], ""
+	}
+	// Without a line break behind it, the last line is not a line of the file but
+	// the empty text behind the last line break of the span.
+	last := span[strings.LastIndexByte(span, '\n'):]
+	if strings.TrimSpace(last) == "" && strings.Count(content, span+"\n") == strings.Count(content, span) {
+		return "", last
+	}
+	return "", ""
+}
+
+// spanLeavesLineBreak reports whether find ended with a line break that is not
+// part of the span, so that it stays in the file after the replacement.
+func spanLeavesLineBreak(span, find string) bool {
+	return strings.Count(trailingBlank(span), "\n") < strings.Count(trailingBlank(find), "\n")
+}
+
+// droppedLineBreak returns the line break at the end of replacement that
+// fitReplacement leaves out because the one behind the span stays. It has to be
+// added if the last replacement is at the end of the file, where no line follows.
+func droppedLineBreak(span, find, replacement string) string {
+	if !spanLeavesLineBreak(span, find) {
+		return ""
+	}
+	for _, lineBreak := range []string{"\r\n", "\n"} {
+		if strings.HasSuffix(replacement, lineBreak) {
+			return lineBreak
+		}
+	}
+	return ""
+}
+
+// spanWithLineBreak returns the span together with the line break behind it. ok
+// is false unless all occurrences are whole lines with the same line break.
+func spanWithLineBreak(content, span string, occurrences int) (string, bool) {
+	if strings.Count("\n"+content, "\n"+span) != occurrences {
+		return "", false
+	}
+	for _, lineBreak := range []string{"\n", "\r\n"} {
+		if strings.Count(content, span+lineBreak) == occurrences {
+			return span + lineBreak, true
+		}
+	}
+	return "", false
 }
 
 // adaptReplacementToSpan re-shapes the model's replacement to the span a
@@ -455,29 +414,74 @@ func contextAwareReplacer(content, find string) []string {
 // new_string was written at old_string's (wrong) shape, so applying it raw
 // would strip the file's indentation or drop a trailing CR:
 //
-//  1. Uniform re-indent: when every span line equals delta + the corresponding
+//  1. Trailing line break: when the span leaves find's last line break in the
+//     file, the replacement must not bring a second one.
+//  2. Uniform re-indent: when every span line equals delta + the corresponding
 //     find line's indentation (the line-trimmed / indentation-flexible shapes),
 //     the same delta is prepended to every non-blank replacement line. Any
-//     line that breaks the uniform-delta relationship disables the shift —
-//     block-anchor matches with a drifted interior are left untouched.
-//  2. Trailing CR: a span from a CRLF file ends mid-line at "\r" (candidates
+//     line that breaks the uniform-delta relationship disables the shift. When
+//     find is the deeper one, the delta is removed instead. A replacement that
+//     starts shallower than find changes the depth on purpose and is kept.
+//  3. Trailing CR: a span from a CRLF file ends mid-line at "\r" (candidates
 //     are built by joining lines split on "\n"); the replacement gets the same
 //     trailing "\r" so the file's CRLF pairs stay intact.
 func adaptReplacementToSpan(span, find, replacement string) string {
-	if delta, ok := uniformIndentDelta(span, find); ok && delta != "" {
-		lines := strings.Split(replacement, "\n")
-		for i, line := range lines {
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			lines[i] = delta + line
+	// uniformIndentDelta skips the line break at the end of its second argument
+	// only.
+	spanLines := strings.TrimSuffix(span, "\n")
+	if spanLeavesLineBreak(span, find) {
+		spanLines = span
+		if lines, ok := strings.CutSuffix(replacement, "\n"); ok {
+			replacement = strings.TrimSuffix(lines, "\r")
 		}
-		replacement = strings.Join(lines, "\n")
+	}
+	if delta, ok := uniformIndentDelta(spanLines, find); ok && delta != "" {
+		replacement = moveIndent(replacement, "", delta)
+	} else if strings.HasPrefix(firstIndent(replacement), firstIndent(find)) {
+		// The arguments trade places here.
+		if excess, ok := uniformIndentDelta(strings.TrimSuffix(find, "\n"), spanLines+"\n"); ok {
+			replacement = moveIndent(replacement, excess, "")
+		}
 	}
 	if strings.HasSuffix(span, "\r") && !strings.HasSuffix(replacement, "\r") {
 		replacement += "\r"
 	}
 	return replacement
+}
+
+// leadingBlank returns the white space in front of the text.
+func leadingBlank(text string) string {
+	return text[:len(text)-len(strings.TrimLeft(text, " \t\r\n"))]
+}
+
+// trailingBlank returns the white space behind the text.
+func trailingBlank(text string) string {
+	return text[len(strings.TrimRight(text, " \t\r\n")):]
+}
+
+// firstIndent returns the indentation of the first line that is not blank.
+func firstIndent(text string) string {
+	blank := leadingBlank(text)
+	return blank[strings.LastIndexByte(blank, '\n')+1:]
+}
+
+// moveIndent replaces from by to at the start of every line. Blank lines do not
+// get to. It returns text unchanged when a line that is not blank does not start
+// with from.
+func moveIndent(text, from, to string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		rest, ok := strings.CutPrefix(line, from)
+		if strings.TrimSpace(line) == "" {
+			lines[i] = rest
+			continue
+		}
+		if !ok {
+			return text
+		}
+		lines[i] = to + rest
+	}
+	return strings.Join(lines, "\n")
 }
 
 // uniformIndentDelta returns the indentation prefix that, prepended to every
@@ -517,38 +521,4 @@ func uniformIndentDelta(span, find string) (string, bool) {
 		}
 	}
 	return delta, haveDelta
-}
-
-// levenshtein computes edit distance with a two-row rolling matrix.
-func levenshtein(a, b string) int {
-	if a == "" {
-		return len(b)
-	}
-	if b == "" {
-		return len(a)
-	}
-	previous := make([]int, len(b)+1)
-	current := make([]int, len(b)+1)
-	for j := range previous {
-		previous[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		current[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			minimum := previous[j] + 1
-			if current[j-1]+1 < minimum {
-				minimum = current[j-1] + 1
-			}
-			if previous[j-1]+cost < minimum {
-				minimum = previous[j-1] + cost
-			}
-			current[j] = minimum
-		}
-		previous, current = current, previous
-	}
-	return previous[len(b)]
 }

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -67,38 +68,39 @@ func TestReleasingATemporaryReadCannotStripALiveGrant(t *testing.T) {
 
 // Under contention the same invariant has to hold: while a grant is live, its
 // root is readable.
+//
+// The rounds leave the file system alone. AddTemporaryRead and validateRead
+// resolve every part of a path, which kept the goroutines out of each other's way
+// and made this test miss the bug above. It also recorded half a million file
+// lookups, and to cache a package's result "go test" resolves each one again: on
+// Windows that took minutes after the tests had passed.
 func TestTemporaryReadGrantsSurviveConcurrentReleases(t *testing.T) {
 	scope, target := scopeOutsideDefaults(t)
+	root, undo, err := scope.AddTemporaryRead(target)
+	if err != nil {
+		t.Fatalf("AddTemporaryRead: %v", err)
+	}
+	undo()
 
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var failures []string
-
-	for i := 0; i < 24; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 200; j++ {
-				granted, undo, err := scope.AddTemporaryRead(target)
-				if err != nil {
-					mu.Lock()
-					failures = append(failures, "AddTemporaryRead: "+err.Error())
-					mu.Unlock()
-					return
+	var lost atomic.Int64
+	// Three, not more: the bug needs the last holder to leave while another arrives,
+	// and with a crowd somebody always holds the grant.
+	for range 3 {
+		wg.Go(func() {
+			for range 50000 {
+				release := scope.holdTemporaryRead(root)
+				if !slices.Contains(scope.ReadRoots(), root) {
+					lost.Add(1)
 				}
-				if block := scope.validateRead(granted); block != nil {
-					mu.Lock()
-					failures = append(failures, "root not readable while a grant was live")
-					mu.Unlock()
-				}
-				undo()
+				release()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
-	if len(failures) > 0 {
-		t.Fatalf("%d failures, first: %s", len(failures), failures[0])
+	if n := lost.Load(); n > 0 {
+		t.Fatalf("a live grant had lost its root %d times", n)
 	}
 }
 

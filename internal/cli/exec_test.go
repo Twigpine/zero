@@ -14,11 +14,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/workspacetrust"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 func TestRunExecHelpDocumentsM1Flags(t *testing.T) {
@@ -514,7 +515,7 @@ func TestResolveExecPermissionModeMember(t *testing.T) {
 		{"low", agent.PermissionModeAuto},
 		{"medium", agent.PermissionModeAuto},
 		{"member", agent.PermissionModeMemberAuto}, // headless members: write + sandboxed shell
-		{"high", agent.PermissionModeUnsafe},
+		{"high", agent.PermissionModeFullAuto},
 	}
 	for _, c := range cases {
 		got, err := resolveExecPermissionMode(execOptions{autonomy: c.autonomy})
@@ -568,8 +569,8 @@ func TestRunExecAcceptsLegacyModelProfileFlags(t *testing.T) {
 	if !strings.Contains(stdout, "hello") {
 		t.Fatalf("expected prompt output, got %q", stdout)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr)
 	}
 }
 
@@ -696,8 +697,8 @@ func TestRunExecAssemblesInlineAndFilePromptRelativeToCwd(t *testing.T) {
 	if !strings.Contains(stdout, "inline prompt\n\nfile prompt") {
 		t.Fatalf("expected inline and file prompt joined by blank line, got %q", stdout)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr)
 	}
 }
 
@@ -715,8 +716,8 @@ func TestRunExecAcceptsFileOnlyPrompt(t *testing.T) {
 	if !strings.Contains(stdout, "file only prompt") {
 		t.Fatalf("expected file prompt output, got %q", stdout)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr)
 	}
 }
 
@@ -785,8 +786,8 @@ func TestRunExecUnsafeTextModeWarns(t *testing.T) {
 	if !strings.Contains(stdout, "hello") {
 		t.Fatalf("expected prompt in stdout, got %q", stdout)
 	}
-	if got := stderr; !strings.Contains(got, "WARNING") || !strings.Contains(got, "--skip-permissions-unsafe") {
-		t.Fatalf("expected unsafe warning, got %q", got)
+	if got := stderr; !strings.Contains(got, "WARNING") || !strings.Contains(got, "full-auto") {
+		t.Fatalf("expected full-auto warning, got %q", got)
 	}
 }
 
@@ -798,8 +799,8 @@ func TestRunExecJSONOutputsNDJSONEvents(t *testing.T) {
 	if exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d: %s", exitCode, stderr)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr)
 	}
 
 	events := decodeJSONLines(t, stdout)
@@ -833,8 +834,8 @@ func TestRunExecResolvesCanonicalModelAlias(t *testing.T) {
 	if exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d: %s", exitCode, stderr)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr for active model, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice for active model, got %q", stderr)
 	}
 	events := decodeJSONLines(t, stdout)
 	if got := events[0]["model"]; got != "gpt-4.1" {
@@ -882,14 +883,18 @@ func TestReasoningEffortNoticeCoercesUnsupportedEffort(t *testing.T) {
 	}
 	// claude-sonnet-4.5 supports low/medium/high with a medium default; xhigh is
 	// unsupported and should be coerced to the model default.
-	notice := reasoningEffortNotice(registry, "claude-sonnet-4.5", "xhigh")
+	noticeFor := func(model, requested string) string {
+		_, notice := execReasoningEffort(registry, config.ProviderProfile{Model: model}, requested)
+		return notice
+	}
+	notice := noticeFor("claude-sonnet-4.5", "xhigh")
 	if !strings.Contains(notice, "not supported") || !strings.Contains(notice, "medium") {
 		t.Fatalf("expected coercion notice to default medium, got %q", notice)
 	}
-	if got := reasoningEffortNotice(registry, "claude-sonnet-4.5", "high"); got != "" {
+	if got := noticeFor("claude-sonnet-4.5", "high"); got != "" {
 		t.Fatalf("expected no notice for a supported effort, got %q", got)
 	}
-	if got := reasoningEffortNotice(registry, "gpt-4.1", "high"); !strings.Contains(got, "does not support") {
+	if got := noticeFor("gpt-4.1", "high"); !strings.Contains(got, "does not support") {
 		t.Fatalf("expected unsupported-model notice, got %q", got)
 	}
 }
@@ -913,8 +918,8 @@ func TestForwardedReasoningEffortGating(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := forwardedReasoningEffort(registry, tc.model, tc.requested); got != tc.want {
-				t.Fatalf("forwardedReasoningEffort(%q, %q) = %q, want %q", tc.model, tc.requested, got, tc.want)
+			if got, _ := execReasoningEffort(registry, config.ProviderProfile{Model: tc.model}, tc.requested); got != tc.want {
+				t.Fatalf("execReasoningEffort(%q, %q) = %q, want %q", tc.model, tc.requested, got, tc.want)
 			}
 		})
 	}
@@ -926,8 +931,8 @@ func TestRunExecJSONUnsafeOutputsWarningEvent(t *testing.T) {
 	if exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d: %s", exitCode, stderr)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr)
 	}
 
 	events := decodeJSONLines(t, stdout)
@@ -935,14 +940,18 @@ func TestRunExecJSONUnsafeOutputsWarningEvent(t *testing.T) {
 	if !slices.Contains(eventTypes, "warning") {
 		t.Fatalf("expected JSON warning event in %v; output %q", eventTypes, stdout)
 	}
-	if got := events[0]["permission_mode"]; got != "unsafe" {
-		t.Fatalf("expected run_start permission_mode unsafe, got %v", got)
+	if got := events[0]["permission_mode"]; got != "full-auto" {
+		t.Fatalf("expected run_start permission_mode full-auto, got %v", got)
 	}
 }
 
-func TestRunExecUsesProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
+func TestRunExecUsesTrustedProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
 	clearProviderEnv(t)
+	setTrustConfigRoot(t)
 	root := t.TempDir()
+	if err := workspacetrust.Trust(root); err != nil {
+		t.Fatal(err)
+	}
 	configDir := filepath.Join(root, ".zero")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -970,10 +979,10 @@ func TestRunExecUsesProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
 			"name": "local",
 			"provider_kind": "openai-compatible",
 			"base_url": "` + server.URL + `",
-			"api_key": "sk-local",
-			"model": "local-model"
-		}]
-	}`
+		"api_key": "sk-local",
+		"model": "local-model"
+	}]
+}`
 	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(writeConfig), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -988,8 +997,8 @@ func TestRunExecUsesProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
 	if strings.TrimSpace(stdout.String()) != "provider ok" {
 		t.Fatalf("stdout = %q, want provider response", stdout.String())
 	}
-	if stderr.Len() != 0 {
-		t.Fatalf("expected empty stderr, got %q", stderr.String())
+	if stderr.String() != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr.String())
 	}
 	if gotAuth != "Bearer sk-local" {
 		t.Fatalf("Authorization = %q, want project config token", gotAuth)
@@ -1194,7 +1203,7 @@ func TestRunExecReasoningEffortNoticeUsesEffectiveModel(t *testing.T) {
 }
 
 // TestRunExecAutoHighEmitsUnsafeWarning asserts that --auto high (which resolves
-// to PermissionModeUnsafe) surfaces the same unsafe warning as
+// to PermissionModeFullAuto) surfaces the same unsafe warning as
 // --skip-permissions-unsafe.
 func TestRunExecAutoHighEmitsUnsafeWarning(t *testing.T) {
 	exitCode, stdout, stderr := runExecWithEcho(t, []string{
@@ -1204,16 +1213,16 @@ func TestRunExecAutoHighEmitsUnsafeWarning(t *testing.T) {
 	if exitCode != exitSuccess {
 		t.Fatalf("expected exit code %d, got %d: %s", exitSuccess, exitCode, stderr)
 	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr, got %q", stderr)
+	if stderr != hostSandboxNotice(t) {
+		t.Fatalf("expected no stderr beyond this host's sandbox notice, got %q", stderr)
 	}
 
 	events := decodeJSONLines(t, stdout)
 	if !slices.Contains(jsonEventTypes(events), "warning") {
 		t.Fatalf("expected JSON warning event for --auto high, got %v; output %q", jsonEventTypes(events), stdout)
 	}
-	if got := events[0]["permission_mode"]; got != "unsafe" {
-		t.Fatalf("expected run_start permission_mode unsafe, got %v", got)
+	if got := events[0]["permission_mode"]; got != "full-auto" {
+		t.Fatalf("expected run_start permission_mode full-auto, got %v", got)
 	}
 }
 
@@ -1973,5 +1982,25 @@ func TestRunExecTopTierDeclineNoSwitch(t *testing.T) {
 	}
 	if providerModels[0] != "claude-opus-4.1" {
 		t.Fatalf("provider model = %q, want claude-opus-4.1", providerModels[0])
+	}
+}
+
+func TestExecTurnBudgetDefaultsToCeilingUnlessSet(t *testing.T) {
+	cases := []struct {
+		name     string
+		resolved config.ResolvedConfig
+		want     int
+	}{
+		// A headless run has no user to continue past the shared interactive
+		// default, so an unconfigured budget starts at the ceiling.
+		{"unconfigured default", config.ResolvedConfig{MaxTurns: 80, MaxTurnsSet: false}, config.MaxTurnsCeiling},
+		// A user who configured 80 on purpose (e.g. cost control in CI) keeps 80.
+		{"explicit default value", config.ResolvedConfig{MaxTurns: 80, MaxTurnsSet: true}, 80},
+		{"configured value passes through", config.ResolvedConfig{MaxTurns: 42, MaxTurnsSet: true}, 42},
+	}
+	for _, tc := range cases {
+		if got := execTurnBudget(tc.resolved); got != tc.want {
+			t.Fatalf("%s: execTurnBudget = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }

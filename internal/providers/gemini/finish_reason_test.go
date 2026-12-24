@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // TestMapFinishReasonNonNormal unit-tests the reason mapping in isolation: the
@@ -12,6 +12,7 @@ import (
 // MAX_TOKENS to length, and every other non-STOP reason surfaces its raw value
 // (M3) so the turn is not mistaken for a clean completion.
 func TestMapFinishReasonNonNormal(t *testing.T) {
+	t.Parallel()
 	for _, normal := range []string{"", "STOP", "FINISH_REASON_UNSPECIFIED"} {
 		if got := mapFinishReason(normal); got != "" {
 			t.Errorf("%q should be a normal stop (empty), got %q", normal, got)
@@ -35,6 +36,7 @@ func TestMapFinishReasonNonNormal(t *testing.T) {
 // A candidate finishReason of MAX_TOKENS means the response was truncated at the
 // output cap. The provider must surface it on the done event.
 func TestStreamCompletionSurfacesMaxTokensFinishReason(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"cut"}]},"finishReason":"MAX_TOKENS"}]}`)
 	})
@@ -58,6 +60,7 @@ func TestStreamCompletionSurfacesMaxTokensFinishReason(t *testing.T) {
 
 // A SAFETY finishReason maps to the runtime's content-filter reason.
 func TestStreamCompletionSurfacesSafetyFinishReason(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"SAFETY"}]}`)
 	})
@@ -81,6 +84,7 @@ func TestStreamCompletionSurfacesSafetyFinishReason(t *testing.T) {
 // M3 maps it to content_filter. This exercises that fix through the full
 // SSE → done-event wiring, not just mapFinishReason in isolation.
 func TestStreamCompletionSurfacesRecitationFinishReason(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"RECITATION"}]}`)
 	})
@@ -102,6 +106,7 @@ func TestStreamCompletionSurfacesRecitationFinishReason(t *testing.T) {
 
 // A normal STOP finishReason must leave the done event's FinishReason empty.
 func TestStreamCompletionNormalFinishReasonHasNoReason(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
 	})
@@ -125,6 +130,7 @@ func TestStreamCompletionNormalFinishReasonHasNoReason(t *testing.T) {
 // signal a dropped tool call (once) so the agent can ask the model to retry,
 // rather than silently skipping it.
 func TestStreamCompletionEmitsDroppedOnNamelessFunctionCallPart(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"","args":{"a":1}}}]}}]}`)
 	})
@@ -149,6 +155,7 @@ func TestStreamCompletionEmitsDroppedOnNamelessFunctionCallPart(t *testing.T) {
 
 // A nameless top-level functionCall must also be signalled as dropped.
 func TestStreamCompletionEmitsDroppedOnNamelessTopLevelFunctionCall(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"functionCalls":[{"name":"","args":{"a":1}}]}`)
 	})
@@ -173,6 +180,7 @@ func TestStreamCompletionEmitsDroppedOnNamelessTopLevelFunctionCall(t *testing.T
 
 // A well-formed functionCall must NOT emit a dropped signal.
 func TestStreamCompletionDoesNotDropValidFunctionCall(t *testing.T) {
+	t.Parallel()
 	provider := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		writeSSE(w, `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"path":"x"}}}]}}]}`)
 	})
@@ -189,5 +197,21 @@ func TestStreamCompletionDoesNotDropValidFunctionCall(t *testing.T) {
 	}
 	if !sawStart {
 		t.Fatalf("valid functionCall did not start a read_file tool call; events: %+v", events)
+	}
+}
+
+// The API leaves out a call that it could not use, so the reason has to count as a
+// dropped call. The reason itself still reaches the run.
+func TestStreamCompletionReportsAnUnusableCallAsDropped(t *testing.T) {
+	t.Parallel()
+	for reason, want := range map[string]int{
+		"MALFORMED_FUNCTION_CALL": 1,
+		"UNEXPECTED_TOOL_CALL":    1,
+		"OTHER":                   0,
+	} {
+		collected, _ := streamTurns(t, []string{textPart, `{"candidates":[{"finishReason":"` + reason + `"}]}`})
+		if collected.DroppedToolCalls != want || collected.FinishReason != reason || collected.Text != "answer" {
+			t.Errorf("%s: dropped calls = %d, want %d; reason %q, text %q", reason, collected.DroppedToolCalls, want, collected.FinishReason, collected.Text)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,11 +16,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providers"
-	"github.com/Gitlawb/zero/internal/providers/providerio"
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/proxydial"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 type Status string
@@ -297,6 +299,8 @@ func connectivityCheck(ctx context.Context, profile config.ProviderProfile, kind
 	client := options.HTTPClient
 	if client == nil {
 		client = newConnectivityClient(timeout, options.Resolver, sensitiveAuthHeaderNames(profile, kind), allowLoopbackOrPrivate)
+	} else {
+		client = providerio.SameOriginClient(client)
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -340,7 +344,11 @@ func connectivityCheck(ctx context.Context, profile config.ProviderProfile, kind
 		}, profile)
 	}
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
-		return check("provider.connectivity", "Provider connectivity", StatusPass, CategoryConnectivity, fmt.Sprintf("Provider endpoint reachable (%d).", response.StatusCode), map[string]any{
+		status, category, message := StatusPass, CategoryConnectivity, fmt.Sprintf("Provider endpoint reachable (%d).", response.StatusCode)
+		if isWebPage(response.Header, string(body)) {
+			status, category, message = StatusWarn, CategoryProvider, "The provider endpoint answered with a web page. Check the base URL."
+		}
+		return check("provider.connectivity", "Provider connectivity", status, category, message, map[string]any{
 			"statusCode": response.StatusCode,
 			"endpoint":   request.URL.String(),
 		}, profile)
@@ -360,6 +368,14 @@ func connectivityCheck(ctx context.Context, profile config.ProviderProfile, kind
 		"statusCode": response.StatusCode,
 		"endpoint":   request.URL.String(),
 	}, profile)
+}
+
+// isWebPage reports whether a response is HTML. Some servers label their JSON as HTML
+// too, so the header only counts when the body begins with a tag.
+func isWebPage(header http.Header, body string) bool {
+	mediaType, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
+	labeled := mediaType == "text/html" || mediaType == "application/xhtml+xml"
+	return providerio.IsWebPage(body) || labeled && strings.HasPrefix(strings.TrimLeft(body, "\ufeff \t\r\n"), "<")
 }
 
 func profileWithOAuthCredential(ctx context.Context, profile config.ProviderProfile, resolver providerio.TokenResolver, forceRefresh bool) (config.ProviderProfile, bool, error) {
@@ -518,20 +534,22 @@ func newConnectivityClient(timeout time.Duration, resolver Resolver, sensitiveHe
 		transport = &http.Transport{}
 	}
 	transport.DialContext = safeDialContext(resolver, allowLoopbackOrPrivate)
+	// WRAPPED, SO THE DIALER LEARNS THE ROUTE THIS TRANSPORT CHOSE. The wrapper
+	// records the proxy selected for each request on that request, and the
+	// dialer reads it back on the dial that request causes; installing the bare
+	// transport instead would leave a proxied dial looking like a loopback
+	// target and fail the probe (#569). The cloned default transport already
+	// reads HTTPS_PROXY and friends; nothing new is enabled.
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: proxydial.Wrap(transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxConnectivityRedirects {
 				return fmt.Errorf("provider connectivity exceeded %d redirects", maxConnectivityRedirects)
 			}
-			// A redirect that leaves the original host must not carry the provider
-			// credential with it. Go's stdlib only auto-strips Authorization/Cookie/
-			// WWW-Authenticate on a host change — NOT x-api-key, x-goog-api-key, or
-			// arbitrary custom auth headers — so a 3xx to an attacker-controlled host
-			// would otherwise receive the API key verbatim (credential exfil). Strip
-			// every auth-bearing header on any host:port change (fail-safe). (AUDIT-M10)
-			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+			// A validated public health endpoint can be followed without
+			// credentials. A scheme change also crosses the origin boundary.
+			if len(via) > 0 && !providerio.SameOrigin(via[0].URL, req.URL) {
 				for _, h := range sensitiveHeaders {
 					req.Header.Del(h)
 				}
@@ -583,6 +601,17 @@ func sensitiveAuthHeaderNames(profile config.ProviderProfile, kind config.Provid
 func safeDialContext(resolver Resolver, allowLoopbackOrPrivate bool) func(context.Context, string, string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		// THE PROXY IS NOT THE TARGET. With HTTPS_PROXY set to a local forward
+		// proxy, the transport dials the proxy first and tunnels the request
+		// through it, and this dialer used to refuse that dial as a loopback
+		// address: "proxyconnect tcp: ... loopback hosts are blocked" for a
+		// request whose real target had already been validated (#569). The
+		// target validation is unchanged; only the dial the transport opens to
+		// the proxy it picked for this very request is let past the guard, and a
+		// direct dial is checked as it always was.
+		if proxydial.IsProxyDial(ctx) {
+			return dialer.DialContext(ctx, network, address)
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
@@ -657,10 +686,12 @@ func blockedAddrReason(addr netip.Addr) string {
 }
 
 // overrideHealthEndpoint returns a provider-specific connectivity probe URL when
-// the default {baseURL}+/models path does not exist. GitLawb OpenGateway is a
-// smart-routing gateway whose flat /v1/models endpoint 404s by design ("Use
-// /v1/<provider>/<path>"), so probe its public /health endpoint at the host root
-// instead, which reports real reachability without a per-model call.
+// the default {baseURL}+/models path is not the right reachability check.
+// Twigpine OpenGateway (formerly GitLawb OpenGateway) is a smart-routing gateway
+// whose flat /v1/models 404'd on older deployments, so probe its public /health
+// endpoint at the host root instead (served by api.twigpine.com and the legacy
+// opengateway.gitlawb.com host), which reports real reachability without a
+// per-model call.
 func overrideHealthEndpoint(profile config.ProviderProfile, baseURL string) (string, bool) {
 	if profile.CatalogID != "gitlawb-opengateway" {
 		return "", false
@@ -799,23 +830,10 @@ func redactBaseURL(baseURL string, profile config.ProviderProfile) string {
 }
 
 func redact(message string, profile config.ProviderProfile) string {
-	secrets := providerSecrets(profile)
+	secrets := providerio.CredentialValues(profile.APIKey, profile.AuthHeaderValue, profile.CustomHeaders)
 	return redaction.RedactString(providerio.Redact(message, secrets...), redaction.Options{
 		ExtraSecretValues: secrets,
 	})
-}
-
-func providerSecrets(profile config.ProviderProfile) []string {
-	secrets := []string{profile.APIKey, profile.AuthHeaderValue}
-	if fields := strings.Fields(profile.AuthHeaderValue); len(fields) == 2 {
-		secrets = append(secrets, fields[1])
-	}
-	for _, value := range profile.CustomHeaders {
-		if strings.TrimSpace(value) != "" {
-			secrets = append(secrets, value)
-		}
-	}
-	return secrets
 }
 
 func credentialDetails(profile config.ProviderProfile) map[string]any {

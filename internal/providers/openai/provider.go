@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/providers/providerio"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const defaultBaseURL = "https://api.openai.com/v1"
@@ -65,6 +66,7 @@ type Options struct {
 	// enabled; the ZERO_DISABLE_PROMPT_CACHE_KEY env kill switch still applies
 	// on top for any endpoint.
 	DisablePromptCacheKey bool
+	SessionHeader         string
 }
 
 // Provider streams completions from an OpenAI-compatible chat completions API.
@@ -85,6 +87,7 @@ type Provider struct {
 	parseThinkTags        bool
 	setRequestExtra       func(*http.Request)
 	disablePromptCacheKey bool
+	sessionHeader         providerio.SessionHeader
 }
 
 // New creates an OpenAI-compatible provider.
@@ -140,6 +143,7 @@ func New(options Options) (*Provider, error) {
 		parseThinkTags:        options.ParseThinkTags,
 		setRequestExtra:       options.SetRequestExtra,
 		disablePromptCacheKey: options.DisablePromptCacheKey,
+		sessionHeader:         providerio.NewSessionHeader(options.SessionHeader),
 	}, nil
 }
 
@@ -156,13 +160,17 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		provider.stream(ctx, body, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return provider.stream(ctx, body, request.PromptCacheKey, events)
+		})
 	}()
 
 	return events, nil
 }
 
-func (provider *Provider) stream(ctx context.Context, body []byte, events chan<- zeroruntime.StreamEvent) {
+// stream sends the request and passes the answer on. It returns the error of a
+// request that the server refused inside the stream, see providerio.RetryRefused.
+func (provider *Provider) stream(ctx context.Context, body []byte, sessionID string, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
 	endpoint := provider.endpoint
 
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
@@ -186,6 +194,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 		},
 		provider.oauthResolver,
 		func(request *http.Request) {
+			provider.sessionHeader.Apply(request, sessionID)
 			request.Header.Set("Content-Type", "application/json")
 			if provider.userAgent != "" {
 				request.Header.Set("User-Agent", provider.userAgent)
@@ -202,17 +211,17 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 		// only genuine connect failures (ctx still live) get humanized.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + ctxErr.Error())})
-			return
+			return nil
 		}
 		// A direct connection that never completes (e.g. a hosted endpoint blocked
 		// by the local network) surfaces as a transport error; humanize it the same
 		// way as a proxy's gateway error so the user sees a clear connectivity cause.
 		if humanized, ok := providerio.UpstreamUnreachable(err.Error()); ok {
-			sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact(humanized)})
-			return
+			sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact(humanized), NotSent: providerio.NotSent(err)})
+			return nil
 		}
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
+		return nil
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -220,7 +229,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		provider.emitHTTPError(ctx, response, events)
-		return
+		return nil
 	}
 
 	state := newToolState(provider.parseThinkTags)
@@ -237,43 +246,73 @@ func (provider *Provider) stream(ctx context.Context, body []byte, events chan<-
 			Type:  zeroruntime.StreamEventError,
 			Error: provider.redact("provider stream error: " + providerio.StreamTimeoutMessage(err, provider.streamIdleTimeout)),
 		})
-		return
+		return nil
 	}
 	if err != nil {
 		state.flushBufferedContent(events)
 		state.closeBufferedOpen(events)
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: providerio.ScanErrorMessage(err, provider.redact)})
+		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		state.flushBufferedContent(events)
 		state.closeBufferedOpen(events)
 		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + ctxErr.Error())})
-		return
+		return nil
 	}
 	if !state.done {
 		state.flushContent(ctx, events)
 		state.closeOpen(ctx, events)
 		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: state.finishReason})
 	}
+	return state.refusal
 }
 
-// openAIStreamErrorStatusByCode maps a streamed error payload's "code" field
-// to the HTTP status classifiedError expects, covering both the numeric-string
-// codes some providers send ("429") and the semantic string codes OpenAI-
-// compatible providers commonly send instead (rate_limit_exceeded). Both
-// forms of the same condition must classify identically, or retry/backoff
-// logic downstream would only kick in for whichever form a given provider
-// happens to use. insufficient_quota maps to 429 (Too Many Requests) to match
-// OpenAI's own API, which returns that code with a 429 status when a caller
-// has exceeded their billing quota.
+// openAIStreamErrorStatusByCode maps the code or the type of a streamed error to the
+// HTTP status that the same error has outside a stream, so that both are classified,
+// waited for and given up alike. The names are the ones in the error references of
+// OpenAI, Moonshot and Alibaba; overloaded_error comes from the Messages API behind a
+// gateway. An error that stands for a status without a reaction of its own, such as
+// server_error, is not listed.
 var openAIStreamErrorStatusByCode = map[string]int{
-	"429":                 http.StatusTooManyRequests,
-	"401":                 http.StatusUnauthorized,
-	"403":                 http.StatusForbidden,
-	"rate_limit_exceeded": http.StatusTooManyRequests,
-	"insufficient_quota":  http.StatusTooManyRequests,
-	"invalid_api_key":     http.StatusUnauthorized,
+	"rate_limit_exceeded":       http.StatusTooManyRequests,
+	"rate_limit_error":          http.StatusTooManyRequests,
+	"rate_limit_reached_error":  http.StatusTooManyRequests,
+	"slow_down":                 http.StatusTooManyRequests,
+	"flex_unavailable":          http.StatusTooManyRequests,
+	"limit_requests":            http.StatusTooManyRequests,
+	"limit_burst_rate":          http.StatusTooManyRequests,
+	"engine_overloaded_error":   http.StatusTooManyRequests,
+	"server_is_overloaded":      http.StatusServiceUnavailable,
+	"server_unavailable":        http.StatusServiceUnavailable,
+	"service_unavailable":       http.StatusServiceUnavailable,
+	"service_unavailable_error": http.StatusServiceUnavailable,
+	"overloaded_error":          529,
+	"insufficient_quota":        http.StatusTooManyRequests,
+	"invalid_api_key":           http.StatusUnauthorized,
+}
+
+// streamErrorStatus returns the HTTP status that a streamed error stands for, or 0
+// when it names none. Some servers, OpenRouter for one, send the status as the code.
+func (provider *Provider) streamErrorStatus(code, kind string) int {
+	if status, err := strconv.Atoi(code); err == nil && status >= 400 && status <= 599 {
+		return status
+	}
+	for _, name := range []string{code, kind} {
+		if status, ok := openAIStreamErrorStatusByCode[name]; ok {
+			return status
+		}
+	}
+	if providerio.QuotaSpent(provider.endpoint, code, kind) {
+		return http.StatusTooManyRequests
+	}
+	return 0
+}
+
+// refused reports whether an error with this status means that the server did not
+// take the request, but will take it later.
+func (provider *Provider) refused(status int, code, kind string) bool {
+	return providerio.ShouldRetryStatus(status) && !providerio.QuotaSpent(provider.endpoint, code, kind)
 }
 
 // emitPayload handles one accumulated SSE data payload ([DONE]/blank lines are
@@ -294,28 +333,28 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *t
 	if chunk.Error != nil {
 		state.flushContent(ctx, events)
 		state.closeOpen(ctx, events)
-		statusCode := http.StatusInternalServerError
-		if chunk.Error.Code != nil {
-			switch c := chunk.Error.Code.(type) {
-			case string:
-				if code, ok := openAIStreamErrorStatusByCode[c]; ok {
-					statusCode = code
-				}
-			case float64:
-				if code, ok := openAIStreamErrorStatusByCode[strconv.Itoa(int(c))]; ok {
-					statusCode = code
-				}
-			case int:
-				if code, ok := openAIStreamErrorStatusByCode[strconv.Itoa(c)]; ok {
-					statusCode = code
-				}
-			}
+		code, message := chunk.Error.code(), chunk.Error.Message
+		if code == "context_length_exceeded" {
+			// The run compacts its history when it finds this code in the text.
+			message = code + " " + message
 		}
-		sendEvent(ctx, events, zeroruntime.StreamEvent{
-			Type:  zeroruntime.StreamEventError,
-			Error: provider.classifiedError(statusCode, chunk.Error.Message),
-		})
+		// statusCode buckets the error for classification only. The HTTP response
+		// was 200, so observedStatus stays 0 unless the payload names a status;
+		// a bucket default must not be persisted as a real status.
+		observedStatus := provider.streamErrorStatus(code, chunk.Error.Type)
+		statusCode := cmp.Or(observedStatus, http.StatusInternalServerError)
+		event := zeroruntime.StreamEvent{
+			Type:       zeroruntime.StreamEventError,
+			Error:      provider.classifiedError(statusCode, message),
+			StatusCode: observedStatus,
+			Cause:      provider.redact(chunk.Error.Message),
+		}
 		state.done = true
+		if !state.answered && provider.refused(statusCode, code, chunk.Error.Type) {
+			state.refusal = &event
+			return false
+		}
+		sendEvent(ctx, events, event)
 		return false
 	}
 	provider.emitChunk(ctx, chunk, state, events)
@@ -328,7 +367,13 @@ func (provider *Provider) emitChunk(
 	state *toolState,
 	events chan<- zeroruntime.StreamEvent,
 ) {
+	if chunk.Usage != nil {
+		state.answered = true
+	}
 	for _, choice := range chunk.Choices {
+		if choice.Delta.Content != "" || choice.Delta.reasoningText() != "" || len(choice.Delta.ToolCalls) > 0 {
+			state.answered = true
+		}
 		if reasoning := choice.Delta.reasoningText(); reasoning != "" {
 			sendEvent(ctx, events, zeroruntime.StreamEvent{
 				Type:    zeroruntime.StreamEventReasoning,
@@ -400,21 +445,32 @@ func (provider *Provider) emitHTTPError(ctx context.Context, response *http.Resp
 	// localhost but returns a gateway error when it cannot reach its own backend.
 	// Surface that as a clear connectivity message instead of the raw proxied body.
 	if humanized, ok := providerio.UpstreamUnreachable(message); ok {
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact(humanized)})
+		sendEvent(ctx, events, zeroruntime.StreamEvent{
+			Type:       zeroruntime.StreamEventError,
+			Error:      provider.redact(humanized),
+			StatusCode: response.StatusCode,
+			Cause:      provider.redact(message),
+		})
 		return
 	}
 	sendEvent(ctx, events, zeroruntime.StreamEvent{
-		Type:  zeroruntime.StreamEventError,
-		Error: provider.classifiedError(response.StatusCode, message),
+		Type:       zeroruntime.StreamEventError,
+		Error:      provider.classifiedError(response.StatusCode, message),
+		StatusCode: response.StatusCode,
+		Cause:      provider.redact(message),
 	})
 }
 
 func (provider *Provider) classifiedError(statusCode int, message string) string {
-	return providerio.ClassifiedError(statusCode, message, provider.apiKey, provider.authHeaderValue)
+	return providerio.ClassifiedError(statusCode, message, provider.credentialValues()...)
 }
 
 func (provider *Provider) redact(message string) string {
-	return providerio.Redact(message, provider.apiKey, provider.authHeaderValue)
+	return providerio.Redact(message, provider.credentialValues()...)
+}
+
+func (provider *Provider) credentialValues() []string {
+	return providerio.CredentialValues(provider.apiKey, provider.authHeaderValue, provider.customHeaders)
 }
 
 func sendEvent(ctx context.Context, events chan<- zeroruntime.StreamEvent, event zeroruntime.StreamEvent) {

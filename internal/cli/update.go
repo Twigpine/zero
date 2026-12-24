@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/update"
+	"github.com/Twigpine/zero/internal/update"
 )
 
 type updateOptions struct {
@@ -202,11 +202,18 @@ Flags:
       --check                 Check the latest GitHub release without installing
       --apply                 Download, verify, and install the latest release
       --json                  Print the update result as JSON
-      --repo <owner/repo>     Repository to use when no endpoint is provided (--check and --apply; ignored for the install source by an npm-managed apply)
-      --endpoint <url|repo>   Release API URL or owner/repo slug to use (--check and --apply; ignored for the install source by an npm-managed apply)
+      --repo <owner/repo>     Repository to use when no endpoint is provided (npm uses the checked version from its configured registry)
+      --endpoint <url|repo>   Release API URL or owner/repo slug to use (npm uses the checked version from its configured registry)
       --timeout <duration>    Release check timeout (default 5s)
       --target <platform>     Release target to verify with --check (for example windows-x64); not valid with --apply
   -h, --help                  Show this help
+
+Environment:
+  ZERO_GITHUB_TOKEN     Token for update checks (takes precedence over GITHUB_TOKEN)
+                        Only sent to HTTPS URLs on api.github.com, including endpoint overrides;
+                        never sent to other hosts or plain HTTP
+  GITHUB_TOKEN          Fallback token when ZERO_GITHUB_TOKEN is empty after trimming
+  ZERO_UPDATE_RELEASE_URL  Override the release API URL (same as --endpoint)
 `)
 	return err
 }

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestRegisterToolsAddsPromptGatedMCPTools(t *testing.T) {
@@ -339,6 +339,19 @@ func TestRegistryToolIsDeferredEligible(t *testing.T) {
 	// interface, since the agent loop partitions tools through tools.IsDeferred.
 	if !tools.IsDeferred(tool) {
 		t.Fatal("tools.IsDeferred(registryTool) = false, want true")
+	}
+}
+
+func TestRegistryToolCanAdvertiseInAutoWithoutPreapproval(t *testing.T) {
+	tool := newRegistryTool(
+		Server{Name: "docs", Type: "stdio"},
+		RemoteTool{Name: "search"},
+		&fakeToolClient{},
+		RegisterOptions{Autonomy: AutonomyLow, AdvertiseInAuto: true},
+	)
+	safety := tool.Safety()
+	if safety.Permission != tools.PermissionPrompt || !safety.AdvertiseInAuto {
+		t.Fatalf("MCP safety = %#v", safety)
 	}
 }
 

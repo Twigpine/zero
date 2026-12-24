@@ -11,8 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Gitlawb/zero/internal/execution"
-	zeroSandbox "github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/execution"
+	zeroSandbox "github.com/Twigpine/zero/internal/sandbox"
 )
 
 const (
@@ -47,8 +47,11 @@ type ExecSessionSnapshot = execution.ProcessSnapshot
 
 type ExecSessionController interface {
 	ExecSessions() []ExecSessionSnapshot
+	ExecSession(id int) (ExecSessionSnapshot, bool)
 	StopExecSession(id int) bool
 	StopAllExecSessions() []int
+	WriteExecSessionInput(id int, data []byte) error
+	ResizeExecSession(id int, cols, rows int) error
 }
 
 type execCommandTool struct {
@@ -56,6 +59,7 @@ type execCommandTool struct {
 	workspaceRoot string
 	scope         PathScope
 	manager       *execSessionManager
+	shell         func() shellRuntime
 }
 
 func (execCommandTool) outputCategory(args map[string]any) outputCategory {
@@ -67,6 +71,10 @@ func execCommandArg(args map[string]any) (string, error) {
 	return aliasedStringArg(args, []string{"cmd", "command", "script", "shell"}, "", true, false)
 }
 
+func execWorkdirArg(args map[string]any) (string, error) {
+	return aliasedStringArg(args, []string{"workdir", "cwd", "dir", "directory"}, ".", false, true)
+}
+
 func NewExecCommandTool(workspaceRoot string, manager *execSessionManager) Tool {
 	return NewScopedExecCommandTool(workspaceRoot, nil, manager)
 }
@@ -75,14 +83,9 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 	if manager == nil {
 		manager = defaultExecSessionManager
 	}
-	description := "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
-	if runtimeGOOS() == "windows" {
-		description += "\n\n" + shellGuidanceForGOOS(runtimeGOOS())
-	}
 	return execCommandTool{
 		baseTool: baseTool{
-			name:        ExecCommandToolName,
-			description: description,
+			name: ExecCommandToolName,
 			parameters: Schema{
 				Type: "object",
 				Properties: map[string]PropertySchema{
@@ -99,7 +102,7 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 					},
 					"justification": {Type: "string", Description: "User-facing approval question for `require_escalated`; omit otherwise."},
 					"prefix_rule":   {Type: "array", Items: &PropertySchema{Type: "string"}, Description: "Reusable approval prefix for this command, only with `sandbox_permissions: \"require_escalated\"`; keep it narrow, for example [\"git\", \"pull\"]."},
-					"tty":           {Type: "boolean", Description: "True allocates a PTY for the command; false or omitted uses plain pipes.", Default: false},
+					"tty":           {Type: "boolean", Description: "True allocates a PTY for the command; false or omitted uses plain pipes and empty input. Use true for commands that may prompt for input (sudo, ssh, interactive installers): the user can then type into the session directly. Setuid tools such as sudo also need sandbox_permissions \"require_escalated\", since the sandbox blocks privilege escalation.", Default: false},
 				},
 				Required:             []string{"cmd"},
 				AdditionalProperties: false,
@@ -110,13 +113,35 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 				Reason:          "Shell commands can read, write, or execute programs.",
 				AdvertiseInAuto: true,
 			},
-			// PTY/shell session — never concurrent.
+			// PTY/shell session, so not concurrent. See CapabilitiesForArgs for the
+			// commands that only read.
 			capabilities: ToolCapabilities{Effect: EffectInteractive, ThreadSafe: false, ResourceKeys: processResourceKeys},
 		},
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
 		scope:         scope,
 		manager:       manager,
+		shell:         sandboxShell,
 	}
+}
+
+func (tool execCommandTool) CapabilitiesForArgs(args map[string]any) ToolCapabilities {
+	command, commandErr := execCommandArg(args)
+	workdir, workdirErr := execWorkdirArg(args)
+	tty, ttyErr := boolArg(args, "tty", false)
+	if commandErr != nil || workdirErr != nil || ttyErr != nil || tty {
+		return tool.Capabilities()
+	}
+	return tool.shell().callCapabilities(tool.Capabilities(), command, tool.workspaceRoot, workdir, args)
+}
+
+func (tool execCommandTool) withShell(shell func() shellRuntime) Tool {
+	tool.shell = shell
+	return tool
+}
+
+// Description names the shell, so it waits until the shell is known.
+func (tool execCommandTool) Description() string {
+	return execCommandDescription(tool.shell())
 }
 
 func (tool execCommandTool) Run(ctx context.Context, args map[string]any) Result {
@@ -135,6 +160,10 @@ func (tool execCommandTool) ExecSessions() []ExecSessionSnapshot {
 	return tool.manager.List()
 }
 
+func (tool execCommandTool) ExecSession(id int) (ExecSessionSnapshot, bool) {
+	return tool.manager.Snapshot(id)
+}
+
 func (tool execCommandTool) StopExecSession(id int) bool {
 	return tool.manager.Stop(id)
 }
@@ -143,12 +172,20 @@ func (tool execCommandTool) StopAllExecSessions() []int {
 	return tool.manager.StopAll()
 }
 
+func (tool execCommandTool) WriteExecSessionInput(id int, data []byte) error {
+	return tool.manager.WriteInput(id, data)
+}
+
+func (tool execCommandTool) ResizeExecSession(id int, cols, rows int) error {
+	return tool.manager.ResizeInput(id, cols, rows)
+}
+
 func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine *zeroSandbox.Engine, directBudget bool) Result {
 	commandText, err := execCommandArg(args)
 	if err != nil {
 		return errorResult("Error: Invalid arguments for exec_command: " + err.Error())
 	}
-	workdir, err := aliasedStringArg(args, []string{"workdir", "cwd", "dir", "directory"}, ".", false, true)
+	workdir, err := execWorkdirArg(args)
 	if err != nil {
 		return errorResult("Error: Invalid arguments for exec_command: " + err.Error())
 	}
@@ -173,11 +210,18 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	// unsandboxed) can actually bypass the MSYS guard instead of being
 	// hard-blocked by the same check it was meant to escalate past.
 	commandEngine := commandEngineForSandboxPermissions(engine, sandboxPermissions)
-	if issue := detectShellCommandIssueForRuntime(commandText, detectShellRuntime(runtimeGOOS())); issue != nil && !msysGuardBypassed(issue, commandEngine) {
+	shell := tool.shell()
+	if issue := detectShellCommandIssueForRuntime(commandText, shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
 		return shellIssueBlockResult(*issue)
 	}
-	if interactive := zeroSandbox.DetectInteractiveCommand(commandText, runtimeGOOS()); interactive.Interactive {
-		return interactiveBlockResult(interactive)
+	// tty:true exists exactly to run prompting commands, so the
+	// non-interactive guard steps aside and the PTY path gets the session.
+	if !ttyRequested {
+		if interactive := zeroSandbox.DetectInteractiveCommand(commandText, runtimeGOOS()); interactive.Interactive {
+			result := interactiveBlockResult(interactive)
+			result.Output += "\nRerun with tty:true if the user should interact with it."
+			return result
+		}
 	}
 	absoluteCwd, relativeCwd, err := resolveScopedPath(tool.workspaceRoot, tool.scope, workdir)
 	if err != nil {
@@ -185,7 +229,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	}
 
 	commandCtx, cancel := context.WithCancel(context.Background())
-	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine)
+	command, plan, err := buildBashCommand(commandCtx, shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		cancel()
 		return errorResult("Error starting exec_command: " + err.Error())
@@ -211,6 +255,8 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 		},
 		Request: executionRequest, CommandText: commandText, RelativeCwd: relativeCwd,
 		TTY: ttyRequested, Metadata: meta,
+		// A terminal gives git a pager, which can be any program.
+		OnlyReads: !ttyRequested && shell.onlyReads(commandText, tool.workspaceRoot, absoluteCwd, command.Env),
 		AfterWait: func() []byte {
 			blocks := monitor.Stop()
 			if len(blocks) == 0 {
@@ -231,6 +277,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 		report: processResult.Report, reportErr: processResult.ReportErr, changes: processResult.Changes,
 		sandboxMeta:     processResult.Metadata,
 		maxOutputTokens: maxOutputTokens,
+		shell:           shell,
 	}, directBudget)
 }
 
@@ -246,6 +293,12 @@ func executionEnforcement(plan zeroSandbox.CommandPlan) execution.Enforcement {
 type writeStdinTool struct {
 	baseTool
 	manager *execSessionManager
+	shell   func() shellRuntime
+}
+
+func (tool writeStdinTool) withShell(shell func() shellRuntime) Tool {
+	tool.shell = shell
+	return tool
 }
 
 // UnknownExecSessionError is the result returned when write_stdin targets a
@@ -269,6 +322,7 @@ func NewWriteStdinTool(manager *execSessionManager) Tool {
 		manager = defaultExecSessionManager
 	}
 	return writeStdinTool{
+		shell: sandboxShell,
 		baseTool: baseTool{
 			name:        WriteStdinToolName,
 			description: "Writes characters to an existing unified exec session and returns recent output.",
@@ -373,6 +427,7 @@ func (tool writeStdinTool) RunWithOptions(ctx context.Context, args map[string]a
 		enforcement: processResult.Enforcement, report: processResult.Report, reportErr: processResult.ReportErr,
 		changes: processResult.Changes, sandboxMeta: processResult.Metadata,
 		maxOutputTokens: maxOutputTokens,
+		shell:           tool.shell(),
 	})
 }
 
@@ -418,6 +473,7 @@ type execToolResultInput struct {
 	reportErr             error
 	changes               []execution.Change
 	maxOutputTokens       int
+	shell                 shellRuntime
 }
 
 func execToolResult(input execToolResultInput) Result {
@@ -457,9 +513,9 @@ func execToolResultWithBudget(input execToolResultInput, directBudget bool) Resu
 	if input.exited && input.exitCode != 0 && !input.interrupted {
 		status = StatusError
 	}
-	body := formatExecCommandOutput(output, input.sessionID, input.exited, input.exitCode, input.interrupted)
+	body := formatExecCommandOutput(output, input.sessionID, input.exited, input.exitCode, input.interrupted, input.tty)
 	if status == StatusError && input.exited && !input.interrupted {
-		if issue := detectShellOutputIssueForRuntime(output, detectShellRuntime(runtimeGOOS())); issue != nil {
+		if issue := detectShellOutputIssueForRuntime(output, input.shell); issue != nil {
 			meta["shell_issue"] = issue.Kind
 			body = appendShellIssueHint(body, *issue)
 		}
@@ -579,7 +635,7 @@ func executionChangeSummaries(changes []execution.Change) []execution.Change {
 	return summaries
 }
 
-func formatExecCommandOutput(output string, sessionID int, exited bool, exitCode int, interrupted bool) string {
+func formatExecCommandOutput(output string, sessionID int, exited bool, exitCode int, interrupted bool, tty bool) string {
 	output = strings.TrimRight(output, "\r\n")
 	parts := []string{}
 	if output != "" {
@@ -597,12 +653,18 @@ func formatExecCommandOutput(output string, sessionID int, exited bool, exitCode
 			parts = append(parts, "interrupted: true")
 		}
 		parts = append(parts, fmt.Sprintf("exit_code: %d", exitCode))
+		if exitCode != 0 && strings.Contains(output, "no new privileges") {
+			parts = append(parts, `Hint: this command needs sandbox_permissions "require_escalated" (the sandbox blocks setuid); retry with it and tty:true if it prompts.`)
+		}
 	} else {
 		if output == "" {
 			parts = append(parts, "Command is still running.")
 		}
 		parts = append(parts, fmt.Sprintf("session_id: %d", sessionID))
 		parts = append(parts, fmt.Sprintf("Use write_stdin with session_id %d and empty chars to poll; send chars \"\\u0003\" to interrupt/stop it.", sessionID))
+		if tty {
+			parts = append(parts, fmt.Sprintf("This session has a terminal and the user can already type into it (it opened in their TUI; /attach %d reopens it). If it is waiting on a password or confirmation, say so in one line, then keep polling with write_stdin (empty chars, yield_time_ms 60000) until it exits. Do not end your turn while it is running, and never ask for the password in chat.", sessionID))
+		}
 	}
 	return strings.Join(parts, "\n")
 }
@@ -673,4 +735,20 @@ func execDisplaySummary(commandText string, sessionID int, exited bool, exitCode
 
 func runtimeGOOS() string {
 	return runtime.GOOS
+}
+
+// execCommandDescription is exec_command's description for a host with this
+// shell. The shell guidance is appended on Windows only.
+//
+// Taking the shell as an argument rather than detecting it is what lets the guidance
+// contract be checked for every platform from any one of them. internal/agent's
+// token ratchet removes exactly this appended text before charging the schemas,
+// so the condition here and hostExecCommandShellGuidance have to agree on all
+// three platforms, not only on whichever one the test happens to run on.
+func execCommandDescription(shell shellRuntime) string {
+	description := "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+	if shell.GOOS == "windows" {
+		description += "\n\n" + shellGuidanceForRuntime(shell)
+	}
+	return description
 }

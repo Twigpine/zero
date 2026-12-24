@@ -15,14 +15,14 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/Gitlawb/zero/internal/aimlapi"
-	"github.com/Gitlawb/zero/internal/browser"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/oauth"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/provideroauth"
-	"github.com/Gitlawb/zero/internal/redaction"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/aimlapi"
+	"github.com/Twigpine/zero/internal/browser"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/provideroauth"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // providerWizardOAuthMsg carries the result of an in-wizard browser OAuth login.
@@ -1246,6 +1246,13 @@ func (m model) applyProviderWizard() (model, tea.Cmd) {
 		preserveExistingCredentialReference = strings.TrimSpace(profile.APIKeyEnv) != "" || profile.APIKeyStored
 	}
 
+	// This wizard saves directly, bypassing the CLI add/setup validation.
+	// Refuse Atomic Chat's fallback before constructing or persisting a provider.
+	if isAtomicLocalPlaceholderModel(provider.ID, profile.Model, provider.DefaultModel) {
+		wizard.err = "Atomic Chat serves a locally loaded model. Load a model in Atomic Chat, then pick it here; the 'local-model' placeholder will not work."
+		return m, nil
+	}
+
 	// Build and persist into LOCALS first, committing live state only once BOTH
 	// succeed. A persist failure (read-only config, disk full) must not leave the
 	// chat running on the new provider while the status line, m.providerProfile,
@@ -1282,6 +1289,7 @@ func (m model) applyProviderWizard() (model, tea.Cmd) {
 	m.providerProfile = profile
 	m.providerName = profile.Name
 	m.modelName = profile.Model
+	m, _ = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	// Keep the in-memory saved list in sync so the provider manager and /model
 	// picker show the new profile without a restart.
 	m.savedProviders = upsertSavedProviderProfile(m.savedProviders, profile)
@@ -2071,6 +2079,15 @@ func maskedProviderWizardKey(value string) string {
 		count = 24
 	}
 	return strings.Repeat("*", count)
+}
+
+// isAtomicLocalPlaceholderModel rejects Atomic Chat's nonfunctional fallback.
+func isAtomicLocalPlaceholderModel(providerID string, model string, defaultModel string) bool {
+	if providerID != "atomic-chat-local" {
+		return false
+	}
+	resolved := strings.TrimSpace(model)
+	return resolved == "" || resolved == strings.TrimSpace(defaultModel)
 }
 
 func providerWizardProfile(provider providercatalog.Descriptor, model string, apiKey string, baseURL string, profileName string) config.ProviderProfile {

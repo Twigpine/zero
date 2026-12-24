@@ -4,22 +4,24 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/oauth"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodelcatalog"
-	"github.com/Gitlawb/zero/internal/providers/anthropic"
-	"github.com/Gitlawb/zero/internal/providers/gemini"
-	"github.com/Gitlawb/zero/internal/providers/openai"
-	"github.com/Gitlawb/zero/internal/providers/providerio"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodelcatalog"
+	"github.com/Twigpine/zero/internal/providers/anthropic"
+	"github.com/Twigpine/zero/internal/providers/gemini"
+	"github.com/Twigpine/zero/internal/providers/openai"
+	"github.com/Twigpine/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Options configures provider construction.
 type Options struct {
+	ModelRPM      *zeroruntime.ModelRPMLimiter
 	UserAgent     string
 	HTTPClient    *http.Client
 	ModelRegistry *modelregistry.Registry
@@ -53,6 +55,11 @@ func New(profile config.ProviderProfile, options Options) (zeroruntime.Provider,
 		return newCodexProvider(profile, resolved, options)
 	}
 
+	sessionHeader := sessionHeaderForProfile(profile, resolved)
+	if sessionHeader != "" && strings.TrimSpace(options.UserAgent) == "" {
+		options.UserAgent = "zero"
+	}
+
 	switch resolved.providerKind {
 	case config.ProviderKindOpenAI, config.ProviderKindOpenAICompatible:
 		// prompt_cache_key is an OpenAI-only chat-completions field. Strict
@@ -74,6 +81,7 @@ func New(profile config.ProviderProfile, options Options) (zeroruntime.Provider,
 			UserAgent:             options.UserAgent,
 			ParseThinkTags:        parseThinkTagsForProfile(profile, resolved),
 			DisablePromptCacheKey: resolved.providerKind == config.ProviderKindOpenAICompatible,
+			SessionHeader:         sessionHeader,
 		})
 	case config.ProviderKindAnthropic, config.ProviderKindAnthropicCompat:
 		return anthropic.New(anthropic.Options{
@@ -86,8 +94,10 @@ func New(profile config.ProviderProfile, options Options) (zeroruntime.Provider,
 			CustomHeaders:   providerio.CopyHeaders(profile.CustomHeaders),
 			OAuthResolver:   options.OAuthResolver,
 			MaxTokens:       resolved.maxOutputTokens,
+			MaxTokensListed: resolved.outputLimitListed,
 			HTTPClient:      options.HTTPClient,
 			UserAgent:       options.UserAgent,
+			SessionHeader:   sessionHeader,
 		})
 	case config.ProviderKindGoogle:
 		return gemini.New(gemini.Options{
@@ -144,7 +154,7 @@ func resolveCapabilities(profile config.ProviderProfile, options Options) (zeror
 		return zeroruntime.ProviderCapabilities{}, err
 	}
 	if entry, ok := registry.Get(strings.TrimSpace(profile.Model)); ok {
-		caps.ContextWindow = entry.ContextLimits.ContextWindow
+		caps.ContextWindow = entry.ContextLimits.PromptLimit()
 		caps.SupportsVision = entry.Supports(modelregistry.ModelCapabilityVision)
 		caps.SupportsReasoning = entry.Supports(modelregistry.ModelCapabilityReasoning)
 		caps.SupportsPromptCache = entry.Supports(modelregistry.ModelCapabilityPromptCache)
@@ -199,6 +209,8 @@ type resolvedProfile struct {
 	apiModel        string
 	baseURL         string
 	maxOutputTokens int
+	// outputLimitListed is set when maxOutputTokens is not from the registry.
+	outputLimitListed bool
 }
 
 // RuntimeMetadata describes the provider identity and concrete API model used
@@ -282,10 +294,33 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		return resolvedProfile{}, err
 	}
 	return resolvedProfile{
-		providerKind: providerKind,
-		apiModel:     model,
-		baseURL:      baseURL,
+		providerKind:      providerKind,
+		apiModel:          model,
+		baseURL:           baseURL,
+		maxOutputTokens:   unregisteredOutputLimit(providerKind, profile.CatalogID, baseURL, model),
+		outputLimitListed: true,
 	}, nil
+}
+
+// unregisteredOutputLimit returns the output limit for a model that the registry
+// does not have, or 0 when it is not known. Only the Messages API needs one. The
+// other request formats may leave the limit out, and the server then applies the
+// model's own.
+func unregisteredOutputLimit(kind config.ProviderKind, catalogID, baseURL, model string) int {
+	switch kind {
+	case config.ProviderKindAnthropic:
+		return modelregistry.ListedOutputLimit("anthropic", model)
+	case config.ProviderKindAnthropicCompat:
+		// The provider's own numbers count only for its own endpoint. Behind any
+		// other URL, a proxy for example, another service may answer.
+		listed := ""
+		if descriptor, ok := providercatalog.Get(catalogID); ok && strings.TrimRight(baseURL, "/") == descriptor.DefaultBaseURL {
+			listed = providermodelcatalog.ModelsDevProviderID(descriptor)
+		}
+		return modelregistry.ListedOutputLimit(listed, model)
+	default:
+		return 0
+	}
 }
 
 // validateModelAllowedForProvider enforces provider-scoped model allowlists at
@@ -343,6 +378,18 @@ func defaultRegistry(registry *modelregistry.Registry) (modelregistry.Registry, 
 // provider's standard error path surfaces it.
 func isCodexCatalog(profile config.ProviderProfile, _ resolvedProfile) bool {
 	return providercatalog.NormalizeID(profile.CatalogID) == "chatgpt"
+}
+
+func sessionHeaderForProfile(profile config.ProviderProfile, resolved resolvedProfile) string {
+	switch providercatalog.NormalizeID(profile.CatalogID) {
+	case "opencode", "opencode-go", "opencode-go-anthropic-compatible":
+		return "x-opencode-session"
+	}
+	endpoint, err := url.Parse(resolved.baseURL)
+	if err == nil && strings.EqualFold(endpoint.Hostname(), "opencode.ai") && (endpoint.Path == "/zen" || strings.HasPrefix(endpoint.Path, "/zen/")) {
+		return "x-opencode-session"
+	}
+	return ""
 }
 
 // newCodexProvider builds a Codex-flavored openai provider for the chatgpt

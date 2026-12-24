@@ -9,14 +9,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 type scriptedProvider struct {
@@ -300,7 +301,7 @@ func TestPromptSubmitPersistsPermissionSessionEvents(t *testing.T) {
 		// not one of the 4 semantic steps this test drives — process them so the
 		// model state advances, but don't count them toward the budget.
 		switch runtimeMsg.(type) {
-		case toolCallStreamStartMsg, toolCallStreamDeltaMsg:
+		case toolCallStreamStartMsg, toolCallStreamDeltaMsg, interactiveExecStartMsg:
 			continue
 		}
 		received++
@@ -407,7 +408,7 @@ func TestPermissionWaitDoesNotCountTowardTurnElapsed(t *testing.T) {
 		updated, _ = next.Update(runtimeMsg)
 		next = updated.(model)
 		switch runtimeMsg.(type) {
-		case toolCallStreamStartMsg, toolCallStreamDeltaMsg:
+		case toolCallStreamStartMsg, toolCallStreamDeltaMsg, interactiveExecStartMsg:
 			continue
 		case permissionRequestMsg:
 			clockNanos.Store(base.Add(92 * time.Second).UnixNano())
@@ -487,6 +488,54 @@ func TestPermissionPromptAllowWritesFileAndRecordsDecision(t *testing.T) {
 	assertPayloadField(t, events[5], "status", "ok")
 	assertPayloadField(t, events[6], "content", "write allowed")
 	if !transcriptContains(next.transcript, "permission: write_file allow") {
+		t.Fatalf("expected allow decision in transcript, got %#v", next.transcript)
+	}
+}
+
+func TestPermissionPromptFreeformApplyPatchRecordsCheckpoint(t *testing.T) {
+	store := testSessionStore(t)
+	root := t.TempDir()
+	writeTestFile(t, root, "main.txt", "before\n")
+	patch := "*** Begin Patch\n*** Update File: main.txt\n@@\n-before\n+after\n*** End Patch\n"
+	provider := &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{
+		freeformApplyPatchToolScript("call_patch", patch),
+		textScript("patched"),
+	}}
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewScopedApplyPatchTool(root, nil))
+	runtimeMessageCh := make(chan tea.Msg, 8)
+	m := newPermissionTestModel(root, provider, registry, store, nil, runtimeMessageCh)
+
+	next := submitAndDrivePermissionRun(t, m, "apply the patch", "a", runtimeMessageCh, 4)
+
+	content, err := os.ReadFile(filepath.Join(root, "main.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "after\n" {
+		t.Fatalf("patched content = %q, want after newline", content)
+	}
+	events := readOnlySessionEvents(t, store)
+	if got := eventTypes(events); !equalEventTypes(got, []sessions.EventType{
+		sessions.EventMessage,
+		sessions.EventToolCall,
+		sessions.EventSessionCheckpoint,
+		sessions.EventPermissionRequest,
+		sessions.EventPermissionDecision,
+		sessions.EventToolResult,
+		sessions.EventMessage,
+	}) {
+		t.Fatalf("unexpected event sequence: %#v", got)
+	}
+	checkpoint := nthSessionEvent(t, events, sessions.EventSessionCheckpoint, 1)
+	var payload sessions.CheckpointPayload
+	if err := json.Unmarshal(checkpoint.Payload, &payload); err != nil {
+		t.Fatalf("decode checkpoint payload: %v", err)
+	}
+	if len(payload.Files) != 1 || payload.Files[0].Path != "main.txt" || payload.Files[0].Blob == "" {
+		t.Fatalf("checkpoint files = %#v, want main.txt with a blob", payload.Files)
+	}
+	if !transcriptContains(next.transcript, "permission: apply_patch allow") {
 		t.Fatalf("expected allow decision in transcript, got %#v", next.transcript)
 	}
 }
@@ -651,6 +700,17 @@ func writeFileToolScript(callID string, path string, content string) []zerorunti
 	}
 }
 
+// freeformApplyPatchToolScript emits a native freeform apply_patch call: the raw
+// patch rides in ArgumentsFragment instead of a JSON object.
+func freeformApplyPatchToolScript(callID string, patch string) []zeroruntime.StreamEvent {
+	return []zeroruntime.StreamEvent{
+		{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: callID, ToolName: "apply_patch", ToolCallFreeform: true},
+		{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: callID, ArgumentsFragment: patch},
+		{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: callID},
+		{Type: zeroruntime.StreamEventDone},
+	}
+}
+
 func textScript(text string) []zeroruntime.StreamEvent {
 	return []zeroruntime.StreamEvent{
 		{Type: zeroruntime.StreamEventText, Content: text},
@@ -785,7 +845,7 @@ func TestRewindRefreshesInMemorySessionState(t *testing.T) {
 	}
 	eventsBefore := len(m.sessionEvents)
 
-	m, out := m.handleRewindCommand("latest")
+	m, out, _ := m.handleRewindCommand("latest")
 	if !strings.Contains(out, "Rewound") {
 		t.Fatalf("expected a rewind summary, got %q", out)
 	}
@@ -804,6 +864,47 @@ func TestRewindRefreshesInMemorySessionState(t *testing.T) {
 	// The crux: the next prompt must NOT re-send the rewound-away content.
 	if prompt := m.sessionPrompt("next request"); strings.Contains(prompt, "DROPPED-AFTER-CHECKPOINT") {
 		t.Fatalf("rewound-away content leaked into the next prompt: %q", prompt)
+	}
+}
+
+// After /compact, only the summary and what follows it go into the next prompt.
+// A rewind or a goal run reads the session again and must keep it that way.
+func TestReloadingACompactedSessionKeepsItCompacted(t *testing.T) {
+	store := testSessionStore(t)
+	session, err := store.Create(sessions.CreateInput{Title: "Compacted", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		appendTestEvent(t, store, session.SessionID, sessions.EventMessage, map[string]any{"role": "user", "content": "COVERED BY THE SUMMARY"})
+	}
+	appendTestEvent(t, store, session.SessionID, sessions.EventMessage, map[string]any{"role": "assistant", "content": "kept answer"})
+	plan, err := store.PlanCompaction(session.SessionID, sessions.CompactionOptions{PreserveLast: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordCompaction(session.SessionID, sessions.RecordCompactionInput{Plan: plan, Summary: "the summary"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CreateGoal(session.SessionID, "finish the uploader", 0); err != nil {
+		t.Fatal(err)
+	}
+	appendTestEvent(t, store, session.SessionID, sessions.EventSessionCheckpoint, map[string]any{"tool": "write_file", "files": []any{}})
+
+	resumed, _ := newModel(context.Background(), Options{SessionStore: store}).handleResumeCommand(session.SessionID)
+	rewound, _, _ := resumed.handleRewindCommand("latest")
+	for name, m := range map[string]model{
+		"resume":   resumed,
+		"goal run": resumed.reconcileGoalAfterRun(nil, nil),
+		"rewind":   rewound,
+	} {
+		prompt := m.sessionPrompt("next request")
+		if !strings.Contains(prompt, "the summary") || !strings.Contains(prompt, "kept answer") {
+			t.Errorf("after a %s the prompt has no summary or no recent answer:\n%s", name, prompt)
+		}
+		if strings.Contains(prompt, "COVERED BY THE SUMMARY") {
+			t.Errorf("after a %s the prompt repeats what the summary covers", name)
+		}
 	}
 }
 
@@ -1247,5 +1348,218 @@ func assertPayloadFieldContains(t *testing.T, event sessions.Event, key string, 
 	text, ok := payload[key].(string)
 	if !ok || !strings.Contains(text, want) {
 		t.Fatalf("expected payload %s to contain %q, got %#v in %#v", key, want, payload[key], payload)
+	}
+}
+
+func TestRelativeAgeFormatsLastActivity(t *testing.T) {
+	// Temporarily set time.Local to a time zone west of UTC to verify that
+	// relativeAge formats according to now.Location() and does not break
+	// when the process local time zone is west of UTC (issue #1229).
+	origLocal := time.Local
+	time.Local = time.FixedZone("BRT", -3*3600)
+	t.Cleanup(func() {
+		time.Local = origLocal
+	})
+
+	now := time.Date(2026, 9, 12, 15, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		ts   time.Time
+		want string
+	}{
+		{"just now", now.Add(-10 * time.Second), "now"},
+		{"slight clock skew", now.Add(30 * time.Second), "now"},
+		{"minutes", now.Add(-42 * time.Minute), "42m ago"},
+		{"hours", now.Add(-3 * time.Hour), "3h ago"},
+		{"days", now.Add(-12 * 24 * time.Hour), "12d ago"},
+		{"exactly one month", now.Add(-30 * 24 * time.Hour), "30d ago"},
+		{"this year", time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC), "Jan  5"},
+		{"last year", time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC), "2025-06-01"},
+	}
+	for _, tc := range cases {
+		if got := relativeAge(tc.ts.Format(time.RFC3339), now); got != tc.want {
+			t.Errorf("%s: sessionAge = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := relativeAge("not-a-time", now); got != "" {
+		t.Errorf("unparseable timestamp = %q, want empty", got)
+	}
+	if got := relativeAge("", now); got != "" {
+		t.Errorf("empty timestamp = %q, want empty", got)
+	}
+}
+
+func TestSessionPickerDetailComposesProjectAndModel(t *testing.T) {
+	m := model{cwd: "/repo"}
+	detail := m.sessionPickerDetail(sessions.Metadata{
+		Title:   "work",
+		Cwd:     "/repo",
+		ModelID: "gpt-5",
+	})
+	for _, want := range []string{"/repo", "gpt-5"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail %q missing %q", detail, want)
+		}
+	}
+	// Missing fields are omitted rather than rendered as empty segments.
+	if sparse := m.sessionPickerDetail(sessions.Metadata{Title: "bare"}); sparse != "" {
+		t.Fatalf("empty metadata should produce no detail line, got %q", sparse)
+	}
+}
+
+func TestSessionPickerDetailStatusChips(t *testing.T) {
+	m := model{}
+	if got := m.sessionPickerDetail(sessions.Metadata{SessionKind: sessions.SessionKindFork}); !strings.Contains(got, "fork") {
+		t.Fatalf("fork session detail %q should carry the fork chip", got)
+	}
+	if got := m.sessionPickerDetail(sessions.Metadata{Tag: "btw"}); !strings.Contains(got, "btw") {
+		t.Fatalf("tagged session detail %q should carry the tag", got)
+	}
+	if got := m.sessionPickerDetail(sessions.Metadata{Title: "plain"}); got != "" {
+		t.Fatalf("plain session detail %q should have no status chip", got)
+	}
+}
+
+func TestResumePickerDetailRendersOnlyAtMediumWidth(t *testing.T) {
+	store := testSessionStore(t)
+	sess, err := store.Create(sessions.CreateInput{Title: "Detail row", ModelID: "gpt-5-pickertest", Provider: "openai"})
+	if err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if _, err := store.AppendEvent(sess.SessionID, sessions.AppendEventInput{
+		Type:    sessions.EventMessage,
+		Payload: map[string]any{"role": "assistant", "content": "hi"},
+	}); err != nil {
+		t.Fatalf("AppendEvent returned error: %v", err)
+	}
+	m := newModel(context.Background(), Options{SessionStore: store})
+	m.input.SetValue("/resume")
+	updated, _ := m.Update(testKey(tea.KeyEnter))
+	next := updated.(model)
+	if next.picker == nil || next.picker.kind != pickerSession {
+		t.Fatalf("expected /resume to open the session picker, got %#v", next.picker)
+	}
+
+	next.width = 120
+	if wide := viewString(next.View()); !strings.Contains(wide, "gpt-5-pickertest") {
+		t.Fatalf("wide picker should render the detail line with the model:\n%s", wide)
+	}
+	next.width = 60
+	if narrow := viewString(next.View()); strings.Contains(narrow, "gpt-5-pickertest") {
+		t.Fatalf("narrow picker should keep the single-line fallback:\n%s", narrow)
+	}
+}
+
+func TestResumePickerFilterMatchesDetailFields(t *testing.T) {
+	store := testSessionStore(t)
+	mk := func(title, modelID string) {
+		sess, err := store.Create(sessions.CreateInput{Title: title, ModelID: modelID, Provider: "openai"})
+		if err != nil {
+			t.Fatalf("Create %q returned error: %v", title, err)
+		}
+		if _, err := store.AppendEvent(sess.SessionID, sessions.AppendEventInput{
+			Type:    sessions.EventMessage,
+			Payload: map[string]any{"role": "assistant", "content": "hi"},
+		}); err != nil {
+			t.Fatalf("AppendEvent %q returned error: %v", title, err)
+		}
+	}
+	mk("alpha", "gpt-5")
+	mk("beta", "claude-sonnet-4.5")
+
+	m := newModel(context.Background(), Options{SessionStore: store})
+	m.input.SetValue("/resume")
+	updated, _ := m.Update(testKey(tea.KeyEnter))
+	next := updated.(model)
+	if next.picker == nil {
+		t.Fatal("expected /resume to open the session picker")
+	}
+	// The model id lives only on the detail line; it must still filter rows.
+	next.picker.query = "claude-sonnet"
+	next.picker.applyQuery()
+	if len(next.picker.items) != 1 || !strings.Contains(next.picker.items[0].Label, "beta") {
+		t.Fatalf("filter by model should keep only the matching session, got %#v", next.picker.items)
+	}
+}
+
+func TestResumePickerSanitizesMultilineMetadata(t *testing.T) {
+	// Persisted session metadata is user-controlled: a title or model id can
+	// legally contain newlines, which must not break the picker's fixed
+	// one-or-two-line row geometry (a stray line shifts every row below it and
+	// misaligns mouse hit-testing).
+	store := testSessionStore(t)
+	sess, err := store.Create(sessions.CreateInput{
+		Title:   "alpha\nbravo",
+		ModelID: "gpt\x1b[31m5",
+		Cwd:     "/repo",
+		Tag:     "side\x1b]0;x\achat",
+	})
+	if err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if _, err := store.AppendEvent(sess.SessionID, sessions.AppendEventInput{
+		Type:    sessions.EventMessage,
+		Payload: map[string]any{"role": "assistant", "content": "hi"},
+	}); err != nil {
+		t.Fatalf("AppendEvent returned error: %v", err)
+	}
+	m := newModel(context.Background(), Options{SessionStore: store, Cwd: "/repo"})
+	m.input.SetValue("/resume")
+	updated, _ := m.Update(testKey(tea.KeyEnter))
+	next := updated.(model)
+	if next.picker == nil || len(next.picker.items) != 1 {
+		t.Fatalf("expected one picker item, got %#v", next.picker)
+	}
+	item := next.picker.items[0]
+	for _, r := range item.Label + item.Detail {
+		if unicode.IsControl(r) {
+			t.Fatalf("picker row leaked control rune %q: label=%q detail=%q", r, item.Label, item.Detail)
+		}
+	}
+}
+
+func TestGenericPickerMouseSelectsItemFromDetailLine(t *testing.T) {
+	m := mouseTestModel()
+	m.width = 120
+	m.picker = &commandPicker{
+		kind: pickerSession,
+		items: []pickerItem{
+			{Label: "one", Value: "s1", Detail: "meta one"},
+			{Label: "two", Value: "s2", Detail: "meta two"},
+		},
+	}
+	m.picker.allItems = append([]pickerItem{}, m.picker.items...)
+
+	width := chatWidth(m.width)
+	overlay := m.pickerOverlay(width)
+	rect := m.overlayMouseRect(len(viewLines(overlay)), width)
+	// Rows begin at y=3 inside the overlay; item 1's detail line is y=6.
+	// Click near the horizontal middle so the point lands inside the
+	// centered overlay block.
+	target, ok := m.selectGenericPickerAtMouse(testMouseClick(tea.MouseLeft, width/2, rect.y+6))
+	if !ok {
+		t.Fatal("click on a detail line should select its item")
+	}
+	if target.Value != "s2" {
+		t.Fatalf("detail-line click selected %q, want s2", target.Value)
+	}
+}
+
+func TestSessionPromptFitsTheModelWindow(t *testing.T) {
+	m := newModel(context.Background(), Options{ModelName: "small-local-model"})
+	m.activeSession = sessions.Metadata{SessionID: "s"}
+	payload, err := json.Marshal(map[string]any{"role": "assistant", "content": strings.Repeat("The retry loop doubles its wait. ", 90)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence := 1; sequence <= 10; sequence++ {
+		m.sessionEvents = append(m.sessionEvents, sessions.Event{Sequence: sequence, Type: sessions.EventMessage, Payload: payload})
+	}
+	if got := len(m.sessionPrompt("go on")); got < 25_000 {
+		t.Fatalf("prompt = %d bytes when the window is not known, want every message whole", got)
+	}
+	m.ollamaContextWindowByModel = map[string]int{"small-local-model": 8_000}
+	if got := len(m.sessionPrompt("go on")); got > 8_500 {
+		t.Fatalf("prompt = %d bytes for a window of 8,000 tokens, want at most a quarter of it", got)
 	}
 }

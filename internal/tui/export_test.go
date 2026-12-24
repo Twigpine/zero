@@ -2,16 +2,14 @@
 package tui
 
 import (
-	"context"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"charm.land/lipgloss/v2"
-	"github.com/Gitlawb/zero/internal/dictation"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/dictation"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func renderMarkdownInline(text string) string {
@@ -112,20 +110,6 @@ func (m model) overlayMouseTop(overlayHeight int, width int) int {
 	return m.overlayMouseRect(overlayHeight, width).y
 }
 
-func GetLocalDiffStats(baseBranch string) (additions int, deletions int, err error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return 0, 0, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), prCommandTimeout)
-	defer cancel()
-	return getLocalDiffStats(ctx, cwd, baseBranch, defaultPRCommandRunner)
-}
-
-func WatchPRState(service *PrService, onChange func(PrState)) func() {
-	return WatchPRStateContext(context.Background(), service, onChange)
-}
-
 func (c *staticRenderCache) retainedCharacters() int {
 	if c == nil {
 		return 0
@@ -142,6 +126,15 @@ func (c *staticRenderCache) stats() renderCacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.statsData
+}
+
+func fileViewCacheStatsForTest() fileViewCacheStats {
+	return defaultFileViewCache.stats()
+}
+
+func resetFileViewCacheForTest() {
+	defaultFileViewCache.clear()
+	defaultFileViewCache.resetStats()
 }
 
 func renderSelectableList(options selectableListOptions) string {

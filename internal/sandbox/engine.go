@@ -80,6 +80,21 @@ func (engine *Engine) CanPersistGrants() bool {
 	return engine != nil && engine.store != nil
 }
 
+// DegradedNotice reports the same backend limitations as zero sandbox policy.
+// A nesting warning must not obscure an actual loss of enforcement.
+func (engine *Engine) DegradedNotice() string {
+	if engine == nil || engine.policy.Mode == ModeDisabled {
+		return ""
+	}
+	notice := engine.backend.BuildPlan(engine.workspaceRoot, engine.policy).DegradedNotice()
+	if hasSandboxMarkers() {
+		const warning = "Zero cannot verify an outer sandbox from " + EnvSandboxed + " and " + EnvSandboxBackend +
+			". The configured sandbox policy still applies. Sandbox-based shell auto-allow is disabled."
+		return strings.TrimSpace(notice + " " + warning)
+	}
+	return notice
+}
+
 func (engine *Engine) ConsumeGrantMigrationNotice() (string, error) {
 	if engine == nil || engine.store == nil {
 		return "", nil
@@ -226,8 +241,8 @@ func newScopeBestEffort(workspaceRoot string) *Scope {
 	return &Scope{workspaceRoot: normalizeWorkspaceRootBestEffort(workspaceRoot)}
 }
 
-// shellSandboxActive reports whether a native wrapping sandbox would actually
-// wrap a shell command under the given policy. It is true only when the policy
+// shellSandboxActive reports whether to rely on native wrapping for shell
+// auto-allow under the given policy. It is true only when the policy
 // is enforcing and the engine's backend can wrap commands with native isolation
 // (bubblewrap / sandbox-exec available). An unavailable backend, a disabled
 // policy, or a nil engine all report false, so ordinary shell auto-allow never
@@ -239,13 +254,9 @@ func (engine *Engine) shellSandboxActive(policy Policy) bool {
 	if policy.Mode == ModeDisabled {
 		return false
 	}
-	// Re-entrancy skips wrapping: when the process carries the sandbox markers,
-	// the runner returns a pass-through (unwrapped) plan, so the native sandbox
-	// is NOT the boundary for THIS command. Because the markers are ambient and
-	// forgeable at an unsandboxed process boundary (issue #727), auto-allowing a
-	// shell command on that basis would run it unwrapped with no prompt. Mirror
-	// the runner: report inactive so the command takes the normal approval path.
-	if IsAlreadySandboxed() {
+	// Keep the extra approval check for potential nesting (#727). The runner
+	// still applies the configured sandbox after approval.
+	if hasSandboxMarkers() {
 		return false
 	}
 	backend := engine.backend
@@ -326,9 +337,15 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	reqRaw, reqKind := DeriveScope(request.ToolName, request.Args)
 	reqScope := resolveScopeForKind(reqRaw, reqKind, request.WorkspaceRoot)
 	var persistentAllow *Grant
-	if engine.store != nil {
+	// A tool whose name the store does not accept cannot have a saved decision.
+	if engine.store != nil && ValidateToolName(request.ToolName) == nil {
 		match, err := engine.store.Lookup(request.ToolName, reqScope)
-		if err == nil && match.Matched {
+		if err != nil {
+			// The file may hold a deny for this call. Going on without it would
+			// run what the user said should never run.
+			return deny(request, risk, BlockDenied, "", "saved approvals could not be read, and one of them may deny this call: "+err.Error(), false)
+		}
+		if match.Matched {
 			grant := match.Grant
 			if grant.Decision == GrantDeny {
 				decision := deny(request, risk, BlockPersistentDeny, "", "persistent sandbox deny grant matched", true)
@@ -369,13 +386,13 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	}
 	netMode := engine.effectiveNetworkMode(policy)
 	if netMode == NetworkDeny && HasRiskCategory(risk, "network") && !engine.toolNetworkExempt(request) {
-		if request.SideEffect == SideEffectShell && request.PermissionMode != PermissionUnsafe {
+		if request.SideEffect == SideEffectShell && request.PermissionMode != PermissionFullAuto {
 			return Decision{Action: ActionPrompt, Risk: risk, Reason: ReasonNetworkBlocked}
 		}
 		return deny(request, risk, BlockNetwork, "", ReasonNetworkBlocked, false)
 	}
 	if HasRiskCategory(risk, "destructive") {
-		if request.SideEffect == SideEffectShell && !request.PermissionGranted && request.PermissionMode != PermissionUnsafe {
+		if request.SideEffect == SideEffectShell && !request.PermissionGranted && request.PermissionMode != PermissionFullAuto {
 			return Decision{Action: ActionPrompt, Risk: risk, Reason: "destructive shell command requires approval"}
 		}
 		if request.SideEffect == SideEffectShell && !request.PermissionGranted {
@@ -383,7 +400,7 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 		}
 	}
 	if request.SideEffect == SideEffectShell && requestRequiresEscalatedSandbox(request) {
-		if !request.PermissionGranted && request.PermissionMode != PermissionUnsafe {
+		if !request.PermissionGranted && request.PermissionMode != PermissionFullAuto {
 			return Decision{Action: ActionPrompt, Risk: risk, Reason: ReasonEscalatedSandboxRequired}
 		}
 		// Unsafe mode may auto-allow ordinary shell prompts, but it must not
@@ -426,7 +443,7 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	if request.SideEffect == SideEffectShell && engine.shellSandboxActive(policy) {
 		return Decision{Action: ActionAllow, Risk: risk, Reason: "auto-allowed: sandbox is active for this shell command", AutoAllowed: true}
 	}
-	if request.PermissionGranted || request.PermissionMode == PermissionUnsafe {
+	if request.PermissionGranted || request.PermissionMode == PermissionFullAuto {
 		return Decision{Action: ActionAllow, Risk: risk, Reason: permissionReason(request)}
 	}
 	return Decision{Action: ActionPrompt, Risk: risk, Reason: permissionReason(request)}
@@ -507,7 +524,7 @@ func promptablePathBlock(request Request, block *pathBlock) bool {
 	if block == nil || block.Code != BlockOutsideWorkspace {
 		return false
 	}
-	if request.PermissionMode == PermissionUnsafe {
+	if request.PermissionMode == PermissionFullAuto {
 		return false
 	}
 	if request.ToolName == "apply_patch" {

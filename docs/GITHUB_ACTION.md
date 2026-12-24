@@ -27,8 +27,8 @@ jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Gitlawb/zero@v1
+      - uses: actions/checkout@v7
+      - uses: Twigpine/zero@v1
         with:
           prompt: ${{ inputs.task }}
           provider: openai
@@ -41,9 +41,9 @@ jobs:
 > provider-neutral: `api-key-env` is the environment variable name the chosen
 > provider reads its key from (for example `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
 > `OPENROUTER_API_KEY`), and `api-key` is the secret value. The action exports
-> that variable only for the ZERO step and never prints it. If your repository
-> already commits a `.zero/config.json` with an active provider, you can omit
-> `provider`.
+> that variable only for the ZERO step and never prints it. Set `provider`
+> unless the runner already selects one. A fresh checkout has no workspace
+> trust, so its `.zero/config.json` cannot select the provider.
 
 ## Inputs
 
@@ -66,7 +66,7 @@ jobs:
 | `github-token` | no | `${{ github.token }}` | Token used to post a PR comment. Requires `pull-requests: write`. |
 | `working-directory` | no | `${{ github.workspace }}` | Directory to run ZERO in. |
 | `zero-version` | no | (action ref → `latest`) | ZERO release version/tag to install, e.g. `v1.2.3` or `latest`. |
-| `zero-repo` | no | `Gitlawb/zero` | Repository to install the ZERO release from. |
+| `zero-repo` | no | `Twigpine/zero` | Repository to install the ZERO release from. |
 
 ## Outputs
 
@@ -100,8 +100,8 @@ jobs:
     if: github.event.label.name == 'zero'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Gitlawb/zero@v1
+      - uses: actions/checkout@v7
+      - uses: Twigpine/zero@v1
         with:
           prompt: |
             Investigate this issue and propose a fix.
@@ -133,8 +133,8 @@ jobs:
   deps:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Gitlawb/zero@v1
+      - uses: actions/checkout@v7
+      - uses: Twigpine/zero@v1
         id: zero
         with:
           prompt-file: .github/zero/upgrade-deps.md
@@ -153,7 +153,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Upload ZERO output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zero-output
           path: ${{ steps.zero.outputs.output-file }}
@@ -176,7 +176,7 @@ jobs:
 - **Least-privilege tokens.** Grant only the permissions the workflow needs
   (`contents: write` to edit files, `pull-requests: write` to comment). The
   default `GITHUB_TOKEN` is scoped to the repository.
-- **Pin the action.** Reference a tag (`Gitlawb/zero@v1`) or a commit SHA so a
+- **Pin the action.** Reference a tag (`Twigpine/zero@v1`) or a commit SHA so a
   workflow run uses a known ZERO version. `zero-version` lets you pin the
   installed binary independently of the action ref.
 - **Linux and macOS runners** are supported; Windows runners are rejected with a

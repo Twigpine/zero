@@ -1,11 +1,17 @@
 package tools
 
 import (
+	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	zeroSandbox "github.com/Twigpine/zero/internal/sandbox"
 )
 
 func TestDetectShellRuntimePrefersPowerShellSevenOnWindows(t *testing.T) {
@@ -66,6 +72,154 @@ func TestDetectShellRuntimeSkipsUnusablePowerShell(t *testing.T) {
 	)
 	if shell.Kind != shellKindPowerShell || strings.Contains(shell.Executable, `\broken\`) {
 		t.Fatalf("shell = %#v, want usable Windows PowerShell fallback", shell)
+	}
+}
+
+// Windows PowerShell 5.1 can be installed and work for the user, and still not
+// start inside the sandbox.
+func TestDetectShellRuntimeUsesCmdWhenPowerShellDoesNotStart(t *testing.T) {
+	const installed = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	lookPath := func(name string) (string, error) {
+		switch {
+		case name == "powershell.exe":
+			return installed, nil
+		case strings.Contains(strings.ToLower(name), "powershell"):
+			return strings.ToUpper(installed), nil
+		default:
+			return "", errors.New("not found")
+		}
+	}
+	getenv := func(name string) string {
+		if name == "SystemRoot" {
+			return `C:\Windows`
+		}
+		return ""
+	}
+	var tried []string
+	shell := detectShellRuntimeWithProbe("windows", lookPath, getenv, func(path string) bool {
+		tried = append(tried, path)
+		return false
+	})
+	if shell.Kind != shellKindCmd || shell.Executable != "cmd.exe" {
+		t.Fatalf("shell = %#v, want cmd.exe", shell)
+	}
+	if len(tried) != 1 {
+		t.Fatalf("started the same PowerShell %d times: %q", len(tried), tried)
+	}
+	for _, guidance := range []string{shellGuidanceForRuntime(shell), hostShellEnvironmentGuidanceForRuntime(shell)} {
+		if !strings.Contains(guidance, "the installed PowerShell does not start here, so do not call it from a command either") {
+			t.Errorf("the guidance does not warn about PowerShell: %q", guidance)
+		}
+	}
+
+	none := detectShellRuntimeWithProbe("windows", func(string) (string, error) { return "", errors.New("not found") }, getenv, func(string) bool { return false })
+	for _, guidance := range []string{shellGuidanceForRuntime(none), hostShellEnvironmentGuidanceForRuntime(none)} {
+		if !strings.Contains(guidance, "because PowerShell is not installed") {
+			t.Errorf("the guidance does not say why cmd.exe is used: %q", guidance)
+		}
+	}
+}
+
+// Whatever this machine has installed, the shell Zero picks has to start inside
+// the sandbox, with PowerShell 7 and without it.
+func TestDetectedShellStartsInWindowsSandbox(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows sandbox test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	starts := func(shell shellRuntime) bool {
+		t.Helper()
+		ok, err := zeroSandbox.StartsInWindowsSandbox(ctx, shell.Executable, shell.arguments("exit 0")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if shell := detectShellRuntime("windows"); !starts(shell) {
+		t.Errorf("the shell is %s, which does not start in the sandbox", shell.Executable)
+	}
+	withoutPowerShell7 := func(name string) (string, error) {
+		if strings.Contains(strings.ToLower(name), "pwsh") {
+			return "", exec.ErrNotFound
+		}
+		return exec.LookPath(name)
+	}
+	if shell := detectShellRuntimeWithProbe("windows", withoutPowerShell7, os.Getenv, powerShellStartsInSandbox); !starts(shell) {
+		t.Errorf("without PowerShell 7 the shell is %s, which does not start in the sandbox", shell.Executable)
+	}
+}
+
+func TestShellToolsRunAndDescribeTheirShell(t *testing.T) {
+	registry := NewRegistry()
+	for _, tool := range CoreShellToolsScoped(t.TempDir(), nil) {
+		registry.Register(tool)
+	}
+	shellOf := func(name string) shellRuntime {
+		t.Helper()
+		tool, _ := registry.Get(name)
+		switch tool := tool.(type) {
+		case execCommandTool:
+			return tool.shell()
+		case writeStdinTool:
+			return tool.shell()
+		case bashTool:
+			return tool.shell()
+		}
+		t.Fatalf("%s is not a shell tool: %T", name, tool)
+		return shellRuntime{}
+	}
+	names := []string{ExecCommandToolName, WriteStdinToolName, "bash"}
+	for _, name := range names {
+		if got, want := shellOf(name), detectShellRuntime(runtime.GOOS); got != want {
+			t.Errorf("%s starts with shell %#v, want the one for the sandbox %#v", name, got, want)
+		}
+	}
+
+	missing := shellRuntime{GOOS: "windows", Executable: filepath.Join(t.TempDir(), "no-such-shell"), Syntax: "no-such-shell", Kind: shellKindCmd}
+	for _, name := range names {
+		tool, _ := registry.Get(name)
+		registry.Register(tool.(interface {
+			withShell(func() shellRuntime) Tool
+		}).withShell(func() shellRuntime { return missing }))
+	}
+	for name, argument := range map[string]string{ExecCommandToolName: "cmd", "bash": "command"} {
+		tool, _ := registry.Get(name)
+		if !strings.Contains(tool.Description(), "Uses no-such-shell syntax") {
+			t.Errorf("%s does not describe its shell: %q", name, tool.Description())
+		}
+		result := registry.RunWithOptions(context.Background(), name, map[string]any{argument: "echo hi"}, RunOptions{PermissionGranted: true})
+		if result.Status == StatusOK || !strings.Contains(result.Output, "no-such-shell") {
+			t.Errorf("%s did not run its shell: %s %q", name, result.Status, result.Output)
+		}
+	}
+	bash, _ := registry.Get("bash")
+	if description := bash.Parameters().Properties["command"].Description; !strings.Contains(description, "Uses no-such-shell syntax") {
+		t.Errorf("bash does not describe its shell in the command argument: %q", description)
+	}
+	if got, want := ShellEnvironmentGuidance(registry), hostShellEnvironmentGuidanceForRuntime(missing); got != want {
+		t.Errorf("the prompt describes %q, want the registry's shell %q", got, want)
+	}
+
+	UseHostShell(registry)
+	for _, name := range names {
+		if got, want := shellOf(name), hostShell(); got != want {
+			t.Errorf("%s has shell %#v without the sandbox, want the user's own %#v", name, got, want)
+		}
+	}
+}
+
+func TestDetectShellOutputIssueExplainsPowerShellInTheSandbox(t *testing.T) {
+	// It writes UTF-16LE, and the capture keeps the bytes.
+	output := strings.Join(strings.Split("Starting the CLR failed with HRESULT 80070005.\r\n", ""), "\x00") + "\x00"
+	for kind, want := range map[shellKind]string{shellKindCmd: "Use Windows cmd.exe syntax", shellKindPowerShell: "pass the command itself"} {
+		issue := detectShellOutputIssueForRuntime(output, shellRuntime{GOOS: "windows", Kind: kind})
+		if issue == nil || issue.Kind != "windows_powershell_sandbox" || !strings.Contains(issue.Suggestion, want) {
+			t.Errorf("%s: issue = %#v, want the PowerShell hint with %q", kind, issue, want)
+		}
+	}
+	if issue := detectShellOutputIssueForRuntime(output, shellRuntime{GOOS: "linux", Kind: shellKindPOSIX}); issue != nil {
+		t.Errorf("issue on Linux = %#v, want none", issue)
 	}
 }
 
@@ -335,6 +489,56 @@ func TestShellIssueBlockResultMsysCommand(t *testing.T) {
 	}
 	if result.Meta["shell_issue"] != "windows_msys_sandbox" {
 		t.Fatalf("meta shell_issue = %q", result.Meta["shell_issue"])
+	}
+}
+
+func TestCmdRefusesCommandsWithSeveralLines(t *testing.T) {
+	shell := shellRuntime{GOOS: "windows", Executable: "cmd.exe", Syntax: "Windows cmd.exe", Kind: shellKindCmd}
+	for _, command := range []string{
+		"echo one> a.txt\necho two> b.txt",
+		"echo one> a.txt\r\necho two> b.txt",
+		"echo one> a.txt& echo \"title\n\nbody\"",
+		"echo one> a.txt& echo two ^\n> b.txt",
+		"echo one> a.txt| cat\necho two> b.txt",
+	} {
+		root := t.TempDir()
+		for _, tool := range []Tool{NewExecCommandTool(root, nil), NewScopedBashTool(root, nil)} {
+			result := tool.(interface {
+				withShell(func() shellRuntime) Tool
+			}).withShell(func() shellRuntime { return shell }).Run(context.Background(), map[string]any{"cmd": command})
+			if result.Status != StatusError || result.Meta["shell_issue"] != "windows_shell_syntax" {
+				t.Errorf("%s ran %q: status %s, output %q", tool.Name(), command, result.Status, result.Output)
+				continue
+			}
+			for _, want := range []string{"Nothing was run", "&&", "git commit -F message.txt"} {
+				if !strings.Contains(result.Output, want) {
+					t.Errorf("%s: the hint for %q has no %q: %q", tool.Name(), command, want, result.Output)
+				}
+			}
+		}
+		if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+			t.Errorf("%q left files: %v %v", command, files, err)
+		}
+	}
+	if guidance := shellGuidanceForRuntime(shell); !strings.Contains(guidance, "only one line") {
+		t.Errorf("the guidance does not say that a command has one line: %q", guidance)
+	}
+}
+
+func TestDetectShellCommandIssueAllowsLineBreaks(t *testing.T) {
+	const lines = "echo one\r\necho two\necho three"
+	for _, test := range []struct {
+		command string
+		shell   shellRuntime
+	}{
+		{"\r\n\necho one& echo two\r\n", shellRuntime{GOOS: "windows", Executable: "cmd.exe", Kind: shellKindCmd}},
+		{lines, shellRuntime{GOOS: "windows", Executable: "powershell.exe", Kind: shellKindPowerShell}},
+		{lines, shellRuntime{GOOS: "windows", Executable: "pwsh.exe", Kind: shellKindPowerShell}},
+		{lines, shellRuntime{GOOS: "linux", Executable: "/bin/sh", Kind: shellKindPOSIX}},
+	} {
+		if issue := detectShellCommandIssueForRuntime(test.command, test.shell); issue != nil {
+			t.Errorf("%s: %q was refused: %#v", test.shell.Executable, test.command, issue)
+		}
 	}
 }
 

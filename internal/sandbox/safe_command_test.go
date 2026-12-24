@@ -67,6 +67,10 @@ func TestDetectInteractiveCommandAllowsNonInteractive(t *testing.T) {
 		"tail -n 50 app.log",
 		"ssh host 'uptime'",
 		"grep -r foo .",
+		// After the `--` separator the following tokens are positional operands,
+		// not shell flags, so `-ec` must not be read as the `-c` command flag.
+		"bash -- -ec 'vim file.txt'",
+		"sh -- -c 'less /var/log/syslog'",
 	}
 	for _, command := range cases {
 		t.Run(command, func(t *testing.T) {
@@ -75,6 +79,173 @@ func TestDetectInteractiveCommandAllowsNonInteractive(t *testing.T) {
 				t.Fatalf("DetectInteractiveCommand(%q) = interactive (%q), want allowed", command, result.Command)
 			}
 		})
+	}
+}
+
+// A program that gets its script or queries from a pipe or a redirection reads
+// them to the end and exits.
+func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
+	for _, command := range []string{
+		"python3 - <<'EOF'\nprint(1)\nEOF",
+		"python3 <<-EOF\n\tprint(1)\n\tEOF",
+		"cd app && node - <<'EOF'\nconsole.log(1)\nEOF",
+		"psql <<SQL\nselect 1;\nSQL",
+		"ssh host <<'EOF'\nuptime\nEOF",
+		"python3 <<< 'print(1)'",
+		"python3 < script.py",
+		"python3 < /dev/tty < script.py", // the last one counts
+		"cat x.py | python3 < /dev/stdin",
+		"cat x.py | python3 <&0",
+		"python3 <> script.py",
+		"python3 < /dev/null",
+		"python3 < /dev/shm/script.py",
+		"mysql < \"$DIR/dev/seed.sql\"",
+		"cat x.sql | psql --dbname=\"$DB\" > out.txt 2>&1",
+		"cat x.py | python3 0>&0",
+		"cat x.py | python3 >&1",
+		"python3 < con", // a console only on Windows
+		"cat x.py | exec -a reader python3 -",
+		"run() { python3 < x.py; }; run",
+		"cat x.py | { exec 2> err.txt; python3; }",
+		"cat x.py | { env < /dev/tty; python3; }", // only exec keeps the redirection
+		"cat x.py | { env -u exec < /dev/tty; python3; }",
+		"cat x.py | { command -v exec < /dev/tty; python3; }",
+		"cat x.py | exec -cla reader python3 -",
+		"cat x.py | (exec python3 -)",
+		"< script.py python3",
+		"mysql < dump.sql",
+		"sqlite3 app.db < schema.sql",
+		"sqlite3 <schema.sql",
+		"bash -c 'mysql < dump.sql'",
+		"cat x.py | python3",
+		"cat x.py | sudo -u app python3 -",
+		"echo 'puts 1' | ruby",
+		"echo '<?php echo 1;' | php",
+		"echo PING | redis-cli",
+		"cat x.js | mongosh",
+		"cat x.js | mongo",
+		`cat x.py | "$VENV/bin/python" -`,
+		"cat x.py | $SUDO python3",
+		// The pipe ends the line before.
+		"cat x.py |\npython3",
+		"cat x.py \\\n  | python3",
+		"make 2>&1 |& python3",
+		// The input comes from a group, or the group gets it.
+		"(cat a.py; cat b.py) | python3",
+		"{ cat a.py; cat b.py; } | python3",
+		"cat x.py | (cd app && python3 -)",
+		"cat x.py | { cd app; python3; }",
+		"(cd app && python3 && echo done) < x.py",
+		"for f in *.sql; do mysql < \"$f\"; done",
+	} {
+		if got := DetectInteractiveCommand(command, "linux"); got.Interactive {
+			t.Errorf("DetectInteractiveCommand(%q) = interactive (%q), want allowed", command, got.Command)
+		}
+	}
+	for _, command := range []string{
+		"@'\nprint('hello')\n'@ | python -",         // the example in the tool description
+		`[IO.File]::ReadAllText("x.py") | python -`, // the parser cannot read this
+		"python < NUL",
+		`python < con\x.py`,
+		"python < icon",
+	} {
+		if got := DetectInteractiveCommand(command, "windows"); got.Interactive {
+			t.Errorf("DetectInteractiveCommand(%q, windows) = interactive (%q), want allowed", command, got.Command)
+		}
+	}
+}
+
+// The input of every program is found with one pass over the command, so four
+// times as many calls take about four times the work, not sixteen times.
+func TestDetectInteractiveCommandWorkGrowsWithTheCommand(t *testing.T) {
+	work := func(calls int) float64 {
+		command := strings.Repeat("python3 - <<'EOF'\nprint(1)\nEOF\n", calls)
+		if got := DetectInteractiveCommand(command, "linux"); got.Interactive {
+			t.Fatalf("%d calls with a script = interactive (%q), want allowed", calls, got.Command)
+		}
+		return testing.AllocsPerRun(1, func() { DetectInteractiveCommand(command, "linux") })
+	}
+	if few, many := work(100), work(400); many > 6*few {
+		t.Errorf("100 calls take %.0f allocations and 400 calls take %.0f, want about four times as many", few, many)
+	}
+}
+
+func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
+	for _, tc := range []struct{ command, wantCmd string }{
+		{"python3 -", "python3"},
+		{"true || python", "python"},
+		{`[IO.File]::Exists("x.py") || python`, "python"}, // the parser cannot read this
+		{"true && python", "python"},
+		{"true |\ntrue\npython", "python"},
+		{"python | cat", "python"},
+		{"cat x.py | python3; python3", "python3"},
+		{"cat x.py | python3; node", "node"},
+		{"cat x.py | (python3); python3", "python3"},
+		{`cat x.py | python3; "$VENV/bin/python3"`, "python3"},
+		{"$SUDO python3", "python3"},
+		{"cat x.py | python3; $SUDO python3", "python3"},
+		{"cat x.py | python3; $SUDO -u root python3", "python3"},
+		{`cat x.py | python3; pyth"on3"`, "python3"},
+		{"cat x.py | echo $(python3)", "python3"},
+		{"echo $(true\npython3) < x.py", "python3"},
+		{"bash -c python", "python"},
+		{"cat x.py | python3; bash -c python3", "python3"},
+		{"mysql > out.txt", "mysql"},
+		{"python3 3< x.py", "python3"},
+		{"python3 < /dev/tty", "python3"},
+		{"python3 < /dev/stdin", "python3"},
+		{"python3 < x.py < /dev/tty", "python3"},
+		{"cat x.py | python3 < /dev/tty", "python3"},
+		{"cat x.py | (python3 < /dev/tty)", "python3"},
+		{"cat x.py | python3 <> /dev/tty", "python3"},
+		{"cat x.py | python3 < /dev/pts/0", "python3"},
+		{"cat x.py | python3 < /./dev/tty", "python3"},
+		{"cat x.py | python3 < //dev/tty", "python3"},
+		{"cat x.py | python3 < /dev/shm/../tty", "python3"},
+		{"cd / && python3 < dev/tty", "python3"},
+		{"cat x.py | python3 < /proc/self/fd/2", "python3"},
+		{"exec < /dev/tty; cat x.sql | psql --dbname=\"$DB\"", "psql"},
+		{"cat x.py | python3 <&1", "python3"},
+		{"cat x.py | python3 0<&3", "python3"},
+		{"cat x.py | python3 3<>/dev/tty 0>&3", "python3"},
+		{"cat x.py | { exec 3<>/dev/tty 0>&3; python3; }", "python3"},
+		{"{ run() { python3; }; } < x.py; run", "python3"},
+		{"cat x.py | { exec < /dev/tty; python3; }", "python3"},
+		{"cat x.py | (cd app && exec <> /dev/tty && python3)", "python3"},
+		{"cat x.py | { command exec <&3\npython3; }", "python3"},
+		{"cat x.py | { exec -a reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { exec -cla reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { exec -lca reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { exec -llca reader < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { \\exec -aca < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { command -p -- exec < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { command -pp exec < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { time -- exec < /dev/tty; python3; }", "python3"},
+		{"cat x.py | { $MAYBE_EMPTY exec < /dev/tty; python3; }", "python3"},
+		{"exec -a reader python3", "python3"},
+		{"exec -aca python3", "python3"},
+		{"sqlite3 app.db", "sqlite3"},
+		{"ssh host", "ssh"},
+		// Input does not help a program that takes keys from the terminal.
+		{"cat x | less", "less"},
+		{"cat x |& less", "less"},
+		{`[IO.File]::ReadAllText("x") | less`, "less"},
+		{"less < x", "less"},
+		{"cat x | vim -", "vim"},
+		{"vim <<EOF\nx\nEOF", "vim"},
+		{"ls | fzf", "fzf"},
+	} {
+		got := DetectInteractiveCommand(tc.command, "linux")
+		if !got.Interactive || got.Command != tc.wantCmd {
+			t.Errorf("DetectInteractiveCommand(%q) = (%v, %q), want interactive %q", tc.command, got.Interactive, got.Command, tc.wantCmd)
+		}
+	}
+	for _, console := range []string{"CON", "con", "CON:", "CONIN$", "/dev/tty", `'C:\work\CON'`, `'\\.\CONIN$'`} {
+		for _, command := range []string{"python<" + console, "type x.py | python < " + console} {
+			if got := DetectInteractiveCommand(command, "windows"); got.Command != "python" {
+				t.Errorf("DetectInteractiveCommand(%q, windows) = (%v, %q), want interactive python", command, got.Interactive, got.Command)
+			}
+		}
 	}
 }
 
@@ -181,6 +352,12 @@ func TestDetectInteractiveThroughWrappersAndShellC(t *testing.T) {
 		{name: "env with assignment option", command: "env -i EDITOR=x vim file.txt", wantCmd: "vim"},
 		{name: "sh -c payload", command: "sh -c 'vim file.txt'", wantCmd: "vim"},
 		{name: "bash -c payload", command: `bash -c "less /var/log/syslog"`, wantCmd: "less"},
+		// POSIX getopt clusters the command flag with other short options; the
+		// payload must still be located and recursed into (ZERO-ESC-02).
+		{name: "sh -ec grouped flags", command: "sh -ec 'vim file.txt'", wantCmd: "vim"},
+		{name: "bash -lc grouped flags", command: `bash -lc "less /var/log/syslog"`, wantCmd: "less"},
+		{name: "zsh -xc grouped flags", command: "zsh -xc 'nano notes.txt'", wantCmd: "nano"},
+		{name: "bash --command long flag", command: `bash --command "less /var/log/syslog"`, wantCmd: "less"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,7 +372,65 @@ func TestDetectInteractiveThroughWrappersAndShellC(t *testing.T) {
 	}
 }
 
-// Audit finding (MED): the interactive-program detector must not be bypassed by
+// Audit ZERO-ESC-02: the shared shell-command-flag helper must honor POSIX
+// getopt short-option clustering, so a command hidden behind `bash -ec`/
+// `sh -lc`/`zsh -xc` (and the legacy `--command`) is still recognized, while
+// unrelated options and option values are not mistaken for the flag.
+func TestShellCommandFlag(t *testing.T) {
+	cases := []struct {
+		arg  string
+		want bool
+	}{
+		{arg: "-c", want: true},
+		{arg: "-ec", want: true},
+		{arg: "-lc", want: true},
+		{arg: "-xc", want: true},
+		{arg: "-ce", want: true},
+		{arg: "--command", want: true},
+		{arg: "-xec", want: true},
+		{arg: "-e", want: false},
+		{arg: "-o", want: false},
+		{arg: "-O", want: false},
+		// `-o`/`-O` consume the rest of the cluster as their value, so a later
+		// `c` is that value (e.g. `-o c`), not the command flag.
+		{arg: "-oc", want: false},
+		{arg: "-Oc", want: false},
+		{arg: "--norc", want: false},
+		{arg: "--command=payload", want: false},
+		{arg: "-", want: false},
+		{arg: "", want: false},
+		{arg: "c", want: false},
+	}
+	for _, tc := range cases {
+		if got := shellCommandFlag(tc.arg); got != tc.want {
+			t.Errorf("shellCommandFlag(%q) = %v, want %v", tc.arg, got, tc.want)
+		}
+	}
+}
+
+// Audit: the `--` separator ends option processing, so a `-c`/`-ec` token
+// appearing after it is a positional operand, not the shell command flag. A
+// payload hidden behind `bash -- -ec '...'` must not be recursed into.
+func TestShellDashCPayloadStopsAtDashDash(t *testing.T) {
+	cases := []struct {
+		name   string
+		fields []string
+		want   string
+	}{
+		{name: "dashdash before clustered flag", fields: []string{"bash", "--", "-ec", "vim file.txt"}, want: ""},
+		{name: "dashdash before bare flag", fields: []string{"sh", "--", "-c", "less file"}, want: ""},
+		{name: "real flag before dashdash", fields: []string{"bash", "-c", "vim file.txt", "--"}, want: "vim file.txt --"},
+		{name: "no dashdash grouped flag", fields: []string{"bash", "-ec", "vim file.txt"}, want: "vim file.txt"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shellDashCPayload(tc.fields[0], tc.fields); got != tc.want {
+				t.Fatalf("shellDashCPayload(%v) = %q, want %q", tc.fields, got, tc.want)
+			}
+		})
+	}
+}
+
 // quote/escape characters embedded INSIDE the program token (e.g. `vi\m`,
 // `v"i"m`, `'v'im`), not just surrounding it.
 func TestDetectInteractiveStripsEmbeddedQuotingFromToken(t *testing.T) {

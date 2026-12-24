@@ -75,6 +75,32 @@ func RenameWithRetry(src, dst string, rename func(src, dst string) error) error 
 	return err
 }
 
+// ReadFileWithRetry reads a file that another process may be replacing. Windows
+// refuses to open it for that moment, so it retries briefly there on the same
+// errors as RenameWithRetry. read overrides os.ReadFile in tests; pass nil to
+// use os.ReadFile.
+func ReadFileWithRetry(path string, read func(string) ([]byte, error)) ([]byte, error) {
+	if read == nil {
+		read = os.ReadFile
+	}
+	for attempt := 1; ; attempt++ {
+		content, err := read(path)
+		if err == nil || attempt == 10 || runtime.GOOS != "windows" ||
+			!os.IsPermission(err) && !isWindowsSharingOrLockViolation(err) {
+			return content, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// IsSharingOrLockViolation reports whether err is a Windows sharing or lock
+// violation: another open handle on the file denies the requested access. It
+// is always false on other platforms, where the same errno values mean
+// unrelated errors.
+func IsSharingOrLockViolation(err error) bool {
+	return runtime.GOOS == "windows" && isWindowsSharingOrLockViolation(err)
+}
+
 func isWindowsSharingOrLockViolation(err error) bool {
 	var errno syscall.Errno
 	if errors.As(err, &errno) {

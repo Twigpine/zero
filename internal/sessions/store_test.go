@@ -610,8 +610,60 @@ func TestFormatExecPromptKeepsConversationMessagesWhenNoisyEventsFollow(t *testi
 			t.Fatalf("expected prompt to contain %q, got %q", want, prompt)
 		}
 	}
+	// The tool results here follow the last assistant answer, so they are work
+	// nothing has spoken for yet. They are carried on purpose: that is the whole
+	// of what an interrupted turn leaves behind (#913). The property this test
+	// was written for (#460) is that CONVERSATION survives a noisy turn, and the
+	// assertions above still hold it.
+	// The tool results here follow the last assistant answer, so they are work
+	// nothing has spoken for yet, and an interrupted turn leaves exactly this
+	// behind (#913). Their IDENTITY is carried; their OUTPUT is not, because the
+	// call beside them already names what was touched and the body is the part
+	// that can carry file contents into a later prompt.
+	if !strings.Contains(prompt, "tool_result: read_file") {
+		t.Fatalf("expected unanswered tool work to be named, got %q", prompt)
+	}
 	if strings.Contains(prompt, "noisy tool result") {
-		t.Fatalf("expected prompt to omit noisy non-conversation events, got %q", prompt)
+		t.Fatalf("tool output body reached the prompt, got %q", prompt)
+	}
+	if count := strings.Count(prompt, "tool_result:"); count > 24 {
+		t.Fatalf("carried %d tool events, over the tail allowance of 24: %q", count, prompt)
+	}
+}
+
+// AND WORK THE ASSISTANT ALREADY SPOKE FOR STAYS FILTERED.
+//
+// The counterpart to the case above, and what keeps that one from being
+// satisfied by carrying every tool event ever recorded. Once an answer describes
+// the work, repeating the raw results adds length and no information.
+func TestFormatExecPromptOmitsToolWorkAnAnswerAlreadyCovers(t *testing.T) {
+	events := []Event{
+		{Sequence: 1, Type: EventMessage, Payload: json.RawMessage(`{"role":"user","content":"first user request"}`)},
+	}
+	for sequence := 2; sequence <= 20; sequence++ {
+		events = append(events, Event{Sequence: sequence, Type: EventToolResult, Payload: json.RawMessage(`{"name":"read_file","output":"already summarized tool result"}`)})
+	}
+	events = append(events,
+		Event{Sequence: 21, Type: EventMessage, Payload: json.RawMessage(`{"role":"assistant","content":"I read the files and here is the summary"}`)},
+		Event{Sequence: 22, Type: EventMessage, Payload: json.RawMessage(`{"role":"user","content":"latest user request"}`)},
+	)
+
+	prompt := FormatExecPrompt("continue", PreparedExec{
+		Mode:          ModeResume,
+		Session:       Metadata{SessionID: "session-already-answered"},
+		ContextEvents: events,
+	})
+
+	if strings.Contains(prompt, "already summarized tool result") {
+		t.Fatalf("tool work the assistant already described was repeated verbatim, got %q", prompt)
+	}
+	if strings.Contains(prompt, "tool_result:") {
+		t.Fatalf("an answered turn still listed its tool events, got %q", prompt)
+	}
+	for _, want := range []string{"first user request", "here is the summary", "latest user request"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected prompt to contain %q, got %q", want, prompt)
+		}
 	}
 }
 
@@ -637,12 +689,13 @@ func TestFormatExecPromptTruncatesConversationMessagesAfterFilteringNoise(t *tes
 		Payload:  json.RawMessage(`{"name":"bash","output":"trailing noisy tool result"}`),
 	})
 
-	contextEvents := promptContextEvents(events)
-	if len(contextEvents) != 80 {
-		t.Fatalf("expected prompt context to keep 80 events, got %d", len(contextEvents))
+	contextEvents, _ := promptContextEvents(events, promptContextBytes)
+	if len(contextEvents) > 80 {
+		t.Fatalf("expected prompt context to keep at most 80 events, got %d", len(contextEvents))
 	}
-	if contextEvents[0].Sequence != 6 || contextEvents[len(contextEvents)-1].Sequence != 85 {
-		t.Fatalf("expected prompt context to keep message sequences 6-85, got first=%d last=%d", contextEvents[0].Sequence, contextEvents[len(contextEvents)-1].Sequence)
+	// The oldest go 20 at a time.
+	if contextEvents[0].Sequence != 21 {
+		t.Fatalf("expected prompt context to start at message sequence 21, got %d", contextEvents[0].Sequence)
 	}
 
 	prompt := FormatExecPrompt("continue", PreparedExec{
@@ -654,7 +707,7 @@ func TestFormatExecPromptTruncatesConversationMessagesAfterFilteringNoise(t *tes
 	if got, want := strings.Count(prompt, "- #"), len(contextEvents); got != want {
 		t.Fatalf("expected prompt to contain %d context event lines, got %d in %q", want, got, prompt)
 	}
-	for _, want := range []string{"conversation message 006", "conversation message 085", "Current user request:", "continue"} {
+	for _, want := range []string{"[20 earlier events are left out", "conversation message 021", "conversation message 085", "Current user request:", "continue"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("expected prompt to contain %q, got %q", want, prompt)
 		}
@@ -665,6 +718,7 @@ func TestFormatExecPromptTruncatesConversationMessagesAfterFilteringNoise(t *tes
 		"conversation message 003",
 		"conversation message 004",
 		"conversation message 005",
+		"conversation message 020",
 		"noisy tool result",
 		"trailing noisy tool result",
 	} {

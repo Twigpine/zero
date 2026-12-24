@@ -2,16 +2,20 @@ package providerio
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Transient-failure retry, shared by every provider.
@@ -30,7 +34,9 @@ import (
 // timeout, context deadline) are NOT retried: a completion POST is
 // non-idempotent and may already have reached and been processed by the server,
 // so replaying it could duplicate (billable) work. Only the INITIAL request is
-// ever in scope; once the response body starts streaming it is never re-issued.
+// ever in scope; once an answer starts streaming it is never re-issued. A refusal
+// that is all the stream contains is not an answer, see RetryRefused. A 429 that says
+// that the quota is used up is final, see QuotaSpent.
 // Pre-send classification is by syscall errno (portable across POSIX and
 // Windows), scoped to an Op=="dial" *net.OpError so the same errno raised on a
 // post-send read/write can't be misread as pre-send. NXDOMAIN is treated as
@@ -49,6 +55,17 @@ const maxBackoff = 30 * time.Second
 // schedule is 2s, 4s, 8s, 16s, then maxBackoff. A var so tests can shrink it.
 var retryBackoffBase = 2 * time.Second
 
+// ShrinkBackoffForTest sets backoff bases to 1ms for test duration.
+func ShrinkBackoffForTest() func() {
+	savedRetry, savedPreSend := retryBackoffBase, preSendBackoffBase
+	retryBackoffBase = time.Millisecond
+	preSendBackoffBase = time.Millisecond
+	return func() {
+		retryBackoffBase = savedRetry
+		preSendBackoffBase = savedPreSend
+	}
+}
+
 // preSendMaxAttempts bounds retries of a provably pre-send transport failure.
 // Unlike a 429 (whose window is measured in seconds), a refused/unreachable dial
 // either recovers within a few hundred ms or is a deterministic misconfiguration
@@ -64,6 +81,63 @@ const preSendMaxAttempts = 3
 // fails fast. A var so tests can shrink it.
 var preSendBackoffBase = 500 * time.Millisecond
 
+// SameOrigin compares HTTP origins, including the effective port. A redirect
+// to another service on the same host must not inherit provider credentials.
+func SameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || a.Hostname() == "" || !strings.EqualFold(a.Scheme, b.Scheme) ||
+		!strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	var defaultPort string
+	switch strings.ToLower(a.Scheme) {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	default:
+		return false
+	}
+	return cmp.Or(a.Port(), defaultPort) == cmp.Or(b.Port(), defaultPort)
+}
+
+// SameOriginClient returns a shallow copy that stops at a redirect outside
+// the original provider's origin. The caller owns the returned 3xx response.
+func SameOriginClient(client *http.Client) *http.Client {
+	return sameOriginClient(client, nil)
+}
+
+func sameOriginClient(client *http.Client, observe func(blocked bool)) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	guarded := *client
+	previous := guarded.CheckRedirect
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// A 307/308 can resend the entire prompt. Removing known auth headers
+		// alone would also miss arbitrary profile headers.
+		blocked := len(via) == 0 || via[0] == nil || !SameOrigin(via[0].URL, req.URL)
+		var policyErr error
+		if !blocked && previous != nil {
+			// The caller may refuse the hop or rewrite its destination.
+			policyErr = previous(req, via)
+			blocked = !SameOrigin(via[0].URL, req.URL)
+		}
+		if observe != nil {
+			observe(blocked)
+		}
+		if blocked {
+			// Returning a regular error makes net/http include the untrusted
+			// Location in a url.Error, potentially disclosing query parameters.
+			return http.ErrUseLastResponse
+		}
+		if previous == nil && len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return policyErr
+	}
+	return &guarded
+}
+
 // SendWithRetry issues an HTTP request, retrying ONLY the safe-to-replay server
 // responses (429 and 503, see ShouldRetryStatus) up to maxAttempts — backing off
 // between tries and honoring a server Retry-After header and context
@@ -77,7 +151,7 @@ var preSendBackoffBase = 500 * time.Millisecond
 // attempt.
 //
 // It returns the final *http.Response (which the caller inspects for a non-2xx
-// status, exactly as before) or an error for a network failure / context
+// status) or an error for a cross-origin redirect, network failure or context
 // cancellation. Retries exhausted on a retryable status return that response,
 // not an error, so the caller's existing HTTP-error path still runs.
 func SendWithRetry(
@@ -92,33 +166,12 @@ func SendWithRetry(
 	if maxAttempts <= 0 {
 		maxAttempts = defaultMaxRetryAttempts
 	}
-	if client == nil {
-		client = http.DefaultClient
-	}
-	// Redirects are still FOLLOWED, so a redirecting gateway keeps working, but
-	// entering one makes that attempt non-retryable. The hazard is that client.Do
-	// can transmit the original POST to the first host, follow a 307/308, and then
-	// fail the dial to the redirect target: that error is an Op=="dial" error, so
-	// isPreSendTransportError would read it as "nothing was sent" and replay a
-	// completion the first host already received. Observing the redirect rather
-	// than blocking it keeps both properties, since a request that was redirected
-	// is never replayed while redirecting endpoints stay usable. The caller's own
-	// CheckRedirect still runs and still decides whether to proceed.
-	redirected := false
-	callerCheckRedirect := client.CheckRedirect
-	redirectAwareClient := *client
-	redirectAwareClient.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		redirected = true
-		if callerCheckRedirect != nil {
-			return callerCheckRedirect(request, via)
-		}
-		// Mirror net/http's default policy, which a nil CheckRedirect would have
-		// applied: stop after 10 hops.
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
-	}
+	// Even a same-origin redirect means the first POST left this host. A
+	// subsequent dial failure must not trigger a second billable request.
+	var redirected, blocked bool
+	redirectAwareClient := sameOriginClient(client, func(crossOrigin bool) {
+		redirected, blocked = true, crossOrigin
+	})
 	// The two retry budgets are fully independent, each with its own counter and
 	// its own backoff ordinal, because they answer different questions: a
 	// dial/DNS/TLS failure is a fast local blip (preSendMaxAttempts, sub-second
@@ -128,11 +181,14 @@ func SendWithRetry(
 	// pre-send retries shortened the status window and started its backoff at a
 	// later rung. Neither kind of failure now consumes or advances the other.
 	preSendAttempts := 0
-	statusAttempts := 0
+	statusAttempts, shared := ctx.Value(refusalsKey{}).(*int)
+	if !shared {
+		statusAttempts = new(int)
+	}
 	for {
 		// Per attempt: only a redirect entered by THIS attempt can make its own
 		// transport error unsafe to replay.
-		redirected = false
+		redirected, blocked = false, false
 		request, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -175,7 +231,15 @@ func SendWithRetry(
 					return nil, ctx.Err()
 				}
 			}
+			if !redirected {
+				err = markNotSent(err)
+			}
 			return nil, err
+		}
+
+		if blocked {
+			_ = response.Body.Close()
+			return nil, errors.New("provider refused cross-origin redirect")
 		}
 
 		// Deliberately NOT guarded on `redirected`, unlike the transport-error
@@ -200,15 +264,15 @@ func SendWithRetry(
 		// since every reset costs a status attempt and those are capped.
 		preSendAttempts = 0
 
-		if ShouldRetryStatus(response.StatusCode) {
-			statusAttempts++
-			if statusAttempts < maxAttempts {
+		if ShouldRetryStatus(response.StatusCode) && !quotaSpent(url, response) {
+			*statusAttempts++
+			if *statusAttempts < maxAttempts {
 				if r := trace.FromContext(ctx); r != nil {
 					r.Counter(trace.CounterRetryCount, 1)
 				}
 				wait := RetryAfter(response)
 				_ = response.Body.Close()
-				if Backoff(ctx, statusAttempts, wait) {
+				if Backoff(ctx, *statusAttempts, wait) {
 					continue
 				}
 				// Backoff aborted: the only reason it returns false is ctx cancellation.
@@ -320,6 +384,37 @@ func isPreSendTransportError(err error) bool {
 	return false
 }
 
+// notSentError marks a transport failure that proves the request never left this
+// host. It keeps the original error's text and chain, so callers that only
+// report the failure are unaffected.
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string { return e.err.Error() }
+func (e *notSentError) Unwrap() error { return e.err }
+
+// NotSent reports whether err proves that the request never reached the server,
+// so sending it again later cannot duplicate billable work. SendWithRetry and
+// SendWithAuthRetry only mark an error once their own short retries are used up;
+// a caller that can afford to wait for the network to come back uses this to
+// tell an outage from a failure that a replay might duplicate.
+//
+// Unlike the short retries it includes NXDOMAIN. A name that does not exist is
+// not worth three quick retries, but a machine that has lost its network gets
+// the same answer for a host that resolved a minute ago, and only the caller
+// knows whether the host has worked before.
+func NotSent(err error) bool {
+	var marked *notSentError
+	return errors.As(err, &marked)
+}
+
+func markNotSent(err error) error {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) || isPreSendTransportError(err) {
+		return &notSentError{err: err}
+	}
+	return err
+}
+
 // connectOpError returns the outermost *net.OpError in err's chain when it comes
 // from the connection-establishment phase, else nil. Go tags a direct dial with
 // Op "dial" and a failed CONNECT through an HTTP proxy with Op "proxyconnect";
@@ -351,6 +446,115 @@ func connectOpError(err error) *net.OpError {
 // duplicate work.
 func ShouldRetryStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable || code == 529
+}
+
+// spentQuotaNames are the codes and types that servers put in a 429 when the credit,
+// the plan or a spend limit is used up. Waiting a minute does not change that. The
+// first seven are OpenAI's, usage_limit_reached is what a ChatGPT plan answers, and the
+// last one is Moonshot's.
+var spentQuotaNames = map[string]bool{
+	"insufficient_quota":                true,
+	"billing_not_active":                true,
+	"credit_balance_exhausted":          true,
+	"api_key_spend_limit_exceeded":      true,
+	"project_spend_limit_exceeded":      true,
+	"organization_spend_limit_exceeded": true,
+	"organization_usage_limit_exceeded": true,
+	"usage_limit_reached":               true,
+	"exceeded_current_quota_error":      true,
+}
+
+// QuotaSpent reports whether the code or the type of an error says that the quota is
+// used up, so that the request must not be repeated. endpoint is the URL it was sent
+// to: Alibaba uses insufficient_quota for its limit of tokens per minute, which does
+// end by itself.
+func QuotaSpent(endpoint, code, kind string) bool {
+	for _, name := range []string{code, kind} {
+		if spentQuotaNames[name] && (name != "insufficient_quota" || !isAlibaba(endpoint)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlibaba(endpoint string) bool {
+	parsed, err := url.Parse(endpoint)
+	return err == nil && strings.HasSuffix(strings.ToLower(parsed.Hostname()), ".aliyuncs.com")
+}
+
+// errorBodyWait is how long a retry waits for the text of the error, which nearly always
+// comes with the status. It is a variable so that tests can shorten it.
+var errorBodyWait = 5 * time.Second
+
+// quotaSpent is QuotaSpent for an HTTP response. The body can still be read afterwards,
+// but it is empty if the server did not send the error in time.
+func quotaSpent(endpoint string, response *http.Response) bool {
+	if response.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	type result struct {
+		read       *bytes.Buffer
+		code, kind string
+	}
+	body, done := response.Body, make(chan result, 1)
+	go func() {
+		var parsed struct {
+			Error struct {
+				Code any    `json:"code"`
+				Type string `json:"type"`
+			} `json:"error"`
+		}
+		// The decoder stops at the end of the object. Reading on would wait for a server
+		// that keeps the connection open.
+		read := &bytes.Buffer{}
+		_ = json.NewDecoder(io.TeeReader(io.LimitReader(body, 64*1024), read)).Decode(&parsed)
+		code, _ := parsed.Error.Code.(string)
+		done <- result{read, code, parsed.Error.Type}
+	}()
+	timer := time.NewTimer(errorBodyWait)
+	defer timer.Stop()
+	select {
+	case got := <-done:
+		response.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(got.read, body), body}
+		return QuotaSpent(endpoint, got.code, got.kind)
+	case <-timer.C:
+		// This ends the read, but for a compressed body it first waits for the read.
+		go func() { _ = body.Close() }()
+		response.Body = http.NoBody
+		return false
+	}
+}
+
+// refusalsKey is the context key for the number of refusals that RetryRefused counts.
+type refusalsKey struct{}
+
+// RetryRefused runs one streaming request. A server can accept a request with status
+// 200 and only then say inside the stream that it is overloaded or that a rate limit
+// is reached. send returns the error event of such a refusal instead of passing it on,
+// and the request is repeated on the same schedule as after a 429 response. When send
+// returns nil, the stream is over. It must return nil as soon as any part of an answer
+// arrived, because the user has seen it and the server charges for it.
+//
+// send must pass its context to SendWithRetry, which counts the refusals by status in
+// it, so that both kinds share one limit and one schedule.
+func RetryRefused(ctx context.Context, events chan<- zeroruntime.StreamEvent, send func(context.Context) *zeroruntime.StreamEvent) {
+	refusals := 0
+	counting := context.WithValue(ctx, refusalsKey{}, &refusals)
+	for {
+		refusal := send(counting)
+		if refusal == nil {
+			return
+		}
+		refusals++
+		if refusals >= defaultMaxRetryAttempts || !Backoff(ctx, refusals, 0) {
+			SendEvent(ctx, events, *refusal)
+			return
+		}
+		trace.FromContext(ctx).Counter(trace.CounterRetryCount, 1)
+	}
 }
 
 // Backoff waits before retry attempt N (1-based), returning false if the context

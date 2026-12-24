@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
-const windowsUnelevatedSetupMarkerSchemaVersion = 1
+const windowsUnelevatedSetupMarkerSchemaVersion = 2
 
 // windowsUnelevatedSetupMarkerMaxPlans bounds the applied-plan history so the
 // marker cannot grow without limit when a user hops between many workspaces.
@@ -73,7 +73,7 @@ func loadWindowsUnelevatedSetupMarker(sandboxHome string) (WindowsUnelevatedSetu
 		return WindowsUnelevatedSetupMarker{}, errors.New("windows sandbox home is required")
 	}
 	path := WindowsUnelevatedSetupMarkerPath(sandboxHome)
-	bytes, err := os.ReadFile(path)
+	bytes, err := fsutil.ReadFileWithRetry(path, nil)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return WindowsUnelevatedSetupMarker{SchemaVersion: windowsUnelevatedSetupMarkerSchemaVersion}, nil

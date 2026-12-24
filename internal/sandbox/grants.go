@@ -12,8 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 const (
@@ -650,7 +651,7 @@ func (store *GrantStore) readStateFile(locked bool) (grantFile, bool, error) {
 var errGrantMigrationNeedsLock = errors.New("sandbox grants file needs a migration write")
 
 func (store *GrantStore) decodeState(locked bool) (grantFile, error) {
-	data, err := os.ReadFile(store.filePath)
+	data, err := fsutil.ReadFileWithRetry(store.filePath, nil)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return emptyGrantState(), nil
@@ -911,7 +912,7 @@ func (store *GrantStore) writeState(state grantFile) error {
 	if err := os.WriteFile(tempPath, append(data, '\n'), 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tempPath, store.filePath); err != nil {
+	if err := fsutil.RenameWithRetry(tempPath, store.filePath, nil); err != nil {
 		_ = os.Remove(tempPath)
 		return err
 	}

@@ -302,8 +302,9 @@ Conceptually, one requested tool goes through these phases:
    the model can inspect it and decide what to do next.
 6. **Render and persist** — the result is surfaced to the TUI, stream-JSON
    writer, or ACP client. TUI and exec record rich tool/session events for
-   resume/history; ACP currently persists conversational messages and streams
-   tool/permission updates to the client.
+   resume/history; ACP persists conversational messages and completed tool-call
+   starts/results for load replay. Live streaming details and permission
+   exchanges remain client notifications rather than durable history.
 
 Tool success and failure are both informative context. A successful `read_file`
 result gives the model file contents; a failed `edit_file` result gives the model
@@ -363,7 +364,9 @@ The trigger is intentionally approximate:
 
 - Zero estimates request size using message text, images, tool-call arguments, and
   the tool definitions advertised on that turn.
-- The proactive threshold is roughly **two-thirds of the context window**.
+- The proactive threshold is **70 percent of the longest prompt the model
+  accepts**. That is its context window, or its input limit when the provider
+  sets a smaller one.
 - Provider usage from completed turns is used to calibrate the rough estimate over
   time, so the budget gauge and compaction decision track the provider more
   closely after a few turns.
@@ -627,7 +630,16 @@ Core tool groups include:
   skills, `ask_user`, permission requests.
 - **Write tools**: `write_file`, `edit_file`, `apply_patch`, `update_plan`.
 - **Shell tools**: `exec_command`, `write_stdin`, legacy `bash`.
-- **Network tools**: `web_fetch` and optional web search backend.
+- **Network tools**: `web_fetch` and optional web search backend. `web_fetch`
+  validates the URL before the permission prompt, refuses loopback/private/
+  special-use addresses, and dials the address it resolved. With
+  `HTTP_PROXY`/`HTTPS_PROXY` set, the proxy is dialed instead and resolves the
+  target itself, so destination enforcement ends at the proxy; see the note in
+  the README.
+  With `ZERO_WEBFETCH_PROVIDER=aimlapi` (opt-in; a key alone does not select
+  it), the same URL checks run and the page is then fetched as Markdown by the
+  billed AI/ML API Toolbox tool `search1api/crawl`, with no fallback to a
+  direct fetch; see the README.
 - **Local-control tools**: config-gated wrappers for browser, terminal, desktop,
   and artifact helpers backed by packages such as `internal/localcontrol` and
   `internal/browser`.
@@ -674,6 +686,11 @@ The sandbox engine can:
 - run shell commands through a platform backend when available;
 - remember session or persistent grants;
 - support narrow command-prefix approvals.
+
+When Zero inherits `ZERO_SANDBOXED=1` and a nonempty `ZERO_SANDBOX_BACKEND`,
+it warns about possible nesting and disables sandbox-based shell auto-allow.
+Approved commands still follow the configured sandbox policy. If the native
+wrapper fails inside an outer sandbox, Zero does not retry the command directly.
 
 The user-facing TUI and `zero exec` mode both route permission requests through
 callbacks, but the TUI can show interactive modals while headless mode generally

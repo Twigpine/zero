@@ -3,19 +3,28 @@ package config
 import (
 	"reflect"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/aimlapi"
 )
 
-// DefaultMCPServers returns the MCP servers Zero ships ENABLED by default so
-// web search and page fetching work out of the box with no setup and no API
-// key. They are seeded before user/project config is merged (see ResolveMCP),
-// so a user can override any field — for example add an API-key header to lift
-// Exa's anonymous rate limit — or disable it entirely with
+// DefaultMCPServers returns the MCP servers Zero ships built in. Exa is ENABLED
+// by default so web search and page fetching work out of the box with no setup
+// and no API key. They are seeded before user/project config is merged (see
+// ResolveMCP), so a user can override any field — for example add an API-key
+// header to lift Exa's anonymous rate limit — or disable it entirely with
 // `zero mcp disable <name>` (which writes `"disabled": true`).
 //
 // Exa's hosted MCP server works anonymously with rate limits. Users can add an
 // Exa API key for higher limits.
 //
-// memlawb is the exception: it ships DISABLED because it cannot run without a
+// The AI/ML API server ships DISABLED: its tool runs and generations are billed
+// to the user's AI/ML API balance, so it only connects after
+// `zero mcp enable aimlapi` (which writes `"disabled": false`). The disable is
+// marked as explicitly set so the lower-trust project layer cannot lift it
+// (see mergeMCPServer); only the user and CLI-override scopes can. The key is
+// attached per request by the MCP client and is never part of this config.
+//
+// memlawb ships DISABLED too, because it cannot run without a
 // passphrase and a service key, which only the user can supply. Its two secrets
 // are credential references (EnvFrom), so `zero mcp secret set` puts the values
 // in the credential store and config.json only ever names them:
@@ -40,7 +49,14 @@ func DefaultMCPServers() map[string]MCPServerConfig {
 				"MEMLAWB_PASSPHRASE": MemlawbPassphraseCredential,
 				"MEMLAWB_API_KEY":    MemlawbAPIKeyCredential,
 			},
-			Disabled: true,
+			Disabled:    true,
+			disabledSet: true,
+		},
+		"aimlapi": {
+			Type:        "http",
+			URL:         aimlapi.MCPServerURL,
+			Disabled:    true,
+			disabledSet: true,
 		},
 	}
 }
@@ -61,18 +77,11 @@ const (
 	MemlawbMinimumVersion = "0.1.0"
 )
 
-// DefaultMCPServerShipsDisabled reports whether Zero's built-in default for name
-// is seeded with the disabled flag set.
-//
-// It exists for the enable path. Enabling normally means deleting the "disabled"
-// key from the user's entry, which is correct for a default that ships enabled
-// and wrong for one that does not: with the key absent, mergeMCPServer sees no
-// explicit decision from the user layer and the seeded Disabled:true survives,
-// so `zero mcp enable memlawb` would report success and change nothing. Such a
-// default needs an explicit "disabled": false written instead.
-func DefaultMCPServerShipsDisabled(name string) bool {
-	server, ok := DefaultMCPServers()[strings.TrimSpace(name)]
-	return ok && server.Disabled
+// IsDefaultMCPServerDisabled reports whether name is a built-in default that
+// ships disabled, so enabling it has to be written out as `"disabled": false`
+// rather than by dropping the flag.
+func IsDefaultMCPServerDisabled(name string) bool {
+	return DefaultMCPServers()[strings.TrimSpace(name)].Disabled
 }
 
 // IsDefaultMCPServer reports whether name is one of Zero's built-in default MCP

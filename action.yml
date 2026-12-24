@@ -2,7 +2,7 @@ name: ZERO
 description: >-
   Run the ZERO coding agent headlessly in a GitHub workflow. ZERO is
   model- and provider-agnostic: you supply the provider and API key as inputs.
-author: Gitlawb
+author: Twigpine
 
 branding:
   icon: terminal
@@ -21,7 +21,7 @@ inputs:
     description: >-
       Provider id to activate (for example openai, anthropic, gemini, ollama, or
       any configured OpenAI-/Anthropic-compatible endpoint). Optional when the
-      repository already carries a .zero/config.json with an active provider.
+      runner already selects a provider. Project providers require workspace trust.
     required: false
     default: ""
   api-key:
@@ -110,7 +110,7 @@ inputs:
   zero-repo:
     description: Repository to install the ZERO release from (owner/repo).
     required: false
-    default: Gitlawb/zero
+    default: Twigpine/zero
 
 outputs:
   exit-code:

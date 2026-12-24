@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Twigpine/zero/internal/gitsafe"
 )
 
 type scratchFileBaseline map[string]bool
@@ -15,8 +17,8 @@ type scratchFileBaseline map[string]bool
 // existed before a run starts. Completion warnings compare against this baseline
 // so Zero only reports files newly left behind by the run, including files made
 // by shell commands that bypass the file tools.
-func scratchFileSnapshot(workspaceRoot string) scratchFileBaseline {
-	untracked, ok := gitUntrackedFiles(workspaceRoot)
+func scratchFileSnapshot(ctx context.Context, workspaceRoot string) scratchFileBaseline {
+	untracked, ok := gitUntrackedFiles(ctx, workspaceRoot)
 	if !ok {
 		return nil
 	}
@@ -38,11 +40,11 @@ func scratchFileSnapshot(workspaceRoot string) scratchFileBaseline {
 // Returns "" when there is nothing to report: git is unavailable,
 // workspaceRoot isn't a git repo, no baseline was captured, or no new
 // scratch-like untracked files remain.
-func scratchFileWarning(workspaceRoot string, baseline scratchFileBaseline) string {
+func scratchFileWarning(ctx context.Context, workspaceRoot string, baseline scratchFileBaseline) string {
 	if baseline == nil {
 		return ""
 	}
-	untracked, ok := gitUntrackedFiles(workspaceRoot)
+	untracked, ok := gitUntrackedFiles(ctx, workspaceRoot)
 	if !ok {
 		return ""
 	}
@@ -71,14 +73,27 @@ func scratchFileWarning(workspaceRoot string, baseline scratchFileBaseline) stri
 		strings.Join(displayPaths, ", ") + ". Review before committing/staging."
 }
 
-func gitUntrackedFiles(workspaceRoot string) ([]string, bool) {
+// gitUntrackedTimeout limits one look at the untracked files.
+var gitUntrackedTimeout = 5 * time.Second
+
+func gitUntrackedFiles(ctx context.Context, workspaceRoot string) ([]string, bool) {
 	if _, err := exec.LookPath("git"); err != nil {
 		return nil, false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, gitUntrackedTimeout)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "git", "-C", workspaceRoot, "status", "--porcelain", "-z", "--untracked-files=all").Output()
+	// gitsafe keeps the workspace's own git config from running a program, and
+	// --ignore-submodules=dirty keeps git out of submodule work trees.
+	command, err := gitsafe.Command(ctx, workspaceRoot, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty")
+	if err != nil {
+		return nil, false
+	}
+	// Killing git does not close its output while a process it started still has
+	// it open. That is a filter such as git-lfs, and on Windows the real git, which
+	// the git.exe on the PATH only launches. Without a limit Output waits for it.
+	command.WaitDelay = time.Second
+	output, err := command.Output()
 	if err != nil {
 		// Not a git repo (or git failed for some other reason) — nothing
 		// reliable to report against, so stay silent rather than guess.

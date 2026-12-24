@@ -1,11 +1,15 @@
 package tui
 
 import (
+	"encoding/base64"
 	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -13,7 +17,7 @@ import (
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 type transcriptSelectionPoint struct {
@@ -175,6 +179,47 @@ func shiftSelectableX(lines []transcriptSelectableLine, gutter int) []transcript
 // shifts its selectable spans to match, and THEN paints the selection highlight —
 // so the highlight is computed in the same shifted coordinate the mouse maps to
 // and lands exactly where the user selected (instead of gutter cells off).
+// transcriptRowIdentity carries the per-item identity fields that a cached
+// selectable line must not answer from another row's render. The render cache
+// is content-addressed, so two rows with byte-identical content (e.g. two
+// collapsed "Thought" headers with empty ids) share one entry; the stored
+// selectable lines baked in the FIRST row's transcript index, and a click on
+// the second header toggled the wrong row. The cache hit rebinds these fields
+// to the requesting row. An empty/absent field is left untouched, and
+// rowIndex < 0 disables the rebind for items whose lines span several rows.
+type transcriptRowIdentity struct {
+	rowIndex     int
+	specialistID string
+}
+
+// rebindSelectableIdentity restamps the requesting row's identity onto every
+// selectable line. The slice is caller-owned on both cache paths (hits get a
+// fresh copy, misses get the builder's slice), so in-place mutation is safe,
+// and the values are already correct on the miss path — this self-heals both.
+func rebindSelectableIdentity(lines []transcriptSelectableLine, identity transcriptRowIdentity) []transcriptSelectableLine {
+	for index := range lines {
+		if identity.rowIndex >= 0 {
+			lines[index].rowIndex = identity.rowIndex
+		}
+		if identity.specialistID != "" {
+			lines[index].specialistID = identity.specialistID
+		}
+	}
+	return lines
+}
+
+// cachedTranscriptBodyRender memoises a body item's display string and
+// selectable geometry (rendered at bodyY origin 0) in the shared
+// transcriptBodyRenderCache. A settled row on a throbber tick previously paid
+// a full markdown re-wrap, an ansi.Strip per line, and toggle-state
+// re-derivation; on a hit it pays a string copy and a selectable shift.
+// Selection highlight and hover are painted fresh on every frame from the
+// cached pre-highlight lines, so interaction state never leaks into the key.
+func (m model) cachedTranscriptBodyRender(key string, stable bool, startBodyY int, build func() (string, []transcriptSelectableLine), gutter int, identity transcriptRowIdentity) transcriptBodyRenderedItem {
+	rendered, selectable := defaultTranscriptBodyRenders.render(key, stable, startBodyY, build)
+	return m.finalizeTranscriptBodyRow(rendered, rebindSelectableIdentity(selectable, identity), gutter, startBodyY)
+}
+
 func (m model) finalizeTranscriptBodyRow(rendered string, selectable []transcriptSelectableLine, gutter int, startBodyY int) transcriptBodyRenderedItem {
 	if m.transcriptInteraction != nil {
 		m.transcriptSelection, m.hover = m.transcriptInteraction.get()
@@ -320,24 +365,33 @@ func (m model) buildTranscriptBodyItems(width int, emptyOverlay string, detailed
 					groupRowsCopy := append([]transcriptRow(nil), groupRows...)
 					groupIndicesCopy := append([]int(nil), groupIndices...)
 					block := m.renderExploreResultGroup(groupRowsCopy, contentWidth, rc)
+					renderCacheKey := exploreGroupRenderCacheKey(block, groupIndicesCopy)
 					items = append(items, transcriptBodyItem{
 						kind:              transcriptBodyItemRow,
 						rowIndex:          firstRowIndex,
 						heightCacheKey:    transcriptBlockBodyHeightCacheKey(transcriptBodyItemRow, block),
 						heightCacheStable: true,
 						render: func(startBodyY int) transcriptBodyRenderedItem {
-							rendered := m.renderExploreResultGroup(groupRowsCopy, contentWidth, rc)
-							selectable := make([]transcriptSelectableLine, 0, len(groupIndicesCopy)+1)
-							for offset, line := range viewLines(rendered) {
-								rowIndex := firstRowIndex
-								if offset > 0 && offset-1 < len(groupIndicesCopy) {
-									rowIndex = groupIndicesCopy[offset-1]
+							// The height key stays content-only (a byte-identical
+							// block is always the same height), but the render key
+							// embeds the group's row indices: each cached line
+							// carries a DIFFERENT group member's rowIndex, so a
+							// rebind can't fix a hit and two identical groups must
+							// not share one entry.
+							return m.cachedTranscriptBodyRender(renderCacheKey, true, startBodyY, func() (string, []transcriptSelectableLine) {
+								rendered := m.renderExploreResultGroup(groupRowsCopy, contentWidth, rc)
+								selectable := make([]transcriptSelectableLine, 0, len(groupIndicesCopy)+1)
+								for offset, line := range viewLines(rendered) {
+									rowIndex := firstRowIndex
+									if offset > 0 && offset-1 < len(groupIndicesCopy) {
+										rowIndex = groupIndicesCopy[offset-1]
+									}
+									if meta, ok := selectableLineFromRenderedLine(rowIndex, offset, line, false); ok {
+										selectable = append(selectable, meta)
+									}
 								}
-								if meta, ok := selectableLineFromRenderedLine(rowIndex, startBodyY+offset, line, false); ok {
-									selectable = append(selectable, meta)
-								}
-							}
-							return m.finalizeTranscriptBodyRow(rendered, selectable, gutter, startBodyY)
+								return rendered, selectable
+							}, gutter, transcriptRowIdentity{rowIndex: -1})
 						},
 					})
 					shownAny = true
@@ -412,8 +466,17 @@ func (m model) buildTranscriptBodyItems(width int, emptyOverlay string, detailed
 				heightCacheKey:    heightCacheKey,
 				heightCacheStable: heightCacheStable,
 				render: func(startBodyY int) transcriptBodyRenderedItem {
-					rendered, selectable := renderRowFn(rowIndex, transcriptRow, contentWidth, rc, startBodyY)
-					return m.finalizeTranscriptBodyRow(rendered, selectable, gutter, startBodyY)
+					// The render cache stays content-addressed, so byte-identical
+					// rows share an entry; identity rebinds the per-row metadata
+					// baked into the cached selectable lines (rowIndex,
+					// specialistID) to THIS row on every frame.
+					identity := transcriptRowIdentity{rowIndex: rowIndex}
+					if transcriptRow.specialistInfo != nil {
+						identity.specialistID = transcriptRow.specialistInfo.childSessionID
+					}
+					return m.cachedTranscriptBodyRender(heightCacheKey, heightCacheStable, startBodyY, func() (string, []transcriptSelectableLine) {
+						return renderRowFn(rowIndex, transcriptRow, contentWidth, rc, 0)
+					}, gutter, identity)
 				},
 			})
 			shownAny = true
@@ -465,8 +528,10 @@ func (m model) buildTranscriptBodyItems(width int, emptyOverlay string, detailed
 				rowIndex: -1,
 				render: func(startBodyY int) transcriptBodyRenderedItem {
 					// Streaming text shares the reading column so it doesn't snap
-					// width when the turn finalizes into a row.
-					return m.finalizeTranscriptBodyRow(m.interimBlock(contentWidth), m.renderSelectableStreamingReasoning(contentWidth, startBodyY), gutter, startBodyY)
+					// width when the turn finalizes into a row. One reasoning
+					// conversion serves both the block and its selectable lines.
+					reasoning := m.streamingReasoningString()
+					return m.finalizeTranscriptBodyRow(m.interimBlockWithReasoning(contentWidth, reasoning), m.renderSelectableStreamingReasoning(contentWidth, startBodyY, reasoning), gutter, startBodyY)
 				},
 			})
 		}
@@ -691,6 +756,21 @@ func transcriptBlockBodyHeightCacheKey(kind transcriptBodyItemKind, block string
 	appendRenderCacheField(&b, "transcript-body-block-height-v1")
 	appendRenderCacheField(&b, strconv.Itoa(int(kind)))
 	appendRenderCacheField(&b, block)
+	return b.String()
+}
+
+// exploreGroupRenderCacheKey specialises the shared block key for a grouped
+// explore card with the transcript indices of the rows it aggregates. The
+// block's rendered lines bake each member row's index into its selectable
+// metadata, so two byte-identical groups at different positions must not
+// share one render-cache entry.
+func exploreGroupRenderCacheKey(block string, groupIndices []int) string {
+	var b strings.Builder
+	b.WriteString(transcriptBlockBodyHeightCacheKey(transcriptBodyItemRow, block))
+	for _, index := range groupIndices {
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(index))
+	}
 	return b.String()
 }
 
@@ -1019,8 +1099,8 @@ func (m model) renderSelectableReasoningRow(rowIndex int, row transcriptRow, wid
 	return strings.Join(lines, "\n"), selectable
 }
 
-func (m model) renderSelectableStreamingReasoning(width int, startBodyY int) []transcriptSelectableLine {
-	_, selectable := m.renderSelectableReasoningBlock(-1, m.streamingReasoning, m.streamingReasoningExpanded, true, 0, width, startBodyY)
+func (m model) renderSelectableStreamingReasoning(width int, startBodyY int, reasoningRaw string) []transcriptSelectableLine {
+	_, selectable := m.renderSelectableReasoningBlock(-1, reasoningRaw, m.streamingReasoningExpanded, true, 0, width, startBodyY)
 	for index := range selectable {
 		selectable[index].live = true
 	}
@@ -1160,7 +1240,7 @@ func (m model) transcriptHitTestSource() (header string, items []transcriptBodyI
 // outright — a modal/overlay is up, or there's no alt-screen viewport at all.
 func (m model) transcriptHitTestBlocked() bool {
 	return !m.altScreen || m.height <= 0 || m.setup.visible || m.providerWizard != nil || m.mcpAddWizard != nil ||
-		m.mcpManager != nil || m.picker != nil || m.renamePrompt != nil || m.suggestionsActive()
+		m.mcpManager != nil || m.picker != nil || m.renamePrompt != nil || m.terminalAttach != nil || m.suggestionsActive()
 }
 
 // transcriptHitTestLayout computes the frame/window/layout mouse hit-testing needs,
@@ -1555,7 +1635,7 @@ func copyTranscriptSelectionCmd(text string) tea.Cmd {
 		// at all — so the auto-copy-on-select actually lands on the clipboard. Fall
 		// back to OSC52 (forwarded by the terminal) for remote/SSH sessions where no
 		// local clipboard utility is reachable.
-		if err := clipboard.WriteAll(text); err != nil {
+		if err := writeClipboard(text); err != nil {
 			if _, oscErr := os.Stdout.WriteString(ansi.SetSystemClipboard(text)); oscErr != nil {
 				// Both paths failed; report it rather than claiming a copy that
 				// never reached any clipboard.
@@ -1564,4 +1644,65 @@ func copyTranscriptSelectionCmd(text string) tea.Cmd {
 		}
 		return transcriptCopiedMsg{chars: utf8.RuneCountInString(text)}
 	}
+}
+
+var (
+	isWSLFunc         = detectWSL
+	writeWSLFunc      = writeWSLClipboard
+	clipboardWriteAll = clipboard.WriteAll
+)
+
+func writeClipboard(text string) error {
+	if isWSLFunc() {
+		if err := writeWSLFunc(text); err == nil {
+			return nil
+		}
+	}
+	return clipboardWriteAll(text)
+}
+
+func detectWSL() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if os.Getenv("WSL_DISTRO_NAME") != "" {
+		return true
+	}
+	data, err := os.ReadFile("/proc/version")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(data)), "microsoft")
+}
+
+func writeWSLClipboard(text string) error {
+	exe, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		return err
+	}
+	return buildWSLClipboardCommand(exe, text).Run()
+}
+
+func buildWSLClipboardCommand(exe, text string) *exec.Cmd {
+	encoded, payloadB64 := powershellSetClipboardInvocation(text)
+	cmd := exec.Command(exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+	cmd.Stdin = strings.NewReader(payloadB64)
+	return cmd
+}
+
+const powershellSetClipboardScript = "Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([Console]::In.ReadToEnd())))"
+
+// powershellSetClipboardInvocation returns a fixed-size UTF-16LE Base64
+// -EncodedCommand script and an ASCII Base64 stdin payload for text. Sending
+// the payload via stdin avoids the Windows 32,767-character command-line limit
+// on large selections while keeping non-ASCII bytes out of the Windows ANSI
+// code page (e.g. clip.exe + CP932).
+func powershellSetClipboardInvocation(text string) (encodedCmd, stdinPayload string) {
+	u16 := utf16.Encode([]rune(powershellSetClipboardScript))
+	raw := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		raw[i*2] = byte(v)
+		raw[i*2+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(raw), base64.StdEncoding.EncodeToString([]byte(text))
 }

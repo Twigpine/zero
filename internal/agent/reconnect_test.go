@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // flakyProvider fails the first failBefore connect attempts with failErr, then
@@ -92,6 +92,12 @@ func TestShouldReconnectClassification(t *testing.T) {
 	disconnects := []string{
 		"unexpected EOF", "connection reset by peer", "broken pipe",
 		"i/o timeout", "server closed the connection", "connection refused",
+		// Windows socket aborts also remain reconnectable at connect time.
+		"wsarecv: An established connection was aborted by the software in your host machine",
+		"read: connection was aborted",
+		// Unix/macOS ECONNABORTED text.
+		"read: software caused connection abort",
+		"An existing connection was forcibly closed by the remote host",
 	}
 	for _, m := range disconnects {
 		if !shouldReconnect(ctx, errors.New(m)) {
@@ -108,6 +114,8 @@ func TestShouldReconnectClassification(t *testing.T) {
 		// may have already processed the completion POST before giving up.
 		"503 Service Unavailable", "502 Bad Gateway",
 		"504 Gateway Timeout", "500 Internal Server Error",
+		// The words of a quoted web page say nothing about the connection.
+		"provider stream error: the server did not answer with an event stream. It sent: unexpected EOF, timeout",
 	}
 	for _, m := range notDisconnects {
 		if shouldReconnect(ctx, errors.New(m)) {
@@ -155,6 +163,25 @@ func TestReconnectNoticeRoutesThroughReasoning(t *testing.T) {
 	}
 	if reconnectNoticeFor(Options{}) != nil {
 		t.Fatal("expected nil notifier when OnReasoning is unset")
+	}
+}
+
+// These messages are not from the model, so a surface that has a place for
+// notices does not get them as reasoning.
+func TestRetryNoticesGoToOnNoticeWhenSet(t *testing.T) {
+	for name, build := range map[string]func(Options) reconnectNotifier{
+		"connection lost — reconnecting 1/2…":      reconnectNoticeFor,
+		"no output — model stalled; retrying 1/2…": stallRetryNoticeFor,
+	} {
+		var notices, reasoning []string
+		notify := build(Options{
+			OnNotice:    func(s string) { notices = append(notices, s) },
+			OnReasoning: func(s string) { reasoning = append(reasoning, s) },
+		})
+		notify(1, 2)
+		if len(notices) != 1 || notices[0] != name || len(reasoning) != 0 {
+			t.Errorf("notices %q and reasoning %q, want only the notice %q", notices, reasoning, name)
+		}
 	}
 }
 

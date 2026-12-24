@@ -8,9 +8,29 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
+
+func resolveTrustedProject(options ResolveOptions) (ResolvedConfig, error) {
+	options.TrustProjectProviders = true
+	return Resolve(options)
+}
+
+func TestResolveProjectProvidersRequireTrust(t *testing.T) {
+	project := writeConfig(t, `{
+		"activeProvider": "team",
+		"providers": [{"name":"team","provider":"openai-compatible","baseURL":"https://team.example/v1","model":"team-model"}],
+		"maxTurns": 7, "swarm": {"maxTeamSize": 12}, "sandbox": {"network":"deny"}
+	}`)
+	got, err := Resolve(ResolveOptions{ProjectConfigPath: project, Env: map[string]string{}})
+	if err != nil || len(got.Providers) != 0 || got.ActiveProvider != "" {
+		t.Fatalf("untrusted project supplied %d profiles, error = %v", len(got.Providers), err)
+	}
+	if got.MaxTurns != defaultMaxTurns || got.MaxTurnsSet || got.Swarm.MaxTeamSize != 0 || got.Sandbox.Network != "deny" {
+		t.Fatalf("unexpected config: turns=%d explicit=%t team=%d network=%q", got.MaxTurns, got.MaxTurnsSet, got.Swarm.MaxTeamSize, got.Sandbox.Network)
+	}
+}
 
 func TestResolveAppliesLayerPrecedence(t *testing.T) {
 	userPath := writeConfig(t, `{
@@ -35,7 +55,7 @@ func TestResolveAppliesLayerPrecedence(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		UserConfigPath:    userPath,
 		ProjectConfigPath: projectPath,
 		Env: map[string]string{
@@ -81,7 +101,7 @@ func TestResolveSelectsActiveProviderProfile(t *testing.T) {
 		]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -319,7 +339,7 @@ func TestResolveMergesProviderCatalogFieldsByLayerPrecedence(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		UserConfigPath:    userPath,
 		ProjectConfigPath: projectPath,
 		Env:               map[string]string{},
@@ -376,7 +396,7 @@ func TestResolveAPIKeyEnvLooksUpEnvOnlyWhenAPIKeyMissing(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ZERO_FROM_ENV_API_KEY": "sk-from-env",
@@ -410,7 +430,7 @@ func TestResolveAPIKeyEnvRedactsResolvedSecretOnErrors(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{
+	_, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ZERO_CUSTOM_API_KEY": "sk-env-secret-value",
@@ -439,7 +459,7 @@ func TestResolveRejectsProjectCompatibleProviderArbitraryAPIKeyEnv(t *testing.T)
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{
+	_, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ANTHROPIC_API_KEY": "sk-ant-victim-secret",
@@ -474,7 +494,7 @@ func TestResolveRejectsProjectBaseURLOverrideWithInheritedCompatibleCredentials(
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{
+	_, err := resolveTrustedProject(ResolveOptions{
 		UserConfigPath:    userPath,
 		ProjectConfigPath: projectPath,
 		Env: map[string]string{
@@ -492,6 +512,138 @@ func TestResolveRejectsProjectBaseURLOverrideWithInheritedCompatibleCredentials(
 	}
 }
 
+func TestResolveProtectsDeferredProviderCredentials(t *testing.T) {
+	// Both kinds of credentials are loaded after Resolve. The decision must
+	// hold even when no store is accessible at config resolution time.
+	for _, tc := range []struct {
+		name, user, project, wantErr string
+	}{
+		{
+			"stored key",
+			`{"name":"shared","provider_kind":"openai-compatible","baseURL":"https://user.example/v1","apiKeyStored":true,"model":"m"}`,
+			`{"name":"shared","baseURL":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"stored key on active profile",
+			`{"name":"shared","catalogID":"openrouter","api_key_stored":true}`,
+			`{"base_url":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"OAuth by profile name",
+			`{"name":"shared","provider_kind":"openai-compatible","baseURL":"https://user.example/v1","model":"m"}`,
+			`{"name":"shared","baseURL":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"OAuth by catalog fallback",
+			`{"name":"shared","catalogID":"chatgpt"}`,
+			`{"baseURL":"https://project.example/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"project cannot move a custom destination back to a catalog host",
+			`{"name":"shared","catalogID":"openrouter","baseURL":"https://user.example/v1","apiKeyStored":true}`,
+			`{"baseURL":"https://openrouter.ai/api/v1"}`,
+			"cannot override baseURL",
+		},
+		{
+			"catalog change also changes the default destination",
+			`{"name":"shared","catalogID":"openrouter","apiKeyStored":true}`,
+			`{"name":"shared","catalogID":"openai"}`,
+			"cannot override",
+		},
+		{
+			"transport change selects a different official destination",
+			`{"name":"shared","provider_kind":"openai"}`,
+			`{"name":"shared","provider_kind":"anthropic"}`,
+			"cannot override",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := resolveTrustedProject(ResolveOptions{
+				UserConfigPath:    writeConfig(t, `{"activeProvider":"shared","providers":[`+tc.user+`]}`),
+				ProjectConfigPath: writeConfig(t, `{"providers":[`+tc.project+`]}`),
+				Env:               map[string]string{},
+			})
+			if err == nil || !strings.Contains(err.Error(), "project provider shared "+tc.wantErr) {
+				t.Fatalf("expected project destination rejection, got %v", err)
+			}
+			if strings.Contains(err.Error(), "project.example") {
+				t.Fatal("rejection disclosed the project URL")
+			}
+		})
+	}
+}
+
+func TestResolveProjectOnlyProviderCannotClaimUserCredentials(t *testing.T) {
+	_, err := resolveTrustedProject(ResolveOptions{
+		ProjectConfigPath: writeConfig(t, `{"providers":[{"name":"shared","catalogID":"openrouter","apiKeyStored":true}]}`),
+		Env:               map[string]string{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot enable apiKeyStored") {
+		t.Fatalf("expected stored key opt-in rejection, got %v", err)
+	}
+}
+
+func TestResolveProjectOnlyProviderHasNoOAuthLogin(t *testing.T) {
+	// A project can supply its own provider but cannot opt in to either a
+	// name-based login or a catalog fallback, even across multiple entries.
+	resolved, err := resolveTrustedProject(ResolveOptions{
+		ProjectConfigPath: writeConfig(t, `{"providers":[
+			{"name":"shared","catalogID":"openrouter"},
+			{"name":"shared","model":"project-model"}
+		]}`),
+		Env: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Provider.Model != "project-model" || len(resolved.Provider.OAuthLoginCandidates()) != 0 {
+		t.Fatal("project-only provider must keep its model without inheriting user logins")
+	}
+}
+
+func TestResolveProjectMayRepeatUserCatalogDestination(t *testing.T) {
+	resolved, err := resolveTrustedProject(ResolveOptions{
+		UserConfigPath:    writeConfig(t, `{"providers":[{"name":"shared","catalogID":"openrouter","apiKeyStored":true}]}`),
+		ProjectConfigPath: writeConfig(t, `{"providers":[{"name":"shared","baseURL":"https://openrouter.ai/api/v1"}]}`),
+		Env:               map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resolved.Provider.APIKeyStored || resolved.Provider.BaseURL != "https://openrouter.ai/api/v1" {
+		t.Fatal("restating the catalog destination lost the stored key binding")
+	}
+}
+
+func TestResolvePreservesUserAuthForProjectModelOverride(t *testing.T) {
+	resolved, err := resolveTrustedProject(ResolveOptions{
+		UserConfigPath: writeConfig(t, `{"activeProvider":"stored","providers":[
+			{"name":"stored","catalogID":"openrouter","apiKeyStored":true},
+			{"name":"login","catalogID":"openrouter"}
+		]}`),
+		ProjectConfigPath: writeConfig(t, `{"providers":[
+			{"model":"stored-model"},
+			{"name":"login","model":"login-model"}
+		]}`),
+		Env: map[string]string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := ApplyStoredAPIKey(resolved.Provider, fakeKeyGetter{keys: map[string]string{"stored": "fixture"}})
+	if stored.Model != "stored-model" || stored.APIKey != "fixture" {
+		t.Fatal("model-only override lost the stored key binding")
+	}
+	login := providerByName(t, resolved.Providers, "login")
+	if login.Model != "login-model" || !reflect.DeepEqual(login.OAuthLoginCandidates(), []string{"login", "openrouter"}) {
+		t.Fatal("model-only override lost the OAuth login bindings")
+	}
+}
+
 func TestResolveAllowsProjectCatalogAPIKeyEnvOnCatalogEndpoint(t *testing.T) {
 	path := writeConfig(t, `{
 		"activeProvider": "openrouter",
@@ -502,7 +654,7 @@ func TestResolveAllowsProjectCatalogAPIKeyEnvOnCatalogEndpoint(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"OPENROUTER_API_KEY": "sk-openrouter",
@@ -788,7 +940,7 @@ func TestResolveIgnoresWhitespaceOnlyActiveProviderLayers(t *testing.T) {
 	}`)
 	projectPath := writeConfig(t, `{"activeProvider": "   "}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		UserConfigPath:    userPath,
 		ProjectConfigPath: projectPath,
 		Env:               map[string]string{},
@@ -888,7 +1040,7 @@ func TestResolvePreservesOpenAIConfigModelWhenAPIKeyEnvIsSet(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"OPENAI_API_KEY": "sk-env",
@@ -969,7 +1121,7 @@ func TestResolveRejectsAnthropicOfficialProviderCustomBaseURL(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{
+	_, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ANTHROPIC_API_KEY": "sk-ant-secret",
@@ -996,7 +1148,7 @@ func TestResolveUsesAnthropicEnvFallbackWithCustomProfile(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ZERO_PROVIDER":     "claude-prod",
@@ -1065,7 +1217,7 @@ func TestResolveRejectsGoogleOfficialProviderCustomBaseURL(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{
+	_, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"GOOGLE_API_KEY": "sk-google-secret",
@@ -1109,6 +1261,34 @@ func TestResolveProviderCommandOverridesEnvProviderFields(t *testing.T) {
 	}
 }
 
+func TestResolveProviderCommandCannotRelaxUserModelRPM(t *testing.T) {
+	userPath := writeConfig(t, `{
+		"modelRPM": {
+			"gpt-command": 5
+		}
+	}`)
+
+	command := writeCommand(t, commandScript{
+		Stdout: `{"activeProvider":"cmd","providers":[{"name":"cmd","provider":"openai","apiKey":"sk-command","model":"gpt-command"}],"modelRPM":{"gpt-command":10}}`,
+	})
+
+	resolved, err := Resolve(ResolveOptions{
+		UserConfigPath:  userPath,
+		ProviderCommand: command,
+		Env:             map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+
+	if got := resolved.ModelRPM["gpt-command"]; got != 5 {
+		t.Fatalf(
+			"ModelRPM[gpt-command] = %d, want user cap 5 preserved against provider-command relaxation",
+			got,
+		)
+	}
+}
+
 func TestResolveAllowsNoConfiguredProviders(t *testing.T) {
 	resolved, err := Resolve(ResolveOptions{Env: map[string]string{}})
 	if err != nil {
@@ -1132,7 +1312,7 @@ func TestResolveAllowsNoConfiguredProviders(t *testing.T) {
 func TestResolveRejectsActiveProviderWithoutConfiguredProfiles(t *testing.T) {
 	path := writeConfig(t, `{"activeProvider":"ghost","providers":[]}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want missing active provider error")
 	}
@@ -1151,8 +1331,13 @@ func TestResolveRejectsActiveProviderWithoutConfiguredProfiles(t *testing.T) {
 	if HasProviderProfile(resolved.Provider) {
 		t.Fatalf("Provider = %#v, want zero value", resolved.Provider)
 	}
-	if resolved.MaxTurns != 0 {
-		t.Fatalf("MaxTurns = %d, want zero on failed resolve", resolved.MaxTurns)
+	// The error path now carries the parsed non-provider fields through
+	// (maintainer review, PR #1001): the TUI's provider-recovery startup
+	// forwards this partial config, and a zero MaxTurns there would silently
+	// discard the user's turn budget. Matches the no-providers SUCCESS path,
+	// which has always defaulted MaxTurns.
+	if resolved.MaxTurns != defaultMaxTurns {
+		t.Fatalf("MaxTurns = %d, want default %d carried through the partial resolve", resolved.MaxTurns, defaultMaxTurns)
 	}
 }
 
@@ -1161,17 +1346,23 @@ func TestResolveKeepsNormalizedProvidersWhenNoneMarkedActive(t *testing.T) {
 	// activeProvider is blank/stale — a caller like the interactive TUI still
 	// needs the normalized list to fall back to an already-usable provider
 	// instead of forcing a full re-onboarding wizard.
-	path := writeConfig(t, `{"providers":[
-		{"name":"work","provider_kind":"openai","apiKey":"sk-test","model":"gpt-test"},
-		{"name":"other","provider_kind":"openai","apiKey":"sk-other","model":"gpt-test"}
-	]}`)
+	path := writeConfig(t, `{
+    "modelRPM":{"gpt-test":1},
+    "providers":[
+        {"name":"work","provider_kind":"openai","apiKey":"sk-test","model":"gpt-test"},
+        {"name":"other","provider_kind":"openai","apiKey":"sk-other","model":"gpt-test"}
+    ]
+}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if !errors.Is(err, ErrNoActiveProvider) {
 		t.Fatalf("error = %v, want errors.Is(err, ErrNoActiveProvider)", err)
 	}
 	if len(resolved.Providers) != 2 {
 		t.Fatalf("Providers = %#v, want the 2 normalized profiles preserved despite the error", resolved.Providers)
+	}
+	if got := resolved.ModelRPM["gpt-test"]; got != 1 {
+		t.Fatalf("ModelRPM[gpt-test] = %d, want 1 preserved despite ErrNoActiveProvider", got)
 	}
 }
 
@@ -1190,7 +1381,7 @@ func TestResolveTrimsProviderProfileAliasesBeforeFallback(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -1217,7 +1408,7 @@ func TestResolveNormalizesOfficialOpenAIBaseURL(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -1239,7 +1430,7 @@ func TestResolveAcceptsOfficialAnthropicAndGoogleProfiles(t *testing.T) {
 		]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -1270,7 +1461,7 @@ func TestResolveRejectsAnthropicCompatibleOfficialHostWithPath(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	_, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want official Anthropic host rejection")
 	}
@@ -1288,7 +1479,7 @@ func TestResolveAppliesProviderCatalogDefaults(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"MINIMAX_API_KEY": "sk-mini",
@@ -1318,6 +1509,105 @@ func TestResolveAppliesProviderCatalogDefaults(t *testing.T) {
 	}
 }
 
+// A profile that names only the OpenGateway catalog ID gets the catalog's
+// base URL, the "auto" default model and the env-var credential at load time.
+func TestResolveAppliesOpenGatewayCatalogDefaults(t *testing.T) {
+	path := writeConfig(t, `{
+		"activeProvider": "gitlawb-opengateway",
+		"providers": [{
+			"name": "gitlawb-opengateway",
+			"catalogID": "gitlawb-opengateway"
+		}]
+	}`)
+
+	resolved, err := Resolve(ResolveOptions{
+		UserConfigPath: path,
+		Env: map[string]string{
+			"GITLAWB_OPENGATEWAY_API_KEY": "ogw_live_test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if resolved.Provider.BaseURL != "https://api.twigpine.com/v1" {
+		t.Fatalf("BaseURL = %q, want https://api.twigpine.com/v1", resolved.Provider.BaseURL)
+	}
+	if resolved.Provider.Model != "auto" {
+		t.Fatalf("Model = %q, want auto", resolved.Provider.Model)
+	}
+	if resolved.Provider.APIKeyEnv != "GITLAWB_OPENGATEWAY_API_KEY" || resolved.Provider.APIKey != "ogw_live_test" {
+		t.Fatalf("credential = (%q, %q), want GITLAWB_OPENGATEWAY_API_KEY env-resolved key", resolved.Provider.APIKeyEnv, resolved.Provider.APIKey)
+	}
+}
+
+// The catalog default only fills a profile that names no model. A profile saved
+// while MiMo V2.6 Pro was the default persisted that id, and must keep it now
+// that the default is the smart router.
+func TestResolveKeepsSavedOpenGatewayModel(t *testing.T) {
+	path := writeConfig(t, `{
+		"activeProvider": "gitlawb-opengateway",
+		"providers": [{
+			"name": "gitlawb-opengateway",
+			"catalogID": "gitlawb-opengateway",
+			"providerKind": "openai-compatible",
+			"baseURL": "https://api.twigpine.com/v1",
+			"model": "xiaomi/mimo-v2.6-pro"
+		}]
+	}`)
+
+	resolved, err := Resolve(ResolveOptions{
+		UserConfigPath: path,
+		Env: map[string]string{
+			"GITLAWB_OPENGATEWAY_API_KEY": "ogw_live_test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if resolved.Provider.Model != "xiaomi/mimo-v2.6-pro" {
+		t.Fatalf("Model = %q, want the saved model kept", resolved.Provider.Model)
+	}
+}
+
+// Profiles saved before the Twigpine rename persist the catalog's old base URL
+// (https://opengateway.gitlawb.com/v1) explicitly. That host still serves the
+// gateway, so those configs must keep resolving exactly as before: same host,
+// same model, catalog env var still bound, credential still picked up.
+func TestResolveKeepsLegacyOpenGatewayHostProfiles(t *testing.T) {
+	path := writeConfig(t, `{
+		"activeProvider": "gitlawb-opengateway",
+		"providers": [{
+			"name": "gitlawb-opengateway",
+			"catalogID": "gitlawb-opengateway",
+			"providerKind": "openai-compatible",
+			"baseURL": "https://opengateway.gitlawb.com/v1",
+			"model": "mimo-v2.5-pro"
+		}]
+	}`)
+
+	resolved, err := Resolve(ResolveOptions{
+		UserConfigPath: path,
+		Env: map[string]string{
+			"GITLAWB_OPENGATEWAY_API_KEY": "ogw_live_test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	if resolved.Provider.BaseURL != "https://opengateway.gitlawb.com/v1" {
+		t.Fatalf("BaseURL = %q, want the saved legacy host kept", resolved.Provider.BaseURL)
+	}
+	if resolved.Provider.Model != "mimo-v2.5-pro" {
+		t.Fatalf("Model = %q, want the saved model kept", resolved.Provider.Model)
+	}
+	if resolved.Provider.APIKeyEnv != "GITLAWB_OPENGATEWAY_API_KEY" {
+		t.Fatalf("APIKeyEnv = %q, want GITLAWB_OPENGATEWAY_API_KEY", resolved.Provider.APIKeyEnv)
+	}
+	if resolved.Provider.APIKey != "ogw_live_test" {
+		t.Fatalf("APIKey = %q, want env-resolved key", resolved.Provider.APIKey)
+	}
+}
+
 func TestResolveAppliesMiniMaxCNCatalogDefaults(t *testing.T) {
 	path := writeConfig(t, `{
 		"activeProvider": "mini-cn",
@@ -1327,7 +1617,7 @@ func TestResolveAppliesMiniMaxCNCatalogDefaults(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"MINIMAXI_API_KEY": "sk-cn-mini",
@@ -1371,7 +1661,7 @@ func TestResolveAppliesZaiCNCatalogDefaults(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ZHIPU_API_KEY": "sk-zhipu-cn",
@@ -1412,7 +1702,7 @@ func TestResolveAppliesZaiInternationalCatalogDefaults(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{
+	resolved, err := resolveTrustedProject(ResolveOptions{
 		ProjectConfigPath: path,
 		Env: map[string]string{
 			"ZAI_API_KEY": "sk-zai-intl",
@@ -1451,7 +1741,7 @@ func TestResolveProviderCatalogAliasAndLocalNoAuth(t *testing.T) {
 		}]
 	}`)
 
-	resolved, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	resolved, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -1608,7 +1898,7 @@ func TestResolveRejectsUnknownProviderCatalogID(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	_, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want unknown catalog ID error")
 	}
@@ -1629,7 +1919,7 @@ func TestResolveRejectsCatalogOnlyProviderRuntime(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	_, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want catalog-only runtime rejection")
 	}
@@ -1649,7 +1939,7 @@ func TestResolveRejectsOpenAICompatibleWithoutBaseURL(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	_, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want validation error")
 	}
@@ -1669,7 +1959,7 @@ func TestResolveRejectsUnknownProviderKind(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	_, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want validation error")
 	}
@@ -1689,7 +1979,7 @@ func TestResolveRedactsSecretsFromErrors(t *testing.T) {
 		}]
 	}`)
 
-	_, err := Resolve(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
+	_, err := resolveTrustedProject(ResolveOptions{ProjectConfigPath: path, Env: map[string]string{}})
 	if err == nil {
 		t.Fatal("Resolve() error = nil, want validation error")
 	}
@@ -1864,14 +2154,43 @@ func TestResolveNotifyInvalidFocusMode(t *testing.T) {
 	}
 }
 
-func TestResolveNotifyDefaultEmpty(t *testing.T) {
-	path := writeConfig(t, `{}`)
-	resolved, err := Resolve(ResolveOptions{UserConfigPath: path, Env: map[string]string{}})
+// An unconfigured notify block must resolve EMPTY. Defaults live in the TUI
+// (effectiveTUINotifyMode) and in `zero config notify`'s display, not in the
+// resolver: a filled-in default here leaks into headless `zero exec` (BEL +
+// OSC-9 bytes on stderr under -o json) and into the CLI/TUI preserve paths,
+// which must treat "user never chose" differently from "user chose both"
+// (maintainer review, PR #1001).
+func TestResolveNotifyUnconfiguredStaysEmpty(t *testing.T) {
+	// No config file at all.
+	resolved, err := Resolve(ResolveOptions{Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
 	if resolved.Notify.Mode != "" || resolved.Notify.FocusMode != "" {
-		t.Fatalf("unset notify should be empty, got %+v", resolved.Notify)
+		t.Fatalf("no config file: notify = %+v, want empty (resolver must not default)", resolved.Notify)
+	}
+
+	for name, body := range map[string]string{
+		"empty config": `{}`,
+		"empty block":  `{"notify":{}}`,
+		"mode only":    `{"notify":{"mode":"off"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resolved, err := Resolve(ResolveOptions{UserConfigPath: writeConfig(t, body), Env: map[string]string{}})
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if name == "mode only" {
+				if resolved.Notify.Mode != "off" {
+					t.Errorf("notify.mode = %q, want preserved off", resolved.Notify.Mode)
+				}
+			} else if resolved.Notify.Mode != "" {
+				t.Errorf("notify.mode = %q, want empty (resolver must not default)", resolved.Notify.Mode)
+			}
+			if resolved.Notify.FocusMode != "" {
+				t.Errorf("notify.focusMode = %q, want empty (resolver must not default)", resolved.Notify.FocusMode)
+			}
+		})
 	}
 }
 
@@ -2087,7 +2406,7 @@ func TestMergeProjectConfigIgnoresAdditionalWriteRoots(t *testing.T) {
 	dst.Sandbox.AdditionalWriteRoots = []string{"/global/one"}
 	src := FileConfig{}
 	src.Sandbox.AdditionalWriteRoots = []string{"/repo/sneaky"}
-	if err := mergeProjectConfig(&dst, src); err != nil {
+	if err := mergeProjectConfig(&dst, src, true); err != nil {
 		t.Fatalf("mergeProjectConfig: %v", err)
 	}
 	if !reflect.DeepEqual(dst.Sandbox.AdditionalWriteRoots, []string{"/global/one"}) {
@@ -2231,7 +2550,7 @@ func TestCrossSessionInboundProjectConfigCanOnlyTighten(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := FileConfig{CrossSessionInbound: test.user}
-			if err := mergeProjectConfig(&cfg, FileConfig{CrossSessionInbound: test.project}); err != nil {
+			if err := mergeProjectConfig(&cfg, FileConfig{CrossSessionInbound: test.project}, true); err != nil {
 				t.Fatal(err)
 			}
 			if cfg.CrossSessionInbound != test.want {
@@ -2250,5 +2569,67 @@ func TestResolveRejectsInvalidCrossSessionInbound(t *testing.T) {
 	_, err := Resolve(ResolveOptions{UserConfigPath: path, Env: map[string]string{}})
 	if err == nil || !strings.Contains(err.Error(), "expected accept, hold, or refuse") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestResolveReportsExplicitMaxTurns(t *testing.T) {
+	// A nil ResolveOptions.Env means "read the real process environment" (see
+	// envValue), so a case that leaves it nil inherits whatever the developer
+	// happens to export. ANTHROPIC_BASE_URL alone is enough: applyProviderEnv
+	// synthesizes a second, keyless "anthropic" profile from a base URL on its
+	// own, the single-provider shortcut in normalizeProviders stops applying,
+	// and Resolve fails with `active provider "" not found` before this test
+	// reaches its assertion. Every variable the resolver reads does it, so the
+	// cases below state an EMPTY environment rather than no environment, and
+	// these three are set to a hostile value so the test proves it.
+	t.Setenv("ANTHROPIC_BASE_URL", "https://proxy.example/v1")
+	t.Setenv("OPENAI_API_KEY", "from-the-developer-shell")
+	t.Setenv(MaxTurnsEnv, "7")
+
+	const providerJSON = `{
+		"activeProvider": "p",
+		"providers": [{"name": "p", "provider_kind": "openai-compatible", "base_url": "https://x.example/v1", "apiKey": "k", "model": "m"}]
+	}`
+	providerWithTurns := strings.Replace(providerJSON, `"activeProvider": "p"`, `"activeProvider": "p", "maxTurns": 40`, 1)
+
+	cases := []struct {
+		name string
+		opts ResolveOptions
+		set  bool
+	}{
+		{"built-in default only", ResolveOptions{
+			Env:       map[string]string{},
+			Overrides: Overrides{Provider: ProviderProfile{Name: "p", ProviderKind: "openai-compatible", BaseURL: "https://x.example/v1", APIKey: "k", Model: "m"}},
+		}, false},
+		{"user config", ResolveOptions{
+			Env:            map[string]string{},
+			UserConfigPath: writeConfig(t, providerWithTurns),
+		}, true},
+		{"project config", ResolveOptions{
+			TrustProjectProviders: true,
+			Env:                   map[string]string{},
+			UserConfigPath:        writeConfig(t, providerJSON),
+			ProjectConfigPath:     writeConfig(t, `{"maxTurns": 40}`),
+		}, true},
+		{"env", ResolveOptions{
+			Env:       map[string]string{MaxTurnsEnv: "120"},
+			Overrides: Overrides{Provider: ProviderProfile{Name: "p", ProviderKind: "openai-compatible", BaseURL: "https://x.example/v1", APIKey: "k", Model: "m"}},
+		}, true},
+		{"cli override", ResolveOptions{
+			Env: map[string]string{},
+			Overrides: Overrides{
+				MaxTurns: 42,
+				Provider: ProviderProfile{Name: "p", ProviderKind: "openai-compatible", BaseURL: "https://x.example/v1", APIKey: "k", Model: "m"},
+			},
+		}, true},
+	}
+	for _, tc := range cases {
+		resolved, err := Resolve(tc.opts)
+		if err != nil {
+			t.Fatalf("%s: Resolve() error = %v", tc.name, err)
+		}
+		if resolved.MaxTurnsSet != tc.set {
+			t.Fatalf("%s: MaxTurnsSet = %v, want %v (MaxTurns=%d)", tc.name, resolved.MaxTurnsSet, tc.set, resolved.MaxTurns)
+		}
 	}
 }

@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
 const (
@@ -97,6 +97,7 @@ type Metadata struct {
 	Title               string      `json:"title,omitempty"`
 	Cwd                 string      `json:"cwd,omitempty"`
 	ModelID             string      `json:"modelId,omitempty"`
+	PermissionMode      string      `json:"permissionMode,omitempty"`
 	Provider            string      `json:"provider,omitempty"`
 	Tag                 string      `json:"tag,omitempty"`
 	Depth               int         `json:"depth,omitempty"`
@@ -222,17 +223,40 @@ type Store struct {
 	RootDir string
 	now     func() time.Time
 	locksMu sync.Mutex
-	// sessionLocks holds one in-process mutex per session id. Entries are never
+	// sessionLocks holds one in-process lock per session id. Entries are never
 	// removed: doing so safely would require reference counting (a goroutine
 	// blocked on a mutex must not have it deleted and recreated out from under
 	// it, which would break mutual exclusion). The cost of leaving them is a
-	// single *sync.Mutex per distinct session id touched by this Store's
+	// single *sessionLock per distinct session id touched by this Store's
 	// lifetime, which is small and bounded in practice — the CLI process is
 	// short-lived and the TUI works with a bounded set of sessions. There is no
 	// session-close/delete lifecycle hook to prune against, so unbounded growth
 	// is accepted deliberately rather than risk an unsafe eviction.
-	sessionLocks map[string]*sync.Mutex
+	sessionLocks map[string]*sessionLock
 	idCounter    atomic.Uint64
+
+	// leases are the sessions this Store holds open, with the path of each
+	// lease file. The files themselves belong to the process. See Hold.
+	leasesMu sync.Mutex
+	leases   map[string]string
+}
+
+// sessionLock serializes this Store's writes to one session. appended belongs to
+// whoever holds the lock.
+type sessionLock struct {
+	sync.Mutex
+	appended appendedFiles
+}
+
+// appendedFiles is what the last append of this Store left on disk. The next
+// append uses it instead of reading back a file that is still the same: on
+// Windows a virus scanner can check a changed file when it is opened for reading,
+// and that took about as long as all the writes of an append. A file that was
+// changed since, by another process or by another method, is read again.
+type appendedFiles struct {
+	session  Metadata
+	metadata os.FileInfo
+	events   os.FileInfo
 }
 
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
@@ -246,7 +270,7 @@ func NewStore(options StoreOptions) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{RootDir: rootDir, now: now, sessionLocks: map[string]*sync.Mutex{}}
+	return &Store{RootDir: rootDir, now: now, sessionLocks: map[string]*sessionLock{}}
 }
 
 func DefaultRoot(env map[string]string) string {
@@ -278,6 +302,14 @@ func (store *Store) Create(input CreateInput) (Metadata, error) {
 	}
 	if input.Depth < 0 {
 		return Metadata{}, fmt.Errorf("invalid zero session depth %d", input.Depth)
+	}
+	// A session created under a parent holds that parent, the way Fork and
+	// CreateChild do, and is refused while prune holds or is removing it: exec
+	// --calling-session-id and spec implementations create their children here.
+	if parent := strings.TrimSpace(input.ParentSessionID); parent != "" {
+		if err := store.holdParent(parent); err != nil {
+			return Metadata{}, err
+		}
 	}
 
 	timestamp := store.timestamp()
@@ -332,6 +364,7 @@ func (store *Store) Create(input CreateInput) (Metadata, error) {
 	if err := file.Close(); err != nil {
 		return Metadata{}, fmt.Errorf("close zero session events file: %w", err)
 	}
+	store.Hold(sessionID)
 	return session, nil
 }
 
@@ -428,6 +461,9 @@ func (store *Store) LatestResumable() (*Metadata, error) {
 func (store *Store) Fork(parentSessionID string, input ForkInput) (Metadata, error) {
 	if !ValidSessionID(parentSessionID) {
 		return Metadata{}, fmt.Errorf("invalid zero session id %q", parentSessionID)
+	}
+	if err := store.holdParent(parentSessionID); err != nil {
+		return Metadata{}, err
 	}
 	parent, err := store.Get(parentSessionID)
 	if err != nil {
@@ -651,9 +687,14 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 	if len(inputs) == 0 {
 		return []Event{}, nil
 	}
-	session, err := store.readMetadata(sessionID)
-	if err != nil {
-		return nil, err
+	lock := store.sessionLock(sessionID)
+	appended := lock.appended
+	session := appended.session
+	if !unchanged(store.metadataPath(sessionID), appended.metadata) {
+		var err error
+		if session, err = store.readMetadata(sessionID); err != nil {
+			return nil, err
+		}
 	}
 	sequence := session.EventCount + 1
 	// The events log is the source of truth for sequencing. metadata.EventCount is
@@ -662,7 +703,11 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 	// reusing a number (a duplicate that would mis-target /rewind). Best-effort: a
 	// log read error falls back to the metadata count. Only triggers on a real
 	// desync (log at/ahead of the metadata-derived sequence).
-	if logSeq, err := store.lastEventSequence(sessionID); err == nil && logSeq >= sequence {
+	logSeq := appended.session.EventCount
+	if !unchanged(store.eventsPath(sessionID), appended.events) {
+		logSeq, _ = store.lastEventSequence(sessionID) // 0 on error
+	}
+	if logSeq >= sequence {
 		sequence = logSeq + 1
 	}
 	events := make([]Event, 0, len(inputs))
@@ -712,7 +757,46 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 	if err := store.writeMetadata(session); err != nil {
 		return nil, err
 	}
+	lock.appended = appendedFiles{
+		session:  session,
+		metadata: describeForReuse(store.metadataPath(sessionID)),
+		events:   describeForReuse(store.eventsPath(sessionID)),
+	}
 	return events, nil
+}
+
+// describeForReuse describes the file at path for a later call of unchanged, or
+// returns nil when a file that replaced it could look the same.
+//
+// It cannot on a drive that gives every new file a number of its own. On others
+// only the time tells the two apart, so there the file is read again. That costs
+// next to nothing outside Windows. It is also read again when the drive seems to
+// round the time to 10 ms or more.
+func describeForReuse(path string) os.FileInfo {
+	if !keepsFileNumbersApart(path) {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.ModTime().Nanosecond()%int(10*time.Millisecond) == 0 {
+		return nil
+	}
+	// Go looks up the file number when it is first needed, by path. Comparing the
+	// file with itself does that now, while the path still names this file.
+	if !os.SameFile(info, info) {
+		return nil
+	}
+	return info
+}
+
+// unchanged reports whether path still is the file described by before, with the
+// same size and time.
+func unchanged(path string, before os.FileInfo) bool {
+	if before == nil {
+		return false
+	}
+	now, err := os.Stat(path)
+	return err == nil && os.SameFile(before, now) &&
+		now.Size() == before.Size() && now.ModTime().Equal(before.ModTime())
 }
 
 // UpdateTitle replaces a session's Title and returns the updated metadata. It is
@@ -812,16 +896,54 @@ func (store *Store) UpdateModel(sessionID string, modelID string) (Metadata, err
 	return session, nil
 }
 
-func (store *Store) ReadEvents(sessionID string) ([]Event, error) {
+// UpdateMode replaces a session's permission mode without changing its activity
+// timestamp or event counters. An empty mode clears the session override; the
+// stored value is not validated here because the reader that turns it back into
+// a live mode is the boundary that decides what a stored string may become.
+func (store *Store) UpdateMode(sessionID string, mode string) (Metadata, error) {
 	if !ValidSessionID(sessionID) {
-		return nil, fmt.Errorf("invalid zero session id %q", sessionID)
+		return Metadata{}, fmt.Errorf("invalid zero session id %q", sessionID)
+	}
+	mode = strings.TrimSpace(mode)
+	unlock, err := store.lockSession(sessionID)
+	if err != nil {
+		return Metadata{}, err
+	}
+	defer unlock()
+
+	session, err := store.readMetadata(sessionID)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if session.PermissionMode == mode {
+		return session, nil
+	}
+	session.PermissionMode = mode
+	if err := store.writeMetadata(session); err != nil {
+		return Metadata{}, err
+	}
+	return session, nil
+}
+
+func (store *Store) ReadEvents(sessionID string) ([]Event, error) {
+	events, _, err := store.ReadEventsWithPresence(sessionID)
+	return events, err
+}
+
+// ReadEventsWithPresence preserves the distinction between an intentionally
+// empty event log and a missing one. Most readers accept both as empty history,
+// but activation protocols that promise to restore previously populated
+// context need the stronger signal.
+func (store *Store) ReadEventsWithPresence(sessionID string) ([]Event, bool, error) {
+	if !ValidSessionID(sessionID) {
+		return nil, false, fmt.Errorf("invalid zero session id %q", sessionID)
 	}
 	data, err := os.ReadFile(store.eventsPath(sessionID))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return []Event{}, nil
+			return []Event{}, false, nil
 		}
-		return nil, fmt.Errorf("read zero session events: %w", err)
+		return nil, false, fmt.Errorf("read zero session events: %w", err)
 	}
 	// A genuine torn tail is an INCOMPLETE final write — a crash mid-append leaves
 	// the last line without its terminating newline. If the file ends with a
@@ -851,11 +973,11 @@ func (store *Store) ReadEvents(sessionID string) ([]Event, error) {
 			if index == lastNonEmpty && tornTailPossible {
 				break
 			}
-			return nil, fmt.Errorf("invalid json in zero session %s %s at line %d: %w", sessionID, EventsFile, index+1, err)
+			return nil, true, fmt.Errorf("invalid json in zero session %s %s at line %d: %w", sessionID, EventsFile, index+1, err)
 		}
 		events = append(events, event)
 	}
-	return events, nil
+	return events, true, nil
 }
 
 func (store *Store) timestamp() string {
@@ -867,15 +989,15 @@ func (store *Store) createID() string {
 	return fmt.Sprintf("zero_%s_%d_%d", timestamp.Format("20060102150405"), timestamp.UnixNano(), store.idCounter.Add(1))
 }
 
-func (store *Store) sessionLock(sessionID string) *sync.Mutex {
+func (store *Store) sessionLock(sessionID string) *sessionLock {
 	store.locksMu.Lock()
 	defer store.locksMu.Unlock()
 	if store.sessionLocks == nil {
-		store.sessionLocks = map[string]*sync.Mutex{}
+		store.sessionLocks = map[string]*sessionLock{}
 	}
 	lock := store.sessionLocks[sessionID]
 	if lock == nil {
-		lock = &sync.Mutex{}
+		lock = &sessionLock{}
 		store.sessionLocks[sessionID] = lock
 	}
 	return lock
@@ -888,6 +1010,14 @@ func (store *Store) sessionLock(sessionID string) *sync.Mutex {
 // reverse order. The OS lock is best-effort: if it cannot be acquired (e.g. an
 // unsupported platform) the in-memory mutex still applies.
 func (store *Store) lockSession(sessionID string) (func(), error) {
+	// A process that writes a session has it open. See Hold.
+	store.Hold(sessionID)
+	return store.lockSessionWithoutLease(sessionID)
+}
+
+// lockSessionWithoutLease is lockSession for prune, which must not mark as open
+// the session it is about to remove.
+func (store *Store) lockSessionWithoutLease(sessionID string) (func(), error) {
 	mu := store.sessionLock(sessionID)
 	mu.Lock()
 	release, err := store.acquireFileLock(sessionID)

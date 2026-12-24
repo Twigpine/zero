@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/oauth"
 )
 
 const (
@@ -46,9 +46,8 @@ type OpenRouterOptions struct {
 // OpenRouterLogin runs OpenRouter's loopback PKCE flow and returns a freshly
 // minted OpenRouter API key. The flow needs no client_id: a local callback
 // captures the authorization code, which is exchanged (with the PKCE verifier)
-// at /api/v1/auth/keys for a key. PKCE (S256) binds the code to this client, so
-// no separate CSRF state is required. The returned key is a normal credential
-// the caller stores as the provider's API key.
+// at /api/v1/auth/keys for a key. State binds the callback to this login,
+// and PKCE (S256) binds the code to the verifier held by this client.
 func OpenRouterLogin(ctx context.Context, opts OpenRouterOptions) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
 	if base == "" {
@@ -70,6 +69,11 @@ func OpenRouterLogin(ctx context.Context, opts OpenRouterOptions) (string, error
 		return "", err
 	}
 
+	state, err := oauth.NewState()
+	if err != nil {
+		return "", err
+	}
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", fmt.Errorf("provideroauth: start loopback listener: %w", err)
@@ -79,12 +83,27 @@ func OpenRouterLogin(ctx context.Context, opts OpenRouterOptions) (string, error
 
 	codeCh := make(chan string, 1)
 	errCh := make(chan error, 1)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// The shared callback server bounds header reads, force-closes a client
+	// still connected when shutdown runs out of time, and waits for Serve to
+	// return. The bare http.Server this used to build did none of that, so a
+	// client stalled mid-header outlived the login (#1028).
+	server := oauth.StartCallbackServer(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/callback" {
 			http.NotFound(w, r)
 			return
 		}
-		if code := strings.TrimSpace(r.URL.Query().Get("code")); code != "" {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "Expected GET", http.StatusMethodNotAllowed)
+			return
+		}
+		// Unrelated loopback traffic must not complete or cancel this login.
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query["state"]) != 1 || query.Get("state") != state || len(query["code"]) > 1 {
+			http.Error(w, "Invalid authorization callback", http.StatusBadRequest)
+			return
+		}
+		if code := strings.TrimSpace(query.Get("code")); code != "" {
 			_, _ = io.WriteString(w, "OpenRouter authorization complete. You may close this window.")
 			select {
 			case codeCh <- code:
@@ -98,16 +117,12 @@ func OpenRouterLogin(ctx context.Context, opts OpenRouterOptions) (string, error
 		case errCh <- errors.New("provideroauth: callback missing authorization code"):
 		default:
 		}
-	})}
-	go func() { _ = server.Serve(listener) }()
-	defer func() {
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), time.Second)
-		defer cancelShutdown()
-		_ = server.Shutdown(shutdownCtx)
-	}()
+	}))
+	defer server.Close()
 
 	authURL := base + openRouterAuthPath + "?" + url.Values{
 		"callback_url":          {callbackURL},
+		"state":                 {state},
 		"code_challenge":        {pkce.Challenge},
 		"code_challenge_method": {oauth.MethodS256},
 	}.Encode()
@@ -149,7 +164,11 @@ func openRouterExchange(ctx context.Context, client *http.Client, base, code, ve
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 
-	response, err := client.Do(request)
+	response, err := oauth.WithoutRedirects(client).Do(request)
+	if errors.Is(err, oauth.ErrUnsafeRedirect) {
+		// The URL error can include an untrusted Location query.
+		return "", oauth.ErrUnsafeRedirect
+	}
 	if err != nil {
 		return "", fmt.Errorf("provideroauth: openrouter key exchange: %w", err)
 	}
