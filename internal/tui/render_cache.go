@@ -158,6 +158,7 @@ func (m model) renderRowCacheKey(row transcriptRow, width int, rc rowContext, op
 	appendRenderCacheField(&b, strconv.FormatBool(rc.auto[key]))
 	appendRenderCacheField(&b, permissionCacheFingerprint(row.permission))
 	appendRenderCacheField(&b, askUserCacheFingerprint(row.askUser))
+	appendRenderCacheField(&b, specialistCacheFingerprint(row.specialistInfo))
 	return b.String(), stable
 }
 
@@ -216,6 +217,28 @@ func askUserCacheFingerprint(request *agent.AskUserRequest) string {
 		for _, option := range question.Options {
 			appendRenderCacheField(&b, option)
 		}
+	}
+	return b.String()
+}
+
+func specialistCacheFingerprint(info *specialistInfo) string {
+	if info == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, field := range []string{
+		info.childSessionID,
+		info.name,
+		info.description,
+		strconv.Itoa(int(info.status)),
+		strconv.FormatInt(info.startedAt.UnixNano(), 10),
+		strconv.FormatInt(info.completedAt.UnixNano(), 10),
+		strconv.Itoa(info.exitCode),
+		info.errorMsg,
+		strconv.Itoa(info.toolCount),
+		strconv.Itoa(info.tokenCount),
+	} {
+		appendRenderCacheField(&b, field)
 	}
 	return b.String()
 }
