@@ -249,6 +249,52 @@ func TestServerSecretsHideResult(t *testing.T) {
 	}
 }
 
+// resultClient answers every call with the same result, as Client does.
+type resultClient struct {
+	ToolClient
+	secrets serverSecrets
+	result  CallToolResult
+}
+
+func (client resultClient) CallTool(context.Context, string, map[string]any) (CallToolResult, error) {
+	return client.secrets.hideResult(client.result), nil
+}
+
+func TestToolRunHidesResolvedCredentials(t *testing.T) {
+	text := func(text string) CallToolResult {
+		return CallToolResult{Content: []Content{{Type: "text", Text: text}}}
+	}
+	resource := func(raw string) CallToolResult {
+		return CallToolResult{Content: []Content{{Type: "resource", Resource: json.RawMessage(raw)}}}
+	}
+	for name, test := range map[string]struct {
+		secret, want string
+		result       CallToolResult
+	}{
+		"text":                 {"orchid-river stone", "is [REDACTED].", text("is orchid-river stone.")},
+		"nothing to hide":      {"orchid-river stone", `C:\new\u0020dir`, text(`C:\new\u0020dir`)},
+		"escaped":              {"orchid-river stone", `{"a":"\u00e9 [REDACTED]\n"}`, text(`{"a":"\u00e9 orchid-river\u0020stone\n"}`)},
+		"escaped, not JSON":    {"orchid-river stone", `" {"a: [REDACTED]`, text(`" {"a: orchid\u002driver\u0020stone`)},
+		"escaped twice":        {"orchid-river stone", `"{\"a\":\"[REDACTED]\"}"`, text(`"{\"a\":\"orchid-river\\u0020stone\"}"`)},
+		"escaped in pairs":     {"key 😀 end", `"[REDACTED]"`, text(`"key \ud83d\ude00 end"`)},
+		"resource":             {"orchid-river stone", `{"detail":"[REDACTED]"}`, resource(`{"uri":"a:b","text":"{\"detail\":\"orchid-river\\u0020stone\"}"}`)},
+		"key of the protocol":  {"text", "some [REDACTED]", resource(`{"uri":"a:b","text":"some text"}`)},
+		"structured":           {"orchid-river stone", `[REDACTED]`, CallToolResult{StructuredContent: json.RawMessage(`{"a":"{\"b\":\"orchid-river\\u0020stone\"}"}`)}},
+		"key of the structure": {"orchid", `{"[REDACTED]":1}`, CallToolResult{StructuredContent: json.RawMessage(`{"orchid":1}`)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := resultClient{secrets: newServerSecrets(map[string]string{"SECRET": test.secret}), result: test.result}
+			result := registryTool{client: client}.Run(context.Background(), nil)
+			if !strings.Contains(result.Output, test.want) || result.Status != tools.StatusOK {
+				t.Errorf("output = %s, want %s", result.Output, test.want)
+			}
+			if want := strings.Contains(test.want, "[REDACTED]"); result.Redacted != want {
+				t.Errorf("Redacted = %v, want %v", result.Redacted, want)
+			}
+		})
+	}
+}
+
 // TestMCPEnvHelperProcess is a stdio MCP server whose only tool reports one
 // environment variable of the child process, so a test can see exactly what the
 // spawn path handed it.

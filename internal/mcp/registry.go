@@ -434,7 +434,7 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 		Status:   status,
 		Output:   output,
 		Images:   images,
-		Redacted: redacted,
+		Redacted: redacted || result.redacted,
 		Meta:     tool.meta(),
 	}
 }

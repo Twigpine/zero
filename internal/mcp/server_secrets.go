@@ -80,8 +80,82 @@ func (secrets serverSecrets) replace(text string) string {
 	for _, secret := range secrets {
 		text = strings.ReplaceAll(text, secret, redaction.RedactedSecret)
 	}
+	return secrets.replaceEscaped(text)
+}
+
+// maxEscapeLevels is how often JSON inside a JSON string is read without escapes.
+const maxEscapeLevels = 3
+
+// replaceEscaped finds the values also where text writes them with JSON escapes,
+// as in "pass\u0077ord". Everything else stays as it was written.
+func (secrets serverSecrets) replaceEscaped(text string) string {
+	if len(secrets) == 0 {
+		return text
+	}
+	for level := 1; level <= maxEscapeLevels; level++ {
+		plain := text
+		var starts []int // where in text each byte of plain comes from
+		for range level {
+			if !strings.Contains(plain, `\`) {
+				return text
+			}
+			plain, starts = withoutEscapes(plain, starts)
+		}
+		var clean strings.Builder
+		copied := 0
+		for at := 0; at < len(plain); {
+			size := 0
+			for _, secret := range secrets { // the longest is first
+				if strings.HasPrefix(plain[at:], secret) {
+					size = len(secret)
+					break
+				}
+			}
+			if size == 0 {
+				at++
+				continue
+			}
+			clean.WriteString(text[copied:starts[at]] + redaction.RedactedSecret)
+			at += size
+			copied = starts[at]
+		}
+		text = clean.String() + text[copied:]
+	}
 	return text
 }
+
+// withoutEscapes reads the JSON escapes in text, which need not be valid JSON.
+// The result has one start more than bytes, for the end of the text.
+func withoutEscapes(text string, from []int) (string, []int) {
+	plain := make([]byte, 0, len(text))
+	starts := make([]int, 0, len(text)+1)
+	for at := 0; at < len(text); {
+		char, size := text[at:at+1], 1
+		if char == `\` {
+			escape := jsonEscape.FindString(text[at:min(len(text), at+12)])
+			if escape != "" && json.Unmarshal([]byte(`"`+escape+`"`), &char) == nil {
+				size = len(escape)
+			}
+		}
+		start := at
+		if from != nil {
+			start = from[at]
+		}
+		for range len(char) {
+			starts = append(starts, start)
+		}
+		plain = append(plain, char...)
+		at += size
+	}
+	end := len(text)
+	if from != nil {
+		end = from[len(text)]
+	}
+	return string(plain), append(starts, end)
+}
+
+// jsonEscape matches one escape, or the two that together write one character.
+var jsonEscape = regexp.MustCompile(`^\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|["\\/bfnrt])`)
 
 // cutSequence matches the start of a terminal sequence at the end of a text.
 var cutSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*)?$`)
@@ -115,27 +189,33 @@ func (secrets serverSecrets) hideResult(result CallToolResult) CallToolResult {
 	if len(secrets) == 0 {
 		return result
 	}
+	hide := func(text string) string {
+		hidden := secrets.hide(text)
+		result.redacted = result.redacted || hidden != text
+		return hidden
+	}
 	content := slices.Clone(result.Content)
 	for index := range content {
 		item := &content[index]
-		item.Text = secrets.hide(item.Text)
-		item.MimeType = secrets.hide(item.MimeType)
+		item.Text = hide(item.Text)
+		item.MimeType = hide(item.MimeType)
 		switch item.Type {
 		case "text", "image", "audio", "resource", "resource_link":
 		default:
-			item.Type = secrets.hide(item.Type) // shown when it is unknown
+			item.Type = hide(item.Type) // shown when it is unknown
 		}
-		item.URI = secrets.hideJSON(item.URI)
-		item.Name = secrets.hideJSON(item.Name)
-		item.Resource = secrets.hideJSON(item.Resource)
+		item.URI = hideJSON(item.URI, hide)
+		item.Name = hideJSON(item.Name, hide)
+		item.Resource = hideJSON(item.Resource, hide, "uri", "mimeType", "text", "blob")
 	}
 	result.Content = content
-	result.StructuredContent = secrets.hideJSON(result.StructuredContent)
+	result.StructuredContent = hideJSON(result.StructuredContent, hide)
 	return result
 }
 
-// hideJSON decodes raw first, because one string can be written in many ways.
-func (secrets serverSecrets) hideJSON(raw json.RawMessage) json.RawMessage {
+// hideJSON decodes raw first, because one string can be written in many ways. The
+// names in keep are part of the protocol and stay as keys of the outer object.
+func hideJSON(raw json.RawMessage, hide func(string) string, keep ...string) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
@@ -145,29 +225,32 @@ func (secrets serverSecrets) hideJSON(raw json.RawMessage) json.RawMessage {
 	if err := decoder.Decode(&value); err != nil {
 		return nil
 	}
-	hidden, err := json.Marshal(secrets.hideValue(value))
+	hidden, err := json.Marshal(hideValue(value, hide, keep...))
 	if err != nil {
 		return nil
 	}
 	return hidden
 }
 
-func (secrets serverSecrets) hideValue(value any) any {
+func hideValue(value any, hide func(string) string, keep ...string) any {
 	switch value := value.(type) {
 	case string:
-		return secrets.hide(value)
+		return hide(value)
 	case json.Number:
-		if text := value.String(); secrets.hide(text) != text {
+		if text := value.String(); hide(text) != text {
 			return redaction.RedactedSecret
 		}
 	case []any:
 		for index := range value {
-			value[index] = secrets.hideValue(value[index])
+			value[index] = hideValue(value[index], hide)
 		}
 	case map[string]any:
 		hidden := make(map[string]any, len(value))
 		for key, item := range value {
-			hidden[secrets.hide(key)] = secrets.hideValue(item)
+			if !slices.Contains(keep, key) {
+				key = hide(key)
+			}
+			hidden[key] = hideValue(item, hide)
 		}
 		return hidden
 	}

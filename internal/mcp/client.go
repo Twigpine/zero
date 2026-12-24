@@ -60,6 +60,8 @@ type CallToolResult struct {
 	IsError           bool            `json:"isError,omitempty"`
 	// note is a text of Zero itself, shown after what the server sent.
 	note string
+	// redacted says that a credential of the server was taken out.
+	redacted bool
 }
 
 type ToolClient interface {
