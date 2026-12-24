@@ -107,10 +107,11 @@ func TestOverwriteKeepsTheGroup(t *testing.T) {
 	overwriteWithBothTools(t, func(t *testing.T, path string) {
 		current := groupOf(t, path)
 		index := slices.IndexFunc(groups, func(gid int) bool {
-			return gid != current && os.Chown(path, -1, gid) == nil
+			// A volume mounted without ownership accepts the change and drops it.
+			return gid != current && os.Chown(path, -1, gid) == nil && groupOf(t, path) == gid
 		})
 		if index < 0 {
-			t.Skip("this user has no second group to give a file")
+			t.Skip("no second group that a file here can be given")
 		}
 		want = groups[index]
 	}, func(t *testing.T, path string) {
