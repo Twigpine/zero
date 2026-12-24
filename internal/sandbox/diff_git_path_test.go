@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -14,9 +15,27 @@ func TestDiffGitNewPath(t *testing.T) {
 		"diff --git x.txt x.txt":                   "x.txt",
 		"diff --git a/a b/c.txt b/a b/c.txt":       "a b/c.txt",
 		`diff --git "a/q\"u x.txt" "b/q\"u x.txt"`: `q"u x.txt`,
+		`diff --git "a/x\\" "b/x\\"`:               `x\`,
+		`diff --git a/old.txt "b/q\"u x.txt"`:      `q"u x.txt`,
+		`diff --git "a/q\"u x.txt" b/my new.txt`:   "my new.txt",
+		`diff --git "a/x\q" "b/x\q"`:               "", // not an escape git writes
+		`diff --git a/x "b/x`:                      "", // no closing quote
 		"diff --git a/my old.txt b/my new.txt":     "", // cannot tell where the first name ends
 	} {
 		if got := DiffGitNewPath(line); got != want {
+			t.Errorf("%s: %q, want %q", line, got, want)
+		}
+	}
+}
+
+// A word of a name is not a path of its own: "../x" is not a parent directory here.
+func TestDiffGitLineWithSpacesNamesOnlyRealPaths(t *testing.T) {
+	for line, want := range map[string][]string{
+		"diff --git a/foo ../x b/foo ../x": {"foo ../x", "foo ../x"},
+		"diff --git a/old.txt b/new.txt":   {"old.txt", "new.txt"},
+		"diff --git a/my old b/my new":     {"my", "old"}, // unreadable: every word is checked as before
+	} {
+		if got := patchHeaderPaths(line + "\n"); !slices.Equal(got, want) {
 			t.Errorf("%s: %q, want %q", line, got, want)
 		}
 	}

@@ -439,11 +439,9 @@ func patchHeaderPaths(patch string) []string {
 		inHunk = false
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			if path := DiffGitNewPath(line); path != "" {
-				paths = append(paths, path)
-			}
-			fields := strings.Fields(line)
-			if len(fields) >= 4 {
+			if oldPath, newPath := diffGitPaths(line); newPath != "" {
+				paths = append(paths, oldPath, newPath)
+			} else if fields := strings.Fields(line); len(fields) >= 4 {
 				paths = append(paths, stripPatchPrefix(fields[2]), stripPatchPrefix(fields[3]))
 			}
 		case strings.HasPrefix(line, "@@"):
@@ -463,50 +461,54 @@ func patchHeaderPaths(patch string) []string {
 // line, handling git's C-quoted form; "" when it cannot be determined.
 // apply_patch uses it too, so that the file it changes is the one checked here.
 func DiffGitNewPath(line string) string {
-	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
-	if strings.HasPrefix(rest, "\"") {
-		// Two quoted tokens: skip the first, unquote the second.
-		end := strings.Index(rest[1:], "\"")
-		for end > 0 && rest[end] == '\\' {
-			next := strings.Index(rest[end+2:], "\"")
-			if next < 0 {
-				return ""
-			}
-			end += next + 2
-		}
-		if end < 0 || end+2 > len(rest) {
-			return ""
-		}
-		rest = strings.TrimSpace(rest[end+2:])
-		return stripPatchPrefix(unquotePatchPath(rest))
-	}
-	// git does not quote a name for its spaces. Without a rename both names are
-	// the same, so the space in the middle of the line separates them.
-	if middle := len(rest) / 2; middle > 0 && rest[middle] == ' ' {
-		if path := stripPatchPrefix(rest[middle+1:]); path == stripPatchPrefix(rest[:middle]) {
-			return path
-		}
-	}
-	fields := strings.Fields(rest)
-	if len(fields) != 2 {
-		return ""
-	}
-	last := fields[1]
-	if strings.HasPrefix(last, "\"") {
-		return stripPatchPrefix(unquotePatchPath(last))
-	}
-	return stripPatchPrefix(last)
+	_, newPath := diffGitPaths(line)
+	return newPath
 }
 
-// unquotePatchPath undoes git's C-style quoting of a path.
-func unquotePatchPath(path string) string {
-	path = strings.TrimSpace(path)
-	if len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
-		if unquoted, err := strconv.Unquote(path); err == nil {
-			return unquoted
+// diffGitPaths returns both paths of a "diff --git" line, or two empty strings
+// when it cannot tell where the first name ends.
+func diffGitPaths(line string) (oldPath, newPath string) {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
+	first, second := "", ""
+	if strings.HasPrefix(rest, "\"") {
+		quoted, err := strconv.QuotedPrefix(rest)
+		if err != nil {
+			return "", ""
 		}
+		first, second = quoted, strings.TrimSpace(rest[len(quoted):])
+	} else if start := strings.Index(rest, " \""); start > 0 {
+		// git always quotes a name with a quote in it, so this one starts the second name.
+		first, second = rest[:start], rest[start+1:]
+	} else {
+		// git does not quote a name for its spaces. Without a rename both names are
+		// the same, so the space in the middle of the line separates them.
+		if middle := len(rest) / 2; middle > 0 && rest[middle] == ' ' {
+			if path := stripPatchPrefix(rest[middle+1:]); path != "" && path == stripPatchPrefix(rest[:middle]) {
+				return path, path
+			}
+		}
+		fields := strings.Fields(rest)
+		if len(fields) != 2 {
+			return "", ""
+		}
+		first, second = fields[0], fields[1]
 	}
-	return path
+	first, firstOK := unquotePatchPath(first)
+	second, secondOK := unquotePatchPath(second)
+	if !firstOK || !secondOK {
+		return "", ""
+	}
+	return stripPatchPrefix(first), stripPatchPrefix(second)
+}
+
+// unquotePatchPath undoes git's C-style quoting of a path. It reports false for
+// an empty path and for a quoted one that cannot be read.
+func unquotePatchPath(path string) (string, bool) {
+	if !strings.HasPrefix(path, "\"") {
+		return path, path != ""
+	}
+	unquoted, err := strconv.Unquote(path)
+	return unquoted, err == nil && unquoted != ""
 }
 
 func parsePatchHunkCounts(line string) (int, int) {
