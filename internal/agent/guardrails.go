@@ -386,7 +386,55 @@ func attachCountedHeadingEntries(text string) string {
 var affirmativeOutcomeParagraphPattern = regexp.MustCompile(`^(?:the\s+)?((?:[[:alnum:]_-]+\s+){0,4})(?:succeeded|completed\s+successfully|was\s+successful|is\s+(?:complete|completed|done))[.!]?$`)
 
 func paragraphReportsAffirmativeOutcome(text string) bool {
-	return affirmativeOutcomeParagraphPattern.MatchString(text)
+	return affirmativeOutcomeParagraphPattern.MatchString(text) && successSubjectIsWhole(text)
+}
+
+// partialSubjectWords are the closed classes that deny a subject or limit it to
+// part of the work. They are complete in a way a list of failure verbs cannot be.
+var partialSubjectWords = wordSet(`
+	no none not never neither nor nobody nothing zero
+	only just merely some any few fewer several many most half part partial partially partly certain
+	almost nearly hardly barely except
+	first second third fourth fifth sixth seventh eighth ninth tenth last next
+	quarter thirds quarters fifths percent`)
+
+var cardinalWords = wordSet(`one two three four five six seven eight nine ten eleven twelve`)
+
+func wordSet(words string) map[string]bool {
+	set := map[string]bool{}
+	for _, word := range strings.Fields(words) {
+		set[word] = true
+	}
+	return set
+}
+
+// successSubjectIsWhole reports whether the subject of a success statement is
+// neither negated nor partial. A number counts as partial unless "all" governs
+// it: "three files" may be three of five, "all three files" may not. The success
+// phrases carry none of these words, so the whole statement can be scanned.
+func successSubjectIsWhole(statement string) bool {
+	words := strings.FieldsFunc(strings.ToLower(statement), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for index, word := range words {
+		// A leading "but" joins the statement to the clause before it. Inside the
+		// subject it takes something away: "all but one file".
+		if partialSubjectWords[word] || (word == "but" && index > 0) {
+			return false
+		}
+		_, err := strconv.ParseUint(word, 10, 64)
+		if err != nil && !cardinalWords[word] {
+			continue
+		}
+		before := index - 1
+		for before >= 0 && (words[before] == "of" || words[before] == "the") {
+			before--
+		}
+		if before < 0 || words[before] != "all" {
+			return false
+		}
+	}
+	return true
 }
 
 func countedOperationResolved(heading, content string) bool {
@@ -2147,7 +2195,7 @@ func fallbackContradictedByNextSentence(claim inabilityClaim) bool {
 	return fallbackResultIsRelated(claim.sentence, next) &&
 		!paragraphReportsAffirmativeOutcome(next) &&
 		!affirmativeOutcomePattern.MatchString(next) &&
-		!affirmativePassiveResultPattern.MatchString(next)
+		(!affirmativePassiveResultPattern.MatchString(next) || !successSubjectIsWhole(next))
 }
 
 var affirmativePassiveResultPattern = regexp.MustCompile(`^(?:[[:alnum:]_-]+\s+){1,6}(?:is|are|was|were|has\s+been|have\s+been)\s+(?:fully\s+)?(?:formatted|migrated|deployed|published|released|verified|validated|tested|checked|completed|done)(?:\s+successfully)?[.!]?$`)
