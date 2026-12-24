@@ -294,3 +294,33 @@ func TestCountLinesMatchesWhatAReaderWouldSay(t *testing.T) {
 		}
 	}
 }
+
+// The line break that the edit adds at the end of the file is known to the model.
+func TestEditAfterTheEditThatEndsTheFileWithALineBreak(t *testing.T) {
+	path, tracker, tool := editTrackerFixture(t, []string{"a", "b", "c  "})
+	tracker.RecordSeenRange(path, 3, 3, 3)
+
+	for _, edit := range [][2]string{{"c\n", "C\n"}, {"C\n", "d\n"}} {
+		if result := runTrackedEdit(t, tool, tracker, path, edit[0], edit[1]); result.Status != StatusOK {
+			t.Fatalf("expected ok, got %q", result.Output)
+		}
+	}
+}
+
+// The deleted line takes its line break along, but the line behind it was not
+// read and is not needed for this edit.
+func TestDeletingTheLastLineThatWasRead(t *testing.T) {
+	path, tracker, tool := editTrackerFixture(t, []string{"a", "b  ", "c", "d"})
+	tracker.RecordSeenRange(path, 1, 2, 4)
+
+	if result := runTrackedEdit(t, tool, tracker, path, "b\n", ""); result.Status != StatusOK {
+		t.Fatalf("expected ok, got %q", result.Output)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != "a\nc\nd" {
+		t.Fatalf("unexpected content: %q", after)
+	}
+}
