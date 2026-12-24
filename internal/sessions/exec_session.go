@@ -206,7 +206,13 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 	}
 	window := prepared.ContextWindow
 	if window > 0 {
-		window = max(1, window-len(prompt)/4) // the request needs its own room
+		window -= len(prompt) / 4 // the request needs its own room
+		switch {
+		case window < len(contextLeftOut)/4:
+			return prompt
+		case window < minContextTokens:
+			return contextLeftOut + "\n\n" + prompt
+		}
 	}
 	lines := promptContextLines(prepared.ContextEvents, window)
 	label := "Continuing"

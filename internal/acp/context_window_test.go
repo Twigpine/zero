@@ -197,6 +197,7 @@ func TestACPShortensARefusedConversationUntilItFits(t *testing.T) {
 	for _, test := range []struct{ window, accepted, prompts int }{
 		{20_000, 3_000, 2},  // already shortened when it is refused
 		{200_000, 1_000, 3}, // the first shorter one is refused too
+		{200_000, 30, 5},    // the conversation does not fit at all
 		{200_000, 0, 0},     // never accepted
 	} {
 		t.Run(fmt.Sprintf("%d of %d", test.accepted, test.window), func(t *testing.T) {

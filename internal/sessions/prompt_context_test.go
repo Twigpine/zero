@@ -260,10 +260,23 @@ func TestContinuedSessionLeavesRoomForTheRequest(t *testing.T) {
 	for sequence := 1; sequence <= 60; sequence++ {
 		events = append(events, contextMessage(t, sequence, "user", strings.Repeat("m", 600)))
 	}
-	for request, limit := range map[int]int{0: 8_000, 20_000: 3_000, 40_000: 600} {
+	for request, limit := range map[int]int{0: 8_000, 20_000: 3_000, 31_000: 600} {
 		prompt := FormatExecPrompt(strings.Repeat("r", request), PreparedExec{Mode: ModeResume, ContextEvents: events, ContextWindow: 8_000})
 		if conversation := len(prompt) - request; conversation > limit+300 || !strings.Contains(prompt, "- #60 message") {
 			t.Errorf("a request of %d bytes came with %d bytes of conversation, want at most %d and the newest message", request, conversation, limit)
+		}
+	}
+}
+
+// A request that nearly fills the window comes without the conversation, or the
+// headings and one line would push it over.
+func TestContinuedSessionLeavesOutWhatCannotFit(t *testing.T) {
+	events := []Event{contextMessage(t, 1, "user", strings.Repeat("m", 600))}
+	for request, want := range map[int]string{31_500: contextLeftOut + "\n\n", 31_996: "", 40_000: ""} {
+		text := strings.Repeat("r", request)
+		prompt := FormatExecPrompt(text, PreparedExec{Mode: ModeResume, ContextEvents: events, ContextWindow: 8_000})
+		if before, found := strings.CutSuffix(prompt, text); !found || before != want {
+			t.Errorf("a request of %d bytes came with %q, want %q", request, before, want)
 		}
 	}
 }
