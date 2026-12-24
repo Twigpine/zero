@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -160,8 +161,7 @@ var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, argum
 	// The binary may be a wrapper that runs the formatter as a child (npm's
 	// prettier.cmd does). Killing the wrapper alone leaves the child to rewrite
 	// the file after the caller has restored it and reported its content.
-	hardenProcessLifetime(formatter)
-	return formatter.Run()
+	return execution.RunCommand(ctx, formatter)
 }
 
 var readFormattedFile = readRootedFile
