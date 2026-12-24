@@ -62,7 +62,7 @@ func (w *outageWaiter) collect(ctx context.Context, provider Provider, request z
 		}
 		waited += wait
 		w.options.Trace.Counter(trace.CounterReconnectCount, 1)
-		w.notify(fmt.Sprintf("cannot reach the model provider, trying again in %s", wait.Round(time.Second)))
+		w.options.notice(fmt.Sprintf("cannot reach the model provider, trying again in %s", wait.Round(time.Second)))
 		if sleepWithContext(ctx, wait) != nil {
 			return first
 		}
@@ -73,14 +73,6 @@ func (w *outageWaiter) collect(ctx context.Context, provider Provider, request z
 		collected = w.collectOnce(ctx, retryStream, opts)
 	}
 	return collected
-}
-
-func (w *outageWaiter) notify(message string) {
-	if w.options.OnNotice != nil {
-		w.options.OnNotice(message)
-	} else if w.options.OnReasoning != nil {
-		w.options.OnReasoning("\n[" + message + "]\n")
-	}
 }
 
 func (w *outageWaiter) collectOnce(ctx context.Context, stream <-chan zeroruntime.StreamEvent, opts zeroruntime.CollectOptions) zeroruntime.CollectedStream {
