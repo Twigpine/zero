@@ -82,7 +82,7 @@ type execOptions struct {
 	// --model / --mode instead. See writeExecHelp ("Accept legacy model profile
 	// selection") and TestRunExecAcceptsLegacyModelProfileFlags.
 	modelProfile string
-	// execProfile selects a named execution profile (balanced, fast, thorough):
+	// execProfile selects a named execution profile (balanced, fast, thorough, zeromaxing):
 	// a loop-posture bundle (turn budget, reasoning effort, self-correction,
 	// escalation triggers) applied AFTER --mode with the same
 	// fill-only-if-unset rule, so precedence is explicit flag > mode > profile.
@@ -290,6 +290,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		overrides.WorktreeSource = trustRoot
 	}
 	var specialistRuntime *agentToolRuntime
+	profileGuidance := ""
 	if shouldRegisterExecSpecialistTools(options, permissionMode) {
 		// Specialist tools register before the full config resolve below (so
 		// --list-tools stays offline). swarm.maxTeamSize is not affected by
@@ -305,6 +306,10 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			return writeExecProviderError(stdout, stderr, options.outputFormat, "specialist_error", err.Error())
 		}
 		defer closeSpecialistRuntime(stderr, specialistRuntime)
+		if execProfile.Orchestrate {
+			registry.Register(specialistRuntime.orchestrate)
+			profileGuidance = execProfile.Guidance
+		}
 	}
 	var mcpRuntime mcpToolRuntime
 	var mcpSkip trustSkip
@@ -721,17 +726,18 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		SupportsVision: func(modelID string) bool {
 			return modelregistry.SupportsVision(modelRegistry, modelID)
 		},
-		ReasoningEffort: forwardEffort,
-		Trace:           traceRecorder,
-		Cwd:             workspaceRoot,
-		WorkspaceScan:   workspaceWork.scan,
-		Images:          images,
-		Registry:        registry,
-		PermissionMode:  permissionMode,
-		Autonomy:        options.autonomy,
-		SelfCorrect:     selfCorrector,
-		FileDiagnostics: fileDiagnostics,
-		Profile:         execProfile.Policy(displacedMaxTurns, execProfileFilledEffort),
+		ReasoningEffort:       forwardEffort,
+		Trace:                 traceRecorder,
+		Cwd:                   workspaceRoot,
+		WorkspaceScan:         workspaceWork.scan,
+		Images:                images,
+		Registry:              registry,
+		PermissionMode:        permissionMode,
+		Autonomy:              options.autonomy,
+		SelfCorrect:           selfCorrector,
+		FileDiagnostics:       fileDiagnostics,
+		Profile:               execProfile.Policy(displacedMaxTurns, execProfileFilledEffort),
+		TransientSystemPrompt: profileGuidance,
 		// Headless exec: don't accept a no-tool-call turn as "done" while work
 		// clearly remains (pending plan items / a mid-step continuation cue) —
 		// nudge to continue, and finalize as INCOMPLETE rather than false success

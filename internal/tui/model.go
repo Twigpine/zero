@@ -24,6 +24,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/doctor"
 	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/execprofile"
 	"github.com/Twigpine/zero/internal/lsp"
 	internalmcp "github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -97,6 +98,7 @@ type model struct {
 	discoverProviderModels      func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
 	discoverOllamaContextWindow func(ctx context.Context, baseURL string, model string) (int, error)
 	registry                    *tools.Registry
+	orchestrateTool             tools.Tool
 	awaitToolReadiness          func(context.Context)
 	// lspManager is created once per session and reused across prompts so gopls (and
 	// other language servers) stay warm — a fresh manager per run would cold-start
@@ -1133,6 +1135,7 @@ func newModel(ctx context.Context, options Options) model {
 		discoverProviderModels:      options.DiscoverProviderModels,
 		discoverOllamaContextWindow: options.DiscoverOllamaContextWindow,
 		registry:                    registry,
+		orchestrateTool:             options.OrchestrateTool,
 		awaitToolReadiness:          options.AwaitToolReadiness,
 		sessionStore:                sessionStore,
 		peerService:                 options.PeerService,
@@ -6152,6 +6155,10 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		} else if peerAwareRun {
 			options.TransientSystemPrompt = peerTurnSystemPrompt
 		}
+		if profile, ok := execprofile.Lookup(m.execProfileName); ok && profile.Orchestrate && m.orchestrateTool != nil && !runOptions.specDraft {
+			options.Registry.Register(m.orchestrateTool)
+			options.TransientSystemPrompt = strings.TrimSpace(options.TransientSystemPrompt + "\n\n" + profile.Guidance)
+		}
 		if goalAwareRun {
 			options.SystemPrompt = m.goalSystemPrompt(options.SystemPrompt)
 		}
@@ -6497,6 +6504,12 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 
 		options.OnToolProgress = func(toolCallID string, event streamjson.Event) {
+			if msg := planTaskMsg(runID, event); msg != nil {
+				if m.runtimeMessageSink != nil {
+					m.runtimeMessageSink(msg)
+				}
+				return
+			}
 			if event.Type == streamjson.EventToolCall && m.runtimeMessageSink != nil {
 				m.runtimeMessageSink(specialistProgressMsg{
 					runID:      runID,

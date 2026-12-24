@@ -175,6 +175,9 @@ type TaskParameters struct {
 	Description     string
 	RunInBackground bool
 	Resume          string
+	// Model and Effort replace the specialist's own for a fresh run.
+	Model  string
+	Effort string
 	// Manifest, when non-nil, supplies the specialist definition inline instead
 	// of resolving Name against the specialist registry. It is validated before
 	// use. The swarm launcher sets this so a swarm member can run from its own
@@ -517,7 +520,25 @@ func (executor Executor) freshManifest(params TaskParameters) (Manifest, error) 
 		}
 		return manifest, nil
 	}
-	return executor.loadManifest(params.Name)
+	manifest, err := executor.loadManifest(params.Name)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return withModel(manifest, params.Model, params.Effort)
+}
+
+// withModel gives a specialist another model or reasoning effort, under the rules
+// its own definition follows. Empty values change nothing.
+func withModel(manifest Manifest, model, effort string) (Manifest, error) {
+	if model != "" {
+		manifest.Metadata.Model = model
+		// The specialist's own effort was chosen for its own model.
+		manifest.Metadata.ReasoningEffort = ""
+	}
+	if effort != "" {
+		manifest.Metadata.ReasoningEffort = effort
+	}
+	return manifest, validateModel(&manifest.Metadata)
 }
 
 func (executor Executor) resumeManifest(params TaskParameters) (Manifest, error) {

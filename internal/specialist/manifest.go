@@ -125,6 +125,7 @@ var forbiddenToolNames = map[string]bool{
 	"TaskOutput":         true,
 	"TaskStop":           true,
 	"GenerateSpecialist": true,
+	OrchestrateToolName:  true,
 }
 
 // defaultToolSelection keeps omitted tools conservative until runtime task
@@ -291,29 +292,36 @@ func Validate(manifest *Manifest) error {
 	if manifest.Metadata.Extends != "" && !namePattern.MatchString(manifest.Metadata.Extends) {
 		return fmt.Errorf("invalid base specialist name %q: use lowercase letters, numbers, and dashes", manifest.Metadata.Extends)
 	}
-	if manifest.Metadata.Model != "" {
-		registry, err := modelregistry.DefaultRegistry()
-		if err != nil {
-			return fmt.Errorf("load model registry: %w", err)
-		}
-		modelID, ok := registry.ResolveID(manifest.Metadata.Model)
-		if !ok {
-			return fmt.Errorf("specialist %q references unknown model %q", manifest.Metadata.Name, manifest.Metadata.Model)
-		}
-		manifest.Metadata.Model = modelID
-	}
-	if manifest.Metadata.ReasoningEffort != "" {
-		effort := strings.ToLower(manifest.Metadata.ReasoningEffort)
-		if !modelregistry.ValidReasoningEffort(modelregistry.ReasoningEffort(effort)) {
-			return fmt.Errorf("specialist %q references unknown reasoning effort %q", manifest.Metadata.Name, manifest.Metadata.ReasoningEffort)
-		}
-		manifest.Metadata.ReasoningEffort = effort
+	if err := validateModel(&manifest.Metadata); err != nil {
+		return err
 	}
 	resolved, err := ResolveTools(manifest.Metadata.Tools)
 	if err != nil {
 		return fmt.Errorf("specialist %q: %w", manifest.Metadata.Name, err)
 	}
 	manifest.ResolvedTools = resolved
+	return nil
+}
+
+func validateModel(metadata *Metadata) error {
+	if metadata.Model != "" {
+		registry, err := modelregistry.DefaultRegistry()
+		if err != nil {
+			return fmt.Errorf("load model registry: %w", err)
+		}
+		modelID, ok := registry.ResolveID(metadata.Model)
+		if !ok {
+			return fmt.Errorf("specialist %q references unknown model %q", metadata.Name, metadata.Model)
+		}
+		metadata.Model = modelID
+	}
+	if metadata.ReasoningEffort != "" {
+		effort := strings.ToLower(metadata.ReasoningEffort)
+		if !modelregistry.ValidReasoningEffort(modelregistry.ReasoningEffort(effort)) {
+			return fmt.Errorf("specialist %q references unknown reasoning effort %q", metadata.Name, metadata.ReasoningEffort)
+		}
+		metadata.ReasoningEffort = effort
+	}
 	return nil
 }
 

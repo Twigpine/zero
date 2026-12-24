@@ -129,6 +129,39 @@ Background task payload:
 The returned `task_id` is also the child session id. Use it with
 `TaskOutput`, `TaskStop`, or `Task` resume.
 
+## Running a Plan
+
+The `zeromaxing` profile adds the `orchestrate` tool, which runs several
+specialists as one plan. Turn it on with `/profile zeromaxing`, or
+`zero exec --exec-profile zeromaxing "..."`. It also raises the turn budget and
+reasoning effort and turns on self-correction, so it costs more than the other
+profiles.
+
+A plan is a list of up to 32 tasks. Each has an `id`, a `prompt`, an `agent`
+(`explorer` when omitted) and an optional `depends_on` list. The report of a
+task is passed to the tasks that depend on it.
+
+- Read-only specialists run in parallel, 4 at a time by default and at most 8
+  (`max_parallel`).
+- Specialists that can edit or run commands run alone, in your workspace.
+- `max_tokens` is one budget for the whole plan. Once it is spent, running tasks
+  finish and no new one starts.
+- `effort` and `model` set the reasoning effort and the model of one task. They
+  accept what a specialist file accepts.
+- `retries` lets a read-only task run up to 3 more times after a failure. A task
+  that can make changes is not repeated.
+- When the provider refuses a task because of its login or a usage limit, running
+  tasks finish and no new one starts.
+- When a task fails, the tasks that depend on it are skipped and the others go
+  on. A plan that did not complete every task is reported as an error.
+
+A plan with only read-only specialists runs without asking. Tasks that can make
+changes get what the session itself has inside the sandbox: they edit files in
+the workspace and run sandboxed commands. While the sandbox is active such a
+plan starts without asking, like a shell command does. Without it Zero asks
+first and names those tasks, and `zero exec` denies the plan unless the run is
+full-auto.
+
 ## Background State
 
 Background specialist output is stored under:
