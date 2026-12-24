@@ -377,7 +377,7 @@ func (client *Client) CallTool(ctx context.Context, name string, args map[string
 	}, &result); err != nil {
 		return CallToolResult{}, client.secrets.hideError(err)
 	}
-	return result, nil
+	return client.secrets.hideFailure(result), nil
 }
 
 func (client *Client) Close() error {

@@ -3,11 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 // fakeCredentialStore stands in for Zero's credential store. It records every
@@ -152,8 +155,8 @@ func TestStdioWithoutReferencesNeverReadsTheCredentialStore(t *testing.T) {
 
 // A server that rejects its credential often says so with the value in the text.
 func TestStdioErrorsHideResolvedCredentials(t *testing.T) {
-	const secret = "correct horse battery staple"
-	for _, channel := range []string{"stderr", "stderr-cut", "stdout", "stdout-colored", "initialize", "list", "call"} {
+	const secret = "correct horse \"battery\" staple\nsecond horse line"
+	for _, channel := range []string{"stderr", "stderr-cut", "stderr-colored", "stderr-quoted", "stdout", "stdout-colored", "stdout-lines", "initialize", "list", "call", "call-result", "call-structured"} {
 		t.Run(channel, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -164,23 +167,48 @@ func TestStdioErrorsHideResolvedCredentials(t *testing.T) {
 			client, _, err := connectAndList(ctx, func(ctx context.Context, server Server) (ToolClient, error) {
 				return ConnectWithOptions(ctx, server, ConnectOptions{Credentials: store})
 			}, server, stray)
-			if channel == "call" {
+			if strings.HasPrefix(channel, "call") {
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer client.Close()
-				_, err = client.CallTool(ctx, "env", map[string]any{"name": "HOME"})
+				tool := registryTool{server: server, client: client, remote: RemoteTool{Name: "env"}}
+				if result := tool.Run(ctx, map[string]any{"name": "HOME"}); result.Status == tools.StatusError {
+					err = errors.New(result.Output)
+				}
 			}
 			if err == nil {
 				t.Fatal("error = nil, want the server's failure")
 			}
-			if strings.Contains(stray.explain(err).Error(), "correct horse") {
-				t.Fatalf("error shows the credential: %.300q", err)
+			shown := stray.explain(err).Error()
+			if strings.Contains(shown, "correct horse") || strings.Contains(shown, "battery") || strings.Contains(shown, "second horse") {
+				t.Fatalf("error shows the credential: %q", shown[max(0, len(shown)-200):])
 			}
 			if !strings.HasPrefix(channel, "stdout") && channel != "stderr-cut" && !strings.Contains(err.Error(), "bad passphrase") {
 				t.Fatalf("error = %q, want the rest of the server's message", err)
 			}
 		})
+	}
+}
+
+func TestServerSecretsHideCutText(t *testing.T) {
+	for _, test := range []struct {
+		values     []string
+		text, want string
+	}{
+		{[]string{"abcabc"}, "x abcabc", "x [REDACTED]"},
+		{[]string{"abcdef", "cd"}, "x abcd", "x "},
+		{[]string{"abc", "cdxy"}, "x abcd", "x "},
+		{[]string{"abcdef"}, "x abcdef y", "x [REDACTED] y"},
+		{nil, "x", "x"},
+	} {
+		resolved := map[string]string{}
+		for index, value := range test.values {
+			resolved[fmt.Sprint(index)] = value
+		}
+		if got := newServerSecrets(resolved).hideCut(test.text); got != test.want {
+			t.Errorf("hideCut(%q) with %q = %q, want %q", test.text, test.values, got, test.want)
+		}
 	}
 }
 
@@ -200,6 +228,15 @@ func TestMCPEnvHelperProcess(t *testing.T) {
 	case "stderr-cut":
 		fmt.Fprint(os.Stderr, strings.Repeat(".", maxStderrCapture-len("correct horse"))+secret)
 		os.Exit(1)
+	case "stderr-colored":
+		fmt.Fprintln(os.Stderr, strings.Replace(complaint, "horse", "\x1b[1mhorse\x1b[0m", 1))
+		os.Exit(1)
+	case "stderr-quoted":
+		fmt.Fprintf(os.Stderr, "bad passphrase: %q\n", secret)
+		os.Exit(1)
+	case "stdout-lines":
+		fmt.Println(secret[strings.Index(secret, "\n")+1:])
+		os.Exit(1)
 	case "stdout":
 		fmt.Println(complaint)
 		os.Exit(1)
@@ -213,6 +250,14 @@ func TestMCPEnvHelperProcess(t *testing.T) {
 		message, err := reader.read()
 		if err != nil {
 			os.Exit(0)
+		}
+		if message.Method == "tools/call" && strings.HasPrefix(leak, "call-") {
+			result := map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": complaint}}}
+			if leak == "call-structured" {
+				result = map[string]any{"isError": true, "content": []any{}, "structuredContent": map[string]any{"error": complaint}}
+			}
+			_ = writer.write(rpcMessage{JSONRPC: "2.0", ID: message.ID, Result: mustRaw(result)})
+			continue
 		}
 		if method, ok := map[string]string{"initialize": "initialize", "list": "tools/list", "call": "tools/call"}[leak]; ok && message.Method == method {
 			_ = writer.write(rpcMessage{JSONRPC: "2.0", ID: message.ID, Error: &rpcError{Code: -32000, Message: complaint}})

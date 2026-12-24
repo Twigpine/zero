@@ -32,8 +32,7 @@ func (stray *strayLine) keep(line string) {
 	if stray.text.Load() != nil {
 		return
 	}
-	plain := withoutControls(terminalSequence.ReplaceAllString(line, ""))
-	if stray.secrets.hide(line) != line || stray.secrets.hide(plain) != plain {
+	if stray.secrets.hide(line) != line {
 		return
 	}
 	if text := showableLine(line); text != "" {
