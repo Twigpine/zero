@@ -149,14 +149,14 @@ func TestRotatedStoredMaterialWithholdsTheReason(t *testing.T) {
 // A STDIO CHILD INHERITS MORE THAN ITS CONFIG.
 //
 // The launcher hands the child this process's environment before the
-// configured env, which is how a secret manager supplies the variable a server
-// reads on its own. A child that echoed one while failing put it in both views,
-// because only the configured env was a candidate. A credential-named variable
-// is redacted now; an ordinary one is not, since it is not a credential and
-// hiding it would only cost the diagnostic. Neither is a short switch whose
-// name happens to sound like a credential: the inherited environment is
-// everything Zero was started with, so a name match alone keeps the
-// readability floor. Reported by @jatmn.
+// configured env. It removes the credential names it recognizes, and a name it
+// does not recognize still goes through. A child that echoed one while failing
+// put it in both views, because only the configured env was a candidate. A
+// credential-named variable is redacted now; an ordinary one is not, since it
+// is not a credential and hiding it would only cost the diagnostic. Neither is
+// a short switch whose name happens to sound like a credential: the inherited
+// environment is everything Zero was started with, so a name match alone keeps
+// the readability floor. Reported by @jatmn.
 func TestInheritedCredentialEchoedByAStdioChildIsRedacted(t *testing.T) {
 	const inheritedToken = "opaque-company-9f3c2b"
 	const inheritedPlain = "eu-central-region"

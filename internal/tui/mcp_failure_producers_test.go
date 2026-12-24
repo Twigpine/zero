@@ -27,11 +27,12 @@ import (
 
 const mcpEchoHelperEnv = "ZERO_TUI_MCP_ECHO"
 
-// The child INHERITS these rather than being configured with them, the way a
-// secret manager hands a server the variable it reads on its own. One is named
-// as a credential, the other is ordinary.
+// The child INHERITS these rather than being configured with them. The first is
+// named as a credential in a way the launcher's filter does not recognize, so
+// the child really receives it: a name ending in _TOKEN would be removed before
+// the child starts. The second is ordinary, the third only sounds like one.
 const (
-	mcpEchoInheritedTokenEnv  = "ZERO_TUI_MCP_ECHO_COMPANY_TOKEN"
+	mcpEchoInheritedTokenEnv  = "ZERO_TUI_MCP_ECHO_COMPANY_AUTH"
 	mcpEchoInheritedPlainEnv  = "ZERO_TUI_MCP_ECHO_REGION"
 	mcpEchoInheritedSwitchEnv = "ZERO_TUI_MCP_ECHO_AUTH_SWITCH"
 )

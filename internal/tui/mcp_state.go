@@ -1003,13 +1003,14 @@ func mcpServerSecretValues(raw config.MCPServerConfig) []string {
 		}
 	}
 	// A STDIO CHILD ALSO INHERITS THIS PROCESS'S ENVIRONMENT. mergeProcessEnv
-	// hands it os.Environ() ahead of the configured env, and a secret manager
-	// that injects the variable a server reads on its own is a documented setup
-	// (docs/EXTENDING.md). A child that reports that value while failing put it
-	// in the panel with no configured field to match it against. Read from the
-	// same place the launcher reads, and only credential-named variables: PATH
-	// and the like are not credentials, and redacting them would only eat the
-	// diagnostic. Reported by @jatmn.
+	// hands it os.Environ() ahead of the configured env, without the names the
+	// launcher recognizes as credentials. A name it does not recognize still
+	// goes through (docs/EXTENDING.md), and COMPANY_AUTH is one of those. A
+	// child that reports that value while failing put it in the panel with no
+	// configured field to match it against. All of os.Environ() is read here,
+	// and only credential-named variables: PATH and the like are not
+	// credentials, and redacting them would only eat the diagnostic. Reported by
+	// @jatmn.
 	//
 	// WITH THE FLOOR, unlike configured env. A configured variable was handed to
 	// this server on purpose, so a credential-sounding key settles what its
