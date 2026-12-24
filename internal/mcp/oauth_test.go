@@ -637,7 +637,9 @@ func TestFullFlowUsesProtectedResourceDiscovery(t *testing.T) {
 		go func() {
 			// Any page in the browser can send a request here. One with a wrong
 			// state must not end the login.
-			if response, requestErr := http.Get(redirect + "?code=other&state=WRONG"); requestErr == nil {
+			if response, requestErr := http.Get(redirect + "?code=other&state=WRONG"); requestErr != nil {
+				t.Errorf("callback with a wrong state: %v", requestErr)
+			} else {
 				if response.StatusCode != http.StatusBadRequest {
 					t.Errorf("callback with a wrong state: status %d, want 400", response.StatusCode)
 				}
