@@ -755,6 +755,7 @@ func (server MCPServerConfig) MarshalJSON() ([]byte, error) {
 		Command  string            `json:"command,omitempty"`
 		Args     []string          `json:"args,omitempty"`
 		Env      map[string]string `json:"env,omitempty"`
+		EnvFrom  map[string]string `json:"envFrom,omitempty"`
 		URL      string            `json:"url,omitempty"`
 		Headers  map[string]string `json:"headers,omitempty"`
 		Auth     string            `json:"auth,omitempty"`
@@ -768,6 +769,7 @@ func (server MCPServerConfig) MarshalJSON() ([]byte, error) {
 		Command: server.Command,
 		Args:    server.Args,
 		Env:     server.Env,
+		EnvFrom: server.EnvFrom,
 		URL:     server.URL,
 		Headers: server.Headers,
 		Auth:    server.Auth,

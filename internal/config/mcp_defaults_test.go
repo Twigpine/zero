@@ -535,3 +535,18 @@ func TestResolveMCPProjectCannotEnableMemlawbDefault(t *testing.T) {
 		t.Fatal("a project config must not start memlawb with the user's stored passphrase")
 	}
 }
+
+// Any command that rewrites config.json goes through MarshalJSON.
+func TestMCPServerConfigKeepsCredentialReferencesWhenWritten(t *testing.T) {
+	path := writeMCPDefaultsTestConfig(t, `{"mcp":{"servers":{"notes":{"command":"notes-mcp","envFrom":{"NOTES_TOKEN":"notes-token"}}}}}`)
+	if _, err := SetTheme(path, "light"); err != nil {
+		t.Fatalf("SetTheme: %v", err)
+	}
+	cfg, err := ResolveMCP(ResolveOptions{UserConfigPath: path})
+	if err != nil {
+		t.Fatalf("ResolveMCP: %v", err)
+	}
+	if got := cfg.Servers["notes"].EnvFrom["NOTES_TOKEN"]; got != "notes-token" {
+		t.Fatalf("credential reference = %q after the config was written, want notes-token", got)
+	}
+}
