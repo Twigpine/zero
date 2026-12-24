@@ -42,6 +42,10 @@ type Command struct {
 	Name string   `json:"name"`
 	Args []string `json:"args,omitempty"`
 	Env  []string `json:"env,omitempty"`
+	// ConfiguredEnv holds the entries the user set for this command. They reach it
+	// even under a name that is filtered out of an inherited environment. Never
+	// put inherited values here. They can be secrets, so they are not serialized.
+	ConfiguredEnv []string `json:"-"`
 }
 
 type CapabilityKind string
