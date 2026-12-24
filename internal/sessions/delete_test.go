@@ -1,0 +1,133 @@
+package sessions
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func mustDelete(t *testing.T, store *Store, id string, dryRun bool) DeleteReport {
+	t.Helper()
+	report, err := store.Delete(id, dryRun)
+	if err != nil {
+		t.Fatalf("Delete(%q): %v", id, err)
+	}
+	return report
+}
+
+// Prune would not touch a session this new. Delete was asked for it by name.
+func TestDeleteRemovesTheNamedSessionHoweverRecent(t *testing.T) {
+	root := t.TempDir()
+	createFinishedSession(t, root, "recent", pruneNow, "")
+	createFinishedSession(t, root, "other", pruneNow, "")
+	store := pruneStore(root)
+
+	preview := mustDelete(t, store, "recent", true)
+	if !preview.Deleted || !preview.DryRun || preview.Bytes == 0 || preview.Title != "title recent" {
+		t.Fatalf("dry run = %+v", preview)
+	}
+	if !sessionDirExists(t, root, "recent") {
+		t.Fatal("a dry run removed the session")
+	}
+
+	if report := mustDelete(t, store, " recent ", false); !report.Deleted || report.Refused != "" || report.Bytes == 0 {
+		t.Fatalf("report = %+v", report)
+	}
+	if sessionDirExists(t, root, "recent") || !sessionDirExists(t, root, "other") {
+		t.Fatalf("left in the store: %v, want only other", sessionDirNames(t, root))
+	}
+}
+
+func TestDeleteLeavesAnOpenSession(t *testing.T) {
+	root := t.TempDir()
+	createFinishedSession(t, root, "open", pruneNow, "")
+	other := pruneStore(root)
+	other.Hold("open")
+	for _, dryRun := range []bool{true, false} {
+		if report := mustDelete(t, pruneStore(root), "open", dryRun); report.Deleted || report.Refused != DeleteRefusedOpen {
+			t.Fatalf("dry run %v: %+v, want it refused as open", dryRun, report)
+		}
+	}
+	other.Release("open")
+	if report := mustDelete(t, pruneStore(root), "open", false); !report.Deleted {
+		t.Fatalf("after it was closed: %+v", report)
+	}
+}
+
+func TestDeleteLeavesASessionThatOthersWereCreatedFrom(t *testing.T) {
+	root := t.TempDir()
+	createFinishedSession(t, root, "parent", pruneNow, "")
+	createFinishedSession(t, root, "fork", pruneNow, "parent")
+	for _, dryRun := range []bool{true, false} {
+		if report := mustDelete(t, pruneStore(root), "parent", dryRun); report.Deleted || report.Refused != DeleteRefusedChildren {
+			t.Fatalf("dry run %v: %+v, want it refused for its fork", dryRun, report)
+		}
+	}
+	if _, err := pruneStore(root).Lineage("fork"); err != nil {
+		t.Fatalf("lineage of the fork: %v", err)
+	}
+	for _, id := range []string{"fork", "parent"} {
+		if report := mustDelete(t, pruneStore(root), id, false); !report.Deleted {
+			t.Fatalf("%s: %+v", id, report)
+		}
+	}
+}
+
+// An id becomes a folder name, so a wrong one must not reach the file system.
+func TestDeleteRefusesAWrongID(t *testing.T) {
+	outside := t.TempDir()
+	root := filepath.Join(outside, "sessions")
+	createFinishedSession(t, root, "kept", pruneNow, "")
+	if err := os.WriteFile(filepath.Join(outside, "metadata.json"), []byte(`{"sessionId":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"", " ", ".", "..", "../sessions", "kept/..", outside} {
+		if report, err := pruneStore(root).Delete(id, false); err == nil || report.Deleted {
+			t.Errorf("Delete(%q) = %+v, %v, want an error", id, report, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outside, "metadata.json")); err != nil || !sessionDirExists(t, root, "kept") {
+		t.Fatalf("something was removed: %v", err)
+	}
+
+	// A folder without a session in it stays as it is.
+	if err := os.Mkdir(filepath.Join(root, "empty"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"missing", "empty"} {
+		if report := mustDelete(t, pruneStore(root), id, false); report.Deleted || report.Refused != DeleteRefusedNotFound {
+			t.Errorf("Delete(%q) = %+v, want not found", id, report)
+		}
+	}
+	if left, err := os.ReadDir(filepath.Join(root, "empty")); err != nil || len(left) != 0 {
+		t.Errorf("the empty folder holds %v, %v", left, err)
+	}
+}
+
+// While Delete holds the session nobody can start to use it, and what happened
+// just before Delete got hold of it still counts.
+func TestDeleteChecksAgainUnderTheLocks(t *testing.T) {
+	t.Cleanup(func() { pruneRemoveSeam = nil })
+	root := t.TempDir()
+	createFinishedSession(t, root, "one", pruneNow, "")
+	pruneRemoveSeam = func(id string) {
+		if err := pruneStore(root).HoldToContinue(id); !errors.Is(err, ErrPruning) || !strings.Contains(err.Error(), "delete") {
+			t.Errorf("continuing the session during the delete: %v", err)
+		}
+	}
+	if report := mustDelete(t, pruneStore(root), "one", false); !report.Deleted {
+		t.Fatalf("report = %+v", report)
+	}
+
+	createFinishedSession(t, root, "two", pruneNow, "")
+	pruneRemoveSeam = func(id string) {
+		if err := os.Remove(pruneStore(root).metadataPath(id)); err != nil {
+			t.Error(err)
+		}
+	}
+	if report := mustDelete(t, pruneStore(root), "two", false); report.Deleted || report.Refused != DeleteRefusedNotFound {
+		t.Fatalf("a session that another process removed first: %+v", report)
+	}
+}

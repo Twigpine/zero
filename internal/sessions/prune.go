@@ -64,7 +64,9 @@ const (
 	PruneKeptUndated = "its last update time could not be read"
 )
 
-// pruneRemoveSeam runs after Prune holds a session's lease and write lock and
+var errSessionDisappeared = errors.New("the session disappeared while it was being removed")
+
+// pruneRemoveSeam runs after Prune or Delete holds a session's lease and write lock and
 // before it re-reads the metadata. Nil in production.
 var pruneRemoveSeam func(sessionID string)
 
@@ -175,7 +177,16 @@ func (store *Store) Prune(options PruneOptions) (PruneReport, error) {
 			continue
 		}
 		entry := store.pruneEntry(session, "")
-		removed, keptReason, err := store.pruneSession(session.SessionID, cutoff, byID, options.DryRun)
+		removed, keptReason, err := store.removeSession(session.SessionID, byID, options.DryRun, func(current Metadata) string {
+			updated, err := time.Parse(time.RFC3339, current.UpdatedAt)
+			if err != nil {
+				return PruneKeptUndated
+			}
+			if !updated.Before(cutoff) {
+				return PruneKeptUpdated
+			}
+			return ""
+		})
 		switch {
 		case err != nil:
 			entry.Reason = err.Error()
@@ -263,14 +274,15 @@ func (store *Store) childCreatedAfterPlan(sessionID string, planned map[string]M
 	return false, nil
 }
 
-// pruneSession removes one session that planning chose. It reports removed
+// removeSession removes one session, for Prune and Delete. It reports removed
 // once the metadata is gone, even when leftovers could not be deleted (err says
-// what), and a keptReason when the session turned out to be open, was written
-// since the plan, or has a child the plan did not know about. planned is every
-// session the plan saw. A dry run makes every one of those checks under the
+// what), and a keptReason when the session turned out to be open, keep gave a
+// reason, or it has a child that planned does not hold. planned is every session
+// the caller has already looked at. keep, when set, is asked about the metadata
+// as it is under the locks. A dry run makes every one of those checks under the
 // same locks and stops before removing anything; removed then says a real run
 // would have gone on to remove the session.
-func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map[string]Metadata, dryRun bool) (removed bool, keptReason string, err error) {
+func (store *Store) removeSession(sessionID string, planned map[string]Metadata, dryRun bool, keep func(Metadata) string) (removed bool, keptReason string, err error) {
 	releaseLease, locked, err := store.HoldExclusive(sessionID)
 	if err != nil {
 		return false, "", fmt.Errorf("check the session's lease: %w", err)
@@ -301,16 +313,14 @@ func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map
 	session, err := store.readMetadata(sessionID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, "", fmt.Errorf("the session disappeared while pruning")
+			return false, "", errSessionDisappeared
 		}
 		return false, "", err
 	}
-	updated, err := time.Parse(time.RFC3339, session.UpdatedAt)
-	if err != nil {
-		return false, PruneKeptUndated, nil
-	}
-	if !updated.Before(cutoff) {
-		return false, PruneKeptUpdated, nil
+	if keep != nil {
+		if reason := keep(session); reason != "" {
+			return false, reason, nil
+		}
 	}
 	// A session forked or given a child after the plan was made, by a process that
 	// has exited since, is not in the plan, and nothing else would stop its parent
