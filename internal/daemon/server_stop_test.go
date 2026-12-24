@@ -34,15 +34,20 @@ func TestDaemonStopHelperProcess(t *testing.T) {
 		}
 		srv := newTestServerWithPaths(t, launcher, Paths{Socket: filepath.Join(dir, "d.sock"), Lock: filepath.Join(dir, "d.lock"), Status: filepath.Join(dir, "d.status")})
 		go func() {
+			defer srv.Shutdown() // also when the worker does not start, or Serve never returns
 			testutil.WaitFor(t, "the socket", func() bool { _, err := os.Stat(filepath.Join(dir, "d.status")); return err == nil })
-			_, _ = srv.opts.Manager.Start(srv.ctx, WorkerSpec{Session: "a", Cwd: dir})
+			if _, err := srv.opts.Manager.Start(srv.ctx, WorkerSpec{Session: "a", Cwd: dir}); err != nil {
+				t.Error(err)
+				return
+			}
 			testutil.WaitFor(t, "the worker", func() bool { _, err := os.Stat(alive); return err == nil })
-			srv.Shutdown()
 		}()
 		if err := srv.Serve(); err != nil {
 			t.Fatal(err)
 		}
-		os.Exit(0)
+		if !t.Failed() {
+			os.Exit(0) // at once, like the daemon
+		}
 	}
 }
 
