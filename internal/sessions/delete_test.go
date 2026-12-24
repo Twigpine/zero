@@ -187,3 +187,27 @@ func TestDeleteDoesNotFollowALinkedFolder(t *testing.T) {
 		t.Errorf("the linked folder had %v and now has %v, %v", before, after, err)
 	}
 }
+
+// On macOS and Windows "PARENT" opens the folder "parent", but its fork names
+// "parent", so a search for children of "PARENT" would find none.
+func TestDeleteTakesTheIDAsItIsStored(t *testing.T) {
+	root := t.TempDir()
+	createFinishedSession(t, root, "parent", pruneNow, "")
+	createFinishedSession(t, root, "fork", pruneNow, "parent")
+	if report := mustDelete(t, pruneStore(root), "PARENT", false); report.Deleted || report.Refused != DeleteRefusedNotFound {
+		t.Errorf("report = %+v, want not found", report)
+	}
+	if !sessionDirExists(t, root, "parent") {
+		t.Error("the parent of a fork was removed")
+	}
+}
+
+func TestDeleteWithoutASessionFolder(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "none")
+	if report := mustDelete(t, pruneStore(root), "one", false); report.Deleted || report.Refused != DeleteRefusedNotFound {
+		t.Errorf("report = %+v, want not found", report)
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the folder was made: %v", err)
+	}
+}

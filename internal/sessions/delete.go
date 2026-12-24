@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -46,13 +47,19 @@ func (store *Store) Delete(sessionID string, dryRun bool) (DeleteReport, error) 
 	if !ValidSessionID(sessionID) {
 		return report, fmt.Errorf("invalid zero session id %q", sessionID)
 	}
-	// First, because taking the lease would create a lease file in a directory
-	// that has no session in it. A link is not a session either, as in List:
-	// following one would empty a directory outside the store.
-	if info, err := os.Lstat(store.sessionPath(sessionID)); err == nil && !info.IsDir() {
+	// Looked up by its exact name, as List does. A path would also open "ABC" for
+	// a session "abc" on macOS and Windows, whose children name "abc", and it would
+	// follow a link to a folder outside the store.
+	entries, err := os.ReadDir(store.RootDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return report, fmt.Errorf("look for zero session %s: %w", sessionID, err)
+	}
+	if !slices.ContainsFunc(entries, func(entry fs.DirEntry) bool { return entry.Name() == sessionID && entry.IsDir() }) {
 		report.Refused = DeleteRefusedNotFound
 		return report, nil
 	}
+	// Before the lease, because taking it would create a lease file in a directory
+	// that has no session in it.
 	session, err := store.readMetadata(sessionID)
 	if errors.Is(err, fs.ErrNotExist) {
 		report.Refused = DeleteRefusedNotFound
