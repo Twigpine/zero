@@ -33,7 +33,7 @@ func TestCommandPlanKeepsConfiguredEnv(t *testing.T) {
 				Env: []string{
 					"PATH=/usr/bin", "NOTES_API_KEY=inherited", "OTHER_TOKEN=inherited", "ACME_AUTH=inherited", "ZERO_SANDBOXED=0",
 				},
-				ConfiguredEnv:    []string{"NOTES_API_KEY=configured", "ACME_AUTH=configured", "ZERO_SANDBOXED=0"},
+				ConfiguredEnv:    []string{"NOTES_API_KEY=configured", "ACME_AUTH=configured", "--MODE=configured", "ZERO_SANDBOXED=0"},
 				sensitiveEnvKeys: []string{"ACME_AUTH"},
 			}
 			var plan CommandPlan
@@ -79,7 +79,7 @@ func TestCommandPlanKeepsConfiguredEnv(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseWindowsSandboxCommandArgs: %v", err)
 			}
-			if config.Env["NOTES_API_KEY"] != "configured" || config.Env["ACME_AUTH"] != "configured" || config.Env[EnvSandboxed] != "1" {
+			if config.Env["NOTES_API_KEY"] != "configured" || config.Env["ACME_AUTH"] != "configured" || config.Env["--MODE"] != "configured" || config.Env[EnvSandboxed] != "1" {
 				t.Errorf("runner environment = %v, want the configured values and the marker", config.Env)
 			}
 		})

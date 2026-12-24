@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -239,8 +240,14 @@ func BuildWindowsSandboxCommandArgs(options WindowsSandboxCommandArgsOptions) ([
 	for _, root := range workspaceRoots {
 		args = append(args, "--workspace-root", root)
 	}
-	for _, name := range ownEnvNames {
-		args = append(args, "--own-env", name)
+	if len(ownEnvNames) > 0 {
+		sort.Strings(ownEnvNames)
+		// JSON, because a name can start with "--" like a flag.
+		namesJSON, err := json.Marshal(ownEnvNames)
+		if err != nil {
+			return nil, fmt.Errorf("marshal windows sandbox environment names: %w", err)
+		}
+		args = append(args, "--own-env-json", string(namesJSON))
 	}
 	args = append(args, "--")
 	args = append(args, options.Command...)
@@ -295,12 +302,14 @@ func ParseWindowsSandboxCommandArgs(args []string) (WindowsSandboxCommandConfig,
 			}
 			envJSON = strings.TrimSpace(value)
 			index = next
-		case "--own-env":
+		case "--own-env-json":
 			value, next, err := nextWindowsSandboxFlagValue(args, index)
 			if err != nil {
 				return WindowsSandboxCommandConfig{}, err
 			}
-			ownEnvNames = append(ownEnvNames, value)
+			if err := json.Unmarshal([]byte(value), &ownEnvNames); err != nil {
+				return WindowsSandboxCommandConfig{}, fmt.Errorf("invalid --own-env-json: %w", err)
+			}
 			index = next
 		case "--windows-sandbox-level":
 			value, next, err := nextWindowsSandboxFlagValue(args, index)
@@ -337,7 +346,7 @@ func ParseWindowsSandboxCommandArgs(args []string) (WindowsSandboxCommandConfig,
 	for _, name := range ownEnvNames {
 		value, ok := os.LookupEnv(name)
 		if !ok {
-			return WindowsSandboxCommandConfig{}, fmt.Errorf("--own-env %s is not set for the runner", name)
+			return WindowsSandboxCommandConfig{}, fmt.Errorf("--own-env-json names %s, which is not set for the runner", name)
 		}
 		if config.Env == nil {
 			config.Env = map[string]string{}
