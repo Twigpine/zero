@@ -175,9 +175,10 @@ var (
 	processLinePath = regexp.MustCompile(`[\w./\\@~+-]*(?:/[\w./\\@~+-]*|\\[\w./\\@~+-]*\.\w+|\.\w+[:(]\d)`)
 	// processLineWarning does not match "warnings being treated as errors",
 	// "1 warning, 1 error" or the name of a test, as in "test_warning ... ERROR".
-	// With a colon the word may end the name of a Python class, such as
-	// "UserWarning: ". An escape sequence for a colour ends with a letter.
-	processLineWarning = regexp.MustCompile(`(?:\b|\x1b\[[\d;]*m)warning(?:[^\w.,]|$)|warning:|warn:`)
+	// With a colon the word may end the name of a Python class. The whole name is
+	// the label then: "FitFailedWarning: " is not an error. An escape sequence for
+	// a colour ends with a letter.
+	processLineWarning = regexp.MustCompile(`(?:\b|\x1b\[[\d;]*m)warning(?:[^\w.,]|$)|[\w.]*warning:|warn:`)
 )
 
 // isProcessErrorLine takes a line in lower case. A path with "error" in it does
