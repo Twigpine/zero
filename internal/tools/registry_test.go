@@ -326,7 +326,7 @@ func TestRegistryAppliesSandboxBeforeToolExecution(t *testing.T) {
 	}, RunOptions{
 		PermissionGranted: true,
 		Sandbox:           engine,
-		PermissionMode:    string(sandbox.PermissionUnsafe),
+		PermissionMode:    string(sandbox.PermissionFullAuto),
 		Autonomy:          "high",
 	})
 
@@ -356,7 +356,7 @@ func TestRegistrySandboxGatesPathAliasKeys(t *testing.T) {
 		}, RunOptions{
 			PermissionGranted: true,
 			Sandbox:           engine,
-			PermissionMode:    string(sandbox.PermissionUnsafe),
+			PermissionMode:    string(sandbox.PermissionFullAuto),
 			Autonomy:          "high",
 		})
 
@@ -744,5 +744,20 @@ func TestOptionalBuiltinsUseDeferredDiscovery(t *testing.T) {
 	}
 	for missing := range wantDeferred {
 		t.Errorf("deferred builtin %s missing from catalog", missing)
+	}
+}
+
+func TestRunWithOptionsScrubsBareProviderKeys(t *testing.T) {
+	body := strings.Repeat("Ab3d", 10)
+	reg := NewRegistry()
+	reg.Register(secretTool{
+		out:     "xai-" + body,
+		display: "gsk_" + body,
+		meta:    map[string]string{"pattern": "hf_" + body},
+	})
+	res := reg.RunWithOptions(t.Context(), "secret_tool", nil, RunOptions{PermissionGranted: true})
+	if res.Status != StatusOK || !res.Redacted || res.Output != "[REDACTED]" ||
+		res.Display.Summary != "[REDACTED]" || res.Meta["pattern"] != "[REDACTED]" {
+		t.Fatal("bare provider keys reached the transcript boundary without redaction")
 	}
 }

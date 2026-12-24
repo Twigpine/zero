@@ -1200,9 +1200,8 @@ func (m *model) selectPickerValue(value string) {
 // newEffortPicker lists the reasoning efforts the active model supports plus an
 // "auto" option, preselecting the current preference. When the model exposes no
 // effort controls, still returns a single "auto" picker so the user gets the
-// popup affordance on /effort instead of a static status card; handleEffortCommand
-// reports "Active model does not expose reasoning effort controls" if they pick
-// anything other than auto.
+// popup affordance on /effort instead of a static status card. When the levels are
+// not known, one can still be typed (see handleEffortCommand).
 func (m model) newEffortPicker() *commandPicker {
 	efforts := m.availableReasoningEfforts()
 	items := []pickerItem{{Label: "auto", Value: "auto"}}

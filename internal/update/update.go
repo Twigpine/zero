@@ -27,7 +27,7 @@ const (
 	EnvUpdateReleaseURL = "ZERO_UPDATE_RELEASE_URL"
 )
 
-// httpClient is the client used by fetchRelease. Overridden in tests to
+// httpClient supplies the transport for metadata and assets. Tests use it to
 // intercept requests without mutating the global http.DefaultClient.
 var httpClient = http.DefaultClient
 
@@ -69,9 +69,12 @@ type AssetCheck struct {
 	ArchiveURL    string `json:"archiveUrl,omitempty"`
 	ChecksumName  string `json:"checksumName"`
 	ChecksumURL   string `json:"checksumUrl,omitempty"`
+	SignatureURL  string `json:"signatureUrl,omitempty"`
 	ArchiveFound  bool   `json:"archiveFound"`
 	ChecksumFound bool   `json:"checksumFound"`
-	Verified      bool   `json:"verified"`
+	// Verified reports the archive/checksum metadata check only. Standalone
+	// Apply also authenticates the checksum before installing any bytes.
+	Verified bool `json:"verified"`
 }
 
 // Target identifies a supported release archive target.
@@ -237,7 +240,7 @@ func Format(result Result) string {
 			"Release: " + result.ReleaseURL,
 		}
 		lines = appendAssetLines(lines, result.ReleaseAsset)
-		lines = append(lines, upgradeGuidance(result.ReleaseAsset, result.SourceFlag, result.installMethod))
+		lines = append(lines, upgradeGuidance(result))
 		return strings.Join(lines, "\n")
 	}
 	lines := []string{
@@ -306,11 +309,12 @@ func publishedReleaseTarget(goos, goarch string) string {
 //
 // An asset with no target recorded is the ordinary current-platform check (the
 // target fields are only populated when a target was resolved).
-func upgradeGuidance(asset AssetCheck, sourceFlag string, installMethod InstallMethod) string {
-	target := releaseAssetTarget(asset)
+func upgradeGuidance(result Result) string {
+	sourceFlag, installMethod := result.SourceFlag, result.installMethod
+	target := releaseAssetTarget(result.ReleaseAsset)
 	local := localReleaseTarget()
 	if target != "" && target != local {
-		guidance := "Download the verified " + target + " release asset and replace the zero binary on that machine."
+		guidance := "Download and verify the " + target + " release asset and replace the zero binary on that machine."
 		if sourceFlag != "" {
 			guidance += " The download URLs above are from the custom source selected by `" + sourceFlag + "`; a bare `zero upgrade` does not repeat that source."
 			if local != "" {
@@ -345,7 +349,7 @@ func upgradeGuidance(asset AssetCheck, sourceFlag string, installMethod InstallM
 	}
 	if sourceFlag != "" {
 		if installMethod == InstallMethodNpm {
-			return "This npm-managed installation can be updated with `npm install -g " + npmPackageName + "@latest`, which installs the official npm package. The custom `" + sourceFlag + "` source only affects the release check and update gating, not the npm install source."
+			return "This npm-managed installation can be updated with `npm install -g " + npmPackageName + "@" + result.LatestVersion + "`. The custom `" + sourceFlag + "` source selects the version. npm uses its configured registry for the official package."
 		}
 		return "Run `zero upgrade " + sourceFlag + "` to install from the source this check used; a bare `zero upgrade` does not repeat that explicit source flag."
 	}
@@ -358,6 +362,34 @@ func githubAPIToken(u *url.URL) string {
 		return ""
 	}
 	return firstNonEmpty(os.Getenv(EnvUpdateToken), os.Getenv(EnvGitHubToken))
+}
+
+// Metadata-only HTTP mirrors may redirect to HTTP. Once on HTTPS, never
+// downgrade. Asset downloads always start on HTTPS and never attach a token.
+func releaseClient() *http.Client {
+	return &http.Client{
+		Transport: httpClient.Transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.User != nil {
+				return errors.New("refusing redirect with URL credentials")
+			}
+			if req.URL.Scheme != "https" {
+				for _, prev := range via {
+					if prev.URL.Scheme == "https" {
+						return errors.New("refusing redirect to non-HTTPS URL")
+					}
+				}
+			}
+			// net/http also forwards Authorization to subdomains; keep the exact-host boundary.
+			if req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Hostname(), "api.github.com") {
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 }
 
 func fetchRelease(ctx context.Context, endpoint string) (release Release, err error) {
@@ -373,26 +405,7 @@ func fetchRelease(ctx context.Context, endpoint string) (release Release, err er
 	if token := githubAPIToken(request.URL); token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	client := &http.Client{
-		Transport: httpClient.Transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			if req.URL.Scheme != "https" {
-				for _, prev := range via {
-					if githubAPIToken(prev.URL) != "" {
-						return errors.New("refusing redirect to non-HTTPS URL")
-					}
-				}
-			}
-			// net/http also forwards Authorization to subdomains; keep the exact-host boundary.
-			if req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Hostname(), "api.github.com") {
-				req.Header.Del("Authorization")
-			}
-			return nil
-		},
-	}
+	client := releaseClient()
 	response, err := client.Do(request)
 	if err != nil {
 		return Release{}, err
@@ -453,6 +466,8 @@ func verifyReleaseAssets(release Release, version string, options Options) (Asse
 		case assetCheck.ArchiveName:
 			assetCheck.ArchiveFound = true
 			assetCheck.ArchiveURL = strings.TrimSpace(asset.BrowserDownloadURL)
+		case assetCheck.ChecksumName + ".sig":
+			assetCheck.SignatureURL = strings.TrimSpace(asset.BrowserDownloadURL)
 		case assetCheck.ChecksumName:
 			assetCheck.ChecksumFound = true
 			assetCheck.ChecksumURL = strings.TrimSpace(asset.BrowserDownloadURL)

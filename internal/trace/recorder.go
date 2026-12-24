@@ -256,10 +256,7 @@ func (r *Recorder) addOccurrence(name string, start, end time.Time) {
 	if r.finished {
 		return
 	}
-	d := end.Sub(start)
-	if d < 0 {
-		d = 0
-	}
+	d := max(end.Sub(start), 0)
 	r.tr.Spans = append(r.tr.Spans, Span{Name: name, Start: start, End: end, Duration: d})
 }
 
@@ -332,10 +329,7 @@ func deriveNesting(spans []Span) {
 				children = append(children, interval{spans[j].Start, spans[j].End})
 			}
 		}
-		exclusive := spans[i].Duration - unionOf(children)
-		if exclusive < 0 {
-			exclusive = 0
-		}
+		exclusive := max(spans[i].Duration-unionOf(children), 0)
 		spans[i].Exclusive = exclusive
 		if parent[i] != -1 {
 			spans[i].Parent = spans[parent[i]].Name

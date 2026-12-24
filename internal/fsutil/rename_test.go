@@ -47,6 +47,43 @@ func TestRenameWithRetryNonRetryableError(t *testing.T) {
 	}
 }
 
+func TestReadFileWithRetry(t *testing.T) {
+	broken := errors.New("disk on fire")
+	inUse, denied := error(syscall.Errno(32)), error(syscall.Errno(5))
+	if runtime.GOOS != "windows" {
+		inUse, denied = nil, nil
+	}
+	for _, tc := range []struct {
+		name    string
+		answers []error
+		want    error
+		reads   int
+	}{
+		{"at once", []error{nil}, nil, 1},
+		{"after a replacement", []error{inUse, denied, nil}, nil, map[bool]int{true: 3, false: 1}[runtime.GOOS == "windows"]},
+		{"another error", []error{broken, nil}, broken, 1},
+		{"missing", []error{syscall.ENOENT, nil}, syscall.ENOENT, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			content, err := ReadFileWithRetry("file", func(string) ([]byte, error) {
+				reads++
+				return []byte("text"), tc.answers[reads-1]
+			})
+			if !errors.Is(err, tc.want) || string(content) != "text" || reads != tc.reads {
+				t.Fatalf("got %q, %v after %d reads, want %v after %d", content, err, reads, tc.want, tc.reads)
+			}
+		})
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	reads := 0
+	if _, err := ReadFileWithRetry("file", func(string) ([]byte, error) { reads++; return nil, inUse }); !errors.Is(err, inUse) || reads != 10 {
+		t.Fatalf("a file that stays in use: %v after %d reads, want the error after 10", err, reads)
+	}
+}
+
 // Errno 32 and 33 are EPIPE and EDOM on Unix, so only Windows may classify them.
 func TestIsSharingOrLockViolation(t *testing.T) {
 	onWindows := runtime.GOOS == "windows"

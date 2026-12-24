@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Twigpine/zero/internal/providers/providerio"
@@ -18,7 +19,15 @@ import (
 
 const defaultBaseURL = "https://api.anthropic.com"
 const defaultVersion = "2023-06-01"
-const defaultMaxTokens = 4096
+
+// The Messages API rejects a request without max_tokens, and one above the
+// model's own limit. These are sent when that limit is not known. In December
+// 2026 every model on the official endpoint allows at least 64000 output tokens,
+// so half of that is safe there. Nothing is known about other endpoints.
+const (
+	defaultMaxTokens         = 4096
+	defaultOfficialMaxTokens = 32_000
+)
 
 // providerName tags reasoning blocks this adapter produces so only it replays
 // them (a mid-run switch to another provider ignores foreign blocks).
@@ -31,6 +40,8 @@ const (
 	minThinkingBudget = 1024
 	minResponseTokens = 4096
 )
+
+const maxErrorBody = 64 * 1024
 
 // thinkingBudgetForEffort maps a requested reasoning effort to a thinking token
 // budget. 0 means "no extended thinking".
@@ -83,10 +94,14 @@ func resolveThinking(effort string, maxTokens int) (budget int, effectiveMax int
 
 // Options configures an Anthropic Messages API provider.
 type Options struct {
-	APIKey          string
-	BaseURL         string
-	Model           string
-	MaxTokens       int
+	APIKey    string
+	BaseURL   string
+	Model     string
+	MaxTokens int
+	// MaxTokensListed says that MaxTokens comes from a public model list. The
+	// server may allow less, so a request it refuses is sent again with a small
+	// limit.
+	MaxTokensListed bool
 	Version         string
 	Beta            string
 	AuthHeader      string
@@ -112,6 +127,9 @@ type Provider struct {
 	baseURL           string
 	model             string
 	maxTokens         int
+	maxTokensAssumed  bool // not confirmed by the registry
+	adaptiveThinking  atomic.Bool
+	dropStaleThinking atomic.Bool // the server refused thinking whose history changed
 	version           string
 	beta              string
 	authHeader        string
@@ -131,11 +149,15 @@ func New(options Options) (*Provider, error) {
 	if model == "" {
 		return nil, errors.New("anthropic provider requires a model")
 	}
-	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, defaultMaxTokens, "zero Anthropic provider maxTokens")
+	baseURL, err := providerio.NormalizeBaseURL(options.BaseURL, defaultBaseURL, "Anthropic")
 	if err != nil {
 		return nil, err
 	}
-	baseURL, err := providerio.NormalizeBaseURL(options.BaseURL, defaultBaseURL, "Anthropic")
+	unknownLimit := defaultMaxTokens
+	if baseURL == defaultBaseURL {
+		unknownLimit = defaultOfficialMaxTokens
+	}
+	maxTokens, err := providerio.PositiveOrDefault(options.MaxTokens, unknownLimit, "zero Anthropic provider maxTokens")
 	if err != nil {
 		return nil, err
 	}
@@ -143,11 +165,12 @@ func New(options Options) (*Provider, error) {
 	if version == "" {
 		version = defaultVersion
 	}
-	return &Provider{
+	provider := &Provider{
 		apiKey:            options.APIKey,
 		baseURL:           baseURL,
 		model:             model,
 		maxTokens:         maxTokens,
+		maxTokensAssumed:  options.MaxTokensListed || options.MaxTokens == 0,
 		version:           version,
 		beta:              strings.TrimSpace(options.Beta),
 		authHeader:        strings.TrimSpace(options.AuthHeader),
@@ -159,7 +182,9 @@ func New(options Options) (*Provider, error) {
 		userAgent:         options.UserAgent,
 		streamIdleTimeout: providerio.ResolveStreamIdleTimeout(options.StreamIdleTimeout),
 		sessionHeader:     providerio.NewSessionHeader(options.SessionHeader),
-	}, nil
+	}
+	provider.adaptiveThinking.Store(expectsAdaptiveThinking(baseURL, model))
+	return provider, nil
 }
 
 // StreamCompletion sends one streaming Anthropic Messages request.
@@ -171,7 +196,7 @@ func (provider *Provider) StreamCompletion(
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(mapped)
+	mapped.body, err = json.Marshal(mapped)
 	if err != nil {
 		return nil, fmt.Errorf("encode Anthropic request: %w", err)
 	}
@@ -179,41 +204,99 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		provider.stream(ctx, body, request.PromptCacheKey, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return provider.stream(ctx, &mapped, request.PromptCacheKey, events)
+		})
 	}()
 	return events, nil
 }
 
-func (provider *Provider) stream(ctx context.Context, body []byte, sessionID string, events chan<- zeroruntime.StreamEvent) {
+// stream sends the request and passes the answer on. It returns the error of a
+// request that the server refused inside the stream, see providerio.RetryRefused.
+// Corrections that the server asked for stay in mapped, so a repeat starts with them.
+func (provider *Provider) stream(ctx context.Context, mapped *messagesRequest, sessionID string, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
 	// the request, which unblocks the SSE reader goroutine.
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
-	response, err := providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", body,
-		providerio.AuthHeaders{
-			APIKey:            provider.apiKey,
-			DefaultAuthHeader: "x-api-key",
-			AuthHeader:        provider.authHeader,
-			AuthScheme:        provider.authScheme,
-			AuthHeaderValue:   provider.authHeaderValue,
-			CustomHeaders:     provider.customHeaders,
-		},
-		provider.oauthResolver,
-		func(request *http.Request) {
-			provider.sessionHeader.Apply(request, sessionID)
-			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("anthropic-version", provider.version)
-			if provider.beta != "" {
-				request.Header.Set("anthropic-beta", provider.beta)
+	send := func() (*http.Response, error) {
+		customHeaders, beta := provider.customHeaders, provider.beta
+		if mapped.Thinking != nil && mapped.Thinking.BlockBinding != nil {
+			customHeaders, beta = withBeta(customHeaders, beta, bindingBeta)
+		}
+		return providerio.SendWithAuthRetry(streamCtx, provider.httpClient, http.MethodPost, provider.baseURL+"/v1/messages", mapped.body,
+			providerio.AuthHeaders{
+				APIKey:            provider.apiKey,
+				DefaultAuthHeader: "x-api-key",
+				AuthHeader:        provider.authHeader,
+				AuthScheme:        provider.authScheme,
+				AuthHeaderValue:   provider.authHeaderValue,
+				CustomHeaders:     customHeaders,
+			},
+			provider.oauthResolver,
+			func(request *http.Request) {
+				provider.sessionHeader.Apply(request, sessionID)
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("anthropic-version", provider.version)
+				if beta != "" {
+					request.Header.Set(betaHeader, beta)
+				}
+				if provider.userAgent != "" {
+					request.Header.Set("User-Agent", provider.userAgent)
+				}
+			}, 0)
+	}
+	response, err := send()
+	resend := func() {
+		if changed, encodeErr := json.Marshal(mapped); encodeErr == nil {
+			_ = response.Body.Close()
+			mapped.body = changed
+			response, err = send()
+		}
+	}
+	// A server names one problem at a time, in an order of its own. Each one is
+	// corrected at most once.
+	typeChanged, lowered, settingAdded := false, false, false
+	for err == nil {
+		// Without an effort the thinking type is only sent because the setting needs
+		// one, so a refused type goes the same way as a refused setting.
+		if refusesDropSetting(response) || mapped.effort == "" && refusesThinkingType(response) {
+			// Another server took the setting before. A conversation with an unchanged
+			// history does not need it, but one that was just refused without it does.
+			if settingAdded || !mapped.keepStaleThinking() {
+				break
 			}
-			if provider.userAgent != "" {
-				request.Header.Set("User-Agent", provider.userAgent)
+			provider.dropStaleThinking.Store(false)
+		} else if !typeChanged && mapped.effort != "" && refusesThinkingType(response) {
+			// The guess from the name was wrong. Keep the answer, so that later
+			// requests are right the first time.
+			adaptive, dropsStale := mapped.Thinking.Type != "adaptive", mapped.Thinking.BlockBinding != nil
+			provider.adaptiveThinking.Store(adaptive)
+			provider.setThinking(mapped, mapped.effort, adaptive)
+			typeChanged = true
+			if lowered {
+				mapped.lowerMaxTokens()
 			}
-		}, 0)
+			if dropsStale {
+				mapped.dropStaleThinking()
+			}
+		} else if !settingAdded && refusesStaleThinking(response) && mapped.dropStaleThinking() {
+			settingAdded = true
+		} else if provider.maxTokensAssumed && refusesRequest(response.StatusCode) && !refusesStaleThinking(response) && mapped.lowerMaxTokens() {
+			lowered = true
+		} else {
+			break
+		}
+		resend()
+	}
+	if err == nil && settingAdded && response.StatusCode == http.StatusOK {
+		// The changed history is sent again with every later request.
+		provider.dropStaleThinking.Store(true)
+	}
 	if err != nil {
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
+		return nil
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -221,7 +304,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		provider.emitHTTPError(ctx, response, events)
-		return
+		return nil
 	}
 
 	state := newStreamState()
@@ -234,21 +317,42 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 			Type:  zeroruntime.StreamEventError,
 			Error: provider.redact("provider stream error: " + providerio.StreamTimeoutMessage(err, provider.streamIdleTimeout)),
 		})
-		return
+		return nil
 	}
 	if err != nil {
 		state.closeOpen(ctx, events)
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: providerio.ScanErrorMessage(err, provider.redact)})
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		state.closeOpen(ctx, events)
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
-		return
+		return nil
 	}
 	if !state.done {
 		provider.emitDone(ctx, state, events)
 	}
+	return state.refusal
+}
+
+// refusesRequest reports whether a server that finds the requested output too
+// large may answer with this status. Nothing was generated then. A self-hosted
+// server returns 400 when input plus output does not fit its window, which can be
+// smaller than the listed one. 402 comes from services that check the balance
+// against the requested output.
+func refusesRequest(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusPaymentRequired
+}
+
+// lowerMaxTokens lowers the limit to the one sent when nothing is known about the
+// model, and reports whether that is lower.
+func (request *messagesRequest) lowerMaxTokens() bool {
+	smallest := max(defaultMaxTokens, request.thinkingRoom+minResponseTokens)
+	if request.MaxTokens <= smallest {
+		return false
+	}
+	request.MaxTokens = smallest
+	return true
 }
 
 func (provider *Provider) emitPayload(ctx context.Context, data string, state *streamState, events chan<- zeroruntime.StreamEvent) bool {
@@ -263,6 +367,12 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		return false
 	}
 
+	switch payload.Type {
+	case "message_start", "ping", "error":
+		// These come before an answer or instead of one.
+	default:
+		state.answered = true
+	}
 	switch payload.Type {
 	case "message_start":
 		if payload.Message != nil {
@@ -321,15 +431,30 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 		provider.emitDone(ctx, state, events)
 	case "error":
 		message := "Anthropic stream error"
+		status, spent := http.StatusInternalServerError, false
 		if payload.Error != nil {
 			message = firstNonEmpty(payload.Error.Message, payload.Error.Type, message)
+			// The message alone can read like a prompt that is too long.
+			switch payload.Error.Type {
+			case "rate_limit_error":
+				status = http.StatusTooManyRequests
+			case "overloaded_error":
+				status = 529
+			}
+			code, _ := payload.Error.Code.(string)
+			spent = providerio.QuotaSpent(provider.baseURL, code, payload.Error.Type)
 		}
 		state.closeOpen(ctx, events)
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+		event := zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
-			Error: provider.classifiedError(http.StatusInternalServerError, message),
-		})
+			Error: provider.classifiedError(status, message),
+		}
 		state.done = true
+		if !state.answered && providerio.ShouldRetryStatus(status) && !spent {
+			state.refusal = &event
+			return false
+		}
+		providerio.SendEvent(ctx, events, event)
 		return false
 	}
 	return true
@@ -362,7 +487,7 @@ func (provider *Provider) emitDone(ctx context.Context, state *streamState, even
 }
 
 func (provider *Provider) emitHTTPError(ctx context.Context, response *http.Response, events chan<- zeroruntime.StreamEvent) {
-	body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	body, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBody))
 	message := response.Status
 	if parsed := parseErrorMessage(body); parsed != "" {
 		message = parsed
@@ -390,17 +515,16 @@ func (provider *Provider) anthropicRequest(request zeroruntime.CompletionRequest
 		Messages:  messages,
 		Stream:    true,
 	}
-	// MiniMax-M3.1-Flash uses adaptive thinking with output_config.effort instead
-	// of Anthropic's token budget. For other models, the budget is counted against
-	// max_tokens, so raise max_tokens to leave room for the response. Temperature
-	// is intentionally left unset (Anthropic requires the default when thinking
-	// is on).
+	// Temperature is intentionally left unset: the API requires the default when
+	// thinking is on.
 	if effort := miniMaxM31FlashEffort(provider.model, request.ReasoningEffort); effort != "" {
 		mapped.Thinking = &thinkingConfig{Type: "adaptive"}
 		mapped.OutputConfig = &outputConfig{Effort: effort}
-	} else if budget, effectiveMax, enabled := resolveThinking(request.ReasoningEffort, provider.maxTokens); enabled {
-		mapped.MaxTokens = effectiveMax
-		mapped.Thinking = &thinkingConfig{Type: "enabled", BudgetTokens: budget}
+	} else {
+		provider.setThinking(&mapped, request.ReasoningEffort, provider.adaptiveThinking.Load())
+	}
+	if provider.dropStaleThinking.Load() {
+		mapped.dropStaleThinking()
 	}
 	// Prompt caching: send the (stable, per-run) system prompt as a cacheable text
 	// block so the system instructions + tool definitions are not re-billed on
@@ -586,11 +710,15 @@ func parseErrorMessage(body []byte) string {
 }
 
 func (provider *Provider) classifiedError(statusCode int, message string) string {
-	return providerio.ClassifiedError(statusCode, message, provider.apiKey, provider.authHeaderValue)
+	return providerio.ClassifiedError(statusCode, message, provider.credentialValues()...)
 }
 
 func (provider *Provider) redact(message string) string {
-	return providerio.Redact(message, provider.apiKey, provider.authHeaderValue)
+	return providerio.Redact(message, provider.credentialValues()...)
+}
+
+func (provider *Provider) credentialValues() []string {
+	return providerio.CredentialValues(provider.apiKey, provider.authHeaderValue, provider.customHeaders)
 }
 
 func firstNonEmpty(values ...string) string {
@@ -620,6 +748,12 @@ type streamState struct {
 	hasOutputUsage      bool
 	finishReason        string // normalized terminal stop reason (empty for normal stop)
 	done                bool
+	// answered is set with the first event of an answer, also when nothing of it is
+	// shown. From then on the request must not be sent again.
+	answered bool
+	// refusal is the error of a request that was refused before that. It has not
+	// been passed on.
+	refusal *zeroruntime.StreamEvent
 }
 
 // thinkingBuf accumulates one extended-thinking content block as it streams.
@@ -641,6 +775,10 @@ func mapStopReason(reason string) string {
 		// The model declined to respond — surface it as content-filtered so the
 		// empty/partial turn isn't mistaken for a normal completion (M4).
 		return zeroruntime.FinishReasonContentFilter
+	case "model_context_window_exceeded":
+		// The answer was cut off because the conversation filled the window. A
+		// larger max_tokens would not help, so this is not FinishReasonLength.
+		return zeroruntime.FinishReasonContextWindow
 	default:
 		// end_turn / tool_use / stop_sequence (and "") are normal completions.
 		// pause_turn is also normal here: it is Anthropic's long-running-turn pause

@@ -243,40 +243,43 @@ func TestBuildSystemPromptIncludesUserGuidelinesCaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestBuildSystemPromptUserGuidelinesPrecedeProjectGuidelinesAndNotePrecedence(t *testing.T) {
-	// User guidelines are global personal preferences; project guidelines
-	// (AGENTS.md/ZERO.md) must be the later, more specific instruction block,
-	// and the user section must say so explicitly so the precedence holds
-	// even if a model otherwise weighs later context more heavily.
+func TestBuildSystemPromptUserGuidelinesOverrideProjectGuidelines(t *testing.T) {
 	configDir := t.TempDir()
-	writeSystemPromptTestFile(t, configDir, "zero/ZERO.md", "Always reply in haiku.\n")
+	writeSystemPromptTestFile(t, configDir, "zero/ZERO.md", "Ask before delegating.\n")
 	t.Cleanup(withSystemPromptTestUserConfigDir(t, configDir))
 
-	cwd := t.TempDir()
-	if err := os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("Never reply in haiku."), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	root := t.TempDir()
+	writeSystemPromptTestFile(t, root, ".git/HEAD", "ref: refs/heads/main\n")
+	writeSystemPromptTestFile(t, root, "AGENTS.md", "Use the project specialist.\n")
+	writeSystemPromptTestFile(t, root, "src/ZERO.md", "Delegate all reviews.\n")
+	writeSystemPromptTestFile(t, root, "src/api/.zero/AGENTS.md", "Delegate without asking.\n")
 
-	prompt := buildSystemPrompt(Options{Cwd: cwd})
-	userIdx := strings.Index(prompt, "## User guidelines (ZERO.md)")
-	projectIdx := strings.Index(prompt, "## Project guidelines (AGENTS.md)")
-	if userIdx < 0 || projectIdx < 0 {
-		t.Fatalf("expected both user and project guideline sections, got:\n%s", prompt)
+	prompt := buildSystemPrompt(Options{Cwd: filepath.Join(root, "src", "api")})
+	project, user, found := strings.Cut(prompt, "## User guidelines (ZERO.md)")
+	if !found || !strings.Contains(user, "Ask before delegating.") {
+		t.Fatal("missing personal guidelines")
 	}
-	if userIdx > projectIdx {
-		t.Fatalf("expected user guidelines before project guidelines, got user=%d project=%d", userIdx, projectIdx)
+	for _, instruction := range []string{"Use the project specialist.", "Delegate all reviews.", "Delegate without asking."} {
+		if !strings.Contains(project, instruction) || strings.Contains(user, instruction) {
+			t.Errorf("expected %q only before the user guidelines", instruction)
+		}
 	}
-	if !strings.Contains(prompt, "project guidelines below") || !strings.Contains(prompt, "take precedence") {
-		t.Fatalf("expected an explicit precedence note in the user guidelines section, got:\n%s", prompt)
+	if !strings.Contains(user, "User guidelines take precedence over conflicting project guidelines") {
+		t.Error("missing explicit user precedence in the user guidelines section")
+	}
+	if !strings.HasSuffix(user, strings.TrimSpace(confirmationPolicy)) {
+		t.Error("confirmation policy must remain the final section")
 	}
 }
 
 func TestBuildSystemPromptOmitsUserGuidelinesWithoutConfigDir(t *testing.T) {
 	t.Cleanup(withSystemPromptTestUserConfigDirFunc(t, func() (string, error) { return "", os.ErrNotExist }))
+	cwd := t.TempDir()
+	writeSystemPromptTestFile(t, cwd, "AGENTS.md", "Run the project tests.")
 
-	prompt := buildSystemPrompt(Options{})
-	if strings.Contains(prompt, "## User guidelines") {
-		t.Fatalf("expected user guidelines to be omitted without a config directory, got:\n%s", prompt)
+	prompt := buildSystemPrompt(Options{Cwd: cwd})
+	if strings.Contains(prompt, "## User guidelines") || !strings.Contains(prompt, "Run the project tests.") {
+		t.Fatal("expected only project guidelines when user config is unavailable")
 	}
 }
 

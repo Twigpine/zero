@@ -2,12 +2,16 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Twigpine/zero/internal/sandbox"
 )
@@ -32,7 +36,7 @@ func NewScopedGlobTool(workspaceRoot string, scope PathScope) Tool {
 			parameters: Schema{
 				Type: "object",
 				Properties: map[string]PropertySchema{
-					"pattern":      {Type: "string", Description: `Glob pattern to match, for example "**/*.go".`},
+					"pattern":      {Type: "string", Description: `Glob pattern to match, for example "**/*.{ts,tsx}".`},
 					"cwd":          {Type: "string", Description: "Directory to scan. Relative paths stay in the workspace; use an absolute path to scan a granted extra root. Defaults to workspace root.", Default: "."},
 					"limit":        {Type: "integer", Description: "Maximum matches to return.", Default: 100, Minimum: intPtr(1), Maximum: intPtr(1000)},
 					"include_dirs": {Type: "boolean", Description: "Whether directory matches should be included.", Default: false},
@@ -94,7 +98,7 @@ func (tool globTool) runWith(ctx context.Context, args map[string]any, exclude r
 	if err != nil {
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
-	matcher, err := compileGlob(pattern)
+	matcher, leftOut, err := compileSearchGlob(root, pattern, exclude)
 	if err != nil {
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
@@ -107,7 +111,11 @@ func (tool globTool) runWith(ctx context.Context, args map[string]any, exclude r
 		return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + err.Error())
 	}
 	if len(matches) == 0 {
-		return okResult("No matches found for " + pattern)
+		// Asked after the walk, because it does report a folder with such a name.
+		if shouldSkipWorkspaceFile(pattern) {
+			return errorResult("Error running glob " + fmt.Sprintf("%q", pattern) + ": " + leftOutError("glob", pattern).Error())
+		}
+		return okResult("No matches found for " + pattern + leftOut)
 	}
 
 	sort.Strings(matches)
@@ -120,6 +128,7 @@ func (tool globTool) runWith(ctx context.Context, args map[string]any, exclude r
 	if truncated {
 		output += fmt.Sprintf("\n\n[truncated: showing first %d of %d matches; increase limit or narrow cwd/pattern]", len(matches), totalMatches)
 	}
+	output += leftOut
 	meta := map[string]string{}
 	meta["pattern"] = pattern
 	if truncated {
@@ -158,6 +167,10 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 			return nil
 		}
 		if path == root {
+			// WalkDir does not enter a link or a file.
+			if !entry.IsDir() {
+				return notFolderError(path, displayRoot)
+			}
 			return nil
 		}
 		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {
@@ -201,15 +214,238 @@ func scanGlob(ctx context.Context, root string, displayRoot string, matcher *reg
 	return matches, err
 }
 
-func compileGlob(pattern string) (*regexp.Regexp, error) {
-	if pattern == "" {
-		return nil, fmt.Errorf("pattern is required")
+// maxGlobChoiceBytes limits the total length of the patterns that one pattern with
+// choices stands for. Groups in a row multiply, and each file is compared with all.
+const maxGlobChoiceBytes = 8 << 10
+
+// compileSearchGlob compiles a pattern that is matched against paths relative to
+// folder. In it {a,b} stands for a or b, and [ab] for one of the letters. The pattern
+// also matches the way it is written, because folders and files can have names like
+// "[id]".
+//
+// A pattern for a place the search never goes to is an error, because "No matches
+// found" would say that there are no such files. When that is true for one of the
+// choices, the others are searched and leftOut is a note for the end of the answer.
+func compileSearchGlob(folder string, pattern string, exclude readExcluder) (matcher *regexp.Regexp, leftOut string, err error) {
+	var expressions [][]string
+	written, writtenPlace, writtenErr := searchGlobExpression(folder, pattern, false, exclude)
+	if writtenErr == nil {
+		expressions = append(expressions, written)
 	}
-	return regexp.Compile("^" + globToRegexp(filepath.ToSlash(pattern)) + "$")
+
+	var refused []error
+	// Only the pattern as it is written looks for a folder that is called "{a,b}". With
+	// a denied folder above it, every name is refused, also when there is no such folder.
+	named := writtenPlace == "" || exclude.fileExcluded(filepath.Dir(writtenPlace))
+	if strings.ContainsAny(pattern, "{[") {
+		choices := expandBraces(pattern)
+		if choices == nil {
+			return nil, "", errors.New("the pattern is too long or has too many choices. Search for a part of them at a time")
+		}
+		for _, choice := range choices {
+			expression, place, err := searchGlobExpression(folder, choice, true, exclude)
+			named = named || place == writtenPlace
+			if expression != nil {
+				expressions = append(expressions, expression)
+			}
+			if err == nil && shouldSkipWorkspaceFile(choice) {
+				err = leftOutError("the search", choice)
+			}
+			if err != nil {
+				refused = append(refused, err)
+			}
+		}
+	}
+	if len(expressions) == 0 {
+		return nil, "", writtenErr
+	}
+	if !named {
+		refused = slices.Insert(refused, 0, writtenErr)
+	}
+	if len(refused) == 1 {
+		leftOut = fmt.Sprintf("\n\n[left out of the results: %v]", refused[0])
+	} else if len(refused) > 1 {
+		leftOut = fmt.Sprintf("\n\n[left out of the results, with %d more of the choices: %v]", len(refused)-1, refused[0])
+	}
+	var expression strings.Builder
+	writeAnyOf(&expression, expressions)
+	matcher, err = regexp.Compile("^" + expression.String() + "$")
+	return matcher, leftOut, err
 }
 
-func globToRegexp(pattern string) string {
-	var builder strings.Builder
+// searchGlobExpression returns the regular expression for a pattern without choices,
+// in parts, or an error when the search does not go there. It returns both when the
+// pattern names such a place only if a name like "[id]" is taken as it is written. The
+// place is set when it is a folder that was looked up. The pattern may also be the
+// absolute path of files in folder.
+func searchGlobExpression(folder string, pattern string, sets bool, exclude readExcluder) (expression []string, place string, err error) {
+	const hint = "Name the folder to search and use a pattern relative to it"
+	slashed := filepath.ToSlash(pattern)
+	// These two are asked first, because filepath.Clean and filepath.Rel remove what they look for.
+	if slices.Contains(strings.Split(slashed, "/"), "..") {
+		return nil, "", fmt.Errorf("the pattern %s contains \"..\", which never matches. %s", pattern, hint)
+	}
+	namesFolder := strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.")
+	if strings.HasPrefix(slashed, "/") || filepath.IsAbs(pattern) {
+		// folder is resolved. The pattern may name it by any path that leads there. Links
+		// in folder stay in the pattern and are refused below.
+		relative, err := filepath.Rel(folder, sandbox.NormalizePrefixForRoot(filepath.Clean(pattern), folder))
+		if err != nil || !filepath.IsLocal(relative) {
+			return nil, "", fmt.Errorf("the pattern %s is an absolute path outside %s. %s", pattern, folder, hint)
+		}
+		slashed = filepath.ToSlash(relative)
+	}
+
+	names := strings.Split(slashed, "/")
+	last := names[len(names)-1]
+	if namesFolder || last == "." {
+		return nil, "", fmt.Errorf("the pattern %s names a folder and not the files in it. %s", pattern, hint)
+	}
+	// "a//b" and "a/./b" are other spellings of "a/b", which is what the walk reports.
+	folders := slices.DeleteFunc(names[:len(names)-1], func(name string) bool { return name == "" || name == "." })
+	wildcard, set := false, false
+	current := folder
+	var refusal error
+	for _, name := range folders {
+		if shouldSkipDirectory(name) {
+			return nil, "", fmt.Errorf("the pattern %s asks for files below %s, and a search leaves out folders with that name. %s", pattern, name, hint)
+		}
+		wildcard = wildcard || strings.ContainsAny(name, "*?")
+		if wildcard {
+			continue
+		}
+		current = filepath.Join(current, name)
+		if exclude.dirExcluded(current) {
+			refusal = fmt.Errorf("the pattern %s asks for files below %s, which is excluded by the sandbox DenyRead policy", pattern, name)
+		} else if _, err := os.Readlink(current); err == nil {
+			// The walk does not go into links either.
+			refusal = fmt.Errorf("the pattern %s asks for files below %s, which is a link, and a search does not follow links. %s", pattern, name, hint)
+		}
+		// Names with a set are looked up as they are written, like "[id]". They stand
+		// for other folders too, so the rest of the pattern is still searched.
+		set = set || sets && hasGlobSet(name)
+		if refusal != nil {
+			place = current
+			wildcard = true // names behind it are not looked up
+			if !set {
+				return nil, place, refusal
+			}
+		}
+	}
+	return globToRegexp(strings.Join(append(folders, last), "/"), sets), place, refusal
+}
+
+// expandBraces returns the patterns that a pattern stands for when {a,b} means a or
+// b, as in a shell. An unbalanced brace and a pair without a comma are ordinary
+// characters. The result is nil when it would be longer than maxGlobChoiceBytes.
+func expandBraces(pattern string) []string {
+	if len(pattern) > maxGlobChoiceBytes {
+		return nil
+	}
+	for index := range len(pattern) {
+		if pattern[index] != '{' {
+			continue
+		}
+		choices, rest := splitBraces(pattern[index:])
+		if choices == nil {
+			continue
+		}
+		endings := expandBraces(rest)
+		if endings == nil {
+			return nil
+		}
+		var expanded []string
+		size := 0
+		for _, choice := range choices {
+			middles := expandBraces(choice)
+			if middles == nil {
+				return nil
+			}
+			for _, middle := range middles {
+				for _, ending := range endings {
+					size += index + len(middle) + len(ending) + 1
+					if size > maxGlobChoiceBytes {
+						return nil
+					}
+					expanded = append(expanded, pattern[:index]+middle+ending)
+				}
+			}
+		}
+		return expanded
+	}
+	return []string{pattern}
+}
+
+// splitBraces returns the choices of the group that pattern starts with and what
+// follows it, or no choices when it is not a group.
+func splitBraces(pattern string) (choices []string, rest string) {
+	depth, start := 0, 1
+	for index := range len(pattern) {
+		switch pattern[index] {
+		case '{':
+			depth++
+		case ',':
+			if depth == 1 {
+				choices = append(choices, pattern[start:index])
+				start = index + 1
+			}
+		case '}':
+			depth--
+			if depth == 0 {
+				if choices == nil {
+					return nil, ""
+				}
+				return append(choices, pattern[start:index]), pattern[index+1:]
+			}
+		}
+	}
+	return nil, ""
+}
+
+// writeAnyOf writes an expression that matches what one of the given expressions
+// matches. The parts they have in common at the start are written once, which keeps
+// "**/*.{ts,tsx,js}" as fast as a pattern without choices.
+func writeAnyOf(builder *strings.Builder, expressions [][]string) {
+	if len(expressions) == 1 {
+		builder.WriteString(strings.Join(expressions[0], ""))
+		return
+	}
+	var starts []string
+	rests := map[string][][]string{}
+	for _, expression := range expressions {
+		start := "" // for an expression that ends here
+		if len(expression) > 0 {
+			start = expression[0]
+		}
+		if _, seen := rests[start]; !seen {
+			starts = append(starts, start)
+			rests[start] = nil
+		}
+		if len(expression) > 0 {
+			rests[start] = append(rests[start], expression[1:])
+		}
+	}
+	if len(starts) > 1 {
+		builder.WriteString("(?:")
+	}
+	for index, start := range starts {
+		if index > 0 {
+			builder.WriteString("|")
+		}
+		builder.WriteString(start)
+		if len(rests[start]) > 0 {
+			writeAnyOf(builder, rests[start])
+		}
+	}
+	if len(starts) > 1 {
+		builder.WriteString(")")
+	}
+}
+
+// globToRegexp returns the regular expression for a pattern in parts, one for each
+// wildcard, set or letter.
+func globToRegexp(pattern string, sets bool) []string {
+	var parts []string
 	for index := 0; index < len(pattern); index++ {
 		char := pattern[index]
 		switch char {
@@ -218,18 +454,82 @@ func globToRegexp(pattern string) string {
 				index++
 				if index+1 < len(pattern) && pattern[index+1] == '/' {
 					index++
-					builder.WriteString("(?:.*/)?")
+					parts = append(parts, "(?:.*/)?")
 				} else {
-					builder.WriteString(".*")
+					parts = append(parts, ".*")
 				}
 			} else {
-				builder.WriteString("[^/]*")
+				parts = append(parts, "[^/]*")
 			}
 		case '?':
-			builder.WriteString("[^/]")
+			parts = append(parts, "[^/]")
 		default:
-			builder.WriteString(regexp.QuoteMeta(string(char)))
+			if char == '[' && sets {
+				if set, length := globSet(pattern[index:]); length > 0 {
+					parts = append(parts, set)
+					index += length - 1
+					continue
+				}
+			}
+			letter, size := utf8.DecodeRuneInString(pattern[index:])
+			index += size - 1
+			parts = append(parts, regexp.QuoteMeta(string(letter)))
 		}
 	}
-	return builder.String()
+	return parts
+}
+
+// hasGlobSet reports whether a name has a set in it, and not only a "[".
+func hasGlobSet(name string) bool {
+	for index := range len(name) {
+		if name[index] == '[' {
+			if _, length := globSet(name[index:]); length > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// globSet returns the expression and the length of the set that pattern starts with,
+// or a length of 0 when it is not closed. "[a-z_]" stands for one of the letters, and
+// "[!a-z_]" and "[^a-z_]" for any other. A set is a part of one name, so it ends before
+// the next "/" and never matches one. It matches its own text too, as in "[id].tsx".
+func globSet(pattern string) (string, int) {
+	name, _, _ := strings.Cut(pattern, "/")
+	var set strings.Builder
+	first := 1
+	if len(name) > 1 && (name[1] == '!' || name[1] == '^') {
+		first = 2
+		set.WriteString("[^/")
+	} else {
+		// No name contains this character. Without it a set could be empty.
+		set.WriteString(`[\x00`)
+	}
+	// The first member may be a "]".
+	if len(name) <= first+1 {
+		return "", 0
+	}
+	length := strings.IndexByte(name[first+1:], ']')
+	if length < 0 {
+		return "", 0
+	}
+	end := first + 1 + length
+
+	members := []rune(name[first:end])
+	for index := 0; index < len(members); index++ {
+		low, high := members[index], members[index]
+		if index+2 < len(members) && members[index+1] == '-' {
+			high = members[index+2]
+			index += 2
+		}
+		if low < '/' && '/' < high {
+			fmt.Fprintf(&set, `\x{%x}-\x{%x}`, low, '/'-1)
+			low = '/' + 1
+		}
+		if low <= high {
+			fmt.Fprintf(&set, `\x{%x}-\x{%x}`, low, high)
+		}
+	}
+	return "(?:" + set.String() + "]|" + regexp.QuoteMeta(name[:end+1]) + ")", end + 1
 }

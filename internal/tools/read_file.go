@@ -17,6 +17,10 @@ const readFileByteChunkMax = 64 * 1024
 // readFileLinePrefixSeparator follows the line number on every read_file line.
 const readFileLinePrefixSeparator = "→"
 
+// notUTF8Note is for files in another encoding. Tool results are sent as JSON,
+// which turns each byte that is not UTF-8 into U+FFFD.
+const notUTF8Note = "The file is not valid UTF-8. The replacement character U+FFFD stands for bytes in it that cannot be shown or written back. Use edit_file to change only the parts without that character."
+
 type readFileTool struct {
 	baseTool
 	workspaceRoot string
@@ -158,7 +162,7 @@ func (tool readFileTool) run(args map[string]any, options RunOptions, directBudg
 	if directBudget {
 		maxBytes = readOutputBudgetBytes
 	}
-	result := renderReadFileRange(absolutePath, relativePath, stats.lines, startLine, endLine, maxLines, maxBytes)
+	result := renderReadFileRange(absolutePath, relativePath, stats.lines, stats.notUTF8, startLine, endLine, maxLines, maxBytes)
 	if result.Status == StatusOK && result.Meta["truncation_reason"] != "byte_budget" {
 		seenStart, seenEnd := renderedReadRange(stats.lines, startLine, endLine, maxLines)
 		if options.deferFileObservation {
@@ -194,7 +198,7 @@ func renderedReadRange(total, start, end, maxLines int) (int, int) {
 	return start, end
 }
 
-func renderReadFileRange(absolutePath string, relativePath string, total int, startLine int, endLine int, maxLines int, maxBytes int) Result {
+func renderReadFileRange(absolutePath string, relativePath string, total int, notUTF8 bool, startLine int, endLine int, maxLines int, maxBytes int) Result {
 	if startLine > total {
 		return okResult(fmt.Sprintf("File: %s\n(offset %d is past the end of the file, which has %d lines)", relativePath, startLine, total))
 	}
@@ -244,6 +248,9 @@ func renderReadFileRange(absolutePath string, relativePath string, total int, st
 		budgetedOutput.WriteString(rangeNote)
 		budgetedOutput.WriteString("\n")
 	}
+	if notUTF8 {
+		budgetedOutput.WriteString("(note: " + notUTF8Note + ")\n")
+	}
 	budgetedOutput.WriteString("\n")
 	if err := appendReadFileRange(budgetedOutput, absolutePath, startLine, selectedLines); err != nil {
 		return errorResult("Error reading file " + relativePath + ": " + err.Error())
@@ -279,10 +286,11 @@ func renderReadFileRange(absolutePath string, relativePath string, total int, st
 }
 
 type readFileStats struct {
-	lines int
-	bytes int
-	hash  string
-	info  os.FileInfo
+	lines   int
+	bytes   int
+	hash    string
+	info    os.FileInfo
+	notUTF8 bool
 }
 
 func scanReadFileStats(path string) (readFileStats, error) {
@@ -296,6 +304,7 @@ func scanReadFileStats(path string) (readFileStats, error) {
 	reader := bufio.NewReader(file)
 	lines := 0
 	bytes := 0
+	notUTF8 := false
 	for {
 		raw, _, err := readRawLine(reader)
 		if err == io.EOF {
@@ -308,13 +317,14 @@ func scanReadFileStats(path string) (readFileStats, error) {
 			return readFileStats{}, err
 		}
 		bytes += len(raw)
+		notUTF8 = notUTF8 || !utf8.Valid(raw)
 		lines++
 	}
 	if lines == 0 {
 		lines = 1
 	}
 	info, _ := file.Stat()
-	return readFileStats{lines: lines, bytes: bytes, hash: hex.EncodeToString(hasher.Sum(nil)), info: info}, nil
+	return readFileStats{lines: lines, bytes: bytes, hash: hex.EncodeToString(hasher.Sum(nil)), info: info, notUTF8: notUTF8}, nil
 }
 
 func renderReadFileBytes(path, relativePath string, total, requestedStart, limit int) (Result, int, int) {

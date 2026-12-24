@@ -31,6 +31,7 @@ type Manager struct {
 	workspaceRoot string
 	debounce      time.Duration
 	starter       serverStarter
+	missing       *missingServers
 
 	mu       sync.Mutex
 	sessions map[string]*session // keyed by server binary
@@ -38,7 +39,9 @@ type Manager struct {
 
 // NewManager creates a Manager rooted at workspaceRoot.
 func NewManager(workspaceRoot string) *Manager {
-	return newManagerWithStarter(workspaceRoot, defaultStarter)
+	m := newManagerWithStarter(workspaceRoot, defaultStarter)
+	m.missing = processMissingServers
+	return m
 }
 
 func newManagerWithStarter(workspaceRoot string, starter serverStarter) *Manager {
@@ -46,18 +49,65 @@ func newManagerWithStarter(workspaceRoot string, starter serverStarter) *Manager
 		workspaceRoot: workspaceRoot,
 		debounce:      diagnosticsDebounce,
 		starter:       starter,
+		missing:       newMissingServers(),
 		sessions:      map[string]*session{},
 	}
+}
+
+// missingServerMemory is how long Check takes a server that was not on PATH as
+// still missing. Check runs after every edit, and searching a long PATH takes
+// about 25 ms on Windows. A server installed meanwhile is found after this time.
+const missingServerMemory = time.Minute
+
+// missingServers records when each server binary was last not found on PATH.
+type missingServers struct {
+	now   func() time.Time
+	mu    sync.Mutex
+	since map[string]time.Time
+}
+
+func newMissingServers() *missingServers {
+	return &missingServers{now: time.Now, since: map[string]time.Time{}}
+}
+
+// processMissingServers is shared by all managers of the process.
+var processMissingServers = newMissingServers()
+
+func (s *missingServers) add(binary string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.since[binary] = s.now()
+}
+
+func (s *missingServers) has(binary string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	since, ok := s.since[binary]
+	return ok && s.now().Sub(since) < missingServerMemory
+}
+
+// CanCheck reports whether Check may have an answer for the file. It is false
+// when no server is known for the extension, or when the server was not found a
+// moment ago and none is running, so a caller need not read the file.
+func (m *Manager) CanCheck(path string) bool {
+	command, ok := ServerFor(path)
+	if !ok {
+		return false
+	}
+	m.mu.Lock()
+	_, running := m.sessions[command[0]]
+	m.mu.Unlock()
+	return running || !m.missing.has(command[0])
 }
 
 // Check syncs the file's text to the right language server and returns the
 // settled diagnostics. A file whose extension has no configured/available server
 // returns (nil, nil): missing diagnostics are a graceful degrade, not an error.
 func (m *Manager) Check(ctx context.Context, path, text string) ([]Diagnostic, error) {
-	command, ok := ServerFor(path)
-	if !ok {
+	if !m.CanCheck(path) {
 		return nil, nil
 	}
+	command, _ := ServerFor(path)
 	languageID, _ := LanguageID(path)
 	abs := m.absPath(path)
 	uri := PathToURI(abs)
@@ -69,6 +119,7 @@ func (m *Manager) Check(ctx context.Context, path, text string) ([]Diagnostic, e
 		// layer, not a hard dependency. Only a missing binary degrades; any other
 		// start failure still surfaces.
 		if isServerUnavailable(err) {
+			m.missing.add(command[0])
 			return nil, nil
 		}
 		return nil, err
@@ -153,7 +204,7 @@ func (m *Manager) sessionFor(ctx context.Context, command []string) (*session, e
 		// later diagnostic fails forever against a permanently-dead session (H4).
 		delete(m.sessions, key)
 		m.mu.Unlock()
-		_ = sess.server.Shutdown(context.Background()) // best-effort reap of the dead server
+		_ = sess.server.Shutdown(ctx) // best-effort reap of the dead server
 	} else {
 		m.mu.Unlock()
 	}
@@ -167,7 +218,7 @@ func (m *Manager) sessionFor(ctx context.Context, command []string) (*session, e
 	m.mu.Lock()
 	if existing, ok := m.sessions[key]; ok && !existing.client.IsClosed() {
 		m.mu.Unlock()
-		_ = server.Shutdown(context.Background()) // lost the start race; discard ours
+		_ = server.Shutdown(ctx) // lost the start race; discard ours
 		return existing, nil
 	}
 	m.sessions[key] = sess // install ours (replacing an absent or already-dead entry)

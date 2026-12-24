@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/imageinput"
 	"github.com/Twigpine/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/notify"
 	"github.com/Twigpine/zero/internal/providercatalog"
@@ -118,6 +120,7 @@ type execOptions struct {
 	worktree              bool
 	worktreeName          string
 	worktreeDir           string
+	trustRoot             string
 	skipPermissionsUnsafe bool
 	permissionMode        string
 	// allowEscalation opts the run into mid-run model escalation: it registers
@@ -207,8 +210,13 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 	// trustRoot is the ORIGINAL launch directory, captured before any --worktree
 	// reassignment below, so a worktree of a trusted repo inherits that repo's
-	// trust instead of being seen as a fresh untrusted path.
+	// trust instead of being seen as a fresh untrusted path. A specialist child of
+	// such a run starts in the worktree already, so its parent names the launch
+	// directory for it; the child still looks that directory up in the trust store.
 	trustRoot := workspaceRoot
+	if options.trustRoot != "" {
+		trustRoot = options.trustRoot
+	}
 	if options.worktree {
 		preparedWorktree, err := deps.prepareWorktree(context.Background(), worktrees.Options{
 			Cwd:     workspaceRoot,
@@ -245,6 +253,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 
 	registry := newCoreRegistry(workspaceRoot)
+	// Registered after the worktree release above, so it runs before it: a
+	// command must not keep working in a worktree this run has given back.
+	defer stopExecBackgroundCommands(stderr, registry)
 	executionRunner := execution.NewRunner(nil)
 	// Register the escalate_model tool only when the run opted into mid-run
 	// escalation. It is registered before --list-tools formatting and
@@ -254,23 +265,16 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if options.allowEscalation {
 		registry.Register(tools.NewEscalateModelTool())
 	}
-	var specialistRuntime *agentToolRuntime
-	if shouldRegisterExecSpecialistTools(options) {
-		// Specialist tools register before the full config resolve below (so
-		// --list-tools stays offline). swarm.maxTeamSize is not affected by
-		// overrides, so an empty-overrides resolve yields the same value; a resolve
-		// error falls back to the swarm's built-in default (0 => 8).
-		maxTeamSize := 0
-		if swarmCfg, cfgErr := deps.resolveConfig(workspaceRoot, config.Overrides{}); cfgErr == nil {
-			maxTeamSize = swarmCfg.Swarm.MaxTeamSize
-		}
-		var err error
-		specialistRuntime, err = registerSpecialistTools(registry, workspaceRoot, maxTeamSize)
-		if err != nil {
-			return writeExecProviderError(stdout, stderr, options.outputFormat, "specialist_error", err.Error())
-		}
-		defer closeSpecialistRuntime(stderr, specialistRuntime)
-	}
+	// RESOLVED BEFORE THE REGISTRY IS COMPOSED, because registration used to read
+	// the raw CLI fields while execution read the resolved mode, and the two
+	// disagreed. `--permission-mode full-auto` resolves to the same effective
+	// mode as `--auto high` and `--full-auto`, but only the latter two were
+	// visible to the eligibility check, so that spelling silently shipped without
+	// Task and swarm tooling: the explicitly selected full-auto agent could not
+	// delegate, and `--list-tools` showed a different set for the same mode.
+	//
+	// Safe to hoist: resolveExecPermissionMode only parses the options it was
+	// given, so --list-tools stays offline.
 	permissionMode, err := resolveExecPermissionMode(options)
 	if err != nil {
 		return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
@@ -280,6 +284,27 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 	if options.plan {
 		permissionMode = agent.PermissionModePlan
+	}
+	overrides := config.Overrides{}
+	if trustRoot != workspaceRoot {
+		overrides.WorktreeSource = trustRoot
+	}
+	var specialistRuntime *agentToolRuntime
+	if shouldRegisterExecSpecialistTools(options, permissionMode) {
+		// Specialist tools register before the full config resolve below (so
+		// --list-tools stays offline). swarm.maxTeamSize is not affected by
+		// model or turn overrides, so an early resolve yields the same value; a resolve
+		// error falls back to the swarm's built-in default (0 => 8).
+		maxTeamSize := 0
+		if swarmCfg, cfgErr := deps.resolveConfig(workspaceRoot, overrides); cfgErr == nil {
+			maxTeamSize = swarmCfg.Swarm.MaxTeamSize
+		}
+		var err error
+		specialistRuntime, err = registerSpecialistTools(registry, workspaceRoot, trustRoot, maxTeamSize)
+		if err != nil {
+			return writeExecProviderError(stdout, stderr, options.outputFormat, "specialist_error", err.Error())
+		}
+		defer closeSpecialistRuntime(stderr, specialistRuntime)
 	}
 	var mcpRuntime mcpToolRuntime
 	var mcpSkip trustSkip
@@ -299,7 +324,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// helpers below degrade to safe no-op behavior in that case.
 	modelRegistry, _ := modelregistry.DefaultRegistry()
 
-	overrides := config.Overrides{}
 	modelOverride := options.model
 	if options.useSpec && options.specModel != "" {
 		modelOverride = options.specModel
@@ -338,6 +362,10 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	for _, tool := range tools.CoreToolsScoped(workspaceRoot, execScope) {
 		registry.Register(tool)
 	}
+	matchShellToSandbox(registry, resolved.Sandbox)
+	// Before the MCP servers and git, so that they are all waited for at the same
+	// time.
+	defer tools.StartShellCheck(registry)()
 	sandboxEngine, err := buildExecSandboxEngine(workspaceRoot, resolved, deps, execScope)
 	if err != nil {
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "sandbox_error", err.Error())
@@ -346,6 +374,16 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "sandbox_error", "migrate sandbox grants: "+err.Error())
 	} else if notice != "" {
 		_, _ = fmt.Fprintln(stderr, "[zero] "+notice)
+	}
+	// tool_search is the only way to reach a hidden deferred tool, so if the
+	// operator explicitly disables it, deferral must not activate at all —
+	// otherwise a positive threshold would hide tools behind a loader the run
+	// rejects (a dead-end). Force the effective threshold to 0 so the
+	// choice about the default MCP server, the registration gate and agent.Run's
+	// partition gate agree the run is inactive.
+	effectiveDeferThreshold := resolved.Tools.DeferThreshold
+	if toolListContains(options.disabledTools, tools.ToolSearchToolName) {
+		effectiveDeferThreshold = 0
 	}
 	// Before any tool runs, and before the MCP servers and plugins below start
 	// through the same sandbox, so a run that goes ahead with reduced isolation
@@ -359,8 +397,18 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		}
 	}
 	executionRunner.SetPreparer(sandboxEngine)
+	// Before the MCP servers, so that git and the network are waited for at the
+	// same time.
+	var workspaceWork *execWorkspaceWork
+	if !options.listTools {
+		workspaceWork = deps.startExecWorkspaceWork(workspaceRoot)
+		defer workspaceWork.stop()
+	}
 	if permissionMode != agent.PermissionModePlan {
-		mcpRuntime, mcpSkip, err = registerMCPToolsForWorkspace(context.Background(), workspaceRoot, registry, deps, execMCPAutonomy(options), trustRoot, executionRunner)
+		mcpRuntime, mcpSkip, err = registerMCPToolsForWorkspaceWithOptions(context.Background(), workspaceRoot, registry, deps, execMCPAutonomy(options), trustRoot, mcp.RegisterOptions{
+			Execution:   executionRunner,
+			SkipDefault: skipDefaultMCPServer(options, permissionMode, registry, effectiveDeferThreshold, deps),
+		})
 		if err != nil {
 			return writeExecProviderError(stdout, stderr, options.outputFormat, "mcp_error", err.Error())
 		}
@@ -397,7 +445,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	sessionTitle := execSessionTitle(options, prompt)
 
 	if !config.HasProviderProfile(resolved.Provider) {
-		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY), or add .zero/config.json.")
+		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), or set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). Providers in .zero/config.json require workspace trust (`zero trust`).")
 	}
 	// Activate deferred MCP-tool loading for this run only when the VISIBLE
 	// deferred-eligible count meets the resolved threshold; below threshold this
@@ -406,15 +454,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// permission mode and operator tool filters MUST match the values passed to
 	// agent.Run below so this registration gate counts the same population the
 	// loop's partition gate counts.
-	// tool_search is the only way to reach a hidden deferred tool, so if the
-	// operator explicitly disables it, deferral must not activate at all —
-	// otherwise a positive threshold would hide tools behind a loader the run
-	// rejects (a dead-end). Force the effective threshold to 0 so this
-	// registration gate and agent.Run's partition gate agree the run is inactive.
-	effectiveDeferThreshold := resolved.Tools.DeferThreshold
-	if toolListContains(options.disabledTools, tools.ToolSearchToolName) {
-		effectiveDeferThreshold = 0
-	}
 	registerToolSearchIfEligible(registry, effectiveDeferThreshold, permissionMode, options.enabledTools, options.disabledTools)
 	images, err := resolveExecImages(options.imagePaths, workspaceRoot)
 	if err != nil {
@@ -444,16 +483,12 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// model (resolved.Provider.Model), not the override. Without an explicit
 	// --model the override model is empty, so checking it here would silently
 	// skip the advisory even though the run uses a concrete effective model.
-	if runReasoningEffort != "" {
-		if notice := reasoningEffortNotice(modelRegistry, resolved.Provider.Model, runReasoningEffort); notice != "" {
-			if _, err := fmt.Fprintln(stderr, notice); err != nil {
-				return exitCrash
-			}
+	forwardEffort, notice := execReasoningEffort(modelRegistry, resolved.Provider, runReasoningEffort)
+	if notice != "" {
+		if _, err := fmt.Fprintln(stderr, notice); err != nil {
+			return exitCrash
 		}
 	}
-	// Effort to forward on the provider request, gated to the resolved model's
-	// supported levels (empty for non-reasoning models).
-	forwardEffort := forwardedReasoningEffort(modelRegistry, resolved.Provider.Model, runReasoningEffort)
 
 	provider, err := buildProvider(resolved, deps)
 	if err != nil {
@@ -520,6 +555,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			runMetadata:        runMetadata,
 			provider:           provider,
 			sandboxEngine:      sandboxEngine,
+			workspaceScan:      workspaceWork.scan,
 			prompt:             prompt,
 			sessionTitle:       sessionTitle,
 			images:             images,
@@ -537,7 +573,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	}
 
 	preparedSession := sessions.PreparedExec{}
-	agentPrompt := prompt
 	if shouldUseExecSession(options) {
 		preparedSession, err = sessions.PrepareExec(sessions.PrepareExecOptions{
 			SessionID:        options.initSessionID,
@@ -558,7 +593,6 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		if err != nil {
 			return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 		}
-		agentPrompt = sessions.FormatExecPrompt(prompt, preparedSession)
 	}
 	runID, err := streamjson.CreateRunID(time.Now())
 	if err != nil {
@@ -594,20 +628,21 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if writer.err != nil {
 		return exitCrash
 	}
-	// Surface the unsafe-permissions warning whenever the run resolves to unsafe
-	// mode, covering BOTH --skip-permissions-unsafe and --auto high (which also
-	// resolves to PermissionModeUnsafe). Previously only the explicit flag path
-	// warned, so --auto high silently ran without notice.
-	if permissionMode == agent.PermissionModeUnsafe {
-		reason := "--auto high"
-		switch {
-		case options.skipPermissionsUnsafe:
-			reason = "--skip-permissions-unsafe"
-		case strings.EqualFold(strings.TrimSpace(options.permissionMode), "unsafe"),
-			strings.EqualFold(strings.TrimSpace(options.permissionMode), "high"):
-			reason = "--permission-mode unsafe"
-		}
-		writer.warning(fmt.Sprintf("Unsafe permissions are active for this run because %s was passed.", reason))
+	// Surface the warning whenever the run resolves to full-auto, covering BOTH
+	// the explicit flag and --auto high (which also resolves to
+	// PermissionModeFullAuto). Previously only the explicit flag path warned, so
+	// --auto high silently ran without notice.
+	//
+	// The wording names permission prompts specifically. Full-auto skips
+	// approvals; it does not remove the OS sandbox, and a warning that implied
+	// otherwise would misdescribe what is actually happening.
+	if permissionMode == agent.PermissionModeFullAuto {
+		// One bool backs both spellings, so which one was typed is not recoverable
+		// here. Naming both is the only accurate option: reporting "--full-auto"
+		// to someone who passed --skip-permissions-unsafe sends them looking for a
+		// flag they did not use, and a warning is the wrong place to be wrong
+		// about what the user did.
+		writer.warning(fmt.Sprintf("Full-auto is active for this run because %s was passed: prompt-gated tools run without approval.", fullAutoWarningSource(options)))
 		if writer.err != nil {
 			return exitCrash
 		}
@@ -645,9 +680,8 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// Kept as a named variable (rather than inlined into Options below) because
 	// the write tools also use it for conflict checks across a run.
 	fileTracker := tools.NewFileTracker()
-	scratchBaseline := scratchFileSnapshot(workspaceRoot)
 	emitScratchWarning := func() {
-		if notice := scratchFileWarning(workspaceRoot, scratchBaseline); notice != "" {
+		if notice := workspaceWork.scratchWarning(context.Background()); notice != "" {
 			writer.warning(notice)
 		}
 	}
@@ -656,10 +690,16 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip)
-	result, err := agent.Run(runCtx, agentPrompt, provider, agent.Options{
+	if hookDispatcher.HasHooks() {
+		workspaceWork.filesMayChange()
+	}
+	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	specialistRuntime.emitUnavailable(stderr)
+	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
+	preparedSession.ContextWindow = contextWindow
+	result, err := agent.Run(runCtx, sessions.FormatExecPrompt(prompt, preparedSession), provider, agent.Options{
 		MaxTurns:             resolved.MaxTurns,
-		ContextWindow:        resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider),
+		ContextWindow:        contextWindow,
 		DeferThreshold:       effectiveDeferThreshold,
 		Specialists:          specialistRuntime.specialistInfos(),
 		Skills:               pluginActivation.skillInfos(deps.skillsDir()),
@@ -684,6 +724,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		ReasoningEffort: forwardEffort,
 		Trace:           traceRecorder,
 		Cwd:             workspaceRoot,
+		WorkspaceScan:   workspaceWork.scan,
 		Images:          images,
 		Registry:        registry,
 		PermissionMode:  permissionMode,
@@ -705,7 +746,11 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		DisabledTools:           options.disabledTools,
 		OnText:                  writer.text,
 		OnReasoning:             writer.reasoning,
+		OnNotice:                writer.warning,
 		OnToolCall: func(call agent.ToolCall) {
+			if registry.Capabilities(call.Name).Effect != tools.EffectReadOnly {
+				workspaceWork.filesMayChange()
+			}
 			writer.toolCall(call, registry)
 			sessionRecorder.append(sessions.EventToolCall, map[string]any{
 				"id":        call.ID,
@@ -865,6 +910,28 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		return exitCrash
 	}
 	return exitSuccess
+}
+
+// stopExecBackgroundCommands ends the commands a run started and did not wait
+// for, as the TUI does when it quits. Nobody could list or stop them any more:
+// the session ids that name them end with this process. The answer may have
+// mentioned one, a dev server for example, so say that they are gone.
+func stopExecBackgroundCommands(stderr io.Writer, registry *tools.Registry) {
+	tool, _ := registry.Get(tools.ExecCommandToolName)
+	controller, ok := tool.(tools.ExecSessionController)
+	if !ok {
+		return
+	}
+	asked := len(controller.StopAllExecSessions())
+	// Stopping waits a moment for the commands to end. One that has not may still
+	// be writing to the workspace, so it does not count as stopped.
+	left := len(controller.ExecSessions())
+	if stopped := asked - left; stopped > 0 {
+		fmt.Fprintf(stderr, "zero: background commands still running at the end of the run, now stopped: %d\n", stopped)
+	}
+	if left > 0 {
+		fmt.Fprintf(stderr, "zero: background commands that did not stop and may still be running: %d\n", left)
+	}
 }
 
 // deferredEligibleCount returns the number of registered tools that are
@@ -1299,7 +1366,7 @@ func resolveSelectedModel(registry modelregistry.Registry, input string) (string
 	return entry.ID, notice
 }
 
-// modelContextWindow returns the resolved model's exact context window (max input
+// modelContextWindow returns the longest prompt the resolved model accepts (max input
 // tokens) from the registry, or 0 when the model isn't catalogued. Compaction call
 // sites wrap this in modelregistry.AgentContextWindow to apply a positive fallback;
 // display/report sites use the raw value so an unknown model shows no denominator.
@@ -1309,7 +1376,7 @@ func modelContextWindow(registry modelregistry.Registry, modelID string) int {
 		return 0
 	}
 	if entry, ok := registry.Resolve(trimmed); ok {
-		return entry.ContextLimits.ContextWindow
+		return entry.ContextLimits.PromptLimit()
 	}
 	return 0
 }
@@ -1331,9 +1398,9 @@ func resolveAgentContextWindow(ctx context.Context, registry modelregistry.Regis
 	return modelregistry.AgentContextWindow(0)
 }
 
-// discoveredModelContextWindow queries the provider's live model list for the
-// active model's context window. Returns 0 when the provider isn't catalogued, the
-// credential can't be resolved, discovery fails, or the model reports no window.
+// discoveredModelContextWindow asks the provider, and then the remote catalog, for
+// the active model's context window. Returns 0 when the provider isn't catalogued
+// or neither of them reports a window.
 func discoveredModelContextWindow(ctx context.Context, profile config.ProviderProfile) int {
 	descriptor, ok := providercatalog.Get(strings.TrimSpace(profile.CatalogID))
 	if !ok {
@@ -1351,63 +1418,35 @@ func discoveredModelContextWindow(ctx context.Context, profile config.ProviderPr
 	}
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	models, err := providermodeldiscovery.DiscoverCatalog(dctx, descriptor, authed, providermodeldiscovery.Options{})
-	if err != nil {
-		return 0
-	}
-	target := strings.TrimSpace(profile.Model)
-	for _, model := range models {
-		if strings.EqualFold(strings.TrimSpace(model.ID), target) && model.ContextWindow > 0 {
-			return model.ContextWindow
-		}
-	}
-	return 0
+	return providermodeldiscovery.DiscoverContextWindow(dctx, descriptor, authed, providermodeldiscovery.Options{})
 }
 
-// forwardedReasoningEffort returns the effort to send on the provider request.
-// It mirrors reasoningEffortNotice: a known model that does not support reasoning
-// yields "" (matching the "ignoring" advisory, so the request never carries an
-// unsupported parameter); a known reasoning model yields its effective level; an
-// unknown model (e.g. a custom OpenAI-compatible endpoint) forwards the requested
-// value as-is, since no support claim can be made for it.
-func forwardedReasoningEffort(registry modelregistry.Registry, modelID string, requested string) string {
-	requested = strings.TrimSpace(requested)
-	if requested == "" {
-		return ""
+// execReasoningEffort returns the effort level to send for a run, and a notice
+// when that is not the requested one. A model that is known not to have the level
+// gets its default instead when the registry has one, otherwise the nearest level,
+// or none when it has no levels. That way a level never ends a run that works
+// without it. For a model that nobody knows, the level is sent as it is.
+func execReasoningEffort(registry modelregistry.Registry, profile config.ProviderProfile, requested string) (effort string, notice string) {
+	want := modelregistry.ReasoningEffort(strings.ToLower(strings.TrimSpace(requested)))
+	model := strings.TrimSpace(profile.Model)
+	if want == "" {
+		return "", ""
 	}
-	entry, ok := registry.Get(strings.TrimSpace(modelID))
-	if !ok {
-		return requested
+	if want == modelregistry.ReasoningEffortNone {
+		return "", fmt.Sprintf("reasoning effort \"none\" sends no level, so %s uses its own default", model)
 	}
-	effective := modelregistry.EffectiveReasoningEffort(entry, modelregistry.ReasoningEffort(strings.ToLower(requested)))
-	if effective == modelregistry.ReasoningEffortNone {
-		return ""
+	levels, known := providermodeldiscovery.ReasoningEfforts(registry, profile, model, nil)
+	if !known || slices.Contains(levels, want) {
+		return string(want), ""
 	}
-	return string(effective)
-}
-
-// reasoningEffortNotice resolves the requested --reasoning-effort against the
-// selected model's supported efforts via EffectiveReasoningEffort and returns a
-// short advisory when the requested value is unsupported (and was coerced to the
-// model default).
-func reasoningEffortNotice(registry modelregistry.Registry, modelID string, requested string) string {
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return ""
+	if len(levels) == 0 {
+		return "", fmt.Sprintf("%s does not support reasoning effort; ignoring --reasoning-effort %s", model, want)
 	}
-	entry, ok := registry.Get(trimmed)
-	if !ok {
-		return ""
+	use := modelregistry.NearestReasoningEffort(levels, want)
+	if entry, ok := registry.Get(model); ok {
+		use = modelregistry.EffectiveReasoningEffort(entry, want)
 	}
-	want := modelregistry.ReasoningEffort(strings.TrimSpace(strings.ToLower(requested)))
-	effective := modelregistry.EffectiveReasoningEffort(entry, want)
-	if effective == modelregistry.ReasoningEffortNone {
-		return fmt.Sprintf("%s does not support reasoning effort; ignoring --reasoning-effort %s", entry.ID, requested)
-	}
-	if want != "" && effective != want {
-		return fmt.Sprintf("reasoning effort %q is not supported by %s; using %s instead", requested, entry.ID, effective)
-	}
-	return ""
+	return string(use), fmt.Sprintf("reasoning effort %q is not supported by %s; using %s instead", want, model, use)
 }
 
 func resolveExecRunMetadata(profile config.ProviderProfile) (execRunMetadata, error) {
@@ -1504,4 +1543,30 @@ func writeTraceSnapshot(snapshot *trace.TurnTrace, dest string, stderr io.Writer
 	}
 	defer file.Close()
 	return trace.WriteNDJSON(file, snapshot)
+}
+
+// fullAutoWarningSource names the flag that put this run into full-auto, for the
+// warning that explains why prompt-gated tools will run without approval.
+//
+// ECHOED, NOT MATCHED. This used to test the typed --permission-mode value
+// against a list of three spellings while resolveExecPermissionMode accepted
+// four, so `--permission-mode full_auto` fell through and the run was told
+// full-auto was active because `--auto high` was passed, which it was not.
+// Keeping alias acceptance and user-facing attribution in two separate tables
+// guarantees they drift again, and a warning explaining why approvals are being
+// skipped is the worst place to be wrong about what the user did.
+//
+// The order matches resolveExecPermissionMode, which consults --permission-mode
+// before --auto and the boolean flags.
+func fullAutoWarningSource(options execOptions) string {
+	if mode := strings.TrimSpace(options.permissionMode); mode != "" {
+		return "--permission-mode " + mode
+	}
+	if options.skipPermissionsUnsafe {
+		// One bool backs both spellings, so naming both is the only accurate
+		// option: pointing someone at a flag they did not type sends them looking
+		// for it.
+		return "--full-auto (or --skip-permissions-unsafe)"
+	}
+	return "--auto high"
 }

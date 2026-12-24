@@ -36,7 +36,12 @@ const compactionMainSentinel = "main"
 const (
 	defaultAnthropicCompactionModel = "claude-haiku-4-5-20251001"
 	defaultGoogleCompactionModel    = "gemini-2.5-flash-lite"
-	defaultOpenAICompactionModel    = "gpt-4.1-mini"
+
+	// OpenAI shuts gpt-4.1-mini down on 2027-01-14 and names gpt-6-luna as its
+	// replacement. On Chat Completions gpt-6-luna rejects tools unless reasoning
+	// is off. A summarization request carries no tools, so it works here, but
+	// that is not enough to make it a session default.
+	defaultOpenAICompactionModel = "gpt-6-luna"
 )
 
 // CompactionModelID returns the model that compaction summarization calls

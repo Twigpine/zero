@@ -39,10 +39,12 @@ func runContext(args []string, stdout io.Writer, stderr io.Writer, deps appDeps)
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
+	registry := newCoreRegistry(workspaceRoot)
+	matchShellToSandbox(registry, resolved.Sandbox)
 	report, err := contextreport.Build(contextreport.Options{
 		WorkspaceRoot:  workspaceRoot,
 		Provider:       resolved.Provider,
-		Registry:       newCoreRegistry(workspaceRoot),
+		Registry:       registry,
 		ContextWindow:  modelContextWindow(modelRegistry, resolved.Provider.Model),
 		DeferThreshold: resolved.Tools.DeferThreshold,
 	})
