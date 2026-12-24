@@ -13,6 +13,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,9 +176,6 @@ type TaskParameters struct {
 	Description     string
 	RunInBackground bool
 	Resume          string
-	// Model and Effort replace the specialist's own for a fresh run.
-	Model  string
-	Effort string
 	// Manifest, when non-nil, supplies the specialist definition inline instead
 	// of resolving Name against the specialist registry. It is validated before
 	// use. The swarm launcher sets this so a swarm member can run from its own
@@ -202,6 +200,10 @@ type TaskRunOptions struct {
 	// sandboxed shell in the workspace (see BuildArgsInput.MemberAutonomy). Off
 	// for Task-tool specialists.
 	MemberAutonomy bool
+	// EnabledTools and DisabledTools are the parent run's tool filters. A fresh
+	// child gets none of the tools they withhold.
+	EnabledTools  []string
+	DisabledTools []string
 	// Progress, when set, is called with each stream-json event emitted by the
 	// child process while it runs. nil is a no-op.
 	Progress func(streamjson.Event)
@@ -486,6 +488,9 @@ func (executor Executor) runFresh(ctx context.Context, params TaskParameters, op
 	if err != nil {
 		return ExecResult{}, err
 	}
+	if manifest, err = withToolFilters(manifest, options.EnabledTools, options.DisabledTools); err != nil {
+		return ExecResult{}, err
+	}
 	built, err := executor.BuildArgs(BuildArgsInput{
 		Manifest:              manifest,
 		Prompt:                params.Prompt,
@@ -520,11 +525,26 @@ func (executor Executor) freshManifest(params TaskParameters) (Manifest, error) 
 		}
 		return manifest, nil
 	}
-	manifest, err := executor.loadManifest(params.Name)
+	return executor.loadManifest(params.Name)
+}
+
+// withToolFilters takes away the tools that the parent run's filters withhold: a
+// disabled tool, and any tool missing from a non-empty allow list.
+func withToolFilters(manifest Manifest, enabled, disabled []string) (Manifest, error) {
+	if len(enabled) == 0 && len(disabled) == 0 {
+		return manifest, nil
+	}
+	resolved, err := resolvedToolAllowlist(manifest)
 	if err != nil {
 		return Manifest{}, err
 	}
-	return withModel(manifest, params.Model, params.Effort)
+	manifest.ResolvedTools = slices.DeleteFunc(resolved, func(name string) bool {
+		return slices.Contains(disabled, name) || len(enabled) > 0 && !slices.Contains(enabled, name)
+	})
+	if len(manifest.ResolvedTools) == 0 {
+		return Manifest{}, fmt.Errorf("specialist %q has no tools left under this run's --enabled-tools and --disabled-tools", manifest.Metadata.Name)
+	}
+	return manifest, nil
 }
 
 // withModel gives a specialist another model or reasoning effort, under the rules

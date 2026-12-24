@@ -6157,7 +6157,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 		if profile, ok := execprofile.Lookup(m.execProfileName); ok && profile.Orchestrate && m.orchestrateTool != nil && !runOptions.specDraft {
 			options.Registry.Register(m.orchestrateTool)
-			options.TransientSystemPrompt = strings.TrimSpace(options.TransientSystemPrompt + "\n\n" + profile.Guidance)
+			if agent.ToolVisible(m.orchestrateTool, options.PermissionMode, options.EnabledTools, options.DisabledTools) {
+				options.TransientSystemPrompt = strings.TrimSpace(options.TransientSystemPrompt + "\n\n" + profile.Guidance)
+			}
 		}
 		if goalAwareRun {
 			options.SystemPrompt = m.goalSystemPrompt(options.SystemPrompt)

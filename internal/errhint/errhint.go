@@ -125,6 +125,16 @@ func IsContextLimit(message string) bool {
 			"max_output_tokens", "max_completion_tokens", "maxoutputtokens")
 }
 
+// QuotaSpent reports whether a provider error says that the credit, the plan or a
+// spend limit is used up, which waiting a minute does not change. Gemini also names
+// the quota and the plan for a limit per minute, but then says when to try again.
+func QuotaSpent(message string) bool {
+	m := strings.ToLower(message)
+	return containsAny(m, providerMarkers...) &&
+		containsAny(m, "exceeded your current quota", "insufficient_quota", "usage limit", "spend limit", "credit balance", "insufficient balance") &&
+		!containsAny(m, "retry in", "try again in")
+}
+
 // Classify buckets err by scanning its message for known signatures. It is a
 // deliberately conservative string heuristic — the provider layer has already
 // discarded the numeric HTTP status by the time the error reaches a UI surface,

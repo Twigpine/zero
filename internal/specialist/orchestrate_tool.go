@@ -128,42 +128,49 @@ func (tool *OrchestrateTool) RunWithOptions(ctx context.Context, args map[string
 	if err != nil {
 		return taskError(err)
 	}
-	// Resolve every specialist first, so an unknown name fails before any work.
-	readOnly := map[string]bool{}
+	// Resolve every specialist once, before any work. The whole plan uses these
+	// definitions, so a file that changes meanwhile, perhaps by one of the tasks,
+	// cannot turn a task that counts as read-only into one that writes.
+	manifests, readOnly := map[string]Manifest{}, map[string]bool{}
 	for _, task := range parsed.tasks {
 		manifest, err := tool.executor.loadManifest(task.agent)
 		if err != nil {
 			return taskError(fmt.Errorf("task %q: %w", task.id, err))
 		}
-		if _, err := withModel(manifest, task.model, task.effort); err != nil {
+		if manifest, err = withModel(manifest, task.model, task.effort); err != nil {
 			return taskError(fmt.Errorf("task %q: %w", task.id, err))
 		}
-		readOnly[task.id] = manifestIsReadOnly(manifest)
+		if _, err := withToolFilters(manifest, options.EnabledTools, options.DisabledTools); err != nil {
+			return taskError(fmt.Errorf("task %q: %w", task.id, err))
+		}
+		manifests[task.id], readOnly[task.id] = manifest, manifestIsReadOnly(manifest)
+		if !readOnly[task.id] && options.JudgedPermission == tools.PermissionAllow {
+			return taskError(fmt.Errorf("task %q: the specialist %q could only read when this plan was allowed, and now it can make changes. Run the plan again to have it checked again", task.id, task.agent))
+		}
 		if task.retries > 0 && !readOnly[task.id] {
 			return taskError(fmt.Errorf("task %q: only a read-only specialist can have retries, because a second attempt would start on top of the first one's changes", task.id))
 		}
 	}
 
 	budget := &tokenBudget{limit: parsed.maxTokens}
-	outcomes := planRunner{
+	runner := planRunner{
 		plan:     parsed,
 		readOnly: func(task planTask) bool { return readOnly[task.id] },
 		budget:   budget,
 		run: func(ctx context.Context, task planTask, prompt string, progress func(streamjson.Event)) (ExecResult, error) {
-			return tool.runTask(ctx, task, prompt, !readOnly[task.id], options, progress)
+			return tool.runTask(ctx, task, manifests[task.id], prompt, !readOnly[task.id], options, progress)
 		},
-	}.execute(ctx)
-	return planResult(outcomes, budget.total())
+	}
+	return planResult(runner.execute(ctx), budget.total())
 }
 
-func (tool *OrchestrateTool) runTask(ctx context.Context, task planTask, prompt string, writes bool, options tools.RunOptions, progress func(streamjson.Event)) (ExecResult, error) {
+func (tool *OrchestrateTool) runTask(ctx context.Context, task planTask, manifest Manifest, prompt string, writes bool, options tools.RunOptions, progress func(streamjson.Event)) (ExecResult, error) {
 	report := newPlanProgress(task, options.Progress)
 	result, err := tool.executor.Run(ctx, TaskParameters{
 		Name:        task.agent,
 		Prompt:      prompt,
 		Description: task.id,
-		Model:       task.model,
-		Effort:      task.effort,
+		Manifest:    &manifest,
 	}, TaskRunOptions{
 		ToolCallID:            options.ToolCallID,
 		ParentSessionID:       options.SessionID,
@@ -175,6 +182,8 @@ func (tool *OrchestrateTool) runTask(ctx context.Context, task planTask, prompt 
 		// Edits and sandboxed commands in the workspace, which is what this session
 		// may do itself. The child has nobody to ask for more.
 		MemberAutonomy: writes,
+		EnabledTools:   options.EnabledTools,
+		DisabledTools:  options.DisabledTools,
 		Progress: func(event streamjson.Event) {
 			progress(event)
 			report.forward(event)

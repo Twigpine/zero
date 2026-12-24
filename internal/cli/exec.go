@@ -308,7 +308,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		defer closeSpecialistRuntime(stderr, specialistRuntime)
 		if execProfile.Orchestrate {
 			registry.Register(specialistRuntime.orchestrate)
-			profileGuidance = execProfile.Guidance
+			if agent.ToolVisible(specialistRuntime.orchestrate, permissionMode, options.enabledTools, options.disabledTools) {
+				profileGuidance = execProfile.Guidance
+			}
 		}
 	}
 	var mcpRuntime mcpToolRuntime

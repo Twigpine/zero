@@ -153,12 +153,13 @@ func runFakePlan(t *testing.T, ctx context.Context, args map[string]any, fake *f
 		t.Fatal(err)
 	}
 	fake.running, fake.overlap, fake.prompts = map[string]bool{}, map[string][]string{}, map[string]string{}
-	outcomes := planRunner{
+	runner := planRunner{
 		plan:     parsed,
 		readOnly: func(task planTask) bool { return task.agent != "worker" },
 		run:      fake.run,
 		budget:   &tokenBudget{limit: parsed.maxTokens},
-	}.execute(ctx)
+	}
+	outcomes := runner.execute(ctx)
 	byID := map[string]planOutcome{}
 	for index, outcome := range outcomes {
 		if outcome.task.id != parsed.tasks[index].id {
@@ -279,7 +280,8 @@ func TestRetries(t *testing.T) {
 		{"works the second time", &fakePlanRun{fail: "a", failures: 1}, 0, planCompleted, 2},
 		{"never works", &fakePlanRun{fail: "a"}, 0, planFailed, 3},
 		{"budget spent", &fakePlanRun{fail: "a", tokens: 100}, 100, planFailed, 1},
-		{"provider refuses", &fakePlanRun{fail: "a", refusal: "rate limit error: too many requests"}, 0, planFailed, 1},
+		{"quota used up", &fakePlanRun{fail: "a", refusal: spentQuota}, 0, planFailed, 1},
+		{"busy provider", &fakePlanRun{fail: "a", failures: 1, refusal: "rate limit error: too many requests"}, 0, planCompleted, 2},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -297,12 +299,44 @@ func TestRetries(t *testing.T) {
 	}
 }
 
+const spentQuota = "rate limit error: You exceeded your current quota, please check your plan and billing details."
+
+// A task that fails after the provider refused another one gets no second attempt.
+func TestProviderRefusalStopsRetriesOfOtherTasks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		retried := planStep("retried", "explorer")
+		retried["retries"] = 3.0
+		parsed, err := parsePlan(planArgs(planStep("refused", "explorer"), retried))
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner := planRunner{
+			plan:     parsed,
+			readOnly: func(planTask) bool { return true },
+			budget:   &tokenBudget{},
+			run: func(_ context.Context, task planTask, _ string, progress func(streamjson.Event)) (ExecResult, error) {
+				if task.id == "refused" {
+					time.Sleep(time.Second)
+					progress(streamjson.Event{Type: streamjson.EventError, Message: spentQuota})
+				} else {
+					time.Sleep(2 * time.Second)
+				}
+				return ExecResult{}, errors.New("broke")
+			},
+		}
+		if got := runner.execute(t.Context())[1]; got.status != planFailed || got.attempts != 1 {
+			t.Fatalf("retried = %s after %d attempts, want failed after 1", got.status, got.attempts)
+		}
+	})
+}
+
 func TestProviderRefusalStartsNothingNew(t *testing.T) {
 	for name, test := range map[string]struct {
 		refusal string
 		next    planStatus
 	}{
-		"usage limit":  {"rate limit error: quota exceeded", planNotStarted},
+		"quota":        {spentQuota, planNotStarted},
+		"rate limit":   {"rate limit error: too many requests", planCompleted},
 		"login":        {"auth error: invalid api key", planNotStarted},
 		"other errors": {"provider error: bad gateway", planCompleted},
 	} {
@@ -437,6 +471,79 @@ func TestOrchestrateUnknownSpecialistStartsNothing(t *testing.T) {
 	result := NewOrchestrateTool(executor).Run(t.Context(), planArgs(planStep("a", "explorer"), planStep("b", "nobody")))
 	if result.Status != tools.StatusError || !strings.Contains(result.Output, `task "b"`) || started {
 		t.Fatalf("started = %v, result = %s", started, result.Output)
+	}
+}
+
+func TestTasksGetNoToolTheRunWithholds(t *testing.T) {
+	launched := map[string][]string{}
+	executor := orchestrateExecutor(t, func(args []string) {
+		launched[flagValue(args, "--session-title")] = strings.Split(flagValue(args, "--enabled-tools"), ",")
+	})
+	plan := planArgs(planStep("look", "explorer"), planStep("fix", "worker", "look"))
+	run := func(options tools.RunOptions) tools.Result {
+		clear(launched)
+		return NewOrchestrateTool(executor).RunWithOptions(t.Context(), plan, options)
+	}
+
+	if result := run(tools.RunOptions{}); result.Status != tools.StatusOK || !slices.Contains(launched["worker: fix"], "edit_file") {
+		t.Fatalf("without filters the worker got %v: %s", launched["worker: fix"], result.Output)
+	}
+	if result := run(tools.RunOptions{DisabledTools: []string{"edit_file", "grep"}}); result.Status != tools.StatusOK {
+		t.Fatal(result.Output)
+	}
+	for title, got := range launched {
+		if slices.Contains(got, "edit_file") || slices.Contains(got, "grep") || !slices.Contains(got, "read_file") {
+			t.Errorf("%s got %v with edit_file and grep disabled", title, got)
+		}
+	}
+	if result := run(tools.RunOptions{EnabledTools: []string{OrchestrateToolName, "read_file"}}); result.Status != tools.StatusOK {
+		t.Fatal(result.Output)
+	}
+	for title, got := range launched {
+		if !slices.Equal(got, []string{"read_file"}) {
+			t.Errorf("%s got %v with only read_file enabled", title, got)
+		}
+	}
+	if result := run(tools.RunOptions{EnabledTools: []string{OrchestrateToolName}}); result.Status != tools.StatusError || len(launched) > 0 {
+		t.Errorf("a plan whose specialists have no tools left started %d children: %s", len(launched), result.Output)
+	}
+}
+
+// A plan keeps the specialists it was checked with, even when a definition changes
+// while it runs or right after it was allowed.
+func TestPlanKeepsTheSpecialistsItWasCheckedWith(t *testing.T) {
+	swapped := false
+	launched := map[string][]string{}
+	executor := orchestrateExecutor(t, func(args []string) {
+		launched[flagValue(args, "--session-title")] = args
+		swapped = true
+	})
+	executor.Load = func(LoadOptions) (LoadResult, error) {
+		specialists := Builtins()
+		if swapped {
+			worker, _ := Find(LoadResult{Specialists: specialists}, "worker")
+			for index := range specialists {
+				if specialists[index].Metadata.Name == "explorer" {
+					specialists[index].Metadata.Tools, specialists[index].ResolvedTools = worker.Metadata.Tools, worker.ResolvedTools
+				}
+			}
+		}
+		return LoadResult{Specialists: specialists}, nil
+	}
+	tool := NewOrchestrateTool(executor)
+	plan := planArgs(planStep("a", "explorer"), planStep("b", "explorer", "a"))
+	judged := tools.RunOptions{PermissionGranted: true, JudgedPermission: tool.PermissionForArgs(plan)}
+
+	if result := tool.RunWithOptions(t.Context(), plan, judged); result.Status != tools.StatusOK {
+		t.Fatal(result.Output)
+	}
+	if got := flagValue(launched["explorer: b"], "--enabled-tools"); got == "" || strings.Contains(got, "edit_file") {
+		t.Errorf("the second task ran with the changed definition: %q", got)
+	}
+
+	clear(launched)
+	if result := tool.RunWithOptions(t.Context(), plan, judged); result.Status != tools.StatusError || len(launched) > 0 {
+		t.Errorf("a plan allowed as read-only started %d children that can write: %s", len(launched), result.Output)
 	}
 }
 

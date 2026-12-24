@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/streamjson"
@@ -31,8 +32,8 @@ type planOutcome struct {
 	sessionID string
 	output    string
 	attempts  int
-	// refused means the provider turned the task away for its login or a usage
-	// limit. The other tasks would meet the same answer.
+	// refused means the provider turned the task away for its login or because the
+	// quota is used up. The other tasks would meet the same answer.
 	refused bool
 }
 
@@ -69,11 +70,14 @@ type planRunner struct {
 	readOnly func(planTask) bool
 	run      func(ctx context.Context, task planTask, prompt string, progress func(streamjson.Event)) (ExecResult, error)
 	budget   *tokenBudget
+	// refused is set once the provider refused a task. Running tasks then finish
+	// without another attempt.
+	refused atomic.Bool
 }
 
 // execute runs every task that can run and returns one outcome per task, in plan
 // order. A failed task stops only the tasks that depend on it.
-func (r planRunner) execute(ctx context.Context) []planOutcome {
+func (r *planRunner) execute(ctx context.Context) []planOutcome {
 	outcomes := make([]planOutcome, len(r.plan.tasks))
 	indexOf := map[string]int{}
 	for index, task := range r.plan.tasks {
@@ -144,18 +148,21 @@ func (r planRunner) execute(ctx context.Context) []planOutcome {
 }
 
 // runTask runs a task until it completes or has no attempt left. A retry starts a
-// new child, so it needs the same go-ahead from the budget as a new task.
-func (r planRunner) runTask(ctx context.Context, task planTask, prompt string) planOutcome {
+// new child, so whatever stops new tasks stops it too.
+func (r *planRunner) runTask(ctx context.Context, task planTask, prompt string) planOutcome {
 	for attempt := 1; ; attempt++ {
 		outcome := r.attempt(ctx, task, prompt)
 		outcome.attempts = attempt
-		if outcome.status == planCompleted || outcome.refused || attempt > task.retries || ctx.Err() != nil || r.budget.exhausted() {
+		if outcome.refused {
+			r.refused.Store(true)
+		}
+		if outcome.status == planCompleted || r.refused.Load() || attempt > task.retries || ctx.Err() != nil || r.budget.exhausted() {
 			return outcome
 		}
 	}
 }
 
-func (r planRunner) attempt(ctx context.Context, task planTask, prompt string) planOutcome {
+func (r *planRunner) attempt(ctx context.Context, task planTask, prompt string) planOutcome {
 	outcome := planOutcome{task: task, status: planFailed}
 	refused := false
 	result, err := r.run(ctx, task, prompt, func(event streamjson.Event) {
@@ -163,10 +170,7 @@ func (r planRunner) attempt(ctx context.Context, task planTask, prompt string) p
 		case streamjson.EventUsage:
 			r.budget.spend(SummarizeStream([]streamjson.Event{event}, 0).Usage.TotalTokens)
 		case streamjson.EventError:
-			switch errhint.Classify(errors.New(event.Message)) {
-			case errhint.Auth, errhint.RateLimit, errhint.LocalRPM:
-				refused = true
-			}
+			refused = refused || errhint.Classify(errors.New(event.Message)) == errhint.Auth || errhint.QuotaSpent(event.Message)
 		}
 	})
 	outcome.sessionID = result.SessionID
@@ -183,7 +187,7 @@ func (r planRunner) attempt(ctx context.Context, task planTask, prompt string) p
 }
 
 // skipBlocked marks every task behind a failed or skipped one.
-func (r planRunner) skipBlocked(outcomes []planOutcome, started []bool, indexOf map[string]int) {
+func (r *planRunner) skipBlocked(outcomes []planOutcome, started []bool, indexOf map[string]int) {
 	for changed := true; changed; {
 		changed = false
 		for index, task := range r.plan.tasks {

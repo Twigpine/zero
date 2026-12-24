@@ -150,10 +150,14 @@ task is passed to the tasks that depend on it.
   accept what a specialist file accepts.
 - `retries` lets a read-only task run up to 3 more times after a failure. A task
   that can make changes is not repeated.
-- When the provider refuses a task because of its login or a usage limit, running
-  tasks finish and no new one starts.
+- When the provider refuses a task because of its login or because the quota is
+  used up, running tasks finish and no new task or attempt starts.
+- A plan reads the specialist files once, when it starts.
 - When a task fails, the tasks that depend on it are skipped and the others go
   on. A plan that did not complete every task is reported as an error.
+
+Tasks do not get a tool that `--disabled-tools` or `--enabled-tools` withholds
+from the run.
 
 A plan with only read-only specialists runs without asking. Tasks that can make
 changes get what the session itself has inside the sandbox: they edit files in
