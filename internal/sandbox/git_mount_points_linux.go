@@ -19,10 +19,13 @@ import (
 //
 // gitMountPoint removes them after the command. Removing a directory also drops
 // the mounts that other sandboxes have on it, and with them the write protection.
-// So every sandbox holds a shared lock on the root while it runs, and only the
-// one that can get the lock for itself removes something.
+// So every sandbox holds a shared lock on the folder of .git while it runs, and
+// only the one that can get the lock for itself removes something. The lock is on
+// the folder and not on a file of Zero, because sandboxes of other users and with
+// another home must see it too.
 type gitMountPoint struct {
-	root        *os.File
+	parent      *os.File
+	git         string // name in parent
 	removeGit   bool
 	removeHooks bool
 }
@@ -53,20 +56,32 @@ func holdGitMountPoints(profile PermissionProfile, wait time.Duration) (held []g
 		if !missingOrEmptyDir(hooks) && !missingOrEmptyDir(config) {
 			continue
 		}
-		dir, openErr := os.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		// Behind a link the directories belong to another folder, and a sandbox
+		// there must see the lock.
+		if resolved, linkErr := filepath.EvalSymlinks(git); linkErr == nil {
+			git = resolved
+			hooks = filepath.Join(git, "hooks")
+		}
+		dir, openErr := os.OpenFile(filepath.Dir(git), os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if os.IsNotExist(openErr) {
+			continue // the plan leaves this root out as well
+		}
 		if openErr != nil {
-			continue
+			return held, fmt.Errorf("lock the folder of %s: %w", git, openErr)
 		}
 		if lockErr := lockShared(dir, wait); lockErr != nil {
 			_ = dir.Close()
-			if errors.Is(lockErr, unix.EWOULDBLOCK) {
-				return held, fmt.Errorf("another process keeps %s locked", path)
+			if errors.Is(lockErr, unix.EOPNOTSUPP) || errors.Is(lockErr, unix.ENOSYS) {
+				continue // no locks on this file system, so nobody removes anything
 			}
-			continue // no locks on this file system, so nobody removes anything
+			if errors.Is(lockErr, unix.EWOULDBLOCK) {
+				lockErr = errors.New("another process keeps it locked")
+			}
+			return held, fmt.Errorf("lock the folder of %s: %w", git, lockErr)
 		}
 		// What an interrupted run left behind counts as missing.
 		leftover := missing(git) || onlyMountPoints(git)
-		held = append(held, gitMountPoint{root: dir, removeGit: leftover, removeHooks: leftover || missing(hooks)})
+		held = append(held, gitMountPoint{parent: dir, git: filepath.Base(git), removeGit: leftover, removeHooks: leftover || missing(hooks)})
 	}
 	return held, nil
 }
@@ -74,16 +89,16 @@ func holdGitMountPoints(profile PermissionProfile, wait time.Duration) (held []g
 // releaseGitMountPoints only ever removes empty directories.
 func releaseGitMountPoints(held []gitMountPoint) {
 	for _, point := range held {
-		if err := unix.Flock(int(point.root.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+		if err := unix.Flock(int(point.parent.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
 			point.remove()
 		}
-		_ = point.root.Close()
+		_ = point.parent.Close()
 	}
 }
 
 func (point gitMountPoint) remove() {
-	root := int(point.root.Fd())
-	git, err := unix.Openat(root, ".git", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parent := int(point.parent.Fd())
+	git, err := unix.Openat(parent, point.git, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return
 	}
@@ -94,7 +109,7 @@ func (point gitMountPoint) remove() {
 		_ = unix.Unlinkat(git, "hooks", unix.AT_REMOVEDIR)
 	}
 	if point.removeGit {
-		_ = unix.Unlinkat(root, ".git", unix.AT_REMOVEDIR)
+		_ = unix.Unlinkat(parent, point.git, unix.AT_REMOVEDIR)
 	}
 }
 

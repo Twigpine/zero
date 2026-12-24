@@ -112,6 +112,51 @@ func TestGitMountPointsStayForAnotherSandbox(t *testing.T) {
 	}
 }
 
+// A linked .git is the .git of another folder, where a sandbox can run as well.
+func TestGitMountPointsBehindALink(t *testing.T) {
+	dir := t.TempDir()
+	makeTree(t, dir, "real/.git/config", "linked/")
+	if err := os.Symlink(filepath.Join(dir, "real", ".git"), filepath.Join(dir, "linked", ".git")); err != nil {
+		t.Fatal(err)
+	}
+	hold := func(name string) []gitMountPoint {
+		held, err := holdGitMountPoints(gitMountPointProfile(filepath.Join(dir, name)), time.Second)
+		if err != nil || len(held) != 1 {
+			t.Fatalf("held = %v, error = %v", held, err)
+		}
+		return held
+	}
+	hooks := filepath.Join(dir, "real", ".git", "hooks")
+	real := hold("real")
+	makeTree(t, dir, "real/.git/hooks/")
+	linked := hold("linked")
+	releaseGitMountPoints(real)
+	if missing(hooks) {
+		t.Fatal("hooks was removed while the other sandbox runs")
+	}
+	releaseGitMountPoints(linked)
+
+	linked = hold("linked")
+	releaseGitMountPoints(linked)
+	if got, want := treeOf(t, dir), []string{"linked/", "linked/.git", "real/", "real/.git/", "real/.git/config", "real/.git/hooks/"}; !slices.Equal(got, want) {
+		t.Errorf("left %q, want %q", got, want)
+	}
+}
+
+func TestGitMountPointsNeedAReadableFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open every folder")
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o333); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0o755)
+	if held, err := holdGitMountPoints(gitMountPointProfile(root), time.Second); err == nil {
+		t.Fatalf("held = %v, want an error", held)
+	}
+}
+
 // Without the lock, another sandbox could take the write protection away.
 func TestGitMountPointsNeedTheLock(t *testing.T) {
 	root := t.TempDir()
