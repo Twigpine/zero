@@ -18,6 +18,7 @@ const (
 	overloaded  = `{"error":{"code":503,"message":"refused","status":"UNAVAILABLE"}}`
 	minuteLimit = `{"error":{"code":429,"message":"refused","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]}]}}`
 	dayLimit    = `{"error":{"code":429,"message":"refused","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}`
+	dayEscaped  = `{"error":{"code":429,"message":"refused","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPer\u0044ayPerProjectPerModel-FreeTier"}]}]}}`
 )
 
 // streamTurns answers the n-th request with the n-th list of payloads, and every later
@@ -60,8 +61,8 @@ func TestStreamWaitsWhenTheServerRefusesInsideTheStream(t *testing.T) {
 			}
 			// It gives up after as many requests as for the HTTP status, also when the
 			// server uses both ways.
-			for _, next := range [][]string{refused, nil} {
-				collected, requests = streamTurns(t, refused, next)
+			for _, turns := range [][][]string{{refused}, {refused, nil}, {nil, refused}, {nil, nil, nil, nil, nil, refused}} {
+				collected, requests = streamTurns(t, turns...)
 				if collected.Error != "rate limit error: refused" || requests != 6 {
 					t.Errorf("error = %q after %d requests, want a rate limit after 6", collected.Error, requests)
 				}
@@ -78,6 +79,7 @@ func TestStreamIsNotRepeatedAfterAnError(t *testing.T) {
 		"after a dropped tool call": {`{"candidates":[{"content":{"parts":[{"functionCall":{}}]}}]}`, overloaded},
 		"after a top-level call":    {`{"functionCalls":[{"name":"grep","args":{}}]}`, overloaded},
 		"limit per day":             {dayLimit},
+		"limit per day, escaped":    {dayEscaped},
 		"internal error":            {`{"error":{"code":500,"message":"refused","status":"INTERNAL"}}`},
 		"without a code":            {`{"error":{"message":"refused"}}`},
 	} {

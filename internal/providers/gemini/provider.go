@@ -123,8 +123,8 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		providerio.RetryRefused(ctx, events, func(attempts int) *zeroruntime.StreamEvent {
-			return provider.stream(ctx, body, attempts, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return provider.stream(ctx, body, events)
 		})
 	}()
 	return events, nil
@@ -132,7 +132,7 @@ func (provider *Provider) StreamCompletion(
 
 // stream sends the request and passes the answer on. It returns the error of a
 // request that the server refused inside the stream, see providerio.RetryRefused.
-func (provider *Provider) stream(ctx context.Context, body []byte, attempts int, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
+func (provider *Provider) stream(ctx context.Context, body []byte, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
 	// the request, which unblocks the SSE reader goroutine.
 	streamCtx, cancelStream := context.WithCancel(ctx)
@@ -153,7 +153,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, attempts int,
 			if provider.userAgent != "" {
 				request.Header.Set("User-Agent", provider.userAgent)
 			}
-		}, attempts)
+		}, 0)
 	if err != nil {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error()), NotSent: providerio.NotSent(err)})
 		return nil

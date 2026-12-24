@@ -181,7 +181,10 @@ func SendWithRetry(
 	// pre-send retries shortened the status window and started its backoff at a
 	// later rung. Neither kind of failure now consumes or advances the other.
 	preSendAttempts := 0
-	statusAttempts := 0
+	statusAttempts, shared := ctx.Value(refusalsKey{}).(*int)
+	if !shared {
+		statusAttempts = new(int)
+	}
 	for {
 		// Per attempt: only a redirect entered by THIS attempt can make its own
 		// transport error unsafe to replay.
@@ -262,14 +265,14 @@ func SendWithRetry(
 		preSendAttempts = 0
 
 		if ShouldRetryStatus(response.StatusCode) && !quotaSpent(url, response) {
-			statusAttempts++
-			if statusAttempts < maxAttempts {
+			*statusAttempts++
+			if *statusAttempts < maxAttempts {
 				if r := trace.FromContext(ctx); r != nil {
 					r.Counter(trace.CounterRetryCount, 1)
 				}
 				wait := RetryAfter(response)
 				_ = response.Body.Close()
-				if Backoff(ctx, statusAttempts, wait) {
+				if Backoff(ctx, *statusAttempts, wait) {
 					continue
 				}
 				// Backoff aborted: the only reason it returns false is ctx cancellation.
@@ -525,6 +528,9 @@ func quotaSpent(endpoint string, response *http.Response) bool {
 	}
 }
 
+// refusalsKey is the context key for the number of refusals that RetryRefused counts.
+type refusalsKey struct{}
+
 // RetryRefused runs one streaming request. A server can accept a request with status
 // 200 and only then say inside the stream that it is overloaded or that a rate limit
 // is reached. send returns the error event of such a refusal instead of passing it on,
@@ -532,15 +538,18 @@ func quotaSpent(endpoint string, response *http.Response) bool {
 // returns nil, the stream is over. It must return nil as soon as any part of an answer
 // arrived, because the user has seen it and the server charges for it.
 //
-// attempts is how often send may try to get a response. Every refusal inside a stream
-// leaves one less, so that both kinds of refusal together stay bounded.
-func RetryRefused(ctx context.Context, events chan<- zeroruntime.StreamEvent, send func(attempts int) *zeroruntime.StreamEvent) {
-	for attempt := 1; ; attempt++ {
-		refusal := send(defaultMaxRetryAttempts - attempt + 1)
+// send must pass its context to SendWithRetry, which counts the refusals by status in
+// it, so that both kinds share one limit and one schedule.
+func RetryRefused(ctx context.Context, events chan<- zeroruntime.StreamEvent, send func(context.Context) *zeroruntime.StreamEvent) {
+	refusals := 0
+	counting := context.WithValue(ctx, refusalsKey{}, &refusals)
+	for {
+		refusal := send(counting)
 		if refusal == nil {
 			return
 		}
-		if attempt == defaultMaxRetryAttempts || !Backoff(ctx, attempt, 0) {
+		refusals++
+		if refusals >= defaultMaxRetryAttempts || !Backoff(ctx, refusals, 0) {
 			SendEvent(ctx, events, *refusal)
 			return
 		}

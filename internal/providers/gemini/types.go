@@ -1,8 +1,8 @@
 package gemini
 
 import (
-	"bytes"
 	"encoding/json"
+	"strings"
 )
 
 type generateContentRequest struct {
@@ -124,5 +124,19 @@ type apiError struct {
 // change that. A limit per minute has the same code and status, and only the quotaId
 // tells them apart, for example GenerateRequestsPerDayPerProjectPerModel.
 func (e *apiError) dailyQuotaSpent() bool {
-	return bytes.Contains(e.Details, []byte("PerDay"))
+	var details []struct {
+		Violations []struct {
+			QuotaID string `json:"quotaId"`
+		} `json:"violations"`
+	}
+	// Details of another shape are skipped, the others are still read.
+	_ = json.Unmarshal(e.Details, &details)
+	for _, detail := range details {
+		for _, violation := range detail.Violations {
+			if strings.Contains(violation.QuotaID, "PerDay") {
+				return true
+			}
+		}
+	}
+	return false
 }

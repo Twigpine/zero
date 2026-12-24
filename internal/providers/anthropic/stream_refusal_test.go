@@ -61,8 +61,8 @@ func TestStreamWaitsWhenTheServerRefusesInsideTheStream(t *testing.T) {
 			}
 			// It gives up after as many requests as for the HTTP status, also when the
 			// server uses both ways.
-			for _, next := range [][]string{refused, nil} {
-				collected, requests = streamTurns(t, refused, next)
+			for _, turns := range [][][]string{{refused}, {refused, nil}, {nil, refused}, {nil, nil, nil, nil, nil, refused}} {
+				collected, requests = streamTurns(t, turns...)
 				if collected.Error != "rate limit error: refused" || requests != 6 {
 					t.Errorf("error = %q after %d requests, want a rate limit after 6", collected.Error, requests)
 				}
