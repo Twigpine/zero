@@ -93,6 +93,8 @@ func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
 		"ssh host <<'EOF'\nuptime\nEOF",
 		"python3 <<< 'print(1)'",
 		"python3 < script.py",
+		"python3 < /dev/tty < script.py", // the last one counts
+		"cat x.py | python3 < /dev/stdin",
 		"< script.py python3",
 		"mysql < dump.sql",
 		"sqlite3 app.db < schema.sql",
@@ -106,6 +108,7 @@ func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
 		"cat x.js | mongosh",
 		"cat x.js | mongo",
 		`cat x.py | "$VENV/bin/python" -`,
+		"cat x.py | $SUDO python3",
 		// The pipe ends the line before.
 		"cat x.py |\npython3",
 		"cat x.py \\\n  | python3",
@@ -145,6 +148,9 @@ func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 		{"cat x.py | (python3); python3", "python3"},
 		{`cat x.py | python3; "$VENV/bin/python3"`, "python3"},
 		{"$SUDO python3", "python3"},
+		{"cat x.py | python3; $SUDO python3", "python3"},
+		{"cat x.py | python3; $SUDO -u root python3", "python3"},
+		{`cat x.py | python3; pyth"on3"`, "python3"},
 		{"cat x.py | echo $(python3)", "python3"},
 		{"echo $(true\npython3) < x.py", "python3"},
 		{"bash -c python", "python"},
@@ -152,6 +158,10 @@ func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 		{"mysql > out.txt", "mysql"},
 		{"python3 3< x.py", "python3"},
 		{"python3 < /dev/tty", "python3"},
+		{"python3 < /dev/stdin", "python3"},
+		{"python3 < x.py < /dev/tty", "python3"},
+		{"cat x.py | python3 < /dev/tty", "python3"},
+		{"cat x.py | (python3 < /dev/tty)", "python3"},
 		{"sqlite3 app.db", "sqlite3"},
 		{"ssh host", "ssh"},
 		// Input does not help a program that takes keys from the terminal.

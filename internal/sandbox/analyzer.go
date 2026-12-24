@@ -173,8 +173,8 @@ func inputGiven(command, program string) bool {
 		syntax.Walk(node, func(child syntax.Node) bool {
 			switch typed := child.(type) {
 			case *syntax.Stmt:
-				if !hasInput && redirectsInput(typed) {
-					walk(typed, true)
+				if redirected := redirectedInput(typed, hasInput); redirected != hasInput {
+					walk(typed, redirected)
 					return false
 				}
 			case *syntax.BinaryCmd:
@@ -189,13 +189,18 @@ func inputGiven(command, program string) bool {
 					return false
 				}
 			case *syntax.CallExpr:
-				fields := make([]string, 0, len(typed.Args))
+				// The guard finds a program in the text as written, where $SUDO counts
+				// as sudo, or in the words without their quotes. Look for both.
+				written, words := make([]string, 0, len(typed.Args)), make([]string, 0, len(typed.Args))
 				for _, word := range typed.Args {
-					fields = append(fields, wordText(word))
+					written = append(written, command[word.Pos().Offset():word.End().Offset()])
+					words = append(words, wordText(word))
 				}
-				if firstProgram(fields) == program && !hasNonInteractiveFlag(program, fields) {
-					given = given || hasInput
-					waiting = waiting || !hasInput
+				for _, fields := range [][]string{written, words} {
+					if firstProgram(fields) == program && !hasNonInteractiveFlag(program, fields) {
+						given = given || hasInput
+						waiting = waiting || !hasInput
+					}
 				}
 			}
 			return true
@@ -205,21 +210,28 @@ func inputGiven(command, program string) bool {
 	return given && !waiting
 }
 
-// redirectsInput reports whether stmt itself has a file, a heredoc or a
-// here-string as its standard input. The terminal is no such input.
-func redirectsInput(stmt *syntax.Stmt) bool {
+// redirectedInput reports whether stmt still has input, or has it now, after its
+// own redirections. The last one of standard input counts. The terminal is no input.
+func redirectedInput(stmt *syntax.Stmt, hasInput bool) bool {
 	for _, redirect := range stmt.Redirs {
 		if redirect.N != nil && redirect.N.Value != "0" {
 			continue
 		}
 		switch redirect.Op {
-		case syntax.RdrIn, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
-			if wordText(redirect.Word) != "/dev/tty" {
-				return true
+		case syntax.RdrIn:
+			switch wordText(redirect.Word) {
+			case "/dev/tty":
+				hasInput = false
+			case "/dev/stdin", "/dev/fd/0":
+				// This is the input it already has.
+			default:
+				hasInput = true
 			}
+		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			hasInput = true
 		}
 	}
-	return false
+	return hasInput
 }
 
 // isLiteralWord reports whether every part of word is a static literal (bare or
