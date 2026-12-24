@@ -44,7 +44,7 @@ func openLockFileAt(root, relative, displayPath string) (_ *os.File, resultErr e
 	// Darwin can transiently return ENOENT when many callers race to create the
 	// same O_NOFOLLOW entry. The bound parent handle cannot be redirected, so a
 	// bounded retry preserves first-use contention without weakening no-follow.
-	for attempt := 0; attempt < 10; attempt++ {
+	for range 10 {
 		fd, err = unix.Openat(parentFD, name, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 		if !errors.Is(err, unix.ENOENT) {
 			break

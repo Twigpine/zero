@@ -1181,7 +1181,7 @@ func TestOpenCodeSessionHeaderConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(session string) {
 			defer wg.Done()
-			for i := 0; i < 5; i++ {
+			for i := range 5 {
 				stream, err := provider.StreamCompletion(context.Background(), zeroruntime.CompletionRequest{
 					Messages:       []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: fmt.Sprintf("req-%s-%d", session, i)}},
 					PromptCacheKey: session,

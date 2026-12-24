@@ -19,7 +19,7 @@ func (tool outcomeErrorTool) Run(context.Context, map[string]any) Result {
 func TestRegistryFinalizesSeparateModelHumanAndArtifactViews(t *testing.T) {
 	setTestTempDir(t)
 	lines := []string{"output:"}
-	for index := 0; index < 24; index++ {
+	for range 24 {
 		lines = append(lines, "ok  \texample.test/package\t0.01s")
 	}
 	lines = append(lines, "exit_code: 0")

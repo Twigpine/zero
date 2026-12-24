@@ -433,7 +433,7 @@ func TestRunDetailsFileMouseBlockedBehindHigherPriorityOverlays(t *testing.T) {
 		}
 
 		// First and second clicks at the shared coordinate must neither select the file nor open fileView.
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			var cmd tea.Cmd
 			updated, cmd = m.Update(clickMsg)
 			m = updated.(model)
@@ -476,7 +476,7 @@ func TestRunDetailsFileMouseBlockedBehindHigherPriorityOverlays(t *testing.T) {
 			t.Fatalf("runDetailsFileAtMouse must reject clicks behind leader help, got ok=%v path=%q", ok, path)
 		}
 
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			var cmd tea.Cmd
 			updated, cmd = m.Update(clickMsg)
 			m = updated.(model)

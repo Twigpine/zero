@@ -572,7 +572,7 @@ func TestSplitRedactionDoesNotIndexEverySourceByte(t *testing.T) {
 // unrelated goroutine can only ever add to the figure.
 func redactAllocBytes(value string) int64 {
 	smallest := int64(-1)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)

@@ -137,7 +137,7 @@ func TestCreateTempIsExclusiveAndUnpredictable(t *testing.T) {
 	defer handle.Close()
 
 	seen := map[string]bool{}
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		file, name, err := CreateTemp(handle, relative, "note", ".tmp")
 		if err != nil {
 			t.Fatal(err)

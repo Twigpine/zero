@@ -522,7 +522,7 @@ func compactSplitSeparators(value string) (string, []int) {
 		r, width := utf8.DecodeRuneInString(value[offset:])
 		if !splitSecretSeparator(r) {
 			builder.WriteString(value[offset : offset+width])
-			for i := 0; i < width; i++ {
+			for i := range width {
 				offsets = append(offsets, offset+i)
 			}
 		}

@@ -10,7 +10,7 @@ import (
 
 func TestTranscriptBodyHeightCacheGrowsBeyondInitialCap(t *testing.T) {
 	cache := newTranscriptBodyHeightCache(4)
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		key := fmt.Sprintf("row-%d", i)
 		cache.set(key, i)
 		if _, ok := cache.get(key); !ok {
@@ -27,7 +27,7 @@ func TestTranscriptBodyHeightCacheGrowsBeyondInitialCap(t *testing.T) {
 
 func TestTranscriptBodyHeightCacheEvictsAtHardCap(t *testing.T) {
 	cache := newTranscriptBodyHeightCache(4)
-	for i := 0; i < transcriptBodyHeightCacheHardCap*2+8; i++ {
+	for i := range transcriptBodyHeightCacheHardCap*2 + 8 {
 		cache.set(fmt.Sprintf("row-%d", i), i)
 	}
 	if cache.maxEntries != transcriptBodyHeightCacheHardCap {
@@ -48,7 +48,7 @@ func TestTranscriptBodyHeightCacheEvictsAtHardCap(t *testing.T) {
 
 func TestTranscriptBodyHeightCacheResetShrinksCeiling(t *testing.T) {
 	cache := newTranscriptBodyHeightCache(4)
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		cache.set(fmt.Sprintf("row-%d", i), i)
 	}
 	cache.reset()
@@ -67,7 +67,7 @@ func TestTranscriptBodyRenderCacheGrowsBeyondInitialCap(t *testing.T) {
 			return value, []transcriptSelectableLine{{bodyY: 0, text: value}}
 		}
 	}
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		key := fmt.Sprintf("row-%d", i)
 		want := fmt.Sprintf("rendered %d", i)
 		got, _ := cache.render(key, true, 0, build(want))
@@ -88,7 +88,7 @@ func TestTranscriptBodyRenderCacheGrowsBeyondInitialCap(t *testing.T) {
 
 func TestTranscriptBodyRenderCacheResetRestoresDefaults(t *testing.T) {
 	cache := newTranscriptBodyRenderCache(4, 512)
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		key := fmt.Sprintf("row-%d", i)
 		cache.render(key, true, 0, func() (string, []transcriptSelectableLine) {
 			return strings.Repeat("x", 32), nil
@@ -124,7 +124,7 @@ func TestStreamingTailFramesHitCachesPastStaticCaps(t *testing.T) {
 	m := transcriptViewTestModel()
 	m.altScreen = true
 	m.height = 40
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		m.transcript = append(m.transcript,
 			transcriptRow{kind: rowUser, text: fmt.Sprintf("question %d", i), runID: i},
 			transcriptRow{kind: rowAssistant, text: strings.Repeat("answer ", 60), final: true, runID: i},
@@ -145,7 +145,7 @@ func TestStreamingTailFramesHitCachesPastStaticCaps(t *testing.T) {
 	// content-addressed key — so the row count, not the row cost, drives the
 	// caches past their static caps.
 	const tailRows = defaultTranscriptBodyHeightCacheMaxEntries + 256
-	for i := 0; i < tailRows; i++ {
+	for i := range tailRows {
 		m.transcript = append(m.transcript,
 			transcriptRow{kind: rowReasoning, text: fmt.Sprintf("thinking step %d", i), runID: runID},
 		)

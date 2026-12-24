@@ -137,7 +137,7 @@ func TestConcurrencyCapAndQueueDrains(t *testing.T) {
 	l.gate = gate
 	sw := newSwarmFor(t, l) // MaxTeamSize 2
 	pol := Policy{Model: "m"}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sw.Spawn(pol, "team", "teammate", "task", ""); err != nil {
 			t.Fatalf("Spawn %d: %v", i, err)
 		}
@@ -242,7 +242,7 @@ func TestCloseDoesNotLaunchQueuedMembers(t *testing.T) {
 	sw := newSwarmFor(t, l)
 
 	var ids []string
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		id, err := sw.Spawn(Policy{}, "team", "teammate", "task", "")
 		if err != nil {
 			t.Fatalf("Spawn %d: %v", i, err)
@@ -326,14 +326,14 @@ func TestCloseWaitsForMemberWatchers(t *testing.T) {
 	const callers = 3
 	closing := make(chan struct{}, callers)
 	closed := make(chan struct{}, callers)
-	for i := 0; i < callers; i++ {
+	for range callers {
 		go func() {
 			closing <- struct{}{}
 			sw.Close()
 			closed <- struct{}{}
 		}()
 	}
-	for i := 0; i < callers; i++ {
+	for range callers {
 		<-closing
 	}
 	select {
@@ -342,7 +342,7 @@ func TestCloseWaitsForMemberWatchers(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)
-	for i := 0; i < callers; i++ {
+	for range callers {
 		select {
 		case <-closed:
 		case <-time.After(3 * time.Second):
@@ -1378,7 +1378,7 @@ func TestCloseRacesLifecycleAdmission(t *testing.T) {
 	}, spawns)
 	var callers sync.WaitGroup
 	callers.Add(spawns)
-	for i := 0; i < spawns; i++ {
+	for range spawns {
 		go func() {
 			defer callers.Done()
 			<-start

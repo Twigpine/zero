@@ -100,7 +100,7 @@ func TestDiffViewerKeepsLineNumbersAfterCollapsedContext(t *testing.T) {
 
 func TestDiffViewerSyntheticContextHasNoSourceIndex(t *testing.T) {
 	raw := make([]string, 0, diffViewerContextLines*2+2)
-	for index := 0; index < diffViewerContextLines*2+2; index++ {
+	for range diffViewerContextLines*2 + 2 {
 		raw = append(raw, " context")
 	}
 	for _, line := range compactDiffViewerContext(raw) {
@@ -372,11 +372,11 @@ func TestDiffViewerHighlightBudgetSpansHunks(t *testing.T) {
 		"+++ b/example.go",
 		fmt.Sprintf("@@ -1,%d +1,%d @@", hunkLines, hunkLines),
 	}
-	for i := 0; i < hunkLines; i++ {
+	for range hunkLines {
 		rawLines = append(rawLines, " context")
 	}
 	rawLines = append(rawLines, fmt.Sprintf("@@ -6000,%d +6000,%d @@", hunkLines, hunkLines))
-	for i := 0; i < hunkLines; i++ {
+	for range hunkLines {
 		rawLines = append(rawLines, " context")
 	}
 	if highlighted := highlightedDiffLines(rawLines, diffCardMetadata(strings.Join(rawLines, "\n"))); highlighted != nil {

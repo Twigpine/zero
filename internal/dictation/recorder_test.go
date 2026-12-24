@@ -356,7 +356,7 @@ func TestStreamingSilenceAutoStop(t *testing.T) {
 	var buf []byte
 	buf = append(buf, loud...)
 	silentChunks := int(silenceHold/chunkInterval) + 3
-	for i := 0; i < silentChunks; i++ {
+	for range silentChunks {
 		buf = append(buf, silence...)
 	}
 	starter := func(commandSpec) (processHandle, io.ReadCloser, error) {

@@ -261,7 +261,7 @@ func TestPeerForwarderDeliversInOrderWithoutBlockingTheCaller(t *testing.T) {
 
 	returned := make(chan struct{})
 	go func() {
-		for i := 0; i < 50; i++ {
+		for i := range 50 {
 			forwarder.send(i)
 		}
 		close(returned)

@@ -302,7 +302,7 @@ func particles(g *canvas, mood Mood, t float64) {
 	switch {
 	case mood == Celebrate:
 		colours := [...]byte{'R', 'A', 'g', 'u', 'p', 'O'}
-		for i := 0; i < 16; i++ {
+		for i := range 16 {
 			n := float64(i)
 			x := noise(n)*47 + math.Sin(t*3+n)*1.5
 			y := math.Mod(noise(n+40)*40+t*(14+noise(n+80)*12), 40)
@@ -310,7 +310,7 @@ func particles(g *canvas, mood Mood, t float64) {
 			g.ell(x, y, 0.6, 0.45+0.25*math.Abs(math.Sin(t*6+n)), colours[i%len(colours)])
 		}
 	case mood == Working:
-		for i := 0; i < 4; i++ {
+		for i := range 4 {
 			n := float64(i)
 			k := math.Mod(t*2.2+noise(n), 1)
 			x := 11.0

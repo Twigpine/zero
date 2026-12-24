@@ -243,12 +243,12 @@ func imageAt(form Form, mood Mood, seconds float64, height, headroom, supersampl
 	out := image.NewNRGBA(image.Rect(0, 0, outWidth, outHeight))
 	ink := palette['K']
 	samples := float64(ss * ss)
-	for y := 0; y < outHeight; y++ {
-		for x := 0; x < outWidth; x++ {
+	for y := range outHeight {
+		for x := range outWidth {
 			var r, gr, b float64
 			count := 0
-			for sy := 0; sy < ss; sy++ {
-				for sx := 0; sx < ss; sx++ {
+			for sy := range ss {
+				for sx := range ss {
 					index := (y*ss+sy)*srcWidth + x*ss + sx
 					key := pixels[index]
 					if key == transparent {
@@ -325,7 +325,7 @@ func addGroundShadow(img *image.NRGBA, mood Mood, seconds float64, headroom int)
 			if outAlpha <= 0 {
 				continue
 			}
-			for channel := 0; channel < 3; channel++ {
+			for channel := range 3 {
 				img.Pix[offset+channel] = uint8(jsRound(float64(img.Pix[offset+channel]) * alpha / outAlpha))
 			}
 			img.Pix[offset+3] = uint8(jsRound(outAlpha * 255))

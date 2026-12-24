@@ -23,7 +23,7 @@ func TestFireJobClaimPreventsDoubleFire(t *testing.T) {
 	// Two schedulers fire the same due job concurrently; the atomic claim must let
 	// exactly one through, so the job never double-fires (M9).
 	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

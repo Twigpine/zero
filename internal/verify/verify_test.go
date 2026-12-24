@@ -288,7 +288,7 @@ func TestRunSummarizesPlainCommandErrors(t *testing.T) {
 
 func TestRunFailureSummaryTruncatesOnlyOnOverflow(t *testing.T) {
 	lines := []string{}
-	for index := 0; index < maxOutputSummaryLines; index++ {
+	for range maxOutputSummaryLines {
 		lines = append(lines, "--- FAIL: TestExact (0.00s)")
 	}
 	exact := summarizeOutput(strings.Join(lines, "\n"))

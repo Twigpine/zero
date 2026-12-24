@@ -96,7 +96,7 @@ func openLockDirectoryAt(parent windows.Handle, name string) (windows.Handle, er
 }
 
 func openLockFileHandleAt(parent windows.Handle, name string) (windows.Handle, error) {
-	for attempt := 0; attempt < 10; attempt++ {
+	for range 10 {
 		handle, err := openLockPathAt(
 			parent,
 			name,

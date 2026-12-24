@@ -68,7 +68,7 @@ func TestBudgetDefaultOutputDeterministic(t *testing.T) {
 	input := "head\n" + strings.Repeat("same line\n", 1000) + "tail\n"
 	budget := outputBudget{maxEstimatedTokens: 80, hardMaxBytes: 512}
 	want := budgetDefaultOutput(input, budget)
-	for iteration := 0; iteration < 20; iteration++ {
+	for iteration := range 20 {
 		got := budgetDefaultOutput(input, budget)
 		if got != want {
 			t.Fatalf("iteration %d differs:\n got %#v\nwant %#v", iteration, got, want)

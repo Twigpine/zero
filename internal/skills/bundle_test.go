@@ -316,7 +316,7 @@ func TestToolOutputSaysWhereTheBundledFilesAre(t *testing.T) {
 func TestToolOutputCapsALongListing(t *testing.T) {
 	root := t.TempDir()
 	dir := writeSourceSkill(t, filepath.Join(root, "many"), "---\nname: many\n---\nbody\n")
-	for i := 0; i < bundledFileListLimit+7; i++ {
+	for i := range bundledFileListLimit + 7 {
 		path := filepath.Join(dir, "references", fmt.Sprintf("part-%03d.md", i))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)

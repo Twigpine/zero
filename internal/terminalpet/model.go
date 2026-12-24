@@ -382,7 +382,7 @@ func splitRow(sheet image.Image, count, y, height int) []image.Image {
 	bounds := sheet.Bounds()
 	width := bounds.Dx() / count
 	frames := make([]image.Image, 0, count)
-	for index := 0; index < count; index++ {
+	for index := range count {
 		frames = append(frames, cropImage{
 			source: sheet,
 			bounds: image.Rect(0, 0, width, height),

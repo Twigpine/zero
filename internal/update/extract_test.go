@@ -574,7 +574,7 @@ func TestFollowUnderRootRejectsNinthLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	prev := "leaf"
-	for i := 0; i < maxRootSymlinks; i++ {
+	for i := range maxRootSymlinks {
 		name := fmt.Sprintf("l%d", i)
 		if err := os.Symlink(prev, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)

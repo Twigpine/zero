@@ -20,8 +20,8 @@ func encodeSixel(source image.Image) ([]byte, error) {
 		pixels[index] = -1
 	}
 	used := make(map[uint8]struct{})
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
+	for y := range height {
+		for x := range width {
 			red, green, blue, alpha := source.At(bounds.Min.X+x, bounds.Min.Y+y).RGBA()
 			if alpha>>8 < 128 {
 				continue
@@ -50,7 +50,7 @@ func encodeSixel(source image.Image) ([]byte, error) {
 		active := activeSixelColors(pixels, width, height, bandTop, colors)
 		for colorPosition, colorIndex := range active {
 			fmt.Fprintf(&output, "#%d", colorIndex)
-			for x := 0; x < width; x++ {
+			for x := range width {
 				mask := byte(0)
 				for bit := 0; bit < sixelBandHeight && bandTop+bit < height; bit++ {
 					if pixels[(bandTop+bit)*width+x] == int16(colorIndex) {
@@ -77,7 +77,7 @@ func encodeSixel(source image.Image) ([]byte, error) {
 func activeSixelColors(pixels []int16, width, height, bandTop int, colors []int) []int {
 	activeSet := make(map[int16]struct{})
 	for y := bandTop; y < min(height, bandTop+sixelBandHeight); y++ {
-		for x := 0; x < width; x++ {
+		for x := range width {
 			if color := pixels[y*width+x]; color >= 0 {
 				activeSet[color] = struct{}{}
 			}

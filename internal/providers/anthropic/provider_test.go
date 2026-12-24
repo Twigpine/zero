@@ -270,7 +270,6 @@ func TestStreamCompletionUsesMiniMaxAdaptiveEffort(t *testing.T) {
 	t.Parallel()
 
 	for _, effort := range []string{"low", "xhigh"} {
-		effort := effort
 		t.Run(effort, func(t *testing.T) {
 			t.Parallel()
 			var gotBody map[string]any
