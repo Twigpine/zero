@@ -161,49 +161,60 @@ func holdsMessage(line string) bool {
 }
 
 // brokenMessage reports whether a line that is not valid JSON was meant as a
-// message, or as an array that starts with one. It goes by the same names as
-// holdsMessage, but no call waits for a request, so only an answer counts.
+// message, or as an array that starts with an object and has one in it. It goes by
+// the same names as holdsMessage, but no call waits for a request, so only an
+// answer counts. The names inside a result or a log are not looked at.
 func brokenMessage(line string) bool {
 	if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "[")), "{") {
 		return false
 	}
-	names, ok := outerNames(line)
-	has := func(name string) bool {
-		if !ok {
-			return strings.Contains(line, `"`+name+`"`)
-		}
-		return names[name]
-	}
-	return has("jsonrpc") || has("id") && !has("method") && (has("result") || has("error"))
-}
-
-// outerNames returns the names in the objects of a line that may be broken JSON,
-// without those of the objects and arrays inside them. It reports false when the
-// brackets or quotation marks do not match, because nothing is certain then.
-func outerNames(line string) (map[string]bool, bool) {
-	names, depth := map[string]bool{}, 0
-	for i := strings.IndexByte(line, '{'); i >= 0 && i < len(line); i++ {
-		switch line[i] {
+	names, open := map[string]bool{}, []byte{}
+	for i := strings.IndexByte(line, '{'); i < len(line); i++ {
+		switch c := line[i]; c {
 		case '{', '[':
-			depth++
+			open = append(open, c)
 		case '}', ']':
-			depth = max(depth-1, 0) // the array around the objects has no depth
+			if len(open) == 0 && c == ']' {
+				continue // the end of the array around the objects
+			}
+			// In ASCII an opening bracket is two before its closing one.
+			if len(open) == 0 || open[len(open)-1] != c-2 {
+				return maybeAnswer(line, names)
+			}
+			if open = open[:len(open)-1]; len(open) > 0 {
+				continue
+			}
+			if names["jsonrpc"] || names["id"] && !names["method"] && (names["result"] || names["error"]) {
+				return true
+			}
+			clear(names)
 		case '"':
-			start := i + 1
+			start := i
 			for i++; i < len(line) && line[i] != '"'; i++ {
 				if line[i] == '\\' {
 					i++
 				}
 			}
 			if i >= len(line) {
-				return nil, false
+				return maybeAnswer(line, names)
 			}
-			if depth == 1 && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
-				names[line[start:i]] = true
+			if len(open) == 1 && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
+				var name string
+				_ = json.Unmarshal([]byte(line[start:i+1]), &name)
+				names[name] = true
 			}
 		}
 	}
-	return names, depth == 0
+	return len(open) > 0 && maybeAnswer(line, names)
+}
+
+// maybeAnswer is for a line whose brackets or quotation marks do not match, so that
+// nobody can tell what is inside what. A name counts wherever it is then: it is
+// better to end a call than to let it wait for an answer that has already come.
+// Only a method that was seen before, in names, still makes the line a log.
+func maybeAnswer(line string, names map[string]bool) bool {
+	has := func(name string) bool { return strings.Contains(line, `"`+name+`"`) }
+	return has("jsonrpc") || !names["method"] && has("id") && (has("result") || has("error"))
 }
 
 // headerValue returns the value of a header line with this name.
