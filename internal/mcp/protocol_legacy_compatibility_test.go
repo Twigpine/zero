@@ -99,9 +99,10 @@ func TestHTTPProtocolLegacyCompatibility(t *testing.T) {
 					rejection["message"] = "Unsupported protocol version. Supported versions: 2024-11-05"
 				}
 				w.Header().Set("Content-Type", "application/json")
-				if mode == "spec_error_400" || mode == "rejected_session_400" {
+				switch mode {
+				case "spec_error_400", "rejected_session_400":
 					w.WriteHeader(http.StatusBadRequest)
-				} else if mode == "spec_error_422" {
+				case "spec_error_422":
 					w.WriteHeader(http.StatusUnprocessableEntity)
 				}
 				if err := json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": message.ID, "error": rejection}); err != nil {
