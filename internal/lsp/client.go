@@ -490,10 +490,28 @@ func (c *Client) IsClosed() bool {
 // and a new one would have to do the same work first.
 const stuckServerLimit = 30 * time.Second
 
+// takeTurn waits until turn is free, ctx ends or the client is closed. The turn is
+// given back by receiving from it.
+func (c *Client) takeTurn(ctx context.Context, turn chan struct{}) error {
+	select {
+	case turn <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closed:
+		return c.readError()
+	}
+}
+
 // write sends one frame. The server may not be reading, so the caller waits no
 // longer than ctx allows. A frame that was started is always finished, because
-// the server could not read anything after half a frame. If that takes longer
-// than stuckAfter, the client is closed and the manager starts a new server.
+// the server could not read anything after half a frame. If that fails or takes
+// longer than stuckAfter, the client is closed and the manager starts a new server.
 func (c *Client) write(ctx context.Context, payload any) error {
 	// Reject writes once the client is closed so Notify (and Call's request write)
 	// can't keep pushing frames onto a dead connection.
@@ -502,16 +520,12 @@ func (c *Client) write(ctx context.Context, payload any) error {
 		return c.readError()
 	default:
 	}
-	select {
-	case c.writeTurn <- struct{}{}:
-	default:
-		select {
-		case c.writeTurn <- struct{}{}:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-c.closed:
-			return c.readError()
-		}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if err := c.takeTurn(ctx, c.writeTurn); err != nil {
+		return err
 	}
 
 	stuck := time.AfterFunc(c.stuckAfter, func() {
@@ -519,8 +533,11 @@ func (c *Client) write(ctx context.Context, payload any) error {
 	})
 	written := make(chan error, 1)
 	go func() {
-		err := writeMessage(c.writer, payload)
+		err := writeFrame(c.writer, data)
 		stuck.Stop()
+		if err != nil {
+			c.failPending(err)
+		}
 		<-c.writeTurn
 		written <- err
 	}()
@@ -540,10 +557,14 @@ func writeMessage(w io.Writer, payload any) error {
 	if err != nil {
 		return err
 	}
+	return writeFrame(w, data)
+}
+
+func writeFrame(w io.Writer, data []byte) error {
 	if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(data)); err != nil {
 		return err
 	}
-	_, err = w.Write(data)
+	_, err := w.Write(data)
 	return err
 }
 

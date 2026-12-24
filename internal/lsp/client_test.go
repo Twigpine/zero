@@ -735,6 +735,31 @@ func TestClientGivesUpOnAServerThatStoppedReading(t *testing.T) {
 	}
 }
 
+// A server can close its input and keep its output open. The caller may be gone when
+// the write fails, so the client itself has to end.
+func TestClientClosesWhenAWriteFails(t *testing.T) {
+	clientReader, serverWriter := io.Pipe()
+	serverReader, clientWriter := io.Pipe()
+	client := NewClient(clientReader, clientWriter)
+	defer client.Close()
+	defer serverWriter.Close()
+
+	if err := client.Notify(context.Background(), "first", make(chan int)); err == nil || client.IsClosed() {
+		t.Fatalf("Notify = %v, closed = %v, want an error for a message that cannot be written as JSON and an open client", err, client.IsClosed())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := client.Notify(ctx, "second", nil); err != nil {
+		t.Fatalf("Notify = %v, want nil: the message is on its way", err)
+	}
+	_ = serverReader.Close()
+	select {
+	case <-client.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client is still open after a failed write")
+	}
+}
+
 func TestClientRejectsCallsAfterClose(t *testing.T) {
 	clientReader, serverWriter := io.Pipe()
 	serverReader, clientWriter := io.Pipe()

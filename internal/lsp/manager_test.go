@@ -245,6 +245,73 @@ func TestManagerCheckDoesNotWaitForTheSpareServer(t *testing.T) {
 	}
 }
 
+// The server of a closed client may still run. Getting rid of it must not take longer
+// than the check itself may.
+func TestManagerCheckDoesNotWaitForADeadServer(t *testing.T) {
+	base := stubStarter(nil, true)
+	m := fastManager(func(ctx context.Context, command []string, root string) (lspServer, error) {
+		server, err := base(ctx, command, root)
+		return hungShutdownServer{server}, err
+	})
+	sess, err := m.sessionFor(context.Background(), []string{"gopls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sess.client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := checkInTime(t, m, ctx, "Check still waits for the dead server to shut down"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+}
+
+// Another request can be sending the same file to a server that does not read, with
+// a longer limit than the check has.
+func TestManagerCheckDoesNotWaitForAnotherSyncOfTheFile(t *testing.T) {
+	m := fastManager(func(context.Context, []string, string) (lspServer, error) {
+		clientReader, serverWriter := io.Pipe()
+		_, clientWriter := io.Pipe()
+		return &stubLSPServer{client: NewClient(clientReader, clientWriter), serverWriter: serverWriter, clientWriter: clientWriter}, nil
+	})
+	defer m.Shutdown(context.Background())
+	sess, err := m.sessionFor(context.Background(), []string{"gopls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := m.absPath("main.go")
+	go func() { _ = sess.sync(context.Background(), path, "go", "package main") }()
+	for turn := sess.fileTurn(PathToURI(path)); len(turn) == 0; {
+		time.Sleep(time.Millisecond)
+	}
+	limited, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	if err := checkInTime(t, m, limited, "Check still waits for the other sync after its limit"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Check = %v, want the end of its limit", err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if err := checkInTime(t, m, canceled, "Check still waits for the other sync after a cancel"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Check = %v, want the cancel", err)
+	}
+}
+
+// checkInTime runs a check that must end with ctx, and returns its error.
+func checkInTime(t *testing.T, m *Manager, ctx context.Context, late string) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Check(ctx, "main.go", "package main")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal(late)
+		return nil
+	}
+}
+
 type errShutdownServer struct{}
 
 func (errShutdownServer) Client() *Client { return NewClient(strings.NewReader(""), io.Discard) }

@@ -204,7 +204,7 @@ func (m *Manager) sessionFor(ctx context.Context, command []string) (*session, e
 		// later diagnostic fails forever against a permanently-dead session (H4).
 		delete(m.sessions, key)
 		m.mu.Unlock()
-		_ = sess.server.Shutdown(context.Background()) // best-effort reap of the dead server
+		_ = sess.server.Shutdown(ctx) // best-effort reap of the dead server
 	} else {
 		m.mu.Unlock()
 	}
