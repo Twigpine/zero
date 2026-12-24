@@ -413,6 +413,21 @@ func TestCodexTurnSessionReportsWebSocketIdleTimeout(t *testing.T) {
 	}
 }
 
+// onWaitContext calls then when Stream begins to wait for the stream before it. That
+// is the second time it asks for Done, after the wait for the connection.
+type onWaitContext struct {
+	context.Context
+	asked atomic.Int32
+	then  func()
+}
+
+func (ctx *onWaitContext) Done() <-chan struct{} {
+	if ctx.asked.Add(1) == 2 {
+		ctx.then()
+	}
+	return ctx.Context.Done()
+}
+
 // The caller reads the last event of an answer a moment before the session is free
 // again. A request sent in that moment waits instead of ending the run.
 func TestCodexTurnSessionStreamWaitsForTheOneBefore(t *testing.T) {
@@ -439,14 +454,38 @@ func TestCodexTurnSessionStreamWaitsForTheOneBefore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Stream: %v", err)
 	}
-	time.AfterFunc(50*time.Millisecond, func() { close(release) })
-	second, err := session.Stream(t.Context(), codexHello)
+	second, err := session.Stream(&onWaitContext{Context: t.Context(), then: func() { close(release) }}, codexHello)
 	if err != nil {
 		t.Fatalf("second Stream: %v", err)
 	}
 	for name, stream := range map[string]<-chan zeroruntime.StreamEvent{"first": first, "second": second} {
 		if collected := zeroruntime.CollectStream(t.Context(), stream); collected.Text == "" || collected.Error != "" {
 			t.Errorf("%s stream: text = %q, error = %q, want an answer", name, collected.Text, collected.Error)
+		}
+	}
+}
+
+// A cancel can arrive together with the end of the stream before. It must win, or the
+// request would go out with a cancelled context and close the connection.
+func TestCodexTurnSessionStreamCancelledWhileItWaits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if connection, err := websocket.Accept(writer, request, nil); err == nil {
+			defer connection.CloseNow()
+			_, _, _ = connection.Read(request.Context())
+		}
+	}))
+	defer server.Close()
+	session := openCodexSession(t, newCodexSessionTestProvider(t, server)).(*codexTurnSession)
+	defer session.Close()
+
+	for range 20 {
+		session.mu.Lock()
+		session.streamDone = make(chan struct{})
+		session.mu.Unlock()
+		parent, cancel := context.WithCancel(t.Context())
+		stream, err := session.Stream(&onWaitContext{Context: parent, then: func() { session.releaseStream(); cancel() }}, codexHello)
+		if stream != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stream = %v, %v, want no stream and the cancel", stream, err)
 		}
 	}
 }

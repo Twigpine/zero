@@ -130,6 +130,11 @@ func (session *codexTurnSession) Stream(ctx context.Context, request zeroruntime
 			return nil, ctx.Err()
 		}
 		session.mu.Lock()
+		// The stream may have ended because of the same cancel.
+		if err := ctx.Err(); err != nil {
+			session.mu.Unlock()
+			return nil, err
+		}
 		if session.streamDone != nil {
 			session.mu.Unlock()
 			return nil, errCodexTurnSessionBusy
