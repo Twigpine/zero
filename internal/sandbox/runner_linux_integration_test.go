@@ -451,10 +451,11 @@ func TestLinuxHelperRemovesGitMountPoints(t *testing.T) {
 		t.Skipf("Linux sandbox backend unavailable: %s", backend.Message)
 	}
 
-	// The sandbox creates Zero's config folder when it is missing.
+	// The sandbox creates Zero's config and cache folders when they are missing.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
 	t.Setenv("ZERO_OAUTH_TOKENS_PATH", "")
 	t.Setenv("ZERO_MCP_OAUTH_TOKENS_PATH", "")
 	root := t.TempDir()
