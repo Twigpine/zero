@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +73,79 @@ func TestRunMCPSecretSetRejectsEmptyValue(t *testing.T) {
 	if code == exitSuccess {
 		t.Fatalf("an empty value must not be stored, stdout=%q", out.String())
 	}
+}
+
+func TestRunMCPSecretSetKeepsSpacesInTheValue(t *testing.T) {
+	for name, test := range map[string]struct{ piped, want string }{
+		"newline":              {"  spaced-secret  \n", "  spaced-secret  "},
+		"windows newline":      {"  spaced-secret  \r\n", "  spaced-secret  "},
+		"no newline":           {"\tspaced-secret ", "\tspaced-secret "},
+		"only one line ending": {"spaced-secret\n\n", "spaced-secret\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+			writeMCPCommandRawConfig(t, configPath, `{"activeProvider":"fast"}`)
+			var out, errBuf bytes.Buffer
+			code := runWithDeps([]string{"mcp", "secret", "set", "spaced"}, &out, &errBuf, appDeps{
+				userConfigPath: func() (string, error) { return configPath, nil },
+				stdin:          strings.NewReader(test.piped),
+			})
+			if code != exitSuccess {
+				t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
+			}
+			if got := storedTestCredential(t, configPath, "spaced"); got != test.want {
+				t.Fatalf("stored %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// On a terminal the prompt goes to stderr, so stdout is the JSON result alone.
+func TestRunMCPSecretSetPromptStaysOffJSONOutput(t *testing.T) {
+	original := terminalSecretReader
+	t.Cleanup(func() { terminalSecretReader = original })
+	terminalSecretReader = func(io.Reader) (func() ([]byte, error), bool) {
+		return func() ([]byte, error) { return []byte(" typed secret "), nil }, true
+	}
+
+	configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+	writeMCPCommandRawConfig(t, configPath, `{"activeProvider":"fast"}`)
+	var out, errBuf bytes.Buffer
+	code := runWithDeps([]string{"mcp", "secret", "set", "typed", "--json"}, &out, &errBuf, appDeps{
+		userConfigPath: func() (string, error) { return configPath, nil },
+	})
+	if code != exitSuccess {
+		t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
+	}
+	var payload struct {
+		Credential string `json:"credential"`
+		Stored     bool   `json:"stored"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil || payload.Credential != "typed" || !payload.Stored {
+		t.Fatalf("stdout is not the JSON result alone (%v): %q", err, out.String())
+	}
+	if !strings.Contains(errBuf.String(), "Value for typed (input hidden): \n") {
+		t.Fatalf("stderr = %q, want the prompt and its newline", errBuf.String())
+	}
+	if strings.Contains(out.String()+errBuf.String(), "typed secret") {
+		t.Fatal("the typed value was echoed")
+	}
+	if got := storedTestCredential(t, configPath, "typed"); got != " typed secret " {
+		t.Fatalf("stored %q, want the value as typed", got)
+	}
+}
+
+func storedTestCredential(t *testing.T, configPath, name string) string {
+	t.Helper()
+	store, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, found, err := store.Get(name)
+	if err != nil || !found {
+		t.Fatalf("credential %s: found=%v err=%v", name, found, err)
+	}
+	return value
 }
 
 // AE2: enabling memlawb with both secrets in the credential store writes

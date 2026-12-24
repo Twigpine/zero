@@ -382,7 +382,7 @@ func runMCPSecretSet(args []string, stdout io.Writer, stderr io.Writer, deps app
 		return writeExecUsageError(stderr, "credential name is required")
 	}
 
-	value, err := readMCPSecretValue(deps.stdin, stdout, name)
+	value, err := readMCPSecretValue(deps.stdin, stderr, name)
 	if err != nil {
 		return writeExecUsageError(stderr, err.Error())
 	}
@@ -417,23 +417,36 @@ func runMCPSecretSet(args []string, stdout io.Writer, stderr io.Writer, deps app
 	return exitSuccess
 }
 
+// terminalSecretReader returns a function that reads one line with echo off, or
+// false when stdin is not a terminal. Tests replace it to stand in for one.
+var terminalSecretReader = func(stdin io.Reader) (read func() ([]byte, error), ok bool) {
+	file, isFile := stdin.(*os.File)
+	if !isFile || !term.IsTerminal(file.Fd()) {
+		return nil, false
+	}
+	return func() ([]byte, error) { return term.ReadPassword(file.Fd()) }, true
+}
+
 // readMCPSecretValue takes the secret from an interactive prompt when stdin is a
 // terminal (echo off) and from standard input otherwise, so the value can be
-// piped in without ever appearing in a shell history or an argv.
-func readMCPSecretValue(stdin io.Reader, stdout io.Writer, name string) (string, error) {
-	if file, ok := stdin.(*os.File); ok && term.IsTerminal(file.Fd()) {
-		if _, err := fmt.Fprintf(stdout, "Value for %s (input hidden): ", name); err != nil {
+// piped in without ever appearing in a shell history or an argv. The prompt goes
+// to its own writer, which must not be the one that carries the result. The value
+// is kept as entered, spaces included: only one line ending is taken off a piped
+// value.
+func readMCPSecretValue(stdin io.Reader, prompt io.Writer, name string) (string, error) {
+	if read, ok := terminalSecretReader(stdin); ok {
+		if _, err := fmt.Fprintf(prompt, "Value for %s (input hidden): ", name); err != nil {
 			return "", err
 		}
-		typed, err := term.ReadPassword(file.Fd())
-		if _, printErr := fmt.Fprintln(stdout); printErr != nil {
+		typed, err := read()
+		if _, printErr := fmt.Fprintln(prompt); printErr != nil {
 			return "", printErr
 		}
 		if err != nil {
 			return "", fmt.Errorf("read %s: %w", name, err)
 		}
-		value := strings.TrimSpace(string(typed))
-		if value == "" {
+		value := string(typed)
+		if strings.TrimSpace(value) == "" {
 			return "", execUsageError{fmt.Sprintf("no value entered for %s", name)}
 		}
 		return value, nil
@@ -445,8 +458,11 @@ func readMCPSecretValue(stdin io.Reader, stdout io.Writer, name string) (string,
 	if err != nil {
 		return "", fmt.Errorf("read %s from standard input: %w", name, err)
 	}
-	value := strings.TrimSpace(string(data))
-	if value == "" {
+	value, found := strings.CutSuffix(string(data), "\r\n")
+	if !found {
+		value = strings.TrimSuffix(value, "\n")
+	}
+	if strings.TrimSpace(value) == "" {
 		return "", execUsageError{fmt.Sprintf("no value for %s on standard input", name)}
 	}
 	return value, nil
