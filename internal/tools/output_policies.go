@@ -173,9 +173,11 @@ var (
 	// processLinePath matches a path with a folder, or a file with a line
 	// number. A backslash alone can also be an escaped newline in a log.
 	processLinePath = regexp.MustCompile(`[\w./\\@~+-]*(?:/[\w./\\@~+-]*|\\[\w./\\@~+-]*\.\w+|\.\w+[:(]\d)`)
-	// processLineWarning does not match "warnings being treated as errors" or
-	// "1 warning, 1 error".
-	processLineWarning = regexp.MustCompile(`warning(?:[^\w.,]|$)|warn:`)
+	// processLineWarning does not match "warnings being treated as errors",
+	// "1 warning, 1 error" or the name of a test, as in "test_warning ... ERROR".
+	// A Python warning has its class in front, such as "UserWarning: ", and a
+	// coloured one an escape sequence.
+	processLineWarning = regexp.MustCompile(`(?:\b|\x1b\[[\d;]*m)(?:warning(?:[^\w.,]|$)|[a-z]*warning:|warn:)`)
 )
 
 // isProcessErrorLine takes a line in lower case. A path with "error" in it does
