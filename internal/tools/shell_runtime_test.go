@@ -250,41 +250,49 @@ func TestPowerShellArgumentsDisableProfilesAndRequestUTF8(t *testing.T) {
 	}
 }
 
-func TestPowerShellFailurePrefixForRedirectedErrors(t *testing.T) {
+func TestPowerShellBlockForRedirectedErrors(t *testing.T) {
 	const legacy = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
-	const redirectPrefix = "$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'\ntrap { break }\n"
 	for _, test := range []struct {
-		executable, command, prefix string
+		executable, command string
+		block               bool
 	}{
-		{legacy, "go build ./... 2>&1", redirectPrefix},
-		{legacy, "git fetch 2>$null", redirectPrefix},
-		{legacy, "go vet ./... *>&1 | Select-Object -Last 20", redirectPrefix},
-		{legacy, "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; go build ./... 2>&1", redirectPrefix},
-		{legacy, "git fetch 2>$null; if ($LASTEXITCODE -eq 0) { git merge }", redirectPrefix},
-		{legacy, "# Let's test the trap\ngo test ./internal/trap 2>&1", redirectPrefix},
-		{legacy, "Write-Output \"$(go version 2>&1)\"", redirectPrefix},
-		{legacy, "powershell -NoProfile -File .\\build.ps1 2>&1", redirectPrefix},
-		{legacy, "powershell -file 'C:\\my app\\build.ps1' 2>&1; .\\test.ps1", windowsPowerShellFailurePrefix},
-		{legacy, "go build ./...", windowsPowerShellFailurePrefix},
-		{legacy, "go list ./... > packages.txt", windowsPowerShellFailurePrefix},
-		{legacy, "'<h2>Title</h2>' | Set-Content index.html", windowsPowerShellFailurePrefix},
-		{legacy, "go list ./pkg2>packages.txt", windowsPowerShellFailurePrefix},
-		{legacy, "$erroractionpreference = 'Continue'; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "$PSDefaultParameterValues = @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "$PSDefaultParameterValues += @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "$PSDefaultParameterValues.Add('*:Encoding', 'utf8'); go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "trap { continue }; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "trap [System.IO.IOException] { continue }; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "git fetch 2>$null; if ($?) { git merge }", windowsPowerShellFailurePrefix},
-		{legacy, "git fetch 2>&1; Write-Output \"fetched: $?\"", windowsPowerShellFailurePrefix},
-		{legacy, "& 'C:\\my app\\build.ps1' 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "Import-Module Tools; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{legacy, "ipmo .\\tools.psd1; go build ./... 2>&1", windowsPowerShellFailurePrefix},
-		{`C:\Program Files\PowerShell\7\pwsh.exe`, "go build ./... 2>&1", windowsPowerShellFailurePrefix},
+		{legacy, "go build ./... 2>&1", true},
+		{legacy, "git fetch 2>$null", true},
+		{legacy, "go vet ./... *>&1 | Select-Object -Last 20", true},
+		{legacy, "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; go build ./... 2>&1", true},
+		{legacy, "git fetch 2>$null; if ($LASTEXITCODE -eq 0) { git merge }", true},
+		{legacy, "# Let's test the trap\ngo test ./internal/trap 2>&1", true},
+		{legacy, "Write-Output \"$(go version 2>&1)\"", true},
+		{legacy, "powershell -NoProfile -File .\\build.ps1 2>&1", true},
+		{legacy, "powershell -file 'C:\\my app\\build.ps1' 2>&1; .\\test.ps1", false},
+		{legacy, "go build ./...", false},
+		{legacy, "go list ./... > packages.txt", false},
+		{legacy, "'<h2>Title</h2>' | Set-Content index.html", false},
+		{legacy, "go list ./pkg2>packages.txt", false},
+		{legacy, "$erroractionpreference = 'Continue'; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues = @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues += @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues.Add('*:Encoding', 'utf8'); go build ./... 2>&1", false},
+		{legacy, "trap { continue }; go build ./... 2>&1", false},
+		{legacy, "trap [System.IO.IOException] { continue }; go build ./... 2>&1", false},
+		{legacy, "git fetch 2>$null; if ($?) { git merge }", false},
+		{legacy, "git fetch 2>&1; Write-Output \"fetched: $?\"", false},
+		{legacy, "& 'C:\\my app\\build.ps1' 2>&1", false},
+		{legacy, "Import-Module .\\tools.psd1; go build ./... 2>&1", true},
+		{legacy, "$PSDefaultParameterValues['Disabled'] = $true; go build ./... 2>&1", false},
+		{legacy, "${PSDefaultParameterValues}[\"Get-Item:ErrorAction\"] = 'Ignore'; go build ./... 2>&1", false},
+		{legacy, "powershell -File .\\build.ps1; go build ./... 2>&1", true},
+		{legacy, "powershell -File .\\build.ps1;.\\test.ps1 2>&1", false},
+		{legacy, "powershell -File 'a;b.ps1' 2>&1", true},
+		{`C:\Program Files\PowerShell\7\pwsh.exe`, "go build ./... 2>&1", false},
 	} {
 		shell := shellRuntime{GOOS: "windows", Executable: test.executable, Syntax: "PowerShell", Kind: shellKindPowerShell}
 		args := shell.arguments(test.command)
-		want := windowsPowerShellUTF8Prefix + test.prefix + test.command + windowsPowerShellExitSuffix
+		want := test.command
+		if test.block {
+			want = "$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'\n& {\n$ErrorActionPreference = 'Continue'\ntrap { break }\n" + want + "\n}"
+		}
+		want = windowsPowerShellUTF8Prefix + windowsPowerShellFailurePrefix + want + windowsPowerShellExitSuffix
 		if got := args[len(args)-1]; got != want {
 			t.Errorf("%s: script = %q, want %q", test.executable, got, want)
 		}
@@ -332,10 +340,15 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 	})
 
 	dir := t.TempDir()
+	const module = "function Invoke-Simple { Get-Item no-such-item; Write-Output done }\n"
+	if err := os.MkdirAll(filepath.Join(dir, "modules", "Auto"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for name, text := range map[string]string{
-		"silent.ps1": "$ErrorActionPreference = 'SilentlyContinue'\nGet-Item no-such-item\nWrite-Output done\n",
-		"stderr.ps1": "cmd /c 'echo one>&2& echo two>&2'\n",
-		"tools.psm1": "function Invoke-Simple { Get-Item no-such-item; Write-Output done }\n",
+		"modules/Auto/Auto.psm1": module,
+		"silent.ps1":             "$ErrorActionPreference = 'SilentlyContinue'\nGet-Item no-such-item\nWrite-Output done\n",
+		"stderr.ps1":             "cmd /c 'echo one>&2& echo two>&2'\n",
+		"tools.psm1":             module,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
@@ -354,6 +367,9 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 		{"status after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; if ($?) { Write-Output after }", 1, "NativeCommandError", false},
 		{"script file in another process", "powershell -NoProfile -File .\\stderr.ps1 2>&1; Write-Output after", 0, "two", true},
 		{"script file with its own preference", ".\\silent.ps1 2>&1; Write-Output after", 0, "done", true},
+		{"redirected cmdlet error with disabled defaults", "$PSDefaultParameterValues['Disabled'] = $true; Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"redirected cmdlet error in a module that loads by itself", "Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"return after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; Write-Output after; return", 0, "two", true},
 		{"redirected cmdlet error in a module", "Import-Module .\\tools.psm1; Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
 		{"redirected cmdlet error", "Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
 		{"redirected unknown command", "no-such-command 2>&1; Write-Output after", 1, "CommandNotFoundException", false},
@@ -362,13 +378,14 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 			command := exec.Command(executable, shell.arguments(test.command)...)
 			command.Dir = dir
 			// CI starts the tests from PowerShell 7, whose module path hides modules
-			// of Windows PowerShell. Without the variable it uses its own default.
+			// of Windows PowerShell.
 			command.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
 				name, _, _ := strings.Cut(entry, "=")
 				return strings.EqualFold(name, "PSModulePath")
 			})
+			modules := filepath.Join(dir, "modules") + ";" + filepath.Join(filepath.Dir(executable), "Modules")
 			// Windows does not run script files by default.
-			command.Env = append(command.Env, "PSExecutionPolicyPreference=Bypass")
+			command.Env = append(command.Env, "PSModulePath="+modules, "PSExecutionPolicyPreference=Bypass")
 			output, _ := command.CombinedOutput()
 			if got := command.ProcessState.ExitCode(); got != test.exitCode {
 				t.Errorf("exit code = %d, want %d", got, test.exitCode)
