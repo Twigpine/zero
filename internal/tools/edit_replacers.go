@@ -327,10 +327,14 @@ func fitReplacement(content, span, find, replacement string) (fitted string, del
 		// The span has all the line breaks of find, so they are deleted with it.
 		return adaptReplacementToSpan(span, find, replacement), false
 	}
+	start := strings.Index(content, span)
+	if after == "" && start+len(span) == len(content) && !strings.HasSuffix(content, "\n") {
+		// The file ends here without a line break, so none stays behind the span.
+		find = strings.TrimSuffix(strings.TrimSuffix(find, "\n"), "\r")
+	}
 	deletesLines = replacement == "" && spanLeavesLineBreak(span, find)
 
 	indent := ""
-	start := strings.Index(content, span)
 	inFront := content[strings.LastIndexByte(content[:start], '\n')+1 : start]
 	if old := firstIndent(find); inFront != "" && old != "" && firstIndent(span) == "" {
 		indent = old

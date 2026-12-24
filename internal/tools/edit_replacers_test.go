@@ -383,8 +383,18 @@ func TestEditReplacementTakesTheShapeOfTheFile(t *testing.T) {
 			want: "x = 2\nz = 3\n"},
 		{name: "new_string without a line break, end of the file", file: "x  = 1\ny = 2\n", old: "x = 1\ny = 2\n", new: "x = 2",
 			want: "x = 2"},
+		{name: "file without a line break at the end", file: "a  ", old: "a\n", new: "A\n",
+			want: "A\n"},
+		{name: "file without a line break at the end, deeper, CRLF", file: "f() {\r\n\ta()", old: "\t\ta()\n", new: "\t\tb()\n\t\tc()\n",
+			want: "f() {\r\n\tb()\r\n\tc()\r\n"},
+		{name: "file without a line break at the end, span with the blank line in front of it", file: "x\n\na  = 1\nb", old: "a = 1\nb\n", new: "A\nB\n",
+			want: "x\n\nA\nB\n"},
+		{name: "file without a line break at the end, new_string without one", file: "x\na", old: "a\n", new: "A",
+			want: "x\nA"},
 
 		// The same with an empty new_string.
+		{name: "delete the last line of a file without a line break at the end", file: "x\na", old: "a\n",
+			want: "x\n"},
 		{name: "delete lines", file: "def f():\n    a = 1  \n    b = 2\n    return a\n", old: "    a = 1\n    b = 2\n",
 			want: "def f():\n    return a\n"},
 		{name: "delete lines, CRLF", file: "x\r\na  \r\nb\r\ny\r\n", old: "a\nb\n",
