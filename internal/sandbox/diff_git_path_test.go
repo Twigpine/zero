@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestDiffGitNewPath(t *testing.T) {
+func TestDiffGitPathsNewName(t *testing.T) {
 	for line, want := range map[string]string{
 		"diff --git a/x.txt b/x.txt":               "x.txt",
 		"diff --git a/old.txt b/new.txt":           "new.txt",
@@ -20,9 +20,11 @@ func TestDiffGitNewPath(t *testing.T) {
 		`diff --git "a/q\"u x.txt" b/my new.txt`:   "my new.txt",
 		`diff --git "a/x\q" "b/x\q"`:               "", // not an escape git writes
 		`diff --git a/x "b/x`:                      "", // no closing quote
-		"diff --git a/my old.txt b/my new.txt":     "", // cannot tell where the first name ends
+		"diff --git a/x  b/x ":                     "x ",
+		"diff --git a/x b/x ":                      "x", // a space after the line, not in the name
+		"diff --git a/my old.txt b/my new.txt":     "",  // cannot tell where the first name ends
 	} {
-		if got := DiffGitNewPath(line); got != want {
+		if _, got := DiffGitPaths(line); got != filepath.ToSlash(want) {
 			t.Errorf("%s: %q, want %q", line, got, want)
 		}
 	}

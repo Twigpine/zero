@@ -205,7 +205,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if err := flushHeaderOnly(lineNumber); err != nil {
 				return nil, err
 			}
-			diffPath = sandbox.DiffGitNewPath(raw)
+			_, diffPath = sandbox.DiffGitPaths(raw)
 			continue
 		case strings.HasPrefix(raw, "deleted file mode "):
 			headerOnly = 'd'

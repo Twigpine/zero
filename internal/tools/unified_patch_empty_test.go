@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -57,5 +58,35 @@ func TestApplyPatchEmptyFileWithSpacesInItsName(t *testing.T) {
 				t.Errorf("files = %q, want %q", after, test.after)
 			}
 		})
+	}
+}
+
+// Windows has no file names like these.
+func TestApplyPatchEmptyFileWithNameThatLooksCut(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no such file names on Windows")
+	}
+	for line, file := range map[string]string{
+		"diff --git a/x  b/x ":       "x ",
+		`diff --git "a/x\\" "b/x\\"`: `x\`,
+	} {
+		root := t.TempDir()
+		for _, name := range []string{"x", file} {
+			if err := os.WriteFile(filepath.Join(root, name), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		args := map[string]any{"patch": line + "\ndeleted file mode 100644\nindex e69de29..0000000\n"}
+		if targets := MutationTargets(root, "apply_patch", args); !slices.Equal(targets, []string{file}) {
+			t.Errorf("%s: targets = %q", line, targets)
+		}
+		result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), args)
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Status != StatusOK || len(entries) != 1 || entries[0].Name() != "x" {
+			t.Errorf("%s: status %s, files left = %v: %s", line, result.Status, entries, result.Output)
+		}
 	}
 }
