@@ -65,17 +65,19 @@ var powerShellErrorRedirect = regexp.MustCompile(`(^|\W)[2*]>`)
 
 // powerShellNeedsStop matches commands that do not get the block. It would win over
 // the preference and the trap of a command or of a script file, and it breaks when
-// its entry in the table of default parameters is changed or disabled. $? is false
-// after a program that succeeded but wrote to the redirected stderr: the step
-// behind it would be skipped with exit code 0.
+// the table of default parameters is changed. An exit code or a preference that is
+// set in the block does not count outside of it, or in a module. $? is false after a
+// program that succeeded but wrote to the redirected stderr: the step behind it
+// would be skipped with exit code 0.
 //
 // Quoted text counts too, because a quoted path is called and "$?" is read. A
 // match in plain text only means that the command runs without the block.
-var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|PSDefaultParameterValues\}?\s*(\+?=|\.|\[[^\]]*(Disabled|ErrorAction))|\btrap\s*[{\[]|\$\?|\.ps1\b`)
+var powerShellNeedsStop = regexp.MustCompile(`(?i)(ErrorAction|WhatIf|Confirm)Preference|PSDefaultParameterValues|LASTEXITCODE\}?\s*[-+*/%]?=|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*LASTEXITCODE|\btrap\s*[{\[]|\$\?|\.ps1\b`)
 
-// powerShellFileArgument matches the script in "powershell -File build.ps1". It
-// runs in a process of its own, where no prefix reaches it.
-var powerShellFileArgument = regexp.MustCompile(`(?i)(^|\s)-File\s+('[^']*'|"[^"]*"|[^\s'"{}();,|&<>]+)`)
+// powerShellNoStop matches what powerShellNeedsStop may skip. The script in
+// "powershell -File build.ps1" runs in a process of its own, where the block does not
+// reach it, and a default encoding leaves the ErrorAction entry alone.
+var powerShellNoStop = regexp.MustCompile(`(?i)(^|\s)-File\s+('[^']*'|"[^"]*"|[^\s'"{}();,|&<>]+)|\$(global:)?PSDefaultParameterValues\[\s*['"][\w*-]+:Encoding['"]\s*\]`)
 
 const windowsPowerShellExitSuffix = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
 
@@ -218,7 +220,7 @@ func (shell shellRuntime) arguments(command string) []string {
 // windowsPowerShellRedirectPrefix.
 func (shell shellRuntime) redirectsPowerShellErrors(command string) bool {
 	return shell.isWindowsPowerShell() && powerShellErrorRedirect.MatchString(command) &&
-		!powerShellNeedsStop.MatchString(powerShellFileArgument.ReplaceAllString(command, " "))
+		!powerShellNeedsStop.MatchString(powerShellNoStop.ReplaceAllString(command, " "))
 }
 
 // HostShellCommand returns the shell executable and argv for a command that
