@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Twigpine/zero/internal/providers/providerio"
 )
 
 // PaymentMethod selects how a partner-checkout top-up is paid for.
@@ -230,7 +232,7 @@ func (c *Client) request(ctx context.Context, method string, endpoint string, be
 	if strings.TrimSpace(bearer) != "" {
 		request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(bearer))
 	}
-	response, err := c.httpClient.Do(request)
+	response, err := providerio.SameOriginClient(c.httpClient).Do(request)
 	if err != nil {
 		return fmt.Errorf("network request to %s failed: %w", endpoint, err)
 	}
