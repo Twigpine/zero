@@ -117,7 +117,9 @@ type clientHarness struct {
 	stop  func()
 }
 
-func newHarness(t *testing.T, deps Deps) *clientHarness {
+// newHarness calls beforeServe, if given, before the agent starts to read: a
+// handler must not be replaced after that.
+func newHarness(t *testing.T, deps Deps, beforeServe ...func(*Agent)) *clientHarness {
 	t.Helper()
 	ar, bw := io.Pipe() // agent -> client
 	br, aw := io.Pipe() // client -> agent
@@ -166,6 +168,9 @@ func newHarness(t *testing.T, deps Deps) *clientHarness {
 		}
 	})
 
+	for _, prepare := range beforeServe {
+		prepare(a)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { _ = a.Serve(ctx) }()
 	go func() { _ = client.Serve(ctx) }()
@@ -2996,7 +3001,17 @@ func TestACPCancelInterleavedSessionsCancelsBothPrompts(t *testing.T) {
 		return agent.Result{}, nil
 	}
 
-	h := newHarness(t, deps)
+	// Hold the first cancel back.
+	h := newHarness(t, deps, func(a *Agent) {
+		origCancel := a.conn.notifiers[MethodSessionCancel]
+		a.conn.HandleNotify(MethodSessionCancel, func(ctx context.Context, params json.RawMessage) {
+			if cancelCount.Add(1) == 1 {
+				close(firstCancelStarted)
+				<-holdFirstCancel
+			}
+			origCancel(ctx, params)
+		})
+	})
 	defer h.stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -3018,16 +3033,6 @@ func TestACPCancelInterleavedSessionsCancelsBothPrompts(t *testing.T) {
 	if err := h.client.Call(ctx, MethodSessionLoad, LoadSessionParams{SessionID: "sess-2", Cwd: root}, &load2); err != nil {
 		t.Fatalf("load sess-2: %v", err)
 	}
-
-	// Intercept cancel notification handler to delay the first cancel execution
-	origCancel := h.agent.conn.notifiers[MethodSessionCancel]
-	h.agent.conn.HandleNotify(MethodSessionCancel, func(ctx context.Context, params json.RawMessage) {
-		if cancelCount.Add(1) == 1 {
-			close(firstCancelStarted)
-			<-holdFirstCancel
-		}
-		origCancel(ctx, params)
-	})
 
 	type promptOutcome struct {
 		res PromptResult
