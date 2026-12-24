@@ -506,6 +506,7 @@ func (executor Executor) runFresh(ctx context.Context, params TaskParameters, op
 	if err != nil {
 		return ExecResult{}, err
 	}
+	built.Args = appendDisabledToolSearch(built.Args, options.DisabledTools)
 	if params.RunInBackground {
 		return executor.runBackground(ctx, built, manifest, params, options)
 	}
@@ -546,6 +547,17 @@ func withoutDisabledTools(manifest Manifest, disabled []string) (Manifest, error
 	return manifest, nil
 }
 
+// appendDisabledToolSearch keeps tool_search hidden in a child. The child adds it
+// by itself, whatever its allow list says, so leaving it out is not enough. The
+// other disabled tools are not passed on: a child refuses to start when it is
+// given a tool name that it does not know.
+func appendDisabledToolSearch(args, disabled []string) []string {
+	if slices.Contains(disabled, tools.ToolSearchToolName) {
+		args = append(args, "--disabled-tools", tools.ToolSearchToolName)
+	}
+	return args
+}
+
 func (executor Executor) resumeManifest(params TaskParameters) (Manifest, error) {
 	session, err := executor.resumeSession(params.Resume)
 	if err != nil {
@@ -584,6 +596,7 @@ func (executor Executor) runResume(ctx context.Context, params TaskParameters, o
 	if err != nil {
 		return ExecResult{}, err
 	}
+	built.Args = appendDisabledToolSearch(built.Args, options.DisabledTools)
 	return executor.runBuiltArgs(ctx, built, manifest, params, options, "resume", options.Progress)
 }
 

@@ -77,12 +77,15 @@ func TestTaskWithholdsDisabledToolsFromItsChild(t *testing.T) {
 		"resume":     {"resume": "old_child", "prompt": "look"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			childArgs, result := taskChildArgs(t, []string{"read_file", "bash", "grep"}, args, []string{"bash", "write_file"})
+			childArgs, result := taskChildArgs(t, []string{"read_file", "bash", "grep"}, args, []string{"bash", "write_file", "tool_search"})
 			if result.Status != tools.StatusOK {
 				t.Fatalf("Task failed: %s", result.Output)
 			}
 			if !containsSequence(childArgs, []string{"--enabled-tools", "read_file,grep"}) {
 				t.Fatalf("child args = %q, want read_file and grep only", childArgs)
+			}
+			if !containsSequence(childArgs, []string{"--disabled-tools", "tool_search"}) {
+				t.Fatalf("child args = %q, want tool_search disabled", childArgs)
 			}
 		})
 	}
