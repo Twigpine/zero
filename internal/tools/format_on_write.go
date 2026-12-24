@@ -157,6 +157,10 @@ var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, argum
 	// sandbox strips from shell commands while preserving PATH, HOME, and the
 	// platform variables a formatter needs to start.
 	formatter.Env = sandbox.ScrubSensitiveEnv(os.Environ())
+	// The binary may be a wrapper that runs the formatter as a child (npm's
+	// prettier.cmd does). Killing the wrapper alone leaves the child to rewrite
+	// the file after the caller has restored it and reported its content.
+	hardenProcessLifetime(formatter)
 	return formatter.Run()
 }
 

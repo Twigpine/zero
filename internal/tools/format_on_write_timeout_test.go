@@ -278,3 +278,82 @@ func requireFormatterClobbers(t *testing.T, written string) {
 		t.Fatalf("SETUP INVALID: the fake formatter left %q, so it does not damage the file and restoration is not under test", after)
 	}
 }
+
+// A wrapper such as npm's prettier.cmd runs the real formatter as a child. When
+// the run is cut off, that child must die with the wrapper: left alive, it
+// rewrites the file after the write was restored and reported as unformatted.
+func TestFormatOnWriteStopsTheFormatterBehindAWrapper(t *testing.T) {
+	scripts := t.TempDir()
+	wrapper := filepath.Join(scripts, "wrapfmt"+formatterScriptExtension())
+	child := filepath.Join(scripts, "child"+formatterScriptExtension())
+	wrapperScript := "#!/bin/sh\n\"$(dirname \"$0\")/child\" \"$1\"\nexit $?\n"
+	childScript := `#!/bin/sh
+echo started > "$1.started"
+i=0
+while [ $i -lt 300 ]; do
+  if [ -e "$1.go" ]; then echo late > "$1"; exit 0; fi
+  sleep 0.1
+  i=$((i+1))
+done
+`
+	settle := time.Second
+	if runtime.GOOS == "windows" {
+		wrapperScript = "@echo off\r\ncmd /c call \"%~dp0child" + formatterScriptExtension() + "\" \"%~1\"\r\nexit /b %ERRORLEVEL%\r\n"
+		childScript = strings.ReplaceAll(`@echo off
+echo started> "%~1.started"
+for /L %%i in (1,1,30) do (
+  if exist "%~1.go" goto write
+  ping -n 2 127.0.0.1 >nul
+)
+exit /b 1
+:write
+echo late> "%~1"
+`, "\n", "\r\n")
+		settle = 3 * time.Second
+	}
+	for path, script := range map[string]string{wrapper: wrapperScript, child: childScript} {
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	target := filepath.Join(t.TempDir(), "subject.txt")
+	const written = "written\n"
+	if err := os.WriteFile(target, []byte(written), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		finished <- runFormatOnWriteCommand(ctx, wrapper, []string{target}, filepath.Dir(target))
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := os.Stat(target + ".started"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the formatter behind the wrapper never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-finished; err == nil {
+		t.Fatal("a formatter that was cut off reported success")
+	}
+
+	// Only now is a surviving child allowed to write.
+	if err := os.WriteFile(target+".go", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(settle)
+	content, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != written {
+		t.Fatalf("content = %q after the run was cut off, want %q", content, written)
+	}
+}
