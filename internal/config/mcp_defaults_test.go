@@ -538,15 +538,27 @@ func TestResolveMCPProjectCannotEnableMemlawbDefault(t *testing.T) {
 
 // Any command that rewrites config.json goes through MarshalJSON.
 func TestMCPServerConfigKeepsCredentialReferencesWhenWritten(t *testing.T) {
-	path := writeMCPDefaultsTestConfig(t, `{"mcp":{"servers":{"notes":{"command":"notes-mcp","envFrom":{"NOTES_TOKEN":"notes-token"}}}}}`)
-	if _, err := SetTheme(path, "light"); err != nil {
-		t.Fatalf("SetTheme: %v", err)
-	}
-	cfg, err := ResolveMCP(ResolveOptions{UserConfigPath: path})
-	if err != nil {
-		t.Fatalf("ResolveMCP: %v", err)
-	}
-	if got := cfg.Servers["notes"].EnvFrom["NOTES_TOKEN"]; got != "notes-token" {
-		t.Fatalf("credential reference = %q after the config was written, want notes-token", got)
+	seeded := DefaultMCPServers()["memlawb"].EnvFrom
+	for name, test := range map[string]struct {
+		entry string
+		want  map[string]string
+	}{
+		"own references": {`{"envFrom":{"MEMLAWB_PASSPHRASE":"work-passphrase"}}`, map[string]string{"MEMLAWB_PASSPHRASE": "work-passphrase"}},
+		"cleared":        {`{"envFrom":{}}`, map[string]string{}},
+		"not mentioned":  {`{"disabled":false}`, seeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeMCPDefaultsTestConfig(t, `{"mcp":{"servers":{"memlawb":`+test.entry+`}}}`)
+			if _, err := SetTheme(path, "light"); err != nil {
+				t.Fatalf("SetTheme: %v", err)
+			}
+			cfg, err := ResolveMCP(ResolveOptions{UserConfigPath: path})
+			if err != nil {
+				t.Fatalf("ResolveMCP: %v", err)
+			}
+			if got := cfg.Servers["memlawb"].EnvFrom; !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("references = %v after the config was written, want %v", got, test.want)
+			}
+		})
 	}
 }
