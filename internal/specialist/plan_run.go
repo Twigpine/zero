@@ -96,7 +96,7 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 
 	for {
 		r.skipBlocked(outcomes, started, indexOf)
-		if ctx.Err() == nil && !r.budget.exhausted() && r.refusedBy.Load() == nil {
+		if !r.stopped(ctx) {
 			writer := -1
 			for index, task := range r.plan.tasks {
 				if started[index] || !dependenciesCompleted(task, outcomes, indexOf) {
@@ -108,7 +108,7 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 					}
 					continue
 				}
-				if running < r.plan.maxParallel {
+				if running < r.plan.maxParallel && !r.stopped(ctx) {
 					start(index)
 				}
 			}
@@ -141,13 +141,19 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 	return outcomes
 }
 
+// stopped reports whether the plan may start nothing more. A running task can
+// make it true at any time.
+func (r *planRunner) stopped(ctx context.Context) bool {
+	return ctx.Err() != nil || r.budget.exhausted() || r.refusedBy.Load() != nil
+}
+
 // runTask runs a task until it completes or has no attempt left. A retry starts a
 // new child, so whatever stops new tasks stops it too.
 func (r *planRunner) runTask(ctx context.Context, task planTask, prompt string) planOutcome {
 	for attempt := 1; ; attempt++ {
 		outcome := r.attempt(ctx, task, prompt)
 		outcome.attempts = attempt
-		if outcome.status == planCompleted || r.refusedBy.Load() != nil || attempt > task.retries || ctx.Err() != nil || r.budget.exhausted() {
+		if outcome.status == planCompleted || attempt > task.retries || r.stopped(ctx) {
 			return outcome
 		}
 	}
