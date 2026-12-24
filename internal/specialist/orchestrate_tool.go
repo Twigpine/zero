@@ -155,7 +155,7 @@ func (tool *OrchestrateTool) RunWithOptions(ctx context.Context, args map[string
 		if manifest, err = withModel(manifest, task.model, task.effort); err != nil {
 			return taskError(fmt.Errorf("task %q: %w", task.id, err))
 		}
-		if _, err := withToolFilters(manifest, options.EnabledTools, options.DisabledTools); err != nil {
+		if manifest, err = withToolFilters(manifest, options.EnabledTools, options.DisabledTools); err != nil {
 			return taskError(fmt.Errorf("task %q: %w", task.id, err))
 		}
 		manifests[task.id], readOnly[task.id] = manifest, manifestIsReadOnly(manifest)

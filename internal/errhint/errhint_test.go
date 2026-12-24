@@ -134,6 +134,9 @@ func TestQuotaSpent(t *testing.T) {
 	for message, want := range map[string]bool{
 		"rate limit error: You exceeded your current quota, please check your plan and billing details.":                        true,
 		"rate limit error: The usage limit has been reached":                                                                    true,
+		"rate limit error: usage_limit_reached":                                                                                 true,
+		"rate limit error: project_spend_limit_exceeded":                                                                        true,
+		"rate limit error: rate_limit_exceeded":                                                                                 false,
 		"provider request error: Your credit balance is too low to access the Anthropic API.":                                   true,
 		"rate limit error: You exceeded your current quota, please check your plan and billing details. Please retry in 31.2s.": false,
 		"rate limit error: too many requests":                                                                                   false,

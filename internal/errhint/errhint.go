@@ -130,8 +130,10 @@ func IsContextLimit(message string) bool {
 // the quota and the plan for a limit per minute, but then says when to try again.
 func QuotaSpent(message string) bool {
 	m := strings.ToLower(message)
+	// Some errors carry only a code, such as usage_limit_reached.
 	return containsAny(m, providerMarkers...) &&
-		containsAny(m, "exceeded your current quota", "insufficient_quota", "usage limit", "spend limit", "credit balance", "insufficient balance") &&
+		containsAny(strings.ReplaceAll(m, "_", " "), "exceeded your current quota", "exceeded current quota", "insufficient quota",
+			"usage limit", "spend limit", "credit balance", "insufficient balance", "billing not active") &&
 		!containsAny(m, "retry in", "try again in")
 }
 

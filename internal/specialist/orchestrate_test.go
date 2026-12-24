@@ -302,11 +302,13 @@ func TestRetries(t *testing.T) {
 const spentQuota = "rate limit error: You exceeded your current quota, please check your plan and billing details."
 
 // A task that fails after the provider refused another one gets no second attempt.
-func TestProviderRefusalStopsRetriesOfOtherTasks(t *testing.T) {
+func TestProviderRefusalCountsBeforeTheTaskEnds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		retried := planStep("retried", "explorer")
 		retried["retries"] = 3.0
-		parsed, err := parsePlan(planArgs(planStep("refused", "explorer"), retried))
+		args := planArgs(planStep("refused", "explorer"), retried, planStep("queued", "explorer"))
+		args["max_parallel"] = 2.0
+		parsed, err := parsePlan(args)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -318,14 +320,19 @@ func TestProviderRefusalStopsRetriesOfOtherTasks(t *testing.T) {
 				if task.id == "refused" {
 					time.Sleep(time.Second)
 					progress(streamjson.Event{Type: streamjson.EventError, Message: spentQuota})
+					time.Sleep(time.Minute)
 				} else {
 					time.Sleep(2 * time.Second)
 				}
 				return ExecResult{}, errors.New("broke")
 			},
 		}
-		if got := runner.execute(t.Context())[1]; got.status != planFailed || got.attempts != 1 {
-			t.Fatalf("retried = %s after %d attempts, want failed after 1", got.status, got.attempts)
+		got := runner.execute(t.Context())
+		if retried := got[1]; retried.status != planFailed || retried.attempts != 1 {
+			t.Errorf("retried = %s after %d attempts, want failed after 1", retried.status, retried.attempts)
+		}
+		if queued := got[2]; queued.status != planNotStarted || !strings.Contains(queued.output, `refused task "refused"`) {
+			t.Errorf("queued = %s: %s", queued.status, queued.output)
 		}
 	})
 }
@@ -506,6 +513,19 @@ func TestTasksGetNoToolTheRunWithholds(t *testing.T) {
 	}
 	if result := run(tools.RunOptions{EnabledTools: []string{OrchestrateToolName}}); result.Status != tools.StatusError || len(launched) > 0 {
 		t.Errorf("a plan whose specialists have no tools left started %d children: %s", len(launched), result.Output)
+	}
+}
+
+// What a task can do in this run decides whether it is read-only.
+func TestWorkerWithOnlyReadToolsLeftCanBeRetried(t *testing.T) {
+	step := planStep("look", "worker")
+	step["retries"] = 1.0
+	tool := NewOrchestrateTool(orchestrateExecutor(t, func([]string) {}))
+	if result := tool.RunWithOptions(t.Context(), planArgs(step), tools.RunOptions{EnabledTools: []string{"read_file"}}); result.Status != tools.StatusOK {
+		t.Fatal(result.Output)
+	}
+	if result := tool.RunWithOptions(t.Context(), planArgs(step), tools.RunOptions{}); result.Status != tools.StatusError {
+		t.Fatal("a worker that can edit files was given retries")
 	}
 }
 

@@ -32,9 +32,6 @@ type planOutcome struct {
 	sessionID string
 	output    string
 	attempts  int
-	// refused means the provider turned the task away for its login or because the
-	// quota is used up. The other tasks would meet the same answer.
-	refused bool
 }
 
 // tokenBudget is one allowance shared by every task of a plan. Once spent it
@@ -70,9 +67,10 @@ type planRunner struct {
 	readOnly func(planTask) bool
 	run      func(ctx context.Context, task planTask, prompt string, progress func(streamjson.Event)) (ExecResult, error)
 	budget   *tokenBudget
-	// refused is set once the provider refused a task. Running tasks then finish
-	// without another attempt.
-	refused atomic.Bool
+	// refusedBy is the first task that the provider turned away for its login or
+	// because the quota is used up. The other tasks would meet the same answer, so
+	// no task and no attempt starts after that. Running ones finish.
+	refusedBy atomic.Pointer[string]
 }
 
 // execute runs every task that can run and returns one outcome per task, in plan
@@ -87,7 +85,6 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 	started := make([]bool, len(outcomes))
 	finished := make(chan planOutcome)
 	running := 0
-	refusedBy := ""
 
 	start := func(index int) {
 		task := r.plan.tasks[index]
@@ -99,7 +96,7 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 
 	for {
 		r.skipBlocked(outcomes, started, indexOf)
-		if ctx.Err() == nil && !r.budget.exhausted() && refusedBy == "" {
+		if ctx.Err() == nil && !r.budget.exhausted() && r.refusedBy.Load() == nil {
 			writer := -1
 			for index, task := range r.plan.tasks {
 				if started[index] || !dependenciesCompleted(task, outcomes, indexOf) {
@@ -125,9 +122,6 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 		}
 		outcome := <-finished
 		outcomes[indexOf[outcome.task.id]] = outcome
-		if outcome.refused && refusedBy == "" {
-			refusedBy = outcome.task.id
-		}
 		running--
 	}
 
@@ -135,8 +129,8 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 	switch {
 	case ctx.Err() != nil:
 		reason = "the plan was cancelled"
-	case refusedBy != "":
-		reason = fmt.Sprintf("the model provider refused task %q, see its report", refusedBy)
+	case r.refusedBy.Load() != nil:
+		reason = fmt.Sprintf("the model provider refused task %q, see its report", *r.refusedBy.Load())
 	}
 	for index := range outcomes {
 		if outcomes[index].status == "" {
@@ -153,10 +147,7 @@ func (r *planRunner) runTask(ctx context.Context, task planTask, prompt string) 
 	for attempt := 1; ; attempt++ {
 		outcome := r.attempt(ctx, task, prompt)
 		outcome.attempts = attempt
-		if outcome.refused {
-			r.refused.Store(true)
-		}
-		if outcome.status == planCompleted || r.refused.Load() || attempt > task.retries || ctx.Err() != nil || r.budget.exhausted() {
+		if outcome.status == planCompleted || r.refusedBy.Load() != nil || attempt > task.retries || ctx.Err() != nil || r.budget.exhausted() {
 			return outcome
 		}
 	}
@@ -164,21 +155,22 @@ func (r *planRunner) runTask(ctx context.Context, task planTask, prompt string) 
 
 func (r *planRunner) attempt(ctx context.Context, task planTask, prompt string) planOutcome {
 	outcome := planOutcome{task: task, status: planFailed}
-	refused := false
 	result, err := r.run(ctx, task, prompt, func(event streamjson.Event) {
 		switch event.Type {
 		case streamjson.EventUsage:
 			r.budget.spend(SummarizeStream([]streamjson.Event{event}, 0).Usage.TotalTokens)
 		case streamjson.EventError:
-			refused = refused || errhint.Classify(errors.New(event.Message)) == errhint.Auth || errhint.QuotaSpent(event.Message)
+			if errhint.Classify(errors.New(event.Message)) == errhint.Auth || errhint.QuotaSpent(event.Message) {
+				r.refusedBy.CompareAndSwap(nil, &task.id)
+			}
 		}
 	})
 	outcome.sessionID = result.SessionID
 	switch {
 	case err != nil:
-		outcome.output, outcome.refused = err.Error(), refused
+		outcome.output = err.Error()
 	case result.Result.Status != tools.StatusOK:
-		outcome.output, outcome.refused = result.Result.Output, refused
+		outcome.output = result.Result.Output
 	default:
 		outcome.status = planCompleted
 		outcome.output = strings.TrimSpace(strings.TrimPrefix(result.Result.Output, "session_id: "+result.SessionID))
