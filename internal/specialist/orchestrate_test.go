@@ -337,6 +337,34 @@ func TestProviderRefusalCountsBeforeTheTaskEnds(t *testing.T) {
 	})
 }
 
+func TestPlanStoppedWhileChoosingTasksStartsNoMore(t *testing.T) {
+	for name, nextReadOnly := range map[string]bool{"reader": true, "writer": false} {
+		t.Run(name, func(t *testing.T) {
+			parsed, err := parsePlan(planArgs(planStep("next", "explorer")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runner := planRunner{
+				plan:   parsed,
+				budget: &tokenBudget{},
+				readOnly: func(planTask) bool {
+					cancel()
+					return nextReadOnly
+				},
+				run: func(context.Context, planTask, string, func(streamjson.Event)) (ExecResult, error) {
+					t.Error("the task was started")
+					return ExecResult{}, nil
+				},
+			}
+			if got := runner.execute(ctx)[0]; got.status != planNotStarted {
+				t.Errorf("status = %s, want %s", got.status, planNotStarted)
+			}
+		})
+	}
+}
+
 func TestProviderRefusalStartsNothingNew(t *testing.T) {
 	for name, test := range map[string]struct {
 		refusal string

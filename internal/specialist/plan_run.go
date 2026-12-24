@@ -113,7 +113,7 @@ func (r *planRunner) execute(ctx context.Context) []planOutcome {
 				}
 			}
 			// The loop then waits for it, so nothing starts beside a writer.
-			if writer >= 0 && running == 0 {
+			if writer >= 0 && running == 0 && !r.stopped(ctx) {
 				start(writer)
 			}
 		}
