@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"path"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -145,14 +146,152 @@ func astCommandFields(command string) [][]string {
 				return true
 			}
 		}
-		fields := make([]string, 0, len(call.Args))
-		for _, word := range call.Args {
-			fields = append(fields, wordText(word))
-		}
-		commands = append(commands, fields)
+		commands = append(commands, wordTexts(call.Args))
 		return true
 	})
 	return commands
+}
+
+// inputGiven reports whether program is one of stdinPrograms and every call of
+// it in command that would open a prompt gets its input from a pipe or a
+// redirection, its own or that of a group around it. A command substitution and
+// the body of a function count as without input, and so does the whole command
+// when an exec without a program takes the input of the shell away. piped tells
+// that the program stands behind a pipe in the text. That counts when the command
+// cannot be parsed, as with some for PowerShell or cmd.exe, or when the parser
+// does not find the program.
+func inputGiven(command, program string, piped bool, goos string) bool {
+	if !stdinPrograms[program] {
+		return false
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return piped
+	}
+	given, waiting := piped, false
+	var walk func(node syntax.Node, hasInput bool)
+	walk = func(node syntax.Node, hasInput bool) {
+		syntax.Walk(node, func(child syntax.Node) bool {
+			switch typed := child.(type) {
+			case *syntax.Stmt:
+				call, ok := typed.Cmd.(*syntax.CallExpr)
+				if ok && execWithoutProgram(wordTexts(call.Args)) && !redirectedInput(typed, true, goos) {
+					waiting = true
+				}
+				if redirected := redirectedInput(typed, hasInput, goos); redirected != hasInput {
+					walk(typed, redirected)
+					return false
+				}
+			case *syntax.BinaryCmd:
+				if !hasInput && (typed.Op == syntax.Pipe || typed.Op == syntax.PipeAll) {
+					walk(typed.X, false)
+					walk(typed.Y, true)
+					return false
+				}
+			case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.FuncDecl:
+				if hasInput {
+					walk(typed, false)
+					return false
+				}
+			case *syntax.CallExpr:
+				// The guard finds a program in the text as written, where $SUDO counts
+				// as sudo, or in the words without their quotes. Look for both.
+				written := make([]string, 0, len(typed.Args))
+				for _, word := range typed.Args {
+					written = append(written, command[word.Pos().Offset():word.End().Offset()])
+				}
+				for _, fields := range [][]string{written, wordTexts(typed.Args)} {
+					if firstProgram(fields) == program && !hasNonInteractiveFlag(program, fields) {
+						given = given || hasInput
+						waiting = waiting || !hasInput
+					}
+				}
+			}
+			return true
+		})
+	}
+	walk(file, false)
+	return given && !waiting
+}
+
+// execWithoutProgram reports whether fields call exec with no program to run. Its
+// redirections stay in effect for the rest of the shell, unlike those of env. In
+// front of exec there can be "command", or a variable that may be empty.
+func execWithoutProgram(fields []string) bool {
+	for i, field := range fields {
+		token := normalizeProgramToken(field)
+		if token == "exec" {
+			return firstProgram(fields) == ""
+		}
+		// The options of command are -p, also as -pp, and --. The parser drops the
+		// word time, so the -- of "time -- exec" comes first.
+		isOption := token == "--" || i > 0 && strings.HasPrefix(token, "-") && strings.Trim(token, "-p") == ""
+		if token != "" && token != "command" && !isOption {
+			return false
+		}
+	}
+	return false
+}
+
+// redirectedInput reports whether stmt still has input, or has it now, after its
+// own redirections. The last one of standard input counts. Only a file, a heredoc
+// and a here-string are input, because another open file may be the terminal.
+func redirectedInput(stmt *syntax.Stmt, hasInput bool, goos string) bool {
+	for _, redirect := range stmt.Redirs {
+		if redirect.N != nil && strings.Trim(redirect.N.Value, "0") != "" {
+			continue
+		}
+		switch redirect.Op {
+		case syntax.RdrIn, syntax.RdrInOut:
+			switch path.Clean(wordText(redirect.Word)) {
+			case "/dev/stdin", "/dev/fd/0":
+				// This is the input it already has.
+			default:
+				hasInput = !mayBeTerminal(redirect.Word, goos)
+			}
+		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			hasInput = true
+		case syntax.DplIn:
+			hasInput = hasInput && wordText(redirect.Word) == "0"
+		default: // The others are for output, unless they name descriptor 0 as in 0>&3.
+			hasInput = hasInput && (redirect.N == nil || wordText(redirect.Word) == "0")
+		}
+	}
+	return hasInput
+}
+
+// consoleInputs are the Windows names of the console, which count in every folder
+// and with a colon behind them.
+var consoleInputs = map[string]bool{"con": true, "conin$": true}
+
+// mayBeTerminal reports whether the text of a file name points to the terminal or
+// to a device that may be one. A variable or a link can hide it. Then the command
+// waits until its time limit.
+func mayBeTerminal(file *syntax.Word, goos string) bool {
+	if goos == "windows" {
+		parts := strings.FieldsFunc(wordText(file), func(r rune) bool { return strings.ContainsRune("/\\:", r) })
+		if len(parts) > 0 && consoleInputs[strings.ToLower(parts[len(parts)-1])] {
+			return true
+		}
+	}
+	name := path.Clean(strings.ReplaceAll(wordText(file), "\\", ""))
+	switch {
+	case name == "dev/tty" || strings.HasSuffix(name, "/dev/tty"):
+		return true
+	case !isLiteralWord(file): // such as "$DIR/dev/seed.sql"
+		return false
+	case strings.HasPrefix(name, "/proc/"):
+		return strings.Contains(name, "/fd/")
+	}
+	return strings.HasPrefix(name, "/dev/") && name != "/dev/null" && !strings.HasPrefix(name, "/dev/shm/")
+}
+
+func wordTexts(words []*syntax.Word) []string {
+	texts := make([]string, 0, len(words))
+	for _, word := range words {
+		texts = append(texts, wordText(word))
+	}
+	return texts
 }
 
 // isLiteralWord reports whether every part of word is a static literal (bare or
