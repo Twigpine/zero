@@ -12,4 +12,8 @@ func carriesExtendedAttribute(name string) bool {
 	return name != "com.apple.provenance" && name != "com.apple.macl"
 }
 
+// An ACL is not an extended attribute here, so there is none to adjust.
+
+func narrowLostGroup(*fileSecurity) error { return nil }
+
 func dropInheritedACL(int, []extendedAttribute) error { return nil }

@@ -72,8 +72,8 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 // attribute that cannot be set refuses the write. The owner and group are
 // different: only root can give a file away, and only a member can give it to a
 // group, so refusing would stop people editing files they are allowed to write.
-// There the staged file keeps the writer's, and carriedPermissions makes sure
-// that the wrong group gains nothing by it.
+// There the staged file keeps the writer's, and narrowLostGroup and
+// carriedPermissions make sure that the wrong group gains nothing by it.
 func applyFileSecurity(staged *os.File, security *fileSecurity) error {
 	if security == nil {
 		return nil
@@ -89,6 +89,12 @@ func applyFileSecurity(staged *os.File, security *fileSecurity) error {
 	if int(stat.Uid) != security.uid || int(stat.Gid) != security.gid {
 		if staged.Chown(security.uid, security.gid) != nil && int(stat.Gid) != security.gid {
 			security.groupLost = staged.Chown(-1, security.gid) != nil
+		}
+	}
+
+	if security.groupLost {
+		if err := narrowLostGroup(security); err != nil {
+			return err
 		}
 	}
 
