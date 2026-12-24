@@ -41,6 +41,7 @@ type execSpecDraftRun struct {
 	runMetadata        execRunMetadata
 	provider           zeroruntime.Provider
 	sandboxEngine      *sandbox.Engine
+	workspaceScan      *agent.WorkspaceScan
 	prompt             string
 	sessionTitle       string
 	images             []zeroruntime.ImageBlock
@@ -130,6 +131,7 @@ func runExecSpecDraft(run execSpecDraftRun) int {
 		ReasoningEffort: run.reasoningEffort,
 		Profile:         run.profilePolicy,
 		Cwd:             run.workspaceRoot,
+		WorkspaceScan:   run.workspaceScan,
 		SystemPrompt:    specmode.DraftSystemPrompt,
 		Images:          run.images,
 		Registry:        run.registry,
@@ -201,7 +203,7 @@ func runExecSpecDraft(run execSpecDraftRun) int {
 			}
 			return exitInterrupted
 		}
-		sessionRecorder.append(sessions.EventError, map[string]any{"message": err.Error()})
+		sessionRecorder.append(sessions.EventError, sessions.ErrorEventPayload(err))
 		return writeExecSpecDraftProviderError(&writer, run.options.outputFormat, err.Error())
 	}
 	if result.StopReason != agent.StopReasonSpecReviewRequired || draftInfo.SpecID == "" || draftInfo.SpecFilePath == "" {

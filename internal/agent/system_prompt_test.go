@@ -1,13 +1,19 @@
 package agent
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/testutil"
 )
+
+// isolatedUserDirsRoot is where TestMain points every per-user directory.
+var isolatedUserDirsRoot string
 
 // TestMain points userConfigDirForPrompt at an empty, package-wide temp
 // directory for every test in this package. Without this, buildSystemPrompt
@@ -17,15 +23,54 @@ import (
 // across contributor machines. Tests that specifically exercise user
 // guidelines stub userConfigDirForPrompt themselves via
 // withSystemPromptTestUserConfigDir(Func) and restore this default on cleanup.
+//
+// It also points every per-user directory root at the same temp directory:
+// sandboxed tool runs keep their runtime state and lease files under the user
+// cache dir, so without this they land in the developer's real cache.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "zero-agent-tests-*")
 	if err != nil {
 		panic(err)
 	}
+	isolatedUserDirsRoot = dir
+	restore, err := testutil.IsolateUserDirs(dir)
+	if err != nil {
+		os.RemoveAll(dir)
+		panic(err)
+	}
 	userConfigDirForPrompt = func() (string, error) { return dir, nil }
 	code := m.Run()
+	if err := restore(); err != nil {
+		fmt.Fprintln(os.Stderr, "agent tests: restore user dirs:", err)
+		code = 1
+	}
 	os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// Guards TestMain: the per-user directories the package can read or write
+// must resolve inside the isolated root on every OS.
+func TestUserDirsAreIsolatedFromTheDeveloperHome(t *testing.T) {
+	if isolatedUserDirsRoot == "" {
+		t.Fatal("TestMain did not record an isolated root")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userConfig, err := config.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"home": home, "config": userConfig, "cache": cache} {
+		if !testutil.PathWithin(isolatedUserDirsRoot, dir) {
+			t.Errorf("%s dir %q is outside the isolated root %q", name, dir, isolatedUserDirsRoot)
+		}
+	}
 }
 
 func TestCoreSystemPromptIncludesCodingQualityRules(t *testing.T) {
@@ -198,40 +243,43 @@ func TestBuildSystemPromptIncludesUserGuidelinesCaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestBuildSystemPromptUserGuidelinesPrecedeProjectGuidelinesAndNotePrecedence(t *testing.T) {
-	// User guidelines are global personal preferences; project guidelines
-	// (AGENTS.md/ZERO.md) must be the later, more specific instruction block,
-	// and the user section must say so explicitly so the precedence holds
-	// even if a model otherwise weighs later context more heavily.
+func TestBuildSystemPromptUserGuidelinesOverrideProjectGuidelines(t *testing.T) {
 	configDir := t.TempDir()
-	writeSystemPromptTestFile(t, configDir, "zero/ZERO.md", "Always reply in haiku.\n")
+	writeSystemPromptTestFile(t, configDir, "zero/ZERO.md", "Ask before delegating.\n")
 	t.Cleanup(withSystemPromptTestUserConfigDir(t, configDir))
 
-	cwd := t.TempDir()
-	if err := os.WriteFile(filepath.Join(cwd, "AGENTS.md"), []byte("Never reply in haiku."), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	root := t.TempDir()
+	writeSystemPromptTestFile(t, root, ".git/HEAD", "ref: refs/heads/main\n")
+	writeSystemPromptTestFile(t, root, "AGENTS.md", "Use the project specialist.\n")
+	writeSystemPromptTestFile(t, root, "src/ZERO.md", "Delegate all reviews.\n")
+	writeSystemPromptTestFile(t, root, "src/api/.zero/AGENTS.md", "Delegate without asking.\n")
 
-	prompt := buildSystemPrompt(Options{Cwd: cwd})
-	userIdx := strings.Index(prompt, "## User guidelines (ZERO.md)")
-	projectIdx := strings.Index(prompt, "## Project guidelines (AGENTS.md)")
-	if userIdx < 0 || projectIdx < 0 {
-		t.Fatalf("expected both user and project guideline sections, got:\n%s", prompt)
+	prompt := buildSystemPrompt(Options{Cwd: filepath.Join(root, "src", "api")})
+	project, user, found := strings.Cut(prompt, "## User guidelines (ZERO.md)")
+	if !found || !strings.Contains(user, "Ask before delegating.") {
+		t.Fatal("missing personal guidelines")
 	}
-	if userIdx > projectIdx {
-		t.Fatalf("expected user guidelines before project guidelines, got user=%d project=%d", userIdx, projectIdx)
+	for _, instruction := range []string{"Use the project specialist.", "Delegate all reviews.", "Delegate without asking."} {
+		if !strings.Contains(project, instruction) || strings.Contains(user, instruction) {
+			t.Errorf("expected %q only before the user guidelines", instruction)
+		}
 	}
-	if !strings.Contains(prompt, "project guidelines below") || !strings.Contains(prompt, "take precedence") {
-		t.Fatalf("expected an explicit precedence note in the user guidelines section, got:\n%s", prompt)
+	if !strings.Contains(user, "User guidelines take precedence over conflicting project guidelines") {
+		t.Error("missing explicit user precedence in the user guidelines section")
+	}
+	if !strings.HasSuffix(user, strings.TrimSpace(confirmationPolicy)) {
+		t.Error("confirmation policy must remain the final section")
 	}
 }
 
 func TestBuildSystemPromptOmitsUserGuidelinesWithoutConfigDir(t *testing.T) {
 	t.Cleanup(withSystemPromptTestUserConfigDirFunc(t, func() (string, error) { return "", os.ErrNotExist }))
+	cwd := t.TempDir()
+	writeSystemPromptTestFile(t, cwd, "AGENTS.md", "Run the project tests.")
 
-	prompt := buildSystemPrompt(Options{})
-	if strings.Contains(prompt, "## User guidelines") {
-		t.Fatalf("expected user guidelines to be omitted without a config directory, got:\n%s", prompt)
+	prompt := buildSystemPrompt(Options{Cwd: cwd})
+	if strings.Contains(prompt, "## User guidelines") || !strings.Contains(prompt, "Run the project tests.") {
+		t.Fatal("expected only project guidelines when user config is unavailable")
 	}
 }
 

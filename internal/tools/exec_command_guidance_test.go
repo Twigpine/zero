@@ -22,7 +22,7 @@ import (
 func TestExecCommandDescriptionMatchesReportedGuidance(t *testing.T) {
 	for _, goos := range []string{"windows", "linux", "darwin"} {
 		t.Run(goos, func(t *testing.T) {
-			description := execCommandDescription(goos)
+			description := execCommandDescription(detectShellRuntime(goos))
 			guidance := hostExecCommandShellGuidance(goos)
 
 			if goos == "windows" {
@@ -60,7 +60,7 @@ func TestExecCommandDescriptionMatchesReportedGuidance(t *testing.T) {
 // and the real constructor cannot drift away from the platform contract.
 func TestHostExecCommandShellGuidanceMatchesTheDescription(t *testing.T) {
 	tool := NewExecCommandTool(t.TempDir(), nil)
-	if got, want := tool.Description(), execCommandDescription(runtime.GOOS); got != want {
+	if got, want := tool.Description(), execCommandDescription(detectShellRuntime(runtime.GOOS)); got != want {
 		t.Fatalf("the constructed tool's description is not what the platform contract says.\ngot:  %q\nwant: %q", got, want)
 	}
 	if got, want := HostExecCommandShellGuidance(), hostExecCommandShellGuidance(runtime.GOOS); got != want {

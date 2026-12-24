@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Twigpine/zero/internal/config"
 )
@@ -31,6 +32,10 @@ type Server struct {
 	Auth     string
 	OAuth    *OAuthConfig
 	Identity string
+	// ToolTimeout bounds one tool call; 0 means defaultToolTimeout. It is not
+	// part of Identity: changing how long Zero waits does not make it another
+	// server, so saved permissions and logins stay valid.
+	ToolTimeout time.Duration
 	// ProjectConfigured is true when project config touched this server. Runtime
 	// credential lookup uses it to avoid reusing legacy user tokens by name.
 	ProjectConfigured bool
@@ -40,6 +45,9 @@ type Server struct {
 	// loudly when a server nobody configured fails to connect.
 	UnconfiguredDefault bool
 }
+
+// maxToolTimeoutSeconds is one day.
+const maxToolTimeoutSeconds = 24 * 60 * 60
 
 func NormalizeConfig(cfg config.MCPConfig) ([]Server, error) {
 	names := make([]string, 0, len(cfg.Servers))
@@ -94,6 +102,11 @@ func normalizeServer(name string, raw config.MCPServerConfig) (Server, error) {
 		ProjectConfigured:   raw.ProjectConfigured,
 		UnconfiguredDefault: config.IsUnconfiguredDefault(name, raw),
 	}
+
+	if raw.ToolTimeoutSeconds < 0 || raw.ToolTimeoutSeconds > maxToolTimeoutSeconds {
+		return Server{}, fmt.Errorf("MCP server %s toolTimeoutSeconds must be between 0 and %d", server.Name, maxToolTimeoutSeconds)
+	}
+	server.ToolTimeout = time.Duration(raw.ToolTimeoutSeconds) * time.Second
 
 	switch server.Type {
 	case ServerTypeStdio:

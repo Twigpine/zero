@@ -110,11 +110,28 @@ func (state *permissionRunState) cleanup() {
 const abortedToolResultNotice = "aborted: run halted by the repeated-failure guard"
 
 // droppedToolCallNotice tells the model a tool call it attempted was malformed
-// (missing a tool name) and dropped before execution, so it re-issues a valid
-// call instead of assuming the call ran. It is surfaced both when a turn yields
-// ONLY a dropped call and when a turn mixes valid calls with a dropped one.
-const droppedToolCallNotice = "Your previous tool call was malformed (it was missing a tool name) and was not executed. " +
+// and dropped before execution, so it re-issues a valid call instead of assuming
+// the call ran. It is surfaced both when a turn yields ONLY a dropped call and
+// when a turn mixes valid calls with a dropped one.
+const droppedToolCallNotice = "Your previous tool call was malformed and was not executed. " +
 	"Re-issue the tool call with a valid tool name and JSON arguments, or reply with your final answer."
+
+// splitWorkAdvice ends every message about an answer that was cut off.
+const splitWorkAdvice = "Put less into one answer: for example, write the first part of a file now " +
+	"and add the rest with edits in your next answers."
+
+// cutOffBy names the limit that ended an answer early, or is "" for any other end.
+// The last tool call of such an answer can be incomplete.
+func cutOffBy(finishReason string) string {
+	switch finishReason {
+	case zeroruntime.FinishReasonLength:
+		return "by the output limit"
+	case zeroruntime.FinishReasonContextWindow:
+		return "because the context window was full"
+	default:
+		return ""
+	}
+}
 
 // escalationFailedNoticePrefix introduces the brief, user-role note recorded
 // when a requested mid-run model switch could not be performed (the
@@ -188,7 +205,11 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		registry = tools.NewRegistry()
 	}
 
-	permissionMode := options.PermissionMode
+	// Normalized once, here, because this is the single place the run's mode is
+	// read off Options; every comparison downstream takes it as a parameter from
+	// this local. Normalizing at the individual comparison sites instead would
+	// leave the next one added to be found by whoever it breaks.
+	permissionMode := NormalizePermissionMode(options.PermissionMode)
 	if permissionMode == "" {
 		permissionMode = PermissionModeAuto
 	}
@@ -270,6 +291,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 	// turns (a tool's advertised schema is stable for the run), so partitionTools
 	// doesn't re-run the recursive schema→map conversion for every tool every turn.
 	toolDefCache := map[string]zeroruntime.ToolDefinition{}
+
+	outage := &outageWaiter{options: options}
 
 	result = Result{Messages: copyMessages(messages)}
 	dispatchSessionStart(ctx, options)
@@ -413,7 +436,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// collected and a non-nil stop error when the run must end now.
 		recoverStreamError := func(collected zeroruntime.CollectedStream) (zeroruntime.CollectedStream, error) {
 			if isImageRejectionError(errors.New(collected.Error)) {
-				return collected, fmt.Errorf("model %s rejected the image: %s. The model may not support image input — try switching to a vision-capable model (claude, gpt-4o, gemini)", options.Model, collected.Error)
+				cause := &zeroruntime.StreamError{Message: collected.Error, StatusCode: collected.ErrorStatusCode, Cause: collected.ErrorCause}
+				return collected, fmt.Errorf("model %s rejected the image: %w. The model may not support image input — try switching to a vision-capable model (claude, gpt-4o, gemini)", options.Model, cause)
 			}
 			// REACTIVE compaction: the streamed error may also be a context limit
 			// (some providers surface it mid-stream). Compact and retry once.
@@ -432,18 +456,14 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				if retryStreamErr != nil {
 					return collected, retryStreamErr
 				}
-				genSpan := options.Trace.Span(trace.SpanGeneration)
-				collected = zeroruntime.CollectStreamWithOptions(ctx, retryStream, zeroruntime.CollectOptions{
+				collected = outage.collect(ctx, provider, retryRequest, retryStream, zeroruntime.CollectOptions{
 					OnUsage: options.OnUsage,
 				})
-				genSpan.End()
 			}
 			return collected, nil
 		}
 
-		generationSpan := options.Trace.Span(trace.SpanGeneration)
-		collected := zeroruntime.CollectStreamWithOptions(ctx, stream, forwardingOpts)
-		generationSpan.End()
+		collected := outage.collect(ctx, provider, request, stream, forwardingOpts)
 		if collected.Error != "" {
 			updated, stop := recoverStreamError(collected)
 			collected = updated
@@ -515,9 +535,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				}
 				return result, retryErr
 			}
-			stallGenSpan := options.Trace.Span(trace.SpanGeneration)
-			collected = zeroruntime.CollectStreamWithOptions(ctx, retryStream, forwardingOpts)
-			stallGenSpan.End()
+			collected = outage.collect(ctx, provider, retryRequest, retryStream, forwardingOpts)
 		}
 		// Recheck ctx after a retried CollectStream: helpers.go stores
 		// ctx.Err().Error() in collected.Error, and errors.New of that string
@@ -542,7 +560,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			}
 			if collected.Error != "" {
 				result.Messages = copyMessages(messages)
-				return result, errors.New(collected.Error)
+				return result, &zeroruntime.StreamError{Message: collected.Error, StatusCode: collected.ErrorStatusCode, Cause: collected.ErrorCause}
 			}
 		}
 
@@ -570,12 +588,15 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			Reasoning: collected.ReasoningBlocks,
 		})
 
+		limit := cutOffBy(collected.FinishReason)
+		cutOff := limit != ""
 		if len(collected.ToolCalls) == 0 {
 			// The model intended a tool call but it was malformed and dropped.
 			// Tell it to retry rather than silently treating text as the answer.
 			// This path is handled before the no-output guard so a dropped-call
-			// turn is never counted as a runaway empty turn.
-			if collected.DroppedToolCalls > 0 {
+			// turn is never counted as a runaway empty turn. An answer that did not end
+			// normally is counted: the next one tends to end the same way.
+			if collected.DroppedToolCalls > 0 && collected.FinishReason == "" {
 				messages = append(messages, zeroruntime.Message{
 					Role:    zeroruntime.MessageRoleUser,
 					Content: droppedToolCallNotice,
@@ -585,7 +606,12 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// No-output guard: a turn with visible text is a real final answer.
 			// A truly-empty turn (no text, no tool calls, no dropped calls) is
 			// counted toward the runaway cap so we stop before burning maxTurns.
-			if guards.observeTurn(collected) {
+			// So is text that only announces a call lost in an answer that ended early.
+			counted := collected
+			if collected.DroppedToolCalls > 0 {
+				counted.Text = ""
+			}
+			if guards.observeTurn(counted) {
 				result.FinalAnswer = noOutputStopAnswer(result.Turns)
 				// Under the headless completion gate this stop is unfinished work,
 				// not a successful final answer: the guard exists precisely because
@@ -598,13 +624,20 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				result.Messages = copyMessages(messages)
 				return result, nil
 			}
-			if strings.TrimSpace(collected.Text) == "" {
+			if strings.TrimSpace(collected.Text) == "" || collected.DroppedToolCalls > 0 {
 				// Empty-but-under-cap turn: nudge the model to make progress
 				// rather than treating the empty response as a final answer.
+				nudge := "Your previous response had no visible output and no tool calls. " +
+					"Continue the task by using a tool or reply with your final answer."
+				if cutOff {
+					nudge = "Your answer was cut off " + limit + " before it contained a complete tool call, " +
+						"so nothing was run. " + splitWorkAdvice
+				} else if collected.DroppedToolCalls > 0 {
+					nudge = droppedToolCallNotice
+				}
 				messages = append(messages, zeroruntime.Message{
-					Role: zeroruntime.MessageRoleUser,
-					Content: "Your previous response had no visible output and no tool calls. " +
-						"Continue the task by using a tool or reply with your final answer.",
+					Role:    zeroruntime.MessageRoleUser,
+					Content: nudge,
 				})
 				continue
 			}
@@ -670,8 +703,20 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// A turn with tool calls is progress: update guard counters before
 		// executing so the empty-turn counter resets and plan-tracking signals
 		// stay current.
-		guards.observeTurn(collected)
-		for _, call := range collected.ToolCalls {
+		//
+		// The last call of an answer that was cut off is not run. It can be
+		// incomplete even when its arguments parse: a server may close the JSON
+		// itself, and a raw patch can end between two files. It counts as a call
+		// here, but a plan in it was never set.
+		complete, observed := collected.ToolCalls, collected
+		if cutOff {
+			last := len(complete) - 1
+			complete = complete[:last]
+			observed.ToolCalls = append([]ToolCall(nil), collected.ToolCalls...)
+			observed.ToolCalls[last].Name = ""
+		}
+		guards.observeTurn(observed)
+		for _, call := range complete {
 			if call.Name == planToolName {
 				task.observe(taskStateEvent{kind: taskStateEventPlan, arguments: call.Arguments})
 			}
@@ -719,15 +764,77 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// executed concurrently, consumed strictly in order below.
 		var precomputed []precomputedToolResult
 		precomputedStart, precomputedEnd := 0, 0
+		// closeOutRemaining terminates every advertised call from `from` onward
+		// TRUTHFULLY, and every early return in this loop goes through it.
+		//
+		// Read-ahead broke the assumption the abort placeholders were written
+		// under. executeParallelReadBatch runs an entire eligible run before the
+		// loop consumes any of it, so "not consumed yet" stopped meaning "not
+		// executed": a sibling can already have run, committed its side effects
+		// and any authorization credit they carry, and still sit past the index
+		// where a terminal branch fires. Recording it as aborted threw that result
+		// away, so the transcript disagreed with what had actually happened, and
+		// its callbacks, trace counter, task observation and images went with it.
+		//
+		// So each remaining call is put in the one state that is true of it:
+		// completed, and finalized exactly once with the same bookkeeping the main
+		// path performs, or unstarted, and aborted. The guard is deliberately NOT
+		// consulted for a drained sibling: these results cannot reverse a stop
+		// decision that has already been made, they are only owed an honest record.
+		closeOutRemaining := func(from int) {
+			for next := from; next < len(collected.ToolCalls); next++ {
+				sibling, ran := precomputedResultFor(precomputed, precomputedStart, precomputedEnd, next)
+				if !ran {
+					messages = appendAbortedToolResults(messages, collected.ToolCalls[next:next+1])
+					continue
+				}
+				nextCall := collected.ToolCalls[next]
+				if options.OnToolCall != nil {
+					options.OnToolCall(nextCall)
+				}
+				for _, event := range precomputed[next-precomputedStart].permissions {
+					options.OnPermission(event)
+				}
+				options.Trace.Counter(trace.CounterToolCalls, 1)
+				recordOutputBudgetTrace(options.Trace, sibling)
+				task.observe(taskStateEvent{kind: taskStateEventToolResult, arguments: nextCall.Arguments, toolResult: sibling})
+				if options.OnToolResult != nil {
+					options.OnToolResult(sibling)
+				}
+				for _, name := range sibling.LoadedTools {
+					loaded[name] = true
+				}
+				// The same fields the consumption path below records, provider call
+				// ID included: a strict replay pairs the result to its tool_use by
+				// that ID, and a finalized sibling without it was the one result in
+				// the turn that could not be paired. Reported by @jatmn.
+				messages = append(messages, zeroruntime.Message{
+					Role:               zeroruntime.MessageRoleTool,
+					Content:            sibling.ModelOutput(),
+					ToolCallID:         sibling.ToolCallID,
+					ToolCallProviderID: nextCall.ProviderCallID,
+					IsError:            sibling.Status == tools.StatusError,
+					ChangedFiles:       append([]string(nil), sibling.ChangedFiles...),
+				})
+				if len(sibling.Images) > 0 {
+					toolResultsWithImages = append(toolResultsWithImages, sibling)
+				}
+			}
+		}
 		for index, call := range collected.ToolCalls {
+			// Before the run below, so the first call shows while it executes.
+			if options.OnToolCall != nil {
+				options.OnToolCall(call)
+			}
+			options.Trace.StampFirstUsefulAction()
 			// When this call starts a consecutive run of >= 2 auto-allowed read-only
 			// calls, execute the whole run concurrently now (see parallel_tools.go).
 			// The scan happens lazily at the run's first index — never ahead of a
 			// pending mutating call — so read-after-write ordering is preserved.
-			if index >= precomputedEnd {
+			if index >= precomputedEnd && index+1 < len(complete) {
 				// Capability-safe consecutive run (ReadOnly+ThreadSafe, no
 				// resource-key conflicts). See extendParallelRun.
-				runEnd := extendParallelRun(registry, collected.ToolCalls, index, options)
+				runEnd := extendParallelRun(registry, complete, index, options)
 				if runEnd-index >= 2 {
 					batchSpan := options.Trace.Span(trace.SpanToolExecution)
 					precomputed = executeParallelReadBatch(ctx, registry, collected.ToolCalls, index, runEnd, permissionMode, options)
@@ -735,14 +842,16 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					precomputedStart, precomputedEnd = index, runEnd
 				}
 			}
-			if options.OnToolCall != nil {
-				options.OnToolCall(call)
-			}
-			options.Trace.StampFirstUsefulAction()
 			var toolResult ToolResult
 			var abortErr error
 			if index >= precomputedStart && index < precomputedEnd {
-				toolResult, abortErr = precomputed[index-precomputedStart].result, precomputed[index-precomputedStart].abortErr
+				entry := precomputed[index-precomputedStart]
+				toolResult, abortErr = entry.result, entry.abortErr
+				for _, event := range entry.permissions {
+					options.OnPermission(event)
+				}
+			} else if index >= len(complete) {
+				toolResult = cutOffToolResult(call, limit)
 			} else {
 				toolSpan := options.Trace.Span(trace.SpanToolExecution)
 				toolResult, abortErr = executeToolCall(ctx, registry, call, permissionMode, options)
@@ -783,13 +892,13 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				abortErr = ctx.Err()
 			}
 			if abortErr != nil {
-				messages = appendAbortedToolResults(messages, collected.ToolCalls[index+1:])
+				closeOutRemaining(index + 1)
 				messages = append(messages, buildToolImageMessages()...)
 				result.Messages = copyMessages(messages)
 				return result, abortErr
 			}
 			if stopReason := stopReasonFromToolResult(toolResult); stopReason != "" {
-				messages = appendAbortedToolResults(messages, collected.ToolCalls[index+1:])
+				closeOutRemaining(index + 1)
 				messages = append(messages, buildToolImageMessages()...)
 				result.FinalAnswer = toolResult.ModelOutput()
 				result.StopReason = stopReason
@@ -804,8 +913,31 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// aren't fixed by reformatting the call, so a "match this schema" hint
 			// would misdirect the model toward JSON shape or blocked behavior.
 			retriableFailure := isRetriableToolError(toolResult)
-			outcome := guards.observeToolResult(call.Name, retriableFailure, toolResult.ModelOutput())
-			posture.observeToolOutcome(outcome, toolResult)
+			// A categorized denial is NOT retriable — retrying it verbatim is
+			// pointless — but it is still a failure the streaks must count, or a
+			// refused tool loops until the turn limit. Passing retriableFailure for
+			// both is what let that happen: observeToolResult took its success
+			// branch and deleted the record before it could key on the category.
+			// isPolicyRefusal rather than DenialReason alone: the categories are
+			// only attached where a typed denial is built, so a headless prompt
+			// refusal and an uncategorized sandbox block were counted as SUCCESS
+			// and cleared the record they were supposed to accumulate.
+			policyRefusal := isPolicyRefusal(toolResult)
+			countedFailure := retriableFailure || policyRefusal
+			// The schema hint is no help for a call that was only too long.
+			hintable := retriableFailure && index < len(complete)
+			outcome := guards.observeToolResult(call.Name, countedFailure, hintable, toolResult.ModelOutput(), toolResult.DenialReason)
+			// The profile's failure-streak trigger is for RETRIABLE failures: it
+			// restores the displaced turn budget and reasoning effort on the theory
+			// that the tool is struggling and needs room. A policy refusal is not a
+			// struggling tool, it is an answer, and spending the one-shot
+			// escalation on one contradicts that trigger's own contract. Denials
+			// still count for the halt above; they just do not buy more budget.
+			if policyRefusal {
+				posture.observeToolOutcome(toolFailureOutcome{}, toolResult)
+			} else {
+				posture.observeToolOutcome(outcome, toolResult)
+			}
 			if outcome.Stop {
 				// The assistant message advertised EVERY collected tool call, but
 				// the guard halts mid-turn so the calls after this one never run.
@@ -813,17 +945,22 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				// every tool_use has a matching tool_result and the recorded
 				// messages stay valid for a strict provider replay (Anthropic
 				// rejects a tool_use with no answering tool_result).
-				messages = appendAbortedToolResults(messages, collected.ToolCalls[index+1:])
+				closeOutRemaining(index + 1)
 				messages = append(messages, buildToolImageMessages()...)
-				result.FinalAnswer = toolFailureStopAnswer(call.Name, outcome.Count)
-				// Same headless contract as the empty-turn guard: halting on a
-				// repeated failure is an unfinished run, not success. Gate-off
-				// (interactive / --no-completion-gate) keeps the old behavior.
+				result.FinalAnswer = toolFailureStopAnswer(call.Name, outcome.Count, outcome.Cause)
+				result.Messages = copyMessages(messages)
+				// THE HALT HAS TO CROSS THE TERMINAL-STATUS BOUNDARY TOO.
+				//
+				// This branch returns straight out, so it never reached the
+				// completion gate that the max-turns paths below go through. Under
+				// RequireCompletionSignal `zero exec` treats only Incomplete as exit
+				// 4 and otherwise emits run_end("success", 0), so a task that was
+				// denied six times, or failed through the twelve-call bound, became
+				// a successful automation result having done none of the work.
 				if options.RequireCompletionSignal {
 					result.Incomplete = true
-					result.IncompleteReason = "the " + call.Name + " tool failed " + strconv.Itoa(outcome.Count) + " times in a row with the same error"
+					result.IncompleteReason = toolFailureIncompleteReason(call.Name, outcome.Cause)
 				}
-				result.Messages = copyMessages(messages)
 				return result, nil
 			}
 			if outcome.InjectHint && failureHint == "" {
@@ -901,6 +1038,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 					session = newSession
 					_ = session.Prewarm(ctx)
 					provider = sessionProvider{session: session}
+					outage.reached = false
 					options.Model = turnRequestedModel
 					// Service tiers are model capabilities. A successful escalation may
 					// target a model that does not support the tier selected before the
@@ -937,7 +1075,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		// calls executed above; surface the dropped call too so it is never
 		// silently ignored just because the turn also did real work. This is
 		// independent of (and additive to) the failure-hint / plan-reminder nudges.
-		if collected.DroppedToolCalls > 0 {
+		// After a cut-off the last result already says what to do, and sending the
+		// lost call again as it was is not it.
+		if collected.DroppedToolCalls > 0 && !cutOff {
 			messages = append(messages, zeroruntime.Message{
 				Role:    zeroruntime.MessageRoleUser,
 				Content: droppedToolCallNotice,
@@ -992,7 +1132,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 		})
 	}
 	finalExposed, _ := partitionToolsCached(registry, permissionMode, options, loaded, toolDefCache)
-	if answer, finalMessages, finishReason := finalAnswerAfterMaxTurns(ctx, provider, planner, messages, finalExposed, options); strings.TrimSpace(answer) != "" {
+	if answer, finalMessages, finishReason := finalAnswerAfterMaxTurns(ctx, provider, planner, messages, finalExposed, options, outage); strings.TrimSpace(answer) != "" {
 		result.FinalAnswer = answer
 		result.FinishReason = finishReason
 		result.Messages = copyMessages(finalMessages)
@@ -1074,7 +1214,7 @@ func recordContextPlanTrace(recorder *trace.Recorder, plan contextPlan) {
 	})
 }
 
-func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *contextPlanner, messages []zeroruntime.Message, toolDefs []zeroruntime.ToolDefinition, options Options) (string, []zeroruntime.Message, string) {
+func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *contextPlanner, messages []zeroruntime.Message, toolDefs []zeroruntime.ToolDefinition, options Options, outage *outageWaiter) (string, []zeroruntime.Message, string) {
 	finalMessages := copyMessages(messages)
 	finalMessages = append(finalMessages, zeroruntime.Message{
 		Role:    zeroruntime.MessageRoleUser,
@@ -1089,15 +1229,13 @@ func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *c
 	if err != nil {
 		return "", messages, ""
 	}
-	finalGenSpan := options.Trace.Span(trace.SpanGeneration)
-	collected := zeroruntime.CollectStreamWithOptions(ctx, stream, zeroruntime.CollectOptions{
+	collected := outage.collect(ctx, provider, plan.Request, stream, zeroruntime.CollectOptions{
 		OnText:          options.OnText,
 		OnReasoning:     options.OnReasoning,
 		OnUsage:         options.OnUsage,
 		OnToolCallStart: options.OnToolCallStart,
 		OnToolCallDelta: options.OnToolCallDelta,
 	})
-	finalGenSpan.End()
 	if ctx.Err() != nil || collected.Error != "" || strings.TrimSpace(collected.Text) == "" {
 		return "", messages, ""
 	}
@@ -1106,6 +1244,18 @@ func finalAnswerAfterMaxTurns(ctx context.Context, provider Provider, planner *c
 		Content: collected.Text,
 	})
 	return collected.Text, finalMessages, collected.FinishReason
+}
+
+// cutOffToolResult answers the last call of an answer that was cut off.
+// The text is the same each time, so the repeated-failure guard counts repeats.
+func cutOffToolResult(call ToolCall, limit string) ToolResult {
+	return ToolResult{
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		Status:     tools.StatusError,
+		Output: "Error: Your answer was cut off " + limit + ", so this " + call.Name +
+			" call may be incomplete and was not run. " + splitWorkAdvice,
+	}
 }
 
 func historySafeToolCalls(calls []ToolCall) []ToolCall {
@@ -1297,7 +1447,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 		return executeRequestPermissions(ctx, call, args, permissionMode, options)
 	}
 
-	permissionGranted := permissionMode == PermissionModeUnsafe
+	permissionGranted := permissionMode == PermissionModeFullAuto
 	if toolFound && effectivePermission(tool, args) == tools.PermissionAllow {
 		permissionGranted = true
 	}
@@ -1514,6 +1664,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 		// Per-session file version tracker so write_file/edit_file refuse to clobber
 		// a file that changed on disk outside Zero since it was last read.
 		FileTracker:                options.FileTracker,
+		FileDiffs:                  options.FileDiffs,
 		DeferFileObservationCommit: true,
 		// Post-edit diagnostics are NOT forwarded to the tools: they used to run
 		// synchronously inside edit_file/write_file and block every mutating tool
@@ -1605,7 +1756,39 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 		// the Run turn loop performs the actual provider switch. Empty for every
 		// ordinary tool result.
 		RequestedModel: result.Meta["escalate_to_model"],
+		// ONE REFUSAL IDENTITY, derived here so classification and streak
+		// accounting cannot disagree.
+		//
+		// The registry marks its pre-execution refusals in metadata, and
+		// isPolicyRefusal read that marker while observeToolResult keyed on
+		// DenialReason, which those paths leave empty. The guard therefore fell
+		// back to errorSignature(output), and two refusals of the same category
+		// with different wording looked like two different failures. A model
+		// alternating capture_artifact's browser_screenshot and browser_pdf against
+		// a disabled driver is refused identically each time, and never tripped the
+		// six-call refusal halt: only the generic twelve-error fallback stopped it,
+		// reporting varied errors rather than a repeated refusal.
+		DenialReason: denialCategoryForResult(result),
 	}, nil
+}
+
+// denialCategoryForResult gives every pre-execution refusal a stable category,
+// whether it was built as a typed denial or only marked in metadata.
+//
+// The mapping lives here, at the one boundary tools.Result becomes ToolResult,
+// rather than at each producer. A marker without a category is the shape that
+// caused this: it classified as a refusal and keyed as an error signature.
+func denialCategoryForResult(result tools.Result) DenialCategory {
+	switch result.Meta[tools.PolicyRefusalMeta] {
+	case tools.PolicyRefusalToolNotEnabled:
+		return DenialFiltered
+	case tools.PolicyRefusalPermissionDenied, tools.PolicyRefusalPermissionRequired:
+		return DenialPermissionDenied
+	case tools.PolicyRefusalSandboxDenied, tools.PolicyRefusalSandboxApproval:
+		return DenialSandboxBlock
+	default:
+		return DenialNone
+	}
 }
 
 const sandboxNamespaceLimitedReason = "sandbox output is limited to the sandbox PID namespace; host/global state requires approval"
@@ -1619,10 +1802,10 @@ func maybeRetryUnsandboxedAfterSandboxRestriction(ctx context.Context, registry 
 	}
 	requestEvent := sandboxRestrictionRetryEvent(call, tool, args, permissionMode, options, result)
 	request := permissionRequestFromEvent(requestEvent, args, options)
-	if permissionMode == PermissionModeUnsafe {
+	if permissionMode == PermissionModeFullAuto {
 		retryArgs := unsandboxedRetryArgs(args)
 		retry := runToolForUnsandboxedRetry(ctx, registry, call.Name, call.ID, retryArgs, permissionMode, options, progressCallback)
-		return retry, nil, true, PermissionDecisionAllow, "unsafe permission mode permits unsandboxed retry", nil, nil
+		return retry, nil, true, PermissionDecisionAllow, "full-auto permission mode permits unsandboxed retry", nil, nil
 	}
 	decision, err := requestPermission(ctx, request, options)
 	if err != nil {
@@ -1673,9 +1856,9 @@ func maybeRetryWithNetworkAfterSandboxDenial(ctx context.Context, registry *tool
 	}
 	requestEvent := sandboxDeniedNetworkRetryEvent(call, tool, args, permissionMode, options, result)
 	request := permissionRequestFromEvent(requestEvent, args, options)
-	if permissionMode == PermissionModeUnsafe {
+	if permissionMode == PermissionModeFullAuto {
 		retry := runToolForNetworkRetry(ctx, registry, call.Name, call.ID, args, permissionMode, options, progressCallback)
-		return retry, nil, true, PermissionDecisionAllow, "unsafe permission mode permits sandbox network retry", nil
+		return retry, nil, true, PermissionDecisionAllow, "full-auto permission mode permits sandbox network retry", nil
 	}
 	decision, err := requestPermission(ctx, request, options)
 	if err != nil {
@@ -1938,6 +2121,10 @@ func toolResultFromPrePermissionReject(call ToolCall, result tools.Result) ToolR
 		Display:         display,
 		LoadedTools:     loadedToolsFromResult(meta),
 		RequestedModel:  meta["escalate_to_model"],
+		// The SAME identity the executed path derives. This is the route a
+		// RejectBeforePermission refusal takes, so leaving it empty here is what
+		// made the marker classify as a refusal and key as an error signature.
+		DenialReason: denialCategoryForResult(tools.Result{Meta: meta}),
 	}
 }
 
@@ -2109,21 +2296,64 @@ func isRetriableToolError(result ToolResult) bool {
 	// A categorized denial (filtered / permission / sandbox) is a policy decision,
 	// not a transient failure — never retry it. This is robust to message wording
 	// (the text checks below remain as a fallback for results lacking the field).
+	return !isPolicyRefusal(result)
+}
+
+// isPolicyRefusal reports a result the run refused on policy grounds: a
+// permission gate, a filter, a sandbox preflight, or a hook.
+//
+// Split out of isRetriableToolError so the two questions cannot drift apart,
+// which is exactly what they had done. The halt guard asked
+// `DenialReason != DenialNone`, and a category is only attached on the paths
+// that build a TYPED denial. A headless run leaves OnPermissionRequest nil, so
+// the loop never reaches its typed-denial branch and the registry returns a bare
+// `Error: Permission required ...` carrying no category. A sandbox preflight
+// denial on a non-shell tool loses its SandboxDecision converting to ToolResult
+// and arrives as an uncategorized `Sandbox block`.
+//
+// Both are refusals, and both were counted as SUCCESS, so observeToolResult
+// cleared the record and the same refused call could repeat to MaxTurns. That is
+// the loop this guard exists to stop. The text checks below already enumerated
+// these outcomes for the retriable question; they simply were not reachable from
+// the counting one.
+func isPolicyRefusal(result ToolResult) bool {
+	// A REFUSAL IS A FAILURE. Everything below inspects metadata and then output
+	// text, and neither is meaningful on a result the tool completed.
+	//
+	// isRetriableToolError gates on this before it calls here, so the boundary
+	// held while that was the only caller. Extracting this helper and calling it
+	// straight from the counting path dropped the gate: an allowed `bash`
+	// printing "Sandbox block", or a read_file returning a document that quotes
+	// one of these phrases, was counted as a denial. Six such successes tripped
+	// the same-signature stop and ended a healthy run with a refusal answer.
+	//
+	// The gate belongs here rather than at each caller, because the next caller
+	// will forget it too.
+	if result.Status != tools.StatusError {
+		return false
+	}
 	if result.DenialReason != DenialNone {
-		return false
+		return true
 	}
-	if result.Meta["permission_action"] == string(PermissionActionDeny) {
-		return false
+	if result.Meta[tools.PermissionActionMeta] == string(PermissionActionDeny) {
+		return true
 	}
-	switch {
-	case strings.Contains(result.Output, "is not enabled for this run"),
-		strings.Contains(result.Output, "Permission denied for "),
-		strings.Contains(result.Output, "Permission required for "),
-		strings.Contains(result.Output, "Sandbox block"),
-		strings.Contains(result.Output, "Sandbox approval required for "):
-		return false
-	}
-	return true
+	// STRUCTURED ONLY. This used to fall back to matching phrases in Output
+	// ("Sandbox block", "Permission denied for ", and so on), which cannot work:
+	// Output is tool-controlled. `bash` preserves arbitrary stdout and stderr on
+	// a StatusError for any nonzero exit, so an ALLOWED command running
+	// `printf 'Sandbox block\n' >&2; exit 1` has actually executed, carries no
+	// DenialReason, and was still classified as refused. The loop then withheld
+	// the schema hint and the profile failure-streak recovery, counted the
+	// executed failure toward the refusal halt, and a later stop told the user a
+	// tool had been refused when it had run.
+	//
+	// read_file returning a document that quotes one of those phrases did the
+	// same thing, which is the more likely way a real session hits it.
+	//
+	// The registry now marks every path that returns BEFORE the tool runs, so
+	// the question is answerable from provenance. Nothing below reads Output.
+	return tools.IsPolicyRefusalResult(tools.Result{Meta: result.Meta})
 }
 
 // scrubInterceptedOutput mirrors the registry's scrubResultSecrets boundary for
@@ -2689,7 +2919,7 @@ func deniedPermissionResult(call ToolCall, reason string, requestEvent Permissio
 		Output:       "Error: Permission denied for " + call.Name + ": " + reason,
 		DenialReason: denial,
 		Meta: map[string]string{
-			"permission_action": string(event.Action),
+			tools.PermissionActionMeta: string(event.Action),
 		},
 	}
 }
@@ -2715,7 +2945,7 @@ func canceledPermissionResult(call ToolCall, reason string, requestEvent Permiss
 		Output:       "Error: Permission approval cancelled for " + call.Name + ": " + reason,
 		DenialReason: DenialApprovalCanceled,
 		Meta: map[string]string{
-			"permission_action": string(event.Action),
+			tools.PermissionActionMeta: string(event.Action),
 		},
 	}
 }
@@ -2810,6 +3040,11 @@ func buildPermissionEvent(call ToolCall, tool tools.Tool, args map[string]any, p
 	}
 	decisionReason := strings.TrimSpace(reason)
 	reason = userFacingPermissionReason(call.Name, args, reason, safety.Reason)
+	if provider, ok := tool.(tools.PermissionNoticeProvider); ok && action == PermissionActionPrompt {
+		if notice := provider.PermissionNotice(args); notice != "" {
+			reason = strings.TrimSpace(notice + " " + reason)
+		}
+	}
 
 	return PermissionEvent{
 		ToolCallID:        call.ID,
@@ -3567,6 +3802,33 @@ func toolResultImageMessage(result ToolResult, options Options) (zeroruntime.Mes
 		Content: "Image output from " + label + ":",
 		Images:  images,
 	}, true
+}
+
+// precomputedResultFor reports the read-ahead result for call index, and whether
+// that call actually produced one. A batch entry that never started is still
+// unstarted as far as the transcript is concerned.
+//
+// PRODUCING A RESULT AND ASKING THE RUN TO STOP ARE DIFFERENT FACTS. Treating a
+// non-nil abortErr as "unstarted" conflated them, and a cancelled permission
+// request is exactly the case where they disagree: executeToolCall builds the
+// cancellation result and returns it WITH ErrPermissionApprovalCanceled, so an
+// earlier sibling reaching a terminal branch discarded a real result and wrote
+// an aborted placeholder in its place. The transcript then denied that the call
+// had completed permission handling, and the cancellation was missing from
+// OnToolResult, the trace counters and the task observation even though the
+// permission event had already happened.
+//
+// The terminal decision is not affected: draining such a sibling only records
+// what occurred, it cannot reverse a stop already selected.
+func precomputedResultFor(precomputed []precomputedToolResult, start, end, index int) (ToolResult, bool) {
+	if index < start || index >= end {
+		return ToolResult{}, false
+	}
+	entry := precomputed[index-start]
+	if !entry.completed {
+		return ToolResult{}, false
+	}
+	return entry.result, true
 }
 
 func modelAcceptsToolImages(options Options) bool {

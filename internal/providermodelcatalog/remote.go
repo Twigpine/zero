@@ -14,21 +14,35 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 const (
-	DefaultModelsDevURL   = "https://models.dev/api.json"
-	defaultOpenGatewayURL = "https://opengateway.gitlawb.com/v1/models"
+	defaultOpenGatewayURL = "https://api.twigpine.com/v1/models"
 	defaultOpenRouterURL  = "https://openrouter.ai/api/v1/models"
-	modelsDevSource       = "models.dev"
+	ModelsDevSource       = "models.dev"
 	openGatewaySource     = "opengateway"
 	openRouterSource      = "openrouter"
+	// ListSizeLimit is the most that Zero reads of a provider's own model list.
+	// OpenRouter's is about 1 MB today. A list of some hundred models needs a
+	// multiple of that when each one has a long description.
+	ListSizeLimit = 16 << 20
 )
+
+// ListReadLimit returns how many bytes to read of the answer to a request for a
+// model list. One more than ListSizeLimit shows that a list is too long. The text
+// of a failed request goes into an error message, so that is kept shorter.
+func ListReadLimit(statusCode int) int64 {
+	if statusCode < 200 || statusCode >= 300 {
+		return 4 << 20
+	}
+	return ListSizeLimit + 1
+}
 
 type FetchOptions struct {
 	HTTPClient     *http.Client
-	ModelsDevURL   string
+	ModelsDevURL   string // empty for the list that modelregistry keeps on disk
 	OpenGatewayURL string
 	OpenRouterURL  string
 }
@@ -49,11 +63,13 @@ func FetchRemote(ctx context.Context, provider providercatalog.Descriptor, optio
 }
 
 func FetchModelsDev(ctx context.Context, providerID string, options FetchOptions) ([]Model, error) {
-	endpoint := strings.TrimSpace(options.ModelsDevURL)
-	if endpoint == "" {
-		endpoint = DefaultModelsDevURL
+	var body []byte
+	var err error
+	if endpoint := strings.TrimSpace(options.ModelsDevURL); endpoint != "" {
+		body, err = fetchJSON(ctx, endpoint, options.HTTPClient)
+	} else {
+		body, err = modelregistry.ModelsDevList(ctx)
 	}
-	body, err := fetchJSON(ctx, endpoint, options.HTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -91,20 +107,26 @@ func FetchOpenRouter(ctx context.Context, endpoint string, options FetchOptions)
 }
 
 func ParseModelsDevProvider(body []byte, providerID string) ([]Model, error) {
-	var payload map[string]struct {
-		Models map[string]remoteModel `json:"models"`
-	}
+	// The list has more than 300 providers. Only the wanted one is decoded in
+	// full, which saves time and keeps an odd entry elsewhere from failing it.
+	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode models.dev catalog: %w", err)
 	}
 	providerID = strings.TrimSpace(providerID)
-	provider, ok := payload[providerID]
+	entry, ok := payload[providerID]
 	if !ok {
 		return nil, fmt.Errorf("models.dev provider %q not found", providerID)
 	}
+	var provider struct {
+		Models map[string]remoteModel `json:"models"`
+	}
+	if err := modelregistry.DecodeModelList(entry, &provider); err != nil {
+		return nil, fmt.Errorf("decode models.dev provider %q: %w", providerID, err)
+	}
 	models := make([]Model, 0, len(provider.Models))
 	for key, item := range provider.Models {
-		model := item.toModel(key, modelsDevSource)
+		model := item.toModel(key, ModelsDevSource)
 		if model.ID == "" || !IsCodingModel(model) {
 			continue
 		}
@@ -120,6 +142,8 @@ func ParseModelsDevProvider(body []byte, providerID string) ([]Model, error) {
 // ParseOpenGatewayCatalog parses OpenGateway's live GET /v1/models payload (or the
 // older {models:[...]} shape). The gateway already curates what it exposes, so
 // every non-empty id is accepted rather than applying the coding-model heuristic.
+// Retired entries (status "retired", listed by ?status=all) are skipped so a
+// picker never offers a model the gateway no longer serves.
 func ParseOpenGatewayCatalog(body []byte) ([]Model, error) {
 	items, err := parseOpenAIStyleModelList(body)
 	if err != nil {
@@ -127,6 +151,9 @@ func ParseOpenGatewayCatalog(body []byte) ([]Model, error) {
 	}
 	models := make([]Model, 0, len(items))
 	for _, item := range items {
+		if item.retired() {
+			continue
+		}
 		model := item.toModel("", openGatewaySource)
 		if model.ID == "" {
 			continue
@@ -173,7 +200,7 @@ func parseOpenAIStyleModelList(body []byte) ([]remoteModel, error) {
 		Models []remoteModel `json:"models"`
 		Data   []remoteModel `json:"data"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := modelregistry.DecodeModelList(body, &payload); err != nil {
 		return nil, err
 	}
 	if len(payload.Models) > 0 {
@@ -204,6 +231,8 @@ func ModelsDevProviderID(provider providercatalog.Descriptor) string {
 		return "minimax"
 	case "fireworks":
 		return "fireworks-ai"
+	case "kilocode":
+		return "kilo"
 	default:
 		return strings.TrimSpace(provider.ID)
 	}
@@ -224,6 +253,7 @@ func PublicLiveCatalog(providerID string) bool {
 type remoteModel struct {
 	ID                 string `json:"id"`
 	Name               string `json:"name"`
+	Status             string `json:"status"` // OpenGateway: "active" | "retired"; absent means active
 	Description        string `json:"description"`
 	ContextWindow      int    `json:"context_window"`
 	ContextWindowCamel int    `json:"contextWindow"`
@@ -259,6 +289,7 @@ type remotePricing struct {
 
 type remoteLimit struct {
 	Context int `json:"context"`
+	Input   int `json:"input"`
 	Output  int `json:"output"`
 }
 
@@ -305,20 +336,21 @@ func (model remoteModel) toModel(key string, source string) Model {
 		parsePricingString(model.Pricing.Completion),
 		model.Cost.Output,
 	)
-	inputModalities := cleanStrings(model.Modalities.Input)
+	inputModalities := CleanModalities(model.Modalities.Input)
 	if len(inputModalities) == 0 {
-		inputModalities = cleanStrings(model.Architecture.InputModalities)
+		inputModalities = CleanModalities(model.Architecture.InputModalities)
 	}
-	outputModalities := cleanStrings(model.Modalities.Output)
+	outputModalities := CleanModalities(model.Modalities.Output)
 	if len(outputModalities) == 0 {
-		outputModalities = cleanStrings(model.Architecture.OutputModalities)
+		outputModalities = CleanModalities(model.Architecture.OutputModalities)
 	}
 	toolCall := model.ToolCall || model.ToolCallCamel || model.Tools || containsFold(model.SupportedParameters, "tools")
-	reasoning := model.supportsReasoning() ||
+	reasoning, listedEfforts := ParseReasoning(model.ReasoningRaw)
+	reasoning = reasoning ||
 		containsFold(model.SupportedParameters, "reasoning") ||
 		containsFold(model.SupportedParameters, "reasoning_effort") ||
 		containsFold(model.SupportedParameters, "include_reasoning")
-	reasoningEfforts := model.supportedReasoningEfforts()
+	reasoningEfforts := cleanStrings(append(append([]string{}, model.ReasoningEfforts...), listedEfforts...))
 	serviceTiers := normalizedServiceTiers(model.ServiceTiers, model.AdditionalSpeed)
 
 	// Prefer the short display name for aggregator catalogs (OpenRouter's
@@ -333,6 +365,7 @@ func (model remoteModel) toModel(key string, source string) Model {
 		ID:                     strings.TrimSpace(id),
 		Description:            description,
 		ContextWindow:          contextWindow,
+		MaxInputTokens:         model.Limit.Input,
 		ToolCall:               toolCall,
 		Reasoning:              reasoning,
 		ReasoningEfforts:       reasoningEfforts,
@@ -346,6 +379,11 @@ func (model remoteModel) toModel(key string, source string) Model {
 		Tags:                   cleanStrings(model.Tags),
 		Source:                 source,
 	}
+}
+
+// retired reports whether the catalog marks this entry as retired.
+func (model remoteModel) retired() bool {
+	return strings.EqualFold(strings.TrimSpace(model.Status), "retired")
 }
 
 func normalizedServiceTiers(tiers []string, legacy []string) []string {
@@ -371,29 +409,23 @@ func normalizeServiceTier(value string) string {
 	return value
 }
 
-func (model remoteModel) supportedReasoningEfforts() []string {
-	efforts := append([]string{}, model.ReasoningEfforts...)
-	var info remoteReasoningInfo
-	if err := json.Unmarshal(bytes.TrimSpace(model.ReasoningRaw), &info); err == nil {
-		efforts = append(efforts, info.Supported...)
-	}
-	return cleanStrings(efforts)
-}
-
-func (model remoteModel) supportsReasoning() bool {
-	raw := bytes.TrimSpace(model.ReasoningRaw)
+// ParseReasoning reads the "reasoning" field of a listed model. That is either a
+// boolean or an object that can name the levels the model has. An odd value in the
+// object does not cost the others.
+func ParseReasoning(raw json.RawMessage) (supported bool, efforts []string) {
+	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
-		return false
+		return false, nil
 	}
-	var flag bool
-	if err := json.Unmarshal(raw, &flag); err == nil {
-		return flag
+	if err := json.Unmarshal(raw, &supported); err == nil {
+		return supported, nil
 	}
 	var info remoteReasoningInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return false
+	if err := modelregistry.DecodeModelList(raw, &info); err != nil {
+		return false, nil
 	}
-	return info.Mandatory || info.DefaultEnabled || len(info.Supported) > 0
+	efforts = cleanStrings(info.Supported)
+	return info.Mandatory || info.DefaultEnabled || len(efforts) > 0, efforts
 }
 
 func annotateFreeModel(model Model, raw remoteModel) Model {
@@ -428,13 +460,15 @@ func fetchJSON(ctx context.Context, endpoint string, client *http.Client) ([]byt
 		return nil, err
 	}
 	defer response.Body.Close()
-	// OpenRouter's full catalog is ~0.5MB today; keep headroom for growth.
-	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(response.Body, ListReadLimit(response.StatusCode)))
 	if err != nil {
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("model catalog returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+	}
+	if len(body) > ListSizeLimit {
+		return nil, fmt.Errorf("model catalog is larger than the limit of %d MiB", ListSizeLimit>>20)
 	}
 	return body, nil
 }
@@ -523,6 +557,22 @@ func parsePricingString(s string) float64 {
 		return 0
 	}
 	return val * 1e6
+}
+
+// CleanModalities returns the kinds of input or output that a list names for a
+// model. Some lists name them as media types, "image/png" or "image/*". All that
+// Zero asks is whether a model takes images at all, so those become "image".
+func CleanModalities(values []string) []string {
+	kinds := make([]string, 0, len(values))
+	for _, value := range values {
+		kind, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(value)), "/")
+		switch kind {
+		case "text", "image", "audio", "video":
+			value = kind
+		}
+		kinds = append(kinds, value)
+	}
+	return cleanStrings(kinds)
 }
 
 func cleanStrings(values []string) []string {

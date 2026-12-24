@@ -14,13 +14,9 @@ import (
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
-// reentrancyMarkers are the env vars zero sets on a command it has ALREADY
-// wrapped in a sandbox. The daemon MUST strip them from every worker's
-// environment: a worker that inherited them would trip zero's re-entrancy guard
-// (sandbox.IsAlreadySandboxed needs BOTH) and run with a pass-through plan —
-// i.e. UNSANDBOXED — silently defeating the sandbox. Stripping them forces each
-// worker to (re)establish its own sandbox. This is the daemon's #1 security
-// invariant: it must NOT bypass the sandbox.
+// Each worker starts a fresh session. Scrub the daemon's inherited markers
+// so the worker does not report a spurious nesting warning or suppress shell
+// auto-allow. Workers enforce their own sandbox even if markers are present.
 var reentrancyMarkers = []string{sandbox.EnvSandboxed, sandbox.EnvSandboxBackend}
 
 // scrubWorkerEnv returns env with the sandbox re-entrancy markers removed. Every

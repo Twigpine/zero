@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providercatalog"
 	"github.com/Twigpine/zero/internal/providermodelcatalog"
 	"github.com/Twigpine/zero/internal/providers/openai"
@@ -29,6 +31,7 @@ type Model struct {
 	ID                     string
 	Description            string
 	ContextWindow          int
+	MaxInputTokens         int // 0 when no separate input limit is known
 	ToolCall               bool
 	Reasoning              bool
 	ReasoningEfforts       []string
@@ -43,6 +46,12 @@ type Model struct {
 	Source                 string
 }
 
+// PromptLimit returns the longest prompt the provider accepts for the model, or
+// 0 when its window is not known. See modelregistry.ContextLimits.
+func (model Model) PromptLimit() int {
+	return modelregistry.ContextLimits{ContextWindow: model.ContextWindow, MaxInputTokens: model.MaxInputTokens}.PromptLimit()
+}
+
 type Options struct {
 	HTTPClient           *http.Client
 	ModelsDevURL         string
@@ -55,15 +64,35 @@ type Options struct {
 }
 
 func DiscoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
+	models, err := discoverCatalog(ctx, provider, profile, options)
+	for i := range models {
+		models[i] = withInputLimit(provider, models[i])
+	}
+	return models, err
+}
+
+// withInputLimit fills in the input limit of a model whose source names only the
+// total window, as the live list of OpenRouter does.
+func withInputLimit(provider providercatalog.Descriptor, model Model) Model {
+	if model.MaxInputTokens == 0 {
+		model.MaxInputTokens = modelregistry.ListedInputLimit(providermodelcatalog.ModelsDevProviderID(provider), model.ID, model.ContextWindow)
+	}
+	return model
+}
+
+func discoverCatalog(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) ([]Model, error) {
+	// Both are asked at the same time. Either can stay without an answer until the
+	// time is up, and what the other one lists has to arrive anyway.
+	canProbe := canProbeProvider(provider, profile, options)
+	var liveModels []Model
+	var liveErr error
+	var probe sync.WaitGroup
+	if canProbe {
+		probe.Go(func() { liveModels, liveErr = Discover(ctx, profile, options) })
+	}
 	catalogModels, catalogErr := fetchCatalogModels(ctx, provider, options)
-	// OpenRouter and OpenGateway publish public live model lists. Probe them even
-	// without credentials so the picker stays current before a key is entered.
-	canProbeProvider := modelDiscoveryAllowed(profile) && (!provider.RequiresAuth ||
-		discoveryHasCredential(profile) ||
-		options.OAuthResolver != nil ||
-		publicLiveCatalogProvider(provider, profile))
-	if canProbeProvider {
-		liveModels, liveErr := Discover(ctx, profile, options)
+	probe.Wait()
+	if canProbe {
 		if liveErr == nil {
 			if merged := mergeLiveModels(provider, liveModels, catalogModels); len(merged) > 0 {
 				return merged, nil
@@ -72,17 +101,87 @@ func DiscoverCatalog(ctx context.Context, provider providercatalog.Descriptor, p
 			// the merge is empty. Fall through to the curated catalog below instead of
 			// returning an empty list that collapses the picker to the bare built-in
 			// set (and shows a misleading "no model ids" error) (M11).
-		} else if len(catalogModels) == 0 {
+		} else if len(catalogModels) == 0 || provider.Local {
 			return nil, liveErr
 		}
 	}
-	if len(catalogModels) > 0 {
-		return catalogModels, nil
+	// A local server only has the models that were installed on it, so a list
+	// from elsewhere cannot stand in for its answer.
+	if len(catalogModels) > 0 && !provider.Local {
+		return withBuiltInModels(provider, catalogModels), nil
 	}
 	if catalogErr != nil {
 		return nil, catalogErr
 	}
 	return nil, fmt.Errorf("no provider models discovered")
+}
+
+// withBuiltInModels adds the built-in models that models.dev does not list. The
+// picker offers them when it has no list at all, so one that lacks them must not
+// take them away. A list that comes from the provider itself is complete.
+func withBuiltInModels(provider providercatalog.Descriptor, models []Model) []Model {
+	if models[0].Source != providermodelcatalog.ModelsDevSource {
+		return models
+	}
+	listed := map[string]bool{}
+	for _, model := range models {
+		listed[model.ID] = true
+	}
+	for _, model := range modelsFromCatalog(providermodelcatalog.Models(provider)) {
+		if !listed[model.ID] {
+			models = append(models, model)
+		}
+	}
+	return models
+}
+
+// canProbeProvider reports whether the provider can be asked for its models.
+// OpenRouter and OpenGateway publish public live model lists. They are probed
+// even without credentials so the picker stays current before a key is entered.
+func canProbeProvider(provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) bool {
+	return modelDiscoveryAllowed(profile) && (!provider.RequiresAuth ||
+		discoveryHasCredential(profile) ||
+		options.OAuthResolver != nil ||
+		publicLiveCatalogProvider(provider, profile))
+}
+
+// contextWindowProbeTimeout leaves time for the catalog when the provider does
+// not answer.
+const contextWindowProbeTimeout = 3 * time.Second
+
+// DiscoverContextWindow returns the longest prompt the profile's model accepts, or 0
+// when neither the provider nor the remote catalog knows it. The provider is
+// asked first: it is what serves the model and its list is small. The catalog is
+// several megabytes, which a headless run waits for when none is on disk.
+func DiscoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) int {
+	return discoverContextWindow(ctx, provider, profile, options, contextWindowProbeTimeout)
+}
+
+func discoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options, probeTimeout time.Duration) int {
+	if canProbeProvider(provider, profile, options) {
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		if models, err := Discover(probeCtx, profile, options); err == nil {
+			if window := contextWindowOf(provider, models, profile.Model); window > 0 {
+				return window
+			}
+		}
+	}
+	models, err := fetchCatalogModels(ctx, provider, options)
+	if err != nil {
+		return 0
+	}
+	return contextWindowOf(provider, models, profile.Model)
+}
+
+func contextWindowOf(provider providercatalog.Descriptor, models []Model, id string) int {
+	id = strings.TrimSpace(id)
+	for _, model := range models {
+		if strings.EqualFold(strings.TrimSpace(model.ID), id) && model.ContextWindow > 0 {
+			return withInputLimit(provider, model).PromptLimit()
+		}
+	}
+	return 0
 }
 
 func publicLiveCatalogProvider(provider providercatalog.Descriptor, profile config.ProviderProfile) bool {
@@ -280,13 +379,15 @@ func fetchProviderModels(ctx context.Context, endpoint string, profile config.Pr
 	}
 	defer response.Body.Close()
 
-	// OpenRouter's full catalog is ~0.5MB today; keep headroom for growth.
-	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(response.Body, providermodelcatalog.ListReadLimit(response.StatusCode)))
 	if err != nil {
 		return nil, redactDiscoveryError(err, profile)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, redactDiscoveryError(fmt.Errorf("models endpoint returned %s: %s", response.Status, strings.TrimSpace(string(body))), profile)
+	}
+	if len(body) > providermodelcatalog.ListSizeLimit {
+		return nil, fmt.Errorf("the list of models is larger than the limit of %d MiB", providermodelcatalog.ListSizeLimit>>20)
 	}
 
 	models, err := parseModelsResponse(body)
@@ -355,6 +456,7 @@ type modelsResponseItem struct {
 	Name               string   `json:"name"`
 	Description        string   `json:"description"`
 	Visibility         string   `json:"visibility"`
+	Status             string   `json:"status"`
 	ContextWindow      int      `json:"context_window"`
 	ContextWindowAlt   int      `json:"contextWindow"`
 	ContextLength      int      `json:"context_length"`
@@ -364,7 +466,6 @@ type modelsResponseItem struct {
 	ToolCall           bool     `json:"tool_call"`
 	ToolCallCamel      bool     `json:"toolCall"`
 	Tools              bool     `json:"tools"`
-	Reasoning          bool     `json:"reasoning"`
 	ReasoningEfforts   []string `json:"reasoning_efforts"`
 	DefaultReasoning   string   `json:"default_reasoning_level"`
 	SupportedReasoning []struct {
@@ -384,6 +485,8 @@ type modelsResponseItem struct {
 		InputModalities  []string `json:"input_modalities"`
 		OutputModalities []string `json:"output_modalities"`
 	} `json:"architecture"`
+	// A boolean or an object, see providermodelcatalog.ParseReasoning.
+	Reasoning json.RawMessage `json:"reasoning"`
 }
 
 type modelsResponse struct {
@@ -393,7 +496,7 @@ type modelsResponse struct {
 
 func parseModelsResponse(body []byte) ([]Model, error) {
 	var payload modelsResponse
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := modelregistry.DecodeModelList(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode models response: %w", err)
 	}
 	seen := map[string]bool{}
@@ -410,6 +513,11 @@ func parseModelsResponse(body []byte) ([]Model, error) {
 		// The ChatGPT catalog includes hidden/internal entries alongside picker
 		// models. Generic OpenAI-compatible responses omit visibility entirely.
 		if visibility := strings.ToLower(strings.TrimSpace(item.Visibility)); visibility != "" && visibility != "list" {
+			continue
+		}
+		// OpenGateway marks lifecycle with status "active" | "retired" (retired
+		// entries only appear with ?status=all). Never offer a retired model.
+		if strings.EqualFold(strings.TrimSpace(item.Status), "retired") {
 			continue
 		}
 		seen[id] = true
@@ -431,19 +539,20 @@ func parseModelsResponse(body []byte) ([]Model, error) {
 		)
 		toolCall := item.ToolCall || item.ToolCallCamel || item.Tools ||
 			discoveryContainsFold(item.SupportedParameters, "tools")
-		reasoning := item.Reasoning ||
+		reasoning, listedEfforts := providermodelcatalog.ParseReasoning(item.Reasoning)
+		reasoning = reasoning ||
 			discoveryContainsFold(item.SupportedParameters, "reasoning") ||
 			discoveryContainsFold(item.SupportedParameters, "reasoning_effort") ||
 			discoveryContainsFold(item.SupportedParameters, "include_reasoning")
-		efforts := reasoningEfforts(item)
+		efforts := reasoningEfforts(item, listedEfforts)
 		serviceTiers := modelServiceTiers(item)
-		inputModalities := cleanDiscoveryStrings(item.Modalities.Input)
+		inputModalities := providermodelcatalog.CleanModalities(item.Modalities.Input)
 		if len(inputModalities) == 0 {
-			inputModalities = cleanDiscoveryStrings(item.Architecture.InputModalities)
+			inputModalities = providermodelcatalog.CleanModalities(item.Architecture.InputModalities)
 		}
-		outputModalities := cleanDiscoveryStrings(item.Modalities.Output)
+		outputModalities := providermodelcatalog.CleanModalities(item.Modalities.Output)
 		if len(outputModalities) == 0 {
-			outputModalities = cleanDiscoveryStrings(item.Architecture.OutputModalities)
+			outputModalities = providermodelcatalog.CleanModalities(item.Architecture.OutputModalities)
 		}
 		models = append(models, Model{
 			ID:                     id,
@@ -495,8 +604,8 @@ func normalizeServiceTier(value string) string {
 	return value
 }
 
-func reasoningEfforts(item modelsResponseItem) []string {
-	efforts := append([]string{}, item.ReasoningEfforts...)
+func reasoningEfforts(item modelsResponseItem, listed []string) []string {
+	efforts := append(append([]string{}, item.ReasoningEfforts...), listed...)
 	for _, level := range item.SupportedReasoning {
 		efforts = append(efforts, level.Effort)
 	}
@@ -533,6 +642,7 @@ func modelsFromCatalog(models []providermodelcatalog.Model) []Model {
 			ID:                     model.ID,
 			Description:            model.Description,
 			ContextWindow:          model.ContextWindow,
+			MaxInputTokens:         model.MaxInputTokens,
 			ToolCall:               model.ToolCall,
 			Reasoning:              model.Reasoning,
 			ReasoningEfforts:       append([]string{}, model.ReasoningEfforts...),
@@ -555,9 +665,8 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 	for _, model := range catalogModels {
 		byID[model.ID] = model
 	}
-	hasCatalog := len(byID) > 0
-	// Aggregators publish the live list as the source of truth. Keep live-only
-	// ids even when a remote catalog also loaded, instead of intersecting.
+	// Aggregators publish the live list as the source of truth. Elsewhere an id
+	// that only the live list has must look like a coding model.
 	preferLive := provider.Local ||
 		providermodelcatalog.PublicLiveCatalog(provider.ID) ||
 		providercatalog.NormalizeID(provider.ID) == "chatgpt"
@@ -571,12 +680,17 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 			} else if !providermodelcatalog.IsCodingModel(catalogModelFromDiscovery(catalog)) {
 				continue
 			}
-			// Prefer catalog metadata (tools, cost) but fill gaps from live.
-			if catalog.ContextWindow == 0 && live.ContextWindow > 0 {
-				catalog.ContextWindow = live.ContextWindow
+			// Prefer catalog metadata (tools, cost) but fill gaps from live. The
+			// provider knows best how long a window it serves, and an input limit
+			// that is listed for another window does not apply to it.
+			if live.ContextWindow > 0 && live.ContextWindow != catalog.ContextWindow {
+				catalog.ContextWindow, catalog.MaxInputTokens = live.ContextWindow, live.MaxInputTokens
 			}
 			if strings.TrimSpace(catalog.Description) == "" && strings.TrimSpace(live.Description) != "" {
 				catalog.Description = live.Description
+			}
+			if live.ToolCall {
+				catalog.ToolCall = true
 			}
 			if len(live.ReasoningEfforts) > 0 {
 				catalog.ReasoningEfforts = append([]string{}, live.ReasoningEfforts...)
@@ -603,9 +717,6 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 			result = append(result, catalog)
 			continue
 		}
-		if hasCatalog && !preferLive {
-			continue
-		}
 		if preferLive {
 			if providermodelcatalog.IsKnownNonCodingModelID(live.ID) {
 				continue
@@ -621,20 +732,6 @@ func mergeLiveModels(provider providercatalog.Descriptor, liveModels []Model, ca
 		}
 		live.Source = firstDiscoverySource(live.Source, "live")
 		result = append(result, live)
-	}
-	return result
-}
-
-func cleanDiscoveryStrings(values []string) []string {
-	result := make([]string, 0, len(values))
-	seen := map[string]bool{}
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		result = append(result, value)
 	}
 	return result
 }
@@ -712,10 +809,9 @@ func redactDiscoveryError(err error, profile config.ProviderProfile) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s", redaction.RedactString(err.Error(), redaction.Options{ExtraSecretValues: []string{
-		profile.APIKey,
-		profile.AuthHeaderValue,
-	}}))
+	return fmt.Errorf("%s", redaction.RedactString(err.Error(), redaction.Options{
+		ExtraSecretValues: providerio.CredentialValues(profile.APIKey, profile.AuthHeaderValue, profile.CustomHeaders),
+	}))
 }
 
 func displayProviderName(profile config.ProviderProfile) string {

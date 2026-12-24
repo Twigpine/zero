@@ -35,11 +35,26 @@ func TestMain(m *testing.M) {
 		return
 	}
 
+	// A developer's ZERO_WEBFETCH_PROVIDER would route every web_fetch test
+	// through the billed Toolbox backend and its real key lookup; tests that
+	// need it set it with t.Setenv.
+	_ = os.Unsetenv("ZERO_WEBFETCH_PROVIDER")
 	os.Exit(m.Run())
 }
 
 func runBashToolHelper(command string) {
 	switch command {
+	case "check-child-env":
+		if os.Getenv("ZERO_FIXTURE_SAFE") != "preserved" {
+			os.Exit(3)
+		}
+		for _, name := range []string{"OPENAI_API_KEY", "DATABASE_URL", "BUILD_TOKEN", "ZERO_TEST_PROVIDER_AUTH_VALUE"} {
+			if _, ok := os.LookupEnv(name); ok {
+				fmt.Println("inherited " + name)
+				os.Exit(4)
+			}
+		}
+		fmt.Println("environment checked")
 	case "success":
 		fmt.Println("hello from bash")
 	case "stderr":
@@ -334,6 +349,43 @@ func TestRegistryBlocksBashWithoutGrant(t *testing.T) {
 	}
 }
 
+func TestDirectShellScrubsInheritedCredentials(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("ZERO_FIXTURE_SAFE", "preserved")
+	for _, key := range []string{"OPENAI_API_KEY", "BUILD_TOKEN", "DATABASE_URL"} {
+		t.Setenv(key, "fixture")
+	}
+	for _, name := range []string{"bash", "exec_command"} {
+		t.Run(name, func(t *testing.T) {
+			tool := NewScopedBashTool(root, nil)
+			args := map[string]any{"command": helperCommand("check-child-env")}
+			if name == "exec_command" {
+				tool = NewScopedExecCommandTool(root, nil, newExecSessionManager())
+				args = map[string]any{"cmd": helperCommand("check-child-env"), "yield_time_ms": 30000}
+			}
+			check := func(result Result) {
+				t.Helper()
+				if result.Status != StatusOK || !strings.Contains(result.Output, "environment checked") {
+					t.Errorf("child environment check failed: %s", result.Output)
+				}
+			}
+			check(tool.Run(context.Background(), args))
+
+			t.Setenv("ZERO_TEST_PROVIDER_AUTH_VALUE", "fixture")
+			engine := sandbox.NewEngine(sandbox.EngineOptions{
+				WorkspaceRoot: root, Policy: sandboxedBashPolicy(), Backend: nativeBackendStub(),
+				SensitiveEnvKeys: []string{"ZERO_TEST_PROVIDER_AUTH_VALUE"},
+			})
+			args["sandbox_permissions"] = string(SandboxPermissionsRequireEscalated)
+			registry := NewRegistry()
+			registry.Register(tool)
+			check(registry.RunWithOptions(context.Background(), name, args, RunOptions{
+				PermissionGranted: true, Sandbox: engine, PermissionMode: string(sandbox.PermissionModeAsk), Autonomy: "high",
+			}))
+		})
+	}
+}
+
 func TestBashToolRunsCommandInWorkspace(t *testing.T) {
 	root := t.TempDir()
 
@@ -550,7 +602,7 @@ func TestRegistryRunsWithDegradedUnavailableNativeSandbox(t *testing.T) {
 	}, RunOptions{
 		PermissionGranted: true,
 		Sandbox:           engine,
-		PermissionMode:    string(sandbox.PermissionUnsafe),
+		PermissionMode:    string(sandbox.PermissionFullAuto),
 		Autonomy:          "medium",
 	})
 
@@ -714,7 +766,7 @@ func TestBashToolBuildsWrappedSandboxExecCommand(t *testing.T) {
 		},
 	})
 
-	command, plan, err := buildBashCommand(context.Background(), "pwd", root, engine)
+	command, plan, err := buildBashCommand(context.Background(), detectShellRuntime(runtime.GOOS), "pwd", root, engine, engine.ChildEnvironment)
 	if err != nil {
 		t.Fatalf("buildBashCommand: %v", err)
 	}
