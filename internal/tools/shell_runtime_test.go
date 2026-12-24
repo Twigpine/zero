@@ -284,13 +284,18 @@ func TestPowerShellBlockForRedirectedErrors(t *testing.T) {
 		{legacy, "Set-Variable -Name PSDefaultParameterValues -Value @{}; go build ./... 2>&1", false},
 		{legacy, "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $PSDefaultParameterValues.Clear(); go build ./... 2>&1", false},
 		{legacy, "$WhatIfPreference = $true; go build ./... 2>&1", false},
+		{legacy, "$global:WarningPreference = 'Stop'; go build ./... 2>&1", false},
+		{legacy, "Set-Variable VerbosePreference Continue; go build ./... 2>&1", false},
 		{legacy, "$ProgressPreference = 'SilentlyContinue'; go build ./... 2>&1", true},
+		{legacy, "npm test -- UserPreference 2>&1", true},
 		{legacy, "go build ./... 2>&1; $LASTEXITCODE = 0", false},
 		{legacy, "go build ./... 2>&1; Set-Variable LASTEXITCODE 0", false},
 		{legacy, "go build ./... 2>&1; Set-Item variable:LASTEXITCODE 0", false},
 		{legacy, "powershell -File .\\build.ps1; go build ./... 2>&1", true},
 		{legacy, "powershell -File .\\build.ps1;.\\test.ps1 2>&1", false},
 		{legacy, "powershell -File 'a;b.ps1' 2>&1", true},
+		{legacy, "powershell -File \"$dir\\build.ps1\" 2>&1", true},
+		{legacy, "powershell -File \"$($PSDefaultParameterValues.Clear())\" 2>&1", false},
 		{`C:\Program Files\PowerShell\7\pwsh.exe`, "go build ./... 2>&1", false},
 	} {
 		shell := shellRuntime{GOOS: "windows", Executable: test.executable, Syntax: "PowerShell", Kind: shellKindPowerShell}
@@ -347,7 +352,7 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 	})
 
 	dir := t.TempDir()
-	const module = "function Invoke-Simple { Get-Item no-such-item; Write-Output done }\n"
+	const module = "function Invoke-Simple { Get-Item no-such-item; Write-Output done }\nfunction Invoke-Warn { Write-Warning careful; Write-Output done }\n"
 	if err := os.MkdirAll(filepath.Join(dir, "modules", "Auto"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -378,6 +383,7 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 		{"redirected cmdlet error with new defaults", "Set-Variable -Name PSDefaultParameterValues -Value @{}; Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
 		{"exit code set by the command", "cmd /c exit 5 2>&1; $LASTEXITCODE = 0; Write-Output after", 0, "after", true},
 		{"redirected cmdlet error in a module that loads by itself", "Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"warning in a module that has to stop", "$WarningPreference = 'Stop'; Invoke-Warn 2>&1; Write-Output after", 1, "ActionPreferenceStop", false},
 		{"return after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; Write-Output after; return", 0, "two", true},
 		{"redirected cmdlet error in a module", "Import-Module .\\tools.psm1; Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
 		{"redirected cmdlet error", "Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},

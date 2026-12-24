@@ -72,12 +72,13 @@ var powerShellErrorRedirect = regexp.MustCompile(`(^|\W)[2*]>`)
 //
 // Quoted text counts too, because a quoted path is called and "$?" is read. A
 // match in plain text only means that the command runs without the block.
-var powerShellNeedsStop = regexp.MustCompile(`(?i)(ErrorAction|WhatIf|Confirm)Preference|PSDefaultParameterValues|LASTEXITCODE\}?\s*[-+*/%]?=|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*LASTEXITCODE|\btrap\s*[{\[]|\$\?|\.ps1\b`)
+var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|\$\{?(\w+:)?\w+Preference\b|PSDefaultParameterValues|LASTEXITCODE\}?\s*[-+*/%]?=|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*(LASTEXITCODE|Preference)|\btrap\s*[{\[]|\$\?|\.ps1\b`)
 
 // powerShellNoStop matches what powerShellNeedsStop may skip. The script in
 // "powershell -File build.ps1" runs in a process of its own, where the block does not
-// reach it, and a default encoding leaves the ErrorAction entry alone.
-var powerShellNoStop = regexp.MustCompile(`(?i)(^|\s)-File\s+('[^']*'|"[^"]*"|[^\s'"{}();,|&<>]+)|\$(global:)?PSDefaultParameterValues\[\s*['"][\w*-]+:Encoding['"]\s*\]`)
+// reach it. A default encoding leaves the ErrorAction entry alone, and
+// $ProgressPreference only changes what is displayed.
+var powerShellNoStop = regexp.MustCompile(`(?i)(^|\s)-File\s+('[^']*'|"([^"$]|\$[^"(])*"|[^\s'"{}();,|&<>]+)|\$(global:)?ProgressPreference\b|\$(global:)?PSDefaultParameterValues\[\s*['"][\w*-]+:Encoding['"]\s*\]`)
 
 const windowsPowerShellExitSuffix = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
 
