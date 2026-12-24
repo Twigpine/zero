@@ -87,6 +87,9 @@ var openaiKeyPattern = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}`)
 // (both segments start with eyJ) and a looser three-segment form.
 var textSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}`),
+	regexp.MustCompile(`\bxai-[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}`),
 	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{36,}`),
 	regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{12,}`),
@@ -102,6 +105,9 @@ var textSecretPatterns = []*regexp.Regexp{
 // trigger prefixes appear in the input.
 var textSecretPrefixes = [][]string{
 	{"sk-ant-"},
+	{"xai-"},
+	{"gsk_"},
+	{"hf_"},
 	{"github_pat_"},
 	{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"},
 	{"glpat-"},

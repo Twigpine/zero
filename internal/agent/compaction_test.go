@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -366,7 +367,7 @@ func TestRunProactiveCompactionTriggers(t *testing.T) {
 	result, err := Run(context.Background(), strings.Repeat("y", 8000), provider, Options{
 		Registry:               registry,
 		PermissionMode:         PermissionModeFullAuto,
-		ContextWindow:          1000, // ~250 token 80% threshold; easily exceeded
+		ContextWindow:          1000, // 700 token threshold; easily exceeded
 		CompactionPreserveLast: 2,
 	})
 	if err != nil {
@@ -451,6 +452,7 @@ type reactiveProvider struct {
 	turnRequests   int
 	failedOnce     bool
 	connectError   bool
+	streamError    string // replaces the usual context-limit message
 	bigText        string
 	finalText      string
 }
@@ -475,8 +477,12 @@ func (provider *reactiveProvider) StreamCompletion(ctx context.Context, request 
 		if provider.connectError {
 			return nil, errors.New("context_length_exceeded")
 		}
+		message := provider.streamError
+		if message == "" {
+			message = "This model's maximum context length is 1000 tokens. Please reduce the length of the messages."
+		}
 		return streamEvents([]zeroruntime.StreamEvent{
-			{Type: zeroruntime.StreamEventError, Error: "This model's maximum context length is 1000 tokens. Please reduce the length of the messages."},
+			{Type: zeroruntime.StreamEventError, Error: message},
 		}), nil
 	default:
 		return streamEvents(textTurn(provider.finalText)), nil
@@ -572,6 +578,49 @@ func TestRunReactiveCompactionRecovers(t *testing.T) {
 	}
 }
 
+// A provider that words its refusal differently still has to get a shorter
+// prompt. Every text here is taken from the source next to it, with the
+// placeholders filled in.
+func TestRunCompactsOnDocumentedContextErrors(t *testing.T) {
+	for _, tc := range []struct{ source, message string }{
+		{"Moonshot, https://platform.kimi.com/docs/api/errors",
+			"Input token length too long"},
+		{"Moonshot subscription endpoint, error reference under https://www.kimi.com/code/docs",
+			"Invalid request: Your request exceeded model token limit: 262144 (requested: 558009)"},
+		{"llama.cpp, tools/server/server-context.cpp",
+			"request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it"},
+		{"llama.cpp, tools/server/server-context.cpp",
+			"Context size has been exceeded."},
+		{"Z.ai, code 1261 on https://docs.z.ai/api-reference/api-code",
+			"Prompt too long"},
+		{"DashScope, https://www.alibabacloud.com/help/en/model-studio/error-code",
+			"Range of input length should be [1, 129024]"},
+		{"DashScope, https://www.alibabacloud.com/help/en/model-studio/error-code",
+			"Request validation failed: request->getInputTokenNum() must be smaller than max_model_seq_len_, 140000 vs 131072"},
+		{"xAI, quoted in https://github.com/chenyme/grok2api/issues/693",
+			"This model's maximum prompt length is 500000 but the request contains 907154 tokens."},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			provider := &reactiveProvider{
+				streamError: "provider request error: " + tc.message,
+				bigText:     strings.Repeat("b", 6000),
+				finalText:   "recovered",
+			}
+			registry := tools.NewRegistry()
+			registry.Register(tools.NewScopedReadFileTool(t.TempDir(), nil))
+			result, err := Run(context.Background(), strings.Repeat("z", 6000), provider, Options{
+				Registry:               registry,
+				PermissionMode:         PermissionModeFullAuto,
+				ContextWindow:          10_000_000, // only the refusal can start a compaction
+				CompactionPreserveLast: 2,
+			})
+			if err != nil || result.FinalAnswer != "recovered" || provider.summarizeCalls != 1 {
+				t.Fatalf("%s: answer %q after %d compactions, error: %v", tc.source, result.FinalAnswer, provider.summarizeCalls, err)
+			}
+		})
+	}
+}
+
 // midStreamReactiveProvider forwards some text BEFORE surfacing a context-limit
 // error mid-stream, then succeeds on the same-turn retry. It exists to prove the
 // reactive retry collect does not re-stream OnText/OnUsage (double output).
@@ -650,6 +699,10 @@ func TestIsContextLimitError(t *testing.T) {
 		"prompt is too long: 250000 tokens > 200000 maximum",
 		"Please reduce the length of the messages",
 		"input length and `max_tokens` exceed context limit",
+		"The input token count (1196265) exceeds the maximum number of tokens allowed (1048576).",
+		"Request exceeds the maximum allowed number of bytes",
+		"Request exceeds the maximum size",
+		"The request body exceeds the maximum size of 4194304 bytes",
 	}
 	for _, message := range positives {
 		if !isContextLimitError(message) {
@@ -661,6 +714,8 @@ func TestIsContextLimitError(t *testing.T) {
 		"connection reset by peer",
 		"401 unauthorized",
 		"rate limit exceeded",
+		"rate limit error: Your account request reached organization TPM rate limit, current: 262144, limit: 260000",
+		"provider request error: Range of max_tokens should be [1, 8192]",
 	}
 	for _, message := range negatives {
 		if isContextLimitError(message) {
@@ -700,6 +755,62 @@ func TestCompactNeverProducesConsecutiveUserMessages(t *testing.T) {
 	for i := 1; i < len(out); i++ {
 		if out[i].Role == zeroruntime.MessageRoleUser && out[i-1].Role == zeroruntime.MessageRoleUser {
 			t.Fatalf("consecutive user messages at %d in %+v", i, out)
+		}
+	}
+}
+
+// limitedProvider refuses every prompt over its limit. Each turn adds about 3000
+// tokens to the history until the turns are used up.
+type limitedProvider struct {
+	limit, turns, refused int
+}
+
+func (provider *limitedProvider) StreamCompletion(_ context.Context, request zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
+	if estimateTokens(request.Messages)+estimateToolDefTokens(request.Tools) > provider.limit {
+		provider.refused++
+		return nil, errors.New("context_length_exceeded")
+	}
+	if len(request.Tools) == 0 {
+		return streamEvents(textTurn("SUMMARY")), nil
+	}
+	provider.turns--
+	if provider.turns < 0 {
+		return streamEvents(textTurn("done")), nil
+	}
+	return streamEvents(toolTurnWithText(strings.Repeat("word ", 2400), strconv.Itoa(provider.turns), "list_directory", "{}")), nil
+}
+
+func TestRunRemembersTheRefusedPromptSize(t *testing.T) {
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewListDirectoryTool(t.TempDir()))
+	provider := &limitedProvider{limit: 40_000, turns: 60}
+	result, err := Run(context.Background(), "work", provider, Options{
+		Registry:       registry,
+		PermissionMode: PermissionModeFullAuto,
+		ContextWindow:  200_000,
+		MaxTurns:       80,
+	})
+	if err != nil || result.FinalAnswer != "done" {
+		t.Fatalf("the run ended after %d refused prompts with %d turns left: %v", provider.refused, provider.turns, err)
+	}
+	if provider.refused != 1 {
+		t.Fatalf("%d prompts were refused, want only the first", provider.refused)
+	}
+}
+
+func TestRecoverRemembersOnlyAWindowRefusal(t *testing.T) {
+	messages := []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: strings.Repeat("word ", 400)}}
+	for message, want := range map[string]int{
+		"provider request error: prompt is too long":                          estimateTokens(messages),
+		"rate limit error: Too many tokens, please wait before trying again.": 10_000,
+		"provider request error: Request exceeds the maximum size":            10_000,
+	} {
+		state := newCompactionState(Options{ContextWindow: 10_000}, nil)
+		if _, _, err := state.recover(context.Background(), &mockProvider{}, messages, nil, message); err != nil {
+			t.Fatal(err)
+		}
+		if state.window != want {
+			t.Errorf("after %q the window is %d, want %d", message, state.window, want)
 		}
 	}
 }

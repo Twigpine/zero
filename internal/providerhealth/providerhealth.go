@@ -298,6 +298,8 @@ func connectivityCheck(ctx context.Context, profile config.ProviderProfile, kind
 	client := options.HTTPClient
 	if client == nil {
 		client = newConnectivityClient(timeout, options.Resolver, sensitiveAuthHeaderNames(profile, kind), allowLoopbackOrPrivate)
+	} else {
+		client = providerio.SameOriginClient(client)
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -532,13 +534,9 @@ func newConnectivityClient(timeout time.Duration, resolver Resolver, sensitiveHe
 			if len(via) >= maxConnectivityRedirects {
 				return fmt.Errorf("provider connectivity exceeded %d redirects", maxConnectivityRedirects)
 			}
-			// A redirect that leaves the original host must not carry the provider
-			// credential with it. Go's stdlib only auto-strips Authorization/Cookie/
-			// WWW-Authenticate on a host change — NOT x-api-key, x-goog-api-key, or
-			// arbitrary custom auth headers — so a 3xx to an attacker-controlled host
-			// would otherwise receive the API key verbatim (credential exfil). Strip
-			// every auth-bearing header on any host:port change (fail-safe). (AUDIT-M10)
-			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+			// A validated public health endpoint can be followed without
+			// credentials. A scheme change also crosses the origin boundary.
+			if len(via) > 0 && !providerio.SameOrigin(via[0].URL, req.URL) {
 				for _, h := range sensitiveHeaders {
 					req.Header.Del(h)
 				}
@@ -819,23 +817,10 @@ func redactBaseURL(baseURL string, profile config.ProviderProfile) string {
 }
 
 func redact(message string, profile config.ProviderProfile) string {
-	secrets := providerSecrets(profile)
+	secrets := providerio.CredentialValues(profile.APIKey, profile.AuthHeaderValue, profile.CustomHeaders)
 	return redaction.RedactString(providerio.Redact(message, secrets...), redaction.Options{
 		ExtraSecretValues: secrets,
 	})
-}
-
-func providerSecrets(profile config.ProviderProfile) []string {
-	secrets := []string{profile.APIKey, profile.AuthHeaderValue}
-	if fields := strings.Fields(profile.AuthHeaderValue); len(fields) == 2 {
-		secrets = append(secrets, fields[1])
-	}
-	for _, value := range profile.CustomHeaders {
-		if strings.TrimSpace(value) != "" {
-			secrets = append(secrets, value)
-		}
-	}
-	return secrets
 }
 
 func credentialDetails(profile config.ProviderProfile) map[string]any {

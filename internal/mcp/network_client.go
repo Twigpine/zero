@@ -22,6 +22,9 @@ type networkClient struct {
 	mu        sync.Mutex
 	nextID    int
 	sessionID string
+	// turn is held for a whole call, including opening a new session and sending
+	// the request again, and is taken before mu.
+	turn turnLock
 }
 
 type remoteSSEClient struct {
@@ -128,7 +131,7 @@ func (client *networkClient) ListTools(ctx context.Context) ([]RemoteTool, error
 	var result struct {
 		Tools []RemoteTool `json:"tools"`
 	}
-	if err := client.request(ctx, "tools/list", map[string]any{}, &result); err != nil {
+	if err := client.requestInSession(ctx, "tools/list", map[string]any{}, &result); err != nil {
 		return nil, err
 	}
 	return result.Tools, nil
@@ -146,7 +149,7 @@ func (client *remoteSSEClient) ListTools(ctx context.Context) ([]RemoteTool, err
 
 func (client *networkClient) CallTool(ctx context.Context, name string, args map[string]any) (CallToolResult, error) {
 	var result CallToolResult
-	if err := client.request(ctx, "tools/call", map[string]any{
+	if err := client.requestInSession(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": args,
 	}, &result); err != nil {
@@ -675,11 +678,6 @@ func ErrorDetailTruncated(err error) bool {
 
 func httpStatusError(server Server, response *http.Response) error {
 	hint := aimlapiUnauthorizedHint(server, response.StatusCode)
-	if sentAIMLAPIServiceKey(server, response.Request) {
-		// The body is server text that may echo the key Zero injected, whole or
-		// cut by the read limit, so it is left out rather than matched.
-		return fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint)
-	}
 	// One byte past the limit is what distinguishes "exactly this long" from
 	// "there was more", and it is never kept.
 	//
@@ -695,18 +693,27 @@ func httpStatusError(server Server, response *http.Response) error {
 		body = body[:maxHTTPErrorDetail]
 	}
 	detail := strings.TrimSpace(string(body))
-	if detail == "" {
-		return &statusError{
+	var err error
+	switch {
+	case sentAIMLAPIServiceKey(server, response.Request):
+		// The body is server text that may echo the key Zero injected, whole or
+		// cut by the read limit, so it is left out rather than matched. It is only
+		// looked at to tell a refused session.
+		err = fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint)
+	case detail == "":
+		err = &statusError{
 			message:   fmt.Sprintf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint),
 			truncated: truncated,
 		}
+	default:
+		// The hint goes BEFORE the body, so the retained body stays at the end of
+		// the message, the only place a reader repairs a credential the cut split.
+		err = &statusError{
+			message:   fmt.Sprintf("MCP %s server %s returned HTTP %d%s: %s", server.Type, server.Name, response.StatusCode, hint, detail),
+			truncated: truncated,
+		}
 	}
-	// The hint goes BEFORE the body, so the retained body stays at the end of
-	// the message, the only place a reader repairs a credential the cut split.
-	return &statusError{
-		message:   fmt.Sprintf("MCP %s server %s returned HTTP %d%s: %s", server.Type, server.Name, response.StatusCode, hint, detail),
-		truncated: truncated,
-	}
+	return markSessionLost(err, response, detail)
 }
 
 func decodeSSERPCMessage(reader io.Reader) (rpcMessage, error) {

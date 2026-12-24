@@ -383,6 +383,8 @@ func btwMessageRunID(msg tea.Msg) (int, bool) {
 		return typed.runID, true
 	case agentRowMsg:
 		return typed.runID, true
+	case agentAnswerMsg:
+		return typed.runID, true
 	case toolCallStreamStartMsg:
 		return typed.runID, true
 	case interactiveExecStartMsg:

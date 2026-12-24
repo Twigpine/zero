@@ -543,3 +543,17 @@ func (resolver staticResolver) LookupNetIP(context.Context, string, string) ([]n
 	}
 	return []netip.Addr{resolver.addr}, nil
 }
+
+func TestRedactKeepsOrdinaryWords(t *testing.T) {
+	profile := config.ProviderProfile{
+		AuthHeaderValue: "Token gw-token-1",
+		CustomHeaders: map[string]string{
+			"X-AIMLAPI-Integration-Version": "zero",
+			"X-Api-Key":                     "k-22",
+		},
+	}
+	got := redact("Run `zero providers check`: gw-token-1 and k-22 were refused", profile)
+	if want := "Run `zero providers check`: [REDACTED] and [REDACTED] were refused"; got != want {
+		t.Fatalf("redact = %q, want %q", got, want)
+	}
+}

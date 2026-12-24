@@ -81,6 +81,7 @@ type appDeps struct {
 	selectSandboxBackend         func(sandbox.BackendOptions) sandbox.Backend
 	runSandboxSetupHelper        func(path string, args []string, stdout io.Writer, stderr io.Writer) error
 	registerMCPTools             func(context.Context, *tools.Registry, config.MCPConfig, mcp.RegisterOptions) (mcpToolRuntime, error)
+	startExecWorkspaceWork       func(workspaceRoot string) *execWorkspaceWork
 	prepareWorktree              func(context.Context, worktrees.Options) (worktrees.Result, error)
 	releaseWorktree              func(context.Context, worktrees.Options, string) error
 	detectVerifyPlan             func(string) (verify.Plan, error)
@@ -145,6 +146,14 @@ func defaultAppDeps() appDeps {
 			options, err := config.DefaultResolveOptions(workspaceRoot)
 			if err != nil {
 				return config.ResolvedConfig{}, err
+			}
+			if options.ProjectConfigPath != "" {
+				trustRoot := workspaceRoot
+				if overrides.WorktreeSource != "" {
+					trustRoot = overrides.WorktreeSource
+				}
+				excludeProject, _ := resolveTrust(trustRoot)
+				options.TrustProjectProviders = !excludeProject
 			}
 			options.Overrides = overrides
 			return config.Resolve(options)
@@ -581,6 +590,9 @@ func fillAppDeps(deps appDeps) appDeps {
 	if deps.registerMCPTools == nil {
 		deps.registerMCPTools = defaults.registerMCPTools
 	}
+	if deps.startExecWorkspaceWork == nil {
+		deps.startExecWorkspaceWork = startExecWorkspaceWork
+	}
 	if deps.prepareWorktree == nil {
 		deps.prepareWorktree = defaults.prepareWorktree
 	}
@@ -788,6 +800,9 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	}
 
 	registry := newCoreRegistryScoped(workspaceRoot, scope)
+	matchShellToSandbox(registry, resolved.Sandbox)
+	waitForShell := tools.StartShellCheck(registry)
+	defer waitForShell()
 	registerLocalControlTools(registry, workspaceRoot, resolved.LocalControl)
 	// Mid-run model escalation is opt-in on this surface too. The tool is present
 	// only when the operator asked for it with --allow-escalation, and the
@@ -817,12 +832,13 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
 	})
 	executionRunner.SetPreparer(sandboxEngine)
-	specialistRuntime, err := registerSpecialistTools(registry, workspaceRoot, resolved.Swarm.MaxTeamSize)
+	// The interactive TUI is not worktree-reassigned.
+	trustRoot := workspaceRoot
+	specialistRuntime, err := registerSpecialistTools(registry, workspaceRoot, trustRoot, resolved.Swarm.MaxTeamSize)
 	if err != nil {
 		return writeAppError(stderr, "failed to initialize specialist tools: "+err.Error(), 1)
 	}
 	defer closeSpecialistRuntime(stderr, specialistRuntime)
-	// The TUI has no --worktree reassignment, so trustRoot == workspaceRoot here.
 	// Gate the project MCP layer behind the workspace-trust check (fail-closed): an
 	// untrusted workspace must not spawn its ./.zero/config.json stdio MCP servers.
 	// Keep the store-read error so the notice below can distinguish a fail-closed
@@ -888,9 +904,6 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// collect their hooks + skill roots for the dispatcher and skill tool below.
 	// Done after specialist + MCP registration so plugin tools are part of the
 	// deferral count, and it fails OPEN — a malformed plugin is warned and skipped.
-	// The interactive TUI is not worktree-reassigned, so the trust root is the
-	// launch directory itself.
-	trustRoot := workspaceRoot
 	pluginActivation := activatePlugins(workspaceRoot, registry, deps, stderr, trustRoot, executionRunner)
 	// Ask (not Auto) is the interactive default: in Auto, ToolAdvertised exposes
 	// only PermissionAllow tools, so prompt-gated tools (write_file/edit_file/bash/
@@ -961,7 +974,6 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	}
 	lastKnownMCPConfig := mcpConfig
 	fileTracker := tools.NewFileTracker()
-	var scratchBaseline scratchFileBaseline
 	sttServerManager := newDictationServerManager(resolved.STT)
 	// Keep STT downloads in the SAME config tree the rest of the TUI uses. Deriving
 	// from userConfigPath (rather than config.UserConfigDir()) matters when the config
@@ -977,11 +989,15 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// notice when project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip)
+	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	specialistRuntime.emitUnavailable(stderr)
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
 	startupNotices := []string{sandboxEngine.DegradedNotice()}
 	modelRPM := zeroruntime.NewModelRPMLimiter(resolved.ModelRPM)
+	// PowerShell changes the mode of the console it shares with this process, so
+	// the check has to be over before the UI sets its own.
+	waitForShell()
 	return deps.runTUI(context.Background(), tui.Options{
 		ModelRPM:             modelRPM,
 		Cwd:                  workspaceRoot,
@@ -1013,11 +1029,11 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		},
 		ProbeProviderHealth: deps.probeProviderHealth,
 		UserAgent:           userAgent(),
-		PrepareRunCompletionWarning: func() {
-			scratchBaseline = scratchFileSnapshot(workspaceRoot)
-		},
-		RunCompletionWarning: func() string {
-			return scratchFileWarning(workspaceRoot, scratchBaseline)
+		PrepareRunCompletionWarning: func(ctx context.Context) func() string {
+			baseline := scratchFileSnapshot(ctx, workspaceRoot)
+			return func() string {
+				return scratchFileWarning(ctx, workspaceRoot, baseline)
+			}
 		},
 		Registry:           registry,
 		AwaitToolReadiness: awaitToolReadiness,
@@ -1177,6 +1193,15 @@ func newCoreRegistryScoped(workspaceRoot string, scope tools.PathScope) *tools.R
 	return registry
 }
 
+// matchShellToSandbox gives the shell tools the user's own shell when the
+// configuration turns the sandbox off. They start out with the shell that works
+// inside the sandbox, and on Windows the two can differ.
+func matchShellToSandbox(registry *tools.Registry, cfg config.SandboxConfig) {
+	if applyConfiguredSandboxPolicy(sandbox.DefaultPolicy(), cfg).Mode == sandbox.ModeDisabled {
+		tools.UseHostShell(registry)
+	}
+}
+
 func registerLocalControlTools(registry *tools.Registry, workspaceRoot string, cfg config.LocalControlConfig) {
 	if registry == nil {
 		return
@@ -1242,15 +1267,37 @@ func localArtifactsDirFromConfig(workspaceRoot string, cfg config.LocalControlCo
 // their lifetimes (and shutdown) stay paired: registerSpecialistTools brings up
 // both, closeSpecialistRuntime tears down both.
 type agentToolRuntime struct {
-	specialist *specialist.Runtime
-	swarm      *swarm.Swarm
+	specialistSkip trustSkip
+	specialist     *specialist.Runtime
+	swarm          *swarm.Swarm
 	// specialists summarizes the registered specialists (name + description) for
 	// the orchestrator's system-prompt delegation section. Populated alongside the
 	// tools, so it is present exactly when the Task tool is.
 	specialists []agent.SpecialistInfo
+	// unavailable lists the user specialists left out because they extend one
+	// that was not loaded.
+	unavailable []specialist.UnavailableSpecialist
 	// lifecycleHooks is shared with the specialist executor so the hooks
 	// dispatcher (built later in startup) can be attached before any specialist runs.
 	lifecycleHooks *specialist.LifecycleHooks
+}
+
+func (r *agentToolRuntime) trustSkip() trustSkip {
+	if r == nil {
+		return trustSkip{}
+	}
+	return r.specialistSkip
+}
+
+// emitUnavailable writes one stderr line per user specialist that was left out,
+// so a delegate missing from the run is not a silent change.
+func (r *agentToolRuntime) emitUnavailable(stderr io.Writer) {
+	if r == nil {
+		return
+	}
+	for _, dropped := range r.unavailable {
+		_, _ = fmt.Fprintf(stderr, "zero: %s\n", dropped)
+	}
 }
 
 // specialistInfos returns the runtime's specialist summaries, nil-safe so the
@@ -1275,13 +1322,27 @@ func (r *agentToolRuntime) attachLifecycleHooks(dispatcher *hooks.Dispatcher) {
 	}
 }
 
-func registerSpecialistTools(registry *tools.Registry, workspaceRoot string, maxTeamSize int) (*agentToolRuntime, error) {
+func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot string, maxTeamSize int) (*agentToolRuntime, error) {
 	paths, err := specialist.DefaultPaths(workspaceRoot)
 	if err != nil {
 		return nil, err
 	}
+	// Use the same trust decision for the prompt, Task permission checks and
+	// execution. Keep the directory available for explicit profile creation.
+	excludeProject, storeErr := resolveTrust(trustRoot)
+	load := specialist.LoadOptions{Paths: paths, IncludeProject: !excludeProject}
+	var skip trustSkip
+	if excludeProject && paths.ProjectDir != "" {
+		if info, err := os.Stat(paths.ProjectDir); err == nil && info.IsDir() {
+			skip = trustSkip{excludedProjectConfig: true, trustCheckErrored: storeErr}
+		}
+	}
+	specialists, unavailable := specialistSummaries(load)
 	lifecycleHooks := &specialist.LifecycleHooks{}
-	executor := specialist.Executor{Paths: paths, LifecycleHooks: lifecycleHooks}
+	executor := specialist.Executor{LoadOptions: load, LifecycleHooks: lifecycleHooks}
+	if trustRoot != workspaceRoot {
+		executor.TrustRoot = trustRoot
+	}
 	runtime, err := specialist.RegisterTools(registry, executor)
 	if err != nil {
 		return nil, err
@@ -1303,19 +1364,22 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot string, max
 	return &agentToolRuntime{
 		specialist:     runtime,
 		swarm:          sw,
-		specialists:    specialistSummaries(paths),
+		specialists:    specialists,
+		unavailable:    unavailable,
+		specialistSkip: skip,
 		lifecycleHooks: lifecycleHooks,
 	}, nil
 }
 
 // specialistSummaries loads the available specialists (built-ins + user/project
 // profiles) and returns their name + description for the orchestrator's
-// delegation prompt. A load error yields no summaries (the prompt simply omits
-// the delegation section) rather than failing the run.
-func specialistSummaries(paths specialist.Paths) []agent.SpecialistInfo {
-	result, err := specialist.Load(specialist.LoadOptions{Paths: paths})
+// delegation prompt, along with the ones that had to be left out. A load error
+// yields no summaries (the prompt simply omits the delegation section) rather
+// than failing the run.
+func specialistSummaries(options specialist.LoadOptions) ([]agent.SpecialistInfo, []specialist.UnavailableSpecialist) {
+	result, err := specialist.Load(options)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	summaries := make([]agent.SpecialistInfo, 0, len(result.Specialists))
 	for _, manifest := range result.Specialists {
@@ -1323,12 +1387,16 @@ func specialistSummaries(paths specialist.Paths) []agent.SpecialistInfo {
 		if name == "" {
 			continue
 		}
+		description := strings.TrimSpace(manifest.Metadata.Description)
+		if manifest.UsesProject() {
+			description = "[project .zero/specialists] " + description
+		}
 		summaries = append(summaries, agent.SpecialistInfo{
 			Name:      name,
-			WhenToUse: strings.TrimSpace(manifest.Metadata.Description),
+			WhenToUse: description,
 		})
 	}
-	return summaries
+	return summaries, result.Unavailable
 }
 
 func shouldRegisterExecSpecialistTools(options execOptions, resolved agent.PermissionMode) bool {
@@ -1699,7 +1767,8 @@ Flags:
       --disabled-tools <tools>       Hide these comma or space separated tools
       --list-tools                   List model-visible tools and exit
       --profile <profile>            Accept legacy model profile selection
-  -r, --reasoning-effort <effort>    Accept legacy reasoning effort selection
+  -r, --reasoning-effort <effort>    Set the reasoning effort (none, minimal, low, medium, high,
+                                    xhigh, max, ultra)
   -C, --cwd <path>                   Set the workspace directory
   -w, --worktree [name]              Run from an isolated git worktree
       --worktree-dir <path>          Base directory for created worktrees
@@ -1711,6 +1780,7 @@ Flags:
       --prompt <prompt>              Provide prompt text as a flag
       --resume [id]                  Resume a session; omit id to use the latest
       --fork <id>                    Fork an existing session into a new session
+      --trust-root <path>            Directory to check workspace trust against in specialist child runs
       --calling-session-id <id>      Parent session id for specialist child runs
       --calling-tool-use-id <id>     Parent tool-call id for specialist child runs
       --tag <tag>                    Attach runtime tag metadata to the exec run
