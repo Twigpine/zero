@@ -15,10 +15,11 @@ type messagesRequest struct {
 	Tools        []anthropicTool `json:"tools,omitempty"`
 	Stream       bool            `json:"stream"`
 
-	// Not sent: what setThinking was asked for, and the part of MaxTokens that is
-	// meant for thinking.
+	// Not sent: what setThinking was asked for, the part of MaxTokens that is meant
+	// for thinking, and the encoded request.
 	effort       string
 	thinkingRoom int
+	body         []byte
 }
 
 // thinkingConfig requests extended thinking: "enabled" with a token budget, or
@@ -112,5 +113,6 @@ type usage struct {
 
 type apiError struct {
 	Type    string `json:"type"`
+	Code    any    `json:"code"` // only sent by other vendors, as text or as a number
 	Message string `json:"message"`
 }

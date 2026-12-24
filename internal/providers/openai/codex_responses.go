@@ -506,7 +506,6 @@ func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
 func (p *CodexProvider) streamResponses(
 	ctx context.Context,
 	body []byte,
-	attempts int,
 	events chan<- zeroruntime.StreamEvent,
 ) *zeroruntime.StreamEvent {
 	streamCtx, cancelStream := context.WithCancel(ctx)
@@ -530,7 +529,7 @@ func (p *CodexProvider) streamResponses(
 			// branded User-Agent. It also runs on the 401-refresh retry, so
 			// per-request state (account id, fresh token) is re-derivable.
 			p.injectCodexHeaders(request)
-		}, attempts)
+		}, 0)
 	if err != nil {
 		// Surface ctx errors verbatim so caller-driven cancels are not
 		// mislabeled as upstream outages (same posture as the openai
