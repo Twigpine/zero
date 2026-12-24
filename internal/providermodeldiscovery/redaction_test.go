@@ -34,6 +34,7 @@ func TestRedactErrorWithholdsDamagedCredentialBesideAWholeOne(t *testing.T) {
 		"opaque-\x1b[31mold-subscription and \x1b[opaque-new-subscription",
 		// A string that starts in front of the secret and ends inside it.
 		"opaque-\x1b[31mold-subscription and \x1b]0;opaque-new-\asubscription",
+		"\x1b]0;o\apaque-new-subscription and opaque-\x1b[31mold-subscription",
 	} {
 		if err := RedactError(errors.New(message), before, after); !errors.Is(err, errWithheldDiscoveryDetails) {
 			t.Errorf("RedactError(%q) = %q, want withheld", message, err)
@@ -56,6 +57,15 @@ func TestRedactErrorKeepsVisibleGapsAndOrdinaryText(t *testing.T) {
 	const ordinary = "upstream returned 503:\tservice\nunavailable \x1b[31mretry\x1b[0m"
 	if got := RedactError(errors.New(ordinary), secret).Error(); got != "upstream returned 503:\tservice\nunavailable retry" {
 		t.Fatalf("ordinary error text changed: %q", got)
+	}
+}
+
+func TestRedactErrorFindsASecretWithAnInvisibleRune(t *testing.T) {
+	const secret = "opaque-\u200bsubscription"
+	for _, message := range []string{"expired " + secret + " now", "expired opaque-subscription now"} {
+		if got := RedactError(errors.New(message), secret).Error(); got != "expired [REDACTED] now" {
+			t.Errorf("RedactError(%q) = %q", message, got)
+		}
 	}
 }
 

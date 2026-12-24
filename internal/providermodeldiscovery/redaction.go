@@ -26,12 +26,13 @@ func RedactError(err error, secrets ...string) error {
 	if err == nil {
 		return nil
 	}
-	message := strings.Map(func(r rune) rune {
-		if invisibleRune(r) {
-			return -1
-		}
-		return r
-	}, err.Error())
+	message := withoutInvisibleRunes(err.Error())
+	// A secret may have such a rune itself, and the message has lost it.
+	visible := make([]string, len(secrets))
+	for i, secret := range secrets {
+		visible[i] = withoutInvisibleRunes(secret)
+	}
+	secrets = visible
 	displayed := displayedErrorText(message)
 	// ANSI stripping consumes a sequence's final byte, and any letter is a valid
 	// final byte, so the display can hold a credential missing one character.
@@ -83,6 +84,15 @@ func invisibleRune(r rune) bool {
 	return unicode.Is(unicode.Cf, r) ||
 		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
 		unicode.Is(unicode.Variation_Selector, r)
+}
+
+func withoutInvisibleRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if invisibleRune(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // displayedErrorText strips terminal sequences the way a terminal renders them.
