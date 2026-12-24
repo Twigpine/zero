@@ -72,7 +72,7 @@ var powerShellErrorRedirect = regexp.MustCompile(`(^|\W)[2*]>`)
 //
 // Quoted text counts too, because a quoted path is called and "$?" is read. A
 // match in plain text only means that the command runs without the block.
-var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|\$\{?(\w+:)?\w+Preference\b|PSDefaultParameterValues|LASTEXITCODE\}?\s*[-+*/%]?=|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*(LASTEXITCODE|Preference)|\btrap\s*[{\[]|\$\?|\.ps1\b`)
+var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|\$\{?(\w+:)?\w+Preference\b|PSDefaultParameterValues|LASTEXITCODE\}?\s*([-+*/%]?=|\+\+|--)|(\+\+|--)\s*\$\{?(\w+:)?LASTEXITCODE|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*(LASTEXITCODE|Preference)|\btrap\s*[{\[]|\$\{?\?|\.ps1\b`)
 
 // powerShellNoStop matches what powerShellNeedsStop may skip. The script in
 // "powershell -File build.ps1" runs in a process of its own, where the block does not
