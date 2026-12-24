@@ -6,6 +6,16 @@ import (
 )
 
 func (m model) toggleDetailedTranscript() model {
+	// Over an open child session the detailed view still shows the main chat. It
+	// opens at the saved place there, and the session gets its own place back.
+	if m.subchat.active {
+		if m.transcriptDetailed {
+			m = m.returnToScrollPlace(m.subchat.childPlace)
+		} else {
+			m.subchat.childPlace = m.currentScrollPlace()
+			m = m.returnToScrollPlace(m.subchat.parentPlace)
+		}
+	}
 	m.transcriptDetailed = !m.transcriptDetailed
 	m.clearSuggestions()
 	if m.fileView.active {
