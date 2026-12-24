@@ -136,10 +136,15 @@ func TestGitMountPointsBehindALink(t *testing.T) {
 	}
 	releaseGitMountPoints(linked)
 
-	linked = hold("linked")
-	releaseGitMountPoints(linked)
-	if got, want := treeOf(t, dir), []string{"linked/", "linked/.git", "real/", "real/.git/", "real/.git/config", "real/.git/hooks/"}; !slices.Equal(got, want) {
-		t.Errorf("left %q, want %q", got, want)
+	// A command could have made the link, so nothing is removed through it.
+	other := filepath.Join(dir, "other")
+	makeTree(t, dir, "other/config/", "planted/")
+	if err := os.Symlink(other, filepath.Join(dir, "planted", ".git")); err != nil {
+		t.Fatal(err)
+	}
+	releaseGitMountPoints(hold("planted"))
+	if got := treeOf(t, other); !slices.Equal(got, []string{"config/"}) {
+		t.Errorf("left %q behind the link, want config", got)
 	}
 }
 
