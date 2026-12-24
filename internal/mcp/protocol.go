@@ -167,8 +167,43 @@ func brokenMessage(line string) bool {
 	if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "[")), "{") {
 		return false
 	}
-	has := func(name string) bool { return strings.Contains(line, `"`+name+`"`) }
+	names, ok := outerNames(line)
+	has := func(name string) bool {
+		if !ok {
+			return strings.Contains(line, `"`+name+`"`)
+		}
+		return names[name]
+	}
 	return has("jsonrpc") || has("id") && !has("method") && (has("result") || has("error"))
+}
+
+// outerNames returns the names in the objects of a line that may be broken JSON,
+// without those of the objects and arrays inside them. It reports false when the
+// brackets or quotation marks do not match, because nothing is certain then.
+func outerNames(line string) (map[string]bool, bool) {
+	names, depth := map[string]bool{}, 0
+	for i := strings.IndexByte(line, '{'); i >= 0 && i < len(line); i++ {
+		switch line[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth = max(depth-1, 0) // the array around the objects has no depth
+		case '"':
+			start := i + 1
+			for i++; i < len(line) && line[i] != '"'; i++ {
+				if line[i] == '\\' {
+					i++
+				}
+			}
+			if i >= len(line) {
+				return nil, false
+			}
+			if depth == 1 && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
+				names[line[start:i]] = true
+			}
+		}
+	}
+	return names, depth == 0
 }
 
 // headerValue returns the value of a header line with this name.

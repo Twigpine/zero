@@ -103,6 +103,8 @@ func TestOrdinaryTextFromAServerIsSkipped(t *testing.T) {
 		{"access log during a call", "lines", "", `{"id":3,"method":"GET","error":"timeout"}` + "\n" + `[{"id":3,"method":"GET","result":200}]` + "\n"},
 		{"broken access log during a call", "lines", "", `{"id":3,"method":"GET","error":"timeout","ms":NaN}` + "\n"},
 		{"broken JSON logs", "lines", "", `{"level":"info","ms":NaN}` + "\n" + `[{"ms":NaN,"id":3}]` + "\n" + `{"id":3,"msg":"lookup",}` + "\n"},
+		{"broken JSON logs about a message", "lines", "", `{"level":"error","context":{"id":3,"error":"timeout"},"ms":NaN}` + "\n" +
+			`[{"sent":{"jsonrpc":"2.0","id":3},"ms":NaN}]` + "\n" + `{"id":3,"msg":"error","ms":NaN}` + "\n"},
 		{"JSON log with the id of the call", "lines", "", `{"id":3,"msg":"lookup started"}` + "\n"},
 		{"logged messages", "lines", "", "{'jsonrpc': '2.0', 'id': 3}\n" + `[DEBUG] {"jsonrpc":"2.0","id":3}` + "\n"},
 		{"framed messages", "framed", "", ""},
@@ -129,6 +131,10 @@ func TestBrokenAnswerEndsTheCall(t *testing.T) {
 		{"NaN in an array", `[{"jsonrpc":"2.0","id":3,"result":{"distance":NaN}}]`},
 		{"NaN without jsonrpc", `{"id":3,"result":{"distance":NaN}}`},
 		{"broken error without jsonrpc", `{"id":3,"error":{"message":"no" "code":1}}`},
+		{"NaN beside a method", `{"id":3,"result":{"method":"GET","distance":NaN}}`},
+		{"quotation mark without an escape", `{"result":{"text":"5" disk"},"id":3}`},
+		{"missing bracket", `{"result":{"list":[1,2},"id":3}`},
+		{"log on the same line", `{"level":"info"}{"result":{},"id":3}`},
 		{"NaN in an array without jsonrpc", `[ {"id":3,"result":{"distance":NaN}}]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
