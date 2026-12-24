@@ -135,7 +135,7 @@ func TestProcessOutputPolicyKeepsTheEndThenErrorsThenWarnings(t *testing.T) {
 		{"warnings in a folder with error in its name", errorsAmong("src/errors/a.c:%d:12: warning: unused variable"), errors},
 		{"warnings in a file with error in its name", errorsAmong("error.c:%d:12: warning: unused variable"), errors},
 		{"warnings that mention an error", errorsAmong("  %d:5  warning  Unexpected error handling  no-throw"), errors},
-		{"warnings of Python", errorsAmong("a.py:%d: DeprecationWarning: errors='strict' is the default"), errors},
+		{"warnings of Python", errorsAmong("a.py:%d: RemovedInDjango60Warning: errors='strict' is the default"), errors},
 		{"coloured warnings", errorsAmong("%d:5  \x1b[33mwarning\x1b[39m  Unexpected error handling"), errors},
 		{"warnings of a Windows build", errorsAmong(`C:\work\errors\a.cs(%d,5): warning CS0168: unused [C:\work\errors\app.csproj]`), errors},
 		{"commands with error in a path", errorsAmong(`cc -Ierrors/inc -c src\errors\a%d.c -o build/errors/a.o`), errors},
