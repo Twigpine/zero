@@ -366,7 +366,8 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	}
 	output := TextContent(result.Content)
 	images, disp, limitReason := forwardImages(result.Content)
-	// Structured content is shown only when the server sent nothing else.
+	// Structured content is shown only when the server sent nothing else. An empty
+	// text says nothing, so it counts as nothing.
 	redacted := false
 	if output == "" && dispCount(disp, dispText) == len(disp) {
 		output, redacted = structuredText(result.StructuredContent)

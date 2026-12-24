@@ -808,23 +808,77 @@ func structuredText(raw json.RawMessage) (text string, redacted bool) {
 	return text, text != encoded
 }
 
-var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+var (
+	jsonString = regexp.MustCompile(`"(?:[^"\\\x00-\x1f]|\\.)*"`)
+	jsonColon  = regexp.MustCompile(`^\s*:\s*`)
+	jsonNumber = regexp.MustCompile(`^-?[0-9][0-9.eE+-]*`)
+)
 
 // redactJSONStrings removes secrets from every string and key in JSON text, also
-// from JSON inside a string. The patterns must see a string without its escapes,
-// because the n of \n hides the start of a token that follows a line break.
+// from JSON inside a string, and the whole value under a key such as "password".
+// Keys and patterns must be read without escapes: "pass\u0077ord" is the same key,
+// and the n of \n hides the start of a token that follows a line break.
 func redactJSONStrings(text string) string {
-	return jsonString.ReplaceAllStringFunc(text, func(quoted string) string {
+	var clean strings.Builder
+	for {
+		at := jsonString.FindStringIndex(text)
+		if at == nil {
+			clean.WriteString(text)
+			return clean.String()
+		}
+		clean.WriteString(text[:at[0]])
+		quoted := text[at[0]:at[1]]
+		text = text[at[1]:]
+
 		var value string
 		if json.Unmarshal([]byte(quoted), &value) != nil {
-			return quoted
+			clean.WriteString(quoted)
+			continue
 		}
-		redacted := redaction.RedactString(redactJSONStrings(value), redaction.Options{})
-		if redacted == value {
-			return quoted
+		if redacted := redaction.RedactString(redactJSONStrings(value), redaction.Options{}); redacted != value {
+			quoted = jsonText(redacted)
 		}
-		return jsonText(redacted)
-	})
+		clean.WriteString(quoted)
+
+		colon := jsonColon.FindString(text)
+		if colon == "" || !redaction.IsSensitiveKey(value, redaction.Options{}) {
+			continue
+		}
+		if length := secretLength(text[len(colon):]); length > 0 {
+			clean.WriteString(colon + jsonText(redaction.RedactedSecret))
+			text = text[len(colon)+length:]
+		}
+	}
+}
+
+// secretLength returns the length of the string, number, array or object at the
+// start of text, up to the end of text for one that is cut off. It returns 0 for
+// anything else, because true, false and null hold no secret.
+func secretLength(text string) int {
+	if number := jsonNumber.FindString(text); number != "" {
+		return len(number)
+	}
+	if text == "" || !strings.ContainsRune("\"[{", rune(text[0])) {
+		return 0
+	}
+	depth, quoted := 0, false
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '[' || c == '{':
+			depth++
+		case c == ']' || c == '}':
+			depth--
+		}
+		if depth == 0 && !quoted {
+			return i + 1
+		}
+	}
+	return len(text)
 }
 
 // jsonText returns value as JSON text, with & instead of \u0026.
