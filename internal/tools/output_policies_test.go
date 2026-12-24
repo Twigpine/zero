@@ -110,11 +110,17 @@ func TestProcessOutputPolicyKeepsTheEndThenErrorsThenWarnings(t *testing.T) {
 		"FAILED tests/test_warning.py::test_x - assert 1 == 2",
 		"test_warning (tests.ParserTests) ... ERROR",
 		"test_warn (tests.ParserTests) ... ERROR",
+		"Done. PASS=8 WARN=1 ERROR=1 SKIP=0 TOTAL=10",
 		`level=ERROR msg="request failed"`,
 		"ParserTest > testWarning FAILED",
 		"==== 5 passed, 1 warning, 1 error in 0.12s ====",
 		"panic: runtime error: index out of range [5]",
 		"make: *** [Makefile:3: build/errors/b.o] Error 1",
+	}
+	for _, line := range errors {
+		if !isProcessErrorLine(strings.ToLower(line)) {
+			t.Errorf("%q has not the rank of an error", line)
+		}
 	}
 	errorsAmong := func(line string) string {
 		return numbered("%d", 0, 10) + numbered(line, 0, 200) + strings.Join(errors, "\n") + "\n" + numbered("%d", 0, 16) + "exit_code: 1"
@@ -143,6 +149,7 @@ func TestProcessOutputPolicyKeepsTheEndThenErrorsThenWarnings(t *testing.T) {
 		{"warnings of Python with a word for an error in the class", errorsAmong("a.py:%d: FitFailedWarning: some fits had no score"), errors},
 		{"warnings of a logger", errorsAmong(`level=WARN msg="request %d failed, retrying"`), errors},
 		{"warnings of a logger, level in brackets", errorsAmong("[WARN] request %d failed, retrying"), errors},
+		{"warnings of a logger, level before a comma", errorsAmong("level=WARN, msg=request %d failed"), errors},
 		{"coloured warnings", errorsAmong("%d:5  \x1b[33mwarning\x1b[39m  Unexpected error handling"), errors},
 		{"warnings of a Windows build", errorsAmong(`C:\work\errors\a.cs(%d,5): warning CS0168: unused [C:\work\errors\app.csproj]`), errors},
 		{"commands with error in a path", errorsAmong(`cc -Ierrors/inc -c src\errors\a%d.c -o build/errors/a.o`), errors},
