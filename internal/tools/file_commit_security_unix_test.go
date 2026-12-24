@@ -1,0 +1,160 @@
+//go:build linux || darwin
+
+package tools
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// overwriteWithBothTools runs prepare on a fresh file, replaces its content
+// through write_file and then through edit_file, and hands each result to check.
+func overwriteWithBothTools(t *testing.T, prepare, check func(t *testing.T, path string)) {
+	t.Helper()
+	for _, testCase := range []struct {
+		name string
+		run  func(dir string) Result
+	}{
+		{"write_file", func(dir string) Result {
+			return NewScopedWriteFileTool(dir, nil).Run(context.Background(), map[string]any{
+				"path": "a.txt", "content": "new\n", "overwrite": true,
+			})
+		}},
+		{"edit_file", func(dir string) Result {
+			return NewScopedEditFileTool(dir, nil).Run(context.Background(), map[string]any{
+				"path": "a.txt", "old_string": "old", "new_string": "new",
+			})
+		}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "a.txt")
+			if err := os.WriteFile(path, []byte("old\n"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			prepare(t, path)
+			if result := testCase.run(dir); result.Status != StatusOK {
+				t.Fatalf("overwrite failed: %s", result.Output)
+			}
+			if content, err := os.ReadFile(path); err != nil || string(content) != "new\n" {
+				t.Fatalf("content = %q, %v", content, err)
+			}
+			check(t, path)
+		})
+	}
+}
+
+func setExtendedAttribute(t *testing.T, path, name string, value []byte) {
+	t.Helper()
+	err := unix.Setxattr(path, name, value, 0)
+	if errors.Is(err, unix.ENOTSUP) {
+		t.Skipf("no %s on this filesystem", name)
+	}
+	if err != nil {
+		t.Fatalf("setting %s: %v", name, err)
+	}
+}
+
+func extendedAttributeOf(t *testing.T, path, name string) (string, bool) {
+	t.Helper()
+	buffer := make([]byte, 4096)
+	size, err := unix.Getxattr(path, name, buffer)
+	if errors.Is(err, errNoExtendedAttribute) {
+		return "", false
+	}
+	if err != nil {
+		t.Fatalf("reading %s: %v", name, err)
+	}
+	return string(buffer[:size]), true
+}
+
+func groupOf(t *testing.T, path string) int {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(info.Sys().(*syscall.Stat_t).Gid)
+}
+
+func TestOverwriteKeepsExtendedAttributes(t *testing.T) {
+	overwriteWithBothTools(t, func(t *testing.T, path string) {
+		setExtendedAttribute(t, path, "user.zero.note", []byte("kept\x00as is"))
+		setExtendedAttribute(t, path, "user.zero.empty", nil)
+	}, func(t *testing.T, path string) {
+		if value, ok := extendedAttributeOf(t, path, "user.zero.note"); !ok || value != "kept\x00as is" {
+			t.Errorf("user.zero.note = %q, present %t", value, ok)
+		}
+		if value, ok := extendedAttributeOf(t, path, "user.zero.empty"); !ok || value != "" {
+			t.Errorf("user.zero.empty = %q, present %t", value, ok)
+		}
+	})
+}
+
+func TestOverwriteKeepsTheGroup(t *testing.T) {
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want int
+	overwriteWithBothTools(t, func(t *testing.T, path string) {
+		current := groupOf(t, path)
+		index := slices.IndexFunc(groups, func(gid int) bool {
+			return gid != current && os.Chown(path, -1, gid) == nil
+		})
+		if index < 0 {
+			t.Skip("this user has no second group to give a file")
+		}
+		want = groups[index]
+	}, func(t *testing.T, path string) {
+		if got := groupOf(t, path); got != want {
+			t.Errorf("group = %d, want %d", got, want)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o640 {
+			t.Errorf("mode = %v, %v, want 0640", info.Mode(), err)
+		}
+	})
+}
+
+// A file whose group the writer does not belong to can still be edited, but its
+// group bits must not pass to the group that the new file ends up with.
+func TestLostGroupDoesNotWidenAccess(t *testing.T) {
+	staged, err := os.Create(filepath.Join(t.TempDir(), "staged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.Close()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getuid() == 0 || slices.Contains(groups, 0) || groupOf(t, staged.Name()) == 0 {
+		t.Skip("this user may give files to group 0")
+	}
+	security := &fileSecurity{uid: os.Getuid(), gid: 0}
+	if err := applyFileSecurity(staged, security); err != nil {
+		t.Fatalf("a group that cannot be carried refused the write: %v", err)
+	}
+	for mode, want := range map[os.FileMode]os.FileMode{
+		0o660: 0o600, 0o640: 0o600, 0o664: 0o644, 0o644: 0o644, 0o775: 0o755, 0o666: 0o666, 0o604: 0o604,
+	} {
+		if got := carriedPermissions(mode, security); got != want {
+			t.Errorf("mode %04o published as %04o, want %04o", mode, got, want)
+		}
+	}
+}
+
+func TestCarriedGroupKeepsTheMode(t *testing.T) {
+	for _, security := range []*fileSecurity{nil, {}} {
+		if got := carriedPermissions(0o660, security); got != 0o660 {
+			t.Errorf("mode = %04o, want 0660", got)
+		}
+	}
+}
