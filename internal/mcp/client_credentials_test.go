@@ -274,18 +274,21 @@ func TestToolRunHidesResolvedCredentials(t *testing.T) {
 		secret, want string
 		result       CallToolResult
 	}{
-		"text":                 {"orchid-river stone", "is [REDACTED].", text("is orchid-river stone.")},
-		"nothing to hide":      {"orchid-river stone", `C:\new\u0020dir`, text(`C:\new\u0020dir`)},
-		"escaped":              {"orchid-river stone", `{"a":"\u00e9 [REDACTED]\n"}`, text(`{"a":"\u00e9 orchid-river\u0020stone\n"}`)},
-		"escaped, not JSON":    {"orchid-river stone", `" {"a: [REDACTED]`, text(`" {"a: orchid\u002driver\u0020stone`)},
-		"escaped twice":        {"orchid-river stone", `"{\"a\":\"[REDACTED]\"}"`, text(`"{\"a\":\"orchid-river\\u0020stone\"}"`)},
-		"escaped in pairs":     {"key 😀 end", `"[REDACTED]"`, text(`"key \ud83d\ude00 end"`)},
-		"resource":             {"orchid-river stone", `{"detail":"[REDACTED]"}`, resource(`{"uri":"a:b","text":"{\"detail\":\"orchid-river\\u0020stone\"}"}`)},
-		"key of the protocol":  {"text", "some [REDACTED]", resource(`{"uri":"a:b","text":"some text"}`)},
-		"structured":           {"orchid-river stone", `[REDACTED]`, CallToolResult{StructuredContent: json.RawMessage(`{"a":"{\"b\":\"orchid-river\\u0020stone\"}"}`)}},
-		"key of the structure": {"orchid", `{"[REDACTED]":1}`, CallToolResult{StructuredContent: json.RawMessage(`{"orchid":1}`)}},
-		"escaped with colors":  {"orchid-river stone", `{"a":"é [REDACTED]."}`, text(`{"a":"é orchid-\u001b[1mriver\u001b[0m\u0020stone."}`)},
-		"colors in resource":   {"orchid-river stone", `[REDACTED]`, resource(`{"uri":"a:b","text":"{\"a\":\"orchid-\\u001b[1mriver\\u0020stone\"}"}`)},
+		"text":                  {"orchid-river stone", "is [REDACTED].", text("is orchid-river stone.")},
+		"nothing to hide":       {"orchid-river stone", `C:\new\u0020dir`, text(`C:\new\u0020dir`)},
+		"escaped":               {"orchid-river stone", `{"a":"\u00e9 [REDACTED]\n"}`, text(`{"a":"\u00e9 orchid-river\u0020stone\n"}`)},
+		"escaped, not JSON":     {"orchid-river stone", `" {"a: [REDACTED]`, text(`" {"a: orchid\u002driver\u0020stone`)},
+		"escaped twice":         {"orchid-river stone", `"{\"a\":\"[REDACTED]\"}"`, text(`"{\"a\":\"orchid-river\\u0020stone\"}"`)},
+		"escaped in pairs":      {"key 😀 end", `"[REDACTED]"`, text(`"key \ud83d\ude00 end"`)},
+		"resource":              {"orchid-river stone", `{"detail":"[REDACTED]"}`, resource(`{"uri":"a:b","text":"{\"detail\":\"orchid-river\\u0020stone\"}"}`)},
+		"key of the protocol":   {"text", "some [REDACTED]", resource(`{"uri":"a:b","text":"some text"}`)},
+		"structured":            {"orchid-river stone", `[REDACTED]`, CallToolResult{StructuredContent: json.RawMessage(`{"a":"{\"b\":\"orchid-river\\u0020stone\"}"}`)}},
+		"key of the structure":  {"orchid", `{"[REDACTED]":1}`, CallToolResult{StructuredContent: json.RawMessage(`{"orchid":1}`)}},
+		"escaped with colors":   {"orchid-river stone", `{"a":"é [REDACTED]."}`, text(`{"a":"é orchid-\u001b[1mriver\u001b[0m\u0020stone."}`)},
+		"colors in resource":    {"orchid-river stone", `[REDACTED]`, resource(`{"uri":"a:b","text":"{\"a\":\"orchid-\\u001b[1mriver\\u0020stone\"}"}`)},
+		"escaped in a title":    {"orchid-river stone", `[REDACTED]`, text(`"\u001b]0;orchid-river\u0020stone\u0007"`)},
+		"escaped zero width":    {"orchid\u200driver stone", `"[REDACTED]"`, text(`"orchid\u200driver\u0020stone"`)},
+		"zero width and colors": {"orchid\u200driver stone", `"[REDACTED]"`, text(`"orchid\u200driver\u001b[1m\u0020stone"`)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := resultClient{secrets: newServerSecrets(map[string]string{"SECRET": test.secret}), result: test.result}

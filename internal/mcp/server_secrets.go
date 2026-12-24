@@ -28,8 +28,8 @@ func newServerSecrets(resolved map[string]string) serverSecrets {
 			return
 		}
 		inJSON, _ := json.Marshal(value)
-		for _, form := range []string{value, unquoted(string(inJSON)), unquoted(strconv.Quote(value))} {
-			if !slices.Contains(secrets, form) {
+		for _, form := range []string{value, unquoted(string(inJSON)), unquoted(strconv.Quote(value)), withoutColors(value)} {
+			if form != "" && !slices.Contains(secrets, form) {
 				secrets = append(secrets, form)
 			}
 		}
@@ -94,36 +94,46 @@ func (secrets serverSecrets) replaceEscaped(text string) string {
 		return text
 	}
 	for level := 1; level <= maxEscapeLevels; level++ {
-		plain := text
-		var starts []int // where in text each byte of plain comes from
-		for range level {
-			if !strings.Contains(plain, `\`) {
-				return text
-			}
-			plain, starts = withoutEscapes(plain, starts)
-		}
-		plain, starts = withoutColorsFrom(plain, starts)
-		var clean strings.Builder
-		copied := 0
-		for at := 0; at < len(plain); {
-			size := 0
-			for _, secret := range secrets { // the longest is first
-				if strings.HasPrefix(plain[at:], secret) {
-					size = len(secret)
-					break
+		// As in hide, first as it is, then without colors.
+		for _, colors := range []bool{true, false} {
+			plain := text
+			var starts []int // where in text each byte of plain comes from
+			for range level {
+				if !strings.Contains(plain, `\`) {
+					return text
 				}
+				plain, starts = withoutEscapes(plain, starts)
 			}
-			if size == 0 {
-				at++
-				continue
+			if !colors {
+				plain, starts = withoutColorsFrom(plain, starts)
 			}
-			clean.WriteString(text[copied:starts[at]] + redaction.RedactedSecret)
-			at += size
-			copied = starts[at]
+			text = secrets.replaceFrom(text, plain, starts)
 		}
-		text = clean.String() + text[copied:]
 	}
 	return text
+}
+
+// replaceFrom replaces in text what is found in plain, which was read from it.
+func (secrets serverSecrets) replaceFrom(text, plain string, starts []int) string {
+	var clean strings.Builder
+	copied := 0
+	for at := 0; at < len(plain); {
+		size := 0
+		for _, secret := range secrets { // the longest is first
+			if strings.HasPrefix(plain[at:], secret) {
+				size = len(secret)
+				break
+			}
+		}
+		if size == 0 {
+			at++
+			continue
+		}
+		clean.WriteString(text[copied:starts[at]] + redaction.RedactedSecret)
+		at += size
+		copied = starts[at]
+	}
+	return clean.String() + text[copied:]
 }
 
 // withoutEscapes reads the JSON escapes in text, which need not be valid JSON.
