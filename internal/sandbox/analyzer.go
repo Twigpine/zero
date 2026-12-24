@@ -145,11 +145,7 @@ func astCommandFields(command string) [][]string {
 				return true
 			}
 		}
-		fields := make([]string, 0, len(call.Args))
-		for _, word := range call.Args {
-			fields = append(fields, wordText(word))
-		}
-		commands = append(commands, fields)
+		commands = append(commands, wordTexts(call.Args))
 		return true
 	})
 	return commands
@@ -158,7 +154,9 @@ func astCommandFields(command string) [][]string {
 // inputGiven reports whether program is one of stdinPrograms and every call of
 // it in command that would open a prompt gets its input from a pipe or a
 // redirection, its own or that of a group around it. A command substitution
-// counts as without input. It is false when the command cannot be parsed.
+// counts as without input, and so does the whole command when an exec without a
+// program takes the input of the shell away. It is false when the command cannot
+// be parsed.
 func inputGiven(command, program string) bool {
 	if !stdinPrograms[program] {
 		return false
@@ -173,6 +171,10 @@ func inputGiven(command, program string) bool {
 		syntax.Walk(node, func(child syntax.Node) bool {
 			switch typed := child.(type) {
 			case *syntax.Stmt:
+				call, ok := typed.Cmd.(*syntax.CallExpr)
+				if ok && len(call.Args) > 0 && firstProgram(wordTexts(call.Args)) == "" && !redirectedInput(typed, true) {
+					waiting = true
+				}
 				if redirected := redirectedInput(typed, hasInput); redirected != hasInput {
 					walk(typed, redirected)
 					return false
@@ -191,12 +193,11 @@ func inputGiven(command, program string) bool {
 			case *syntax.CallExpr:
 				// The guard finds a program in the text as written, where $SUDO counts
 				// as sudo, or in the words without their quotes. Look for both.
-				written, words := make([]string, 0, len(typed.Args)), make([]string, 0, len(typed.Args))
+				written := make([]string, 0, len(typed.Args))
 				for _, word := range typed.Args {
 					written = append(written, command[word.Pos().Offset():word.End().Offset()])
-					words = append(words, wordText(word))
 				}
-				for _, fields := range [][]string{written, words} {
+				for _, fields := range [][]string{written, wordTexts(typed.Args)} {
 					if firstProgram(fields) == program && !hasNonInteractiveFlag(program, fields) {
 						given = given || hasInput
 						waiting = waiting || !hasInput
@@ -211,27 +212,35 @@ func inputGiven(command, program string) bool {
 }
 
 // redirectedInput reports whether stmt still has input, or has it now, after its
-// own redirections. The last one of standard input counts. The terminal is no input.
+// own redirections. The last one of standard input counts. The terminal is no input,
+// and a device or another open file may be the terminal.
 func redirectedInput(stmt *syntax.Stmt, hasInput bool) bool {
 	for _, redirect := range stmt.Redirs {
 		if redirect.N != nil && redirect.N.Value != "0" {
 			continue
 		}
 		switch redirect.Op {
-		case syntax.RdrIn:
-			switch wordText(redirect.Word) {
-			case "/dev/tty":
-				hasInput = false
-			case "/dev/stdin", "/dev/fd/0":
-				// This is the input it already has.
-			default:
-				hasInput = true
+		case syntax.RdrIn, syntax.RdrInOut:
+			source := wordText(redirect.Word)
+			if source == "/dev/stdin" || source == "/dev/fd/0" {
+				continue // This is the input it already has.
 			}
+			hasInput = !strings.HasPrefix(source, "/dev/") || source == "/dev/null" || strings.HasPrefix(source, "/dev/shm/")
+		case syntax.DplIn:
+			hasInput = hasInput && wordText(redirect.Word) == "0"
 		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
 			hasInput = true
 		}
 	}
 	return hasInput
+}
+
+func wordTexts(words []*syntax.Word) []string {
+	texts := make([]string, 0, len(words))
+	for _, word := range words {
+		texts = append(texts, wordText(word))
+	}
+	return texts
 }
 
 // isLiteralWord reports whether every part of word is a static literal (bare or
