@@ -58,6 +58,7 @@ func (d *deepgramTranscriber) SampleRate() int { return d.cfg.SampleRate }
 func (d *deepgramTranscriber) StreamTranscribe(ctx context.Context, chunks <-chan []byte, onPartial func(string, bool)) (string, error) {
 	endpoint := d.buildURL()
 	conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
+		HTTPClient: providerio.SameOriginClient(nil),
 		HTTPHeader: http.Header{"Authorization": {"Token " + d.cfg.APIKey}},
 	})
 	if err != nil {
