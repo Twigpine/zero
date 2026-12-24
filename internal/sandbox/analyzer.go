@@ -152,23 +152,54 @@ func astCommandFields(command string) [][]string {
 	return commands
 }
 
-// inputGiven reports whether program is one of stdinPrograms and every call of
-// it in command that would open a prompt gets its input from a pipe or a
+// commandInput answers which programs in one command get input. It parses the
+// command once and walks it once for each program, however often that is called.
+type commandInput struct {
+	command string
+	goos    string
+	file    *syntax.File // nil when the command cannot be parsed
+	parsed  bool
+	calls   map[string]programCalls
+}
+
+// programCalls tells whether some call of a program has input, and whether one
+// would wait for a person.
+type programCalls struct{ given, waiting bool }
+
+// given reports whether program is one of stdinPrograms and every call of it in
+// the command that would open a prompt gets its input from a pipe or a
 // redirection, its own or that of a group around it. A command substitution and
 // the body of a function count as without input, and so does the whole command
 // when an exec without a program takes the input of the shell away. piped tells
 // that the program stands behind a pipe in the text. That counts when the command
 // cannot be parsed, as with some for PowerShell or cmd.exe, or when the parser
 // does not find the program.
-func inputGiven(command, program string, piped bool, goos string) bool {
+func (input *commandInput) given(program string, piped bool) bool {
 	if !stdinPrograms[program] {
 		return false
 	}
-	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
-	if err != nil {
+	if !input.parsed {
+		input.parsed = true
+		if file, err := syntax.NewParser().Parse(strings.NewReader(input.command), ""); err == nil {
+			input.file = file
+			input.calls = map[string]programCalls{}
+		}
+	}
+	if input.file == nil {
 		return piped
 	}
-	given, waiting := piped, false
+	calls, known := input.calls[program]
+	if !known {
+		calls = input.callsOf(program)
+		input.calls[program] = calls
+	}
+	return (piped || calls.given) && !calls.waiting
+}
+
+// callsOf looks at every call of program in the parsed command.
+func (input *commandInput) callsOf(program string) programCalls {
+	command, goos := input.command, input.goos
+	given, waiting := false, false
 	var walk func(node syntax.Node, hasInput bool)
 	walk = func(node syntax.Node, hasInput bool) {
 		syntax.Walk(node, func(child syntax.Node) bool {
@@ -210,8 +241,8 @@ func inputGiven(command, program string, piped bool, goos string) bool {
 			return true
 		})
 	}
-	walk(file, false)
-	return given && !waiting
+	walk(input.file, false)
+	return programCalls{given: given, waiting: waiting}
 }
 
 // execWithoutProgram reports whether fields call exec with no program to run. Its
