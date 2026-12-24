@@ -146,6 +146,17 @@ func (l transcriptBodyLayout) totalLines() int {
 	return len(l.lines)
 }
 
+// rowSpan returns false when the row is not in the body, for example because a
+// file is shown instead of the transcript.
+func (l transcriptBodyLayout) rowSpan(rowIndex int) (transcriptBodyItemSpan, bool) {
+	for _, span := range l.spans {
+		if span.kind == transcriptBodyItemRow && span.rowIndex == rowIndex {
+			return span, true
+		}
+	}
+	return transcriptBodyItemSpan{}, false
+}
+
 // padTranscriptBodyLines left-indents transcript body rows when a non-zero
 // gutter is configured. It is horizontal only — it never changes the line count,
 // so the width-keyed height cache stays valid. Two-column mode right-pads the

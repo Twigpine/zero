@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -25,6 +27,10 @@ import (
 )
 
 const doctorStatusRowID = "doctor/status"
+
+// searchCommandSeq numbers the searches of the process, not of one model: a BTW
+// conversation and its parent both start searches, and their rows must differ.
+var searchCommandSeq atomic.Uint64
 
 func (m model) startDoctorCommand(args string) (model, tea.Cmd) {
 	connectivity, fix, help, err := parseDoctorCommandArgs(args)
@@ -230,17 +236,80 @@ func (m model) setDoctorStatusRow(text string) model {
 	return m
 }
 
-func (m model) searchText(query string) string {
+// startSearchCommand runs the search outside Update, because it can take seconds
+// with many stored sessions. Each search has its own row, so several can run.
+func (m model) startSearchCommand(query string) (model, tea.Cmd) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return "Search\nusage: /search <query>"
+		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: "Search\nusage: /search <query>"})
+		return m, nil
 	}
-	result, err := zsearch.Sessions(query, zsearch.Options{
+	rowID := fmt.Sprintf("search/%d", searchCommandSeq.Add(1))
+	m.transcript = appendTranscriptRow(m.transcript, transcriptRow{
+		kind: rowSystem,
+		id:   rowID,
+		text: fmt.Sprintf("Searching local sessions for %q...", redaction.RedactString(query, redaction.Options{})),
+	})
+	options := zsearch.Options{
 		Store:        m.sessionStore,
 		Limit:        5,
 		ContextChars: 120,
 		Now:          m.now,
-	})
+	}
+	return m, func() tea.Msg {
+		return searchCommandResultMsg{rowID: rowID, text: searchText(query, options)}
+	}
+}
+
+// searchRowIndex returns -1 when /clear or a session change removed the row.
+func (m model) searchRowIndex(rowID string) int {
+	return slices.IndexFunc(m.transcript, func(row transcriptRow) bool { return row.id == rowID })
+}
+
+// showSearchResult drops the result of a search whose row is gone, so that it
+// does not turn up in a cleared transcript or in another session.
+func (m model) showSearchResult(msg searchCommandResultMsg) model {
+	index := m.searchRowIndex(msg.rowID)
+	if index < 0 {
+		return m
+	}
+	_, window, before := m.transcriptHitTestLayout()
+	// A compaction may be reading the old rows in the background.
+	m.transcript = slices.Clone(m.transcript)
+	m.transcript[index].text = msg.text
+	// Settled rows are cached across frames. The cache is rebuilt here, not after
+	// Update, because syncChatScroll measures the body before that.
+	if index < m.flushed {
+		m.rebuildAltScreenSettledItems(m.chatColumnWidth())
+	}
+	_, _, after := m.transcriptHitTestLayout()
+	return m.followRowHeight(index, window.start, before, after)
+}
+
+// followRowHeight keeps the read position and the selection on their text after
+// a row got another height. All lines below the row moved by the difference.
+func (m model) followRowHeight(rowIndex int, viewportTop int, before transcriptBodyLayout, after transcriptBodyLayout) model {
+	oldRow, hadRow := before.rowSpan(rowIndex)
+	newRow, hasRow := after.rowSpan(rowIndex)
+	if !hadRow || !hasRow {
+		return m
+	}
+	gained := newRow.height - oldRow.height
+	// syncChatScroll adds all new lines to the scroll offset, which counts the
+	// lines below the viewport. New lines above the viewport must not be added.
+	if m.chatBodyLines > 0 && oldRow.startY < viewportTop {
+		m.chatBodyLines += gained
+	}
+	for _, point := range []*transcriptSelectionPoint{&m.transcriptSelection.anchor, &m.transcriptSelection.cursor} {
+		if point.bodyY >= oldRow.startY+oldRow.height {
+			point.bodyY += gained
+		}
+	}
+	return m.clearHover()
+}
+
+func searchText(query string, options zsearch.Options) string {
+	result, err := zsearch.Sessions(query, options)
 	if err != nil {
 		return "Search\nerror: " + err.Error()
 	}

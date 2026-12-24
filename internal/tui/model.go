@@ -879,6 +879,11 @@ type doctorCommandResultMsg struct {
 	text string
 }
 
+type searchCommandResultMsg struct {
+	rowID string
+	text  string
+}
+
 type sandboxSetupCommandResultMsg struct {
 	id     int
 	result SandboxSetupCommandResult
@@ -3345,6 +3350,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.setDoctorStatusRow(msg.text)
 		}
 		return m, nil
+	case searchCommandResultMsg:
+		return m.showSearchResult(msg), nil
 	case sandboxSetupCommandResultMsg:
 		if msg.id == 0 || msg.id == m.sandboxSetupSeq {
 			m.sandboxSetupInFlight = false
@@ -5347,8 +5354,7 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 	case commandDoctor:
 		return m.startDoctorCommand(command.text)
 	case commandSearch:
-		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.searchText(command.text)})
-		return m, nil
+		return m.startSearchCommand(command.text)
 	case commandResume:
 		if m.pending {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{
