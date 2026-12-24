@@ -22,12 +22,18 @@ const (
 // to be shown. A command that is no MCP server often says there what is wrong.
 type strayLine struct {
 	text atomic.Pointer[string]
+	// secrets is set before the first line is read. A line with one is not kept.
+	secrets serverSecrets
 }
 
 type strayLineContextKey struct{}
 
 func (stray *strayLine) keep(line string) {
 	if stray.text.Load() != nil {
+		return
+	}
+	plain := withoutControls(terminalSequence.ReplaceAllString(line, ""))
+	if stray.secrets.hide(line) != line || stray.secrets.hide(plain) != plain {
 		return
 	}
 	if text := showableLine(line); text != "" {

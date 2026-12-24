@@ -70,6 +70,7 @@ type ToolClient interface {
 
 type Client struct {
 	server  Server
+	secrets serverSecrets
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	reader  *messageReader
@@ -303,10 +304,13 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 	if !ok {
 		stray = &strayLine{}
 	}
+	secrets := newServerSecrets(resolved)
+	stray.secrets = secrets
 	reader := newMessageReader(stdout)
 	reader.stray = stray
 	client := &Client{
 		server:  server,
+		secrets: secrets,
 		cmd:     cmd,
 		stdin:   stdin,
 		reader:  reader,
@@ -318,7 +322,13 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 	if err := client.initialize(ctx); err != nil {
 		_ = client.Close()
 		err = stray.explain(err)
-		message := strings.TrimSpace(stderr.String())
+		message := stderr.String()
+		if len(message) >= maxStderrCapture {
+			message = secrets.hideCut(message)
+		} else {
+			message = secrets.hide(message)
+		}
+		message = strings.TrimSpace(message)
 		if message != "" {
 			return nil, fmt.Errorf("initialize MCP server %s: %w: %s", server.Name, err, message)
 		}
@@ -344,7 +354,7 @@ func (client *Client) initialize(ctx context.Context) error {
 			"version": "dev",
 		},
 	}, &result); err != nil {
-		return err
+		return client.secrets.hideError(err)
 	}
 	return client.notify("notifications/initialized", map[string]any{})
 }
@@ -354,7 +364,7 @@ func (client *Client) ListTools(ctx context.Context) ([]RemoteTool, error) {
 		Tools []RemoteTool `json:"tools"`
 	}
 	if err := client.request(ctx, "tools/list", map[string]any{}, &result); err != nil {
-		return nil, err
+		return nil, client.secrets.hideError(err)
 	}
 	return result.Tools, nil
 }
@@ -365,7 +375,7 @@ func (client *Client) CallTool(ctx context.Context, name string, args map[string
 		"name":      name,
 		"arguments": args,
 	}, &result); err != nil {
-		return CallToolResult{}, err
+		return CallToolResult{}, client.secrets.hideError(err)
 	}
 	return result, nil
 }

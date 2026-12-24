@@ -150,6 +150,40 @@ func TestStdioWithoutReferencesNeverReadsTheCredentialStore(t *testing.T) {
 	}
 }
 
+// A server that rejects its credential often says so with the value in the text.
+func TestStdioErrorsHideResolvedCredentials(t *testing.T) {
+	const secret = "correct horse battery staple"
+	for _, channel := range []string{"stderr", "stderr-cut", "stdout", "stdout-colored", "initialize", "list", "call"} {
+		t.Run(channel, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			store := &fakeCredentialStore{values: map[string]string{"passphrase": " " + secret + " "}}
+			server := credentialHelperServer(t, map[string]string{"HELPER_SECRET": "passphrase"}, map[string]string{"ZERO_MCP_ENV_LEAK": channel})
+
+			stray := &strayLine{}
+			client, _, err := connectAndList(ctx, func(ctx context.Context, server Server) (ToolClient, error) {
+				return ConnectWithOptions(ctx, server, ConnectOptions{Credentials: store})
+			}, server, stray)
+			if channel == "call" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				_, err = client.CallTool(ctx, "env", map[string]any{"name": "HOME"})
+			}
+			if err == nil {
+				t.Fatal("error = nil, want the server's failure")
+			}
+			if strings.Contains(stray.explain(err).Error(), "correct horse") {
+				t.Fatalf("error shows the credential: %.300q", err)
+			}
+			if !strings.HasPrefix(channel, "stdout") && channel != "stderr-cut" && !strings.Contains(err.Error(), "bad passphrase") {
+				t.Fatalf("error = %q, want the rest of the server's message", err)
+			}
+		})
+	}
+}
+
 // TestMCPEnvHelperProcess is a stdio MCP server whose only tool reports one
 // environment variable of the child process, so a test can see exactly what the
 // spawn path handed it.
@@ -157,12 +191,32 @@ func TestMCPEnvHelperProcess(t *testing.T) {
 	if os.Getenv("ZERO_MCP_ENV_HELPER") != "1" {
 		return
 	}
+	leak, secret := os.Getenv("ZERO_MCP_ENV_LEAK"), strings.TrimSpace(os.Getenv("HELPER_SECRET"))
+	complaint := "bad passphrase: " + secret
+	switch leak {
+	case "stderr":
+		fmt.Fprintln(os.Stderr, complaint)
+		os.Exit(1)
+	case "stderr-cut":
+		fmt.Fprint(os.Stderr, strings.Repeat(".", maxStderrCapture-len("correct horse"))+secret)
+		os.Exit(1)
+	case "stdout":
+		fmt.Println(complaint)
+		os.Exit(1)
+	case "stdout-colored":
+		fmt.Println(strings.Replace(complaint, "battery", "\x1b[1mbattery\x1b[0m", 1))
+		os.Exit(1)
+	}
 	reader := newMessageReader(os.Stdin)
 	writer := newMessageWriter(os.Stdout)
 	for {
 		message, err := reader.read()
 		if err != nil {
 			os.Exit(0)
+		}
+		if method, ok := map[string]string{"initialize": "initialize", "list": "tools/list", "call": "tools/call"}[leak]; ok && message.Method == method {
+			_ = writer.write(rpcMessage{JSONRPC: "2.0", ID: message.ID, Error: &rpcError{Code: -32000, Message: complaint}})
+			continue
 		}
 		if message.Method == "notifications/initialized" {
 			continue
