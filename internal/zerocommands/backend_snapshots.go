@@ -75,13 +75,6 @@ type PluginSnapshot struct {
 	HookCount    int    `json:"hookCount"`
 }
 
-// BackendLifecycleSnapshot bundles the typed snapshots for the
-// three backend surfaces that the WorkSplit PRD places in Gnanam's
-// lane: MCP servers, hooks, and plugins. `zero doctor` and the
-// headless `zero config` command can return one of these to give
-// the operator a single payload describing the full extensibility
-// surface. The three inner slices are always non-nil so JSON
-// output is `[]` and never `null`.
 // BackendLifecycleSnapshot bundles the typed snapshots for the three backend
 // surfaces that the WorkSplit PRD places in Gnanam's lane: MCP servers, hooks,
 // and plugins. `zero doctor` and the headless `zero config` command can return
