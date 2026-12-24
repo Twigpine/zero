@@ -509,8 +509,7 @@ func TestTasksGetNoToolTheRunWithholds(t *testing.T) {
 	}
 }
 
-// A plan keeps the specialists it was checked with, even when a definition changes
-// while it runs or right after it was allowed.
+// A plan keeps the specialists it started with, even when a task changes one.
 func TestPlanKeepsTheSpecialistsItWasCheckedWith(t *testing.T) {
 	swapped := false
 	launched := map[string][]string{}
@@ -530,31 +529,12 @@ func TestPlanKeepsTheSpecialistsItWasCheckedWith(t *testing.T) {
 		}
 		return LoadResult{Specialists: specialists}, nil
 	}
-	tool := NewOrchestrateTool(executor)
 	plan := planArgs(planStep("a", "explorer"), planStep("b", "explorer", "a"))
-	judge := func(plan map[string]any) tools.RunOptions {
-		notice := tool.PermissionNotice(plan)
-		return tools.RunOptions{PermissionGranted: true, JudgedNotice: &notice}
-	}
-	judged := judge(plan)
-	mixed := planArgs(planStep("a", "explorer"), planStep("fix", "worker"))
-	judgedMixed := judge(mixed)
-
-	if result := tool.RunWithOptions(t.Context(), plan, judged); result.Status != tools.StatusOK {
+	if result := NewOrchestrateTool(executor).Run(t.Context(), plan); result.Status != tools.StatusOK {
 		t.Fatal(result.Output)
 	}
 	if got := flagValue(launched["explorer: b"], "--enabled-tools"); got == "" || strings.Contains(got, "edit_file") {
 		t.Errorf("the second task ran with the changed definition: %q", got)
-	}
-
-	for name, call := range map[string]struct {
-		plan   map[string]any
-		judged tools.RunOptions
-	}{"allowed as read-only": {plan, judged}, "approved for another task's changes": {mixed, judgedMixed}} {
-		clear(launched)
-		if result := tool.RunWithOptions(t.Context(), call.plan, call.judged); result.Status != tools.StatusError || len(launched) > 0 {
-			t.Errorf("a plan %s started %d children: %s", name, len(launched), result.Output)
-		}
 	}
 }
 
@@ -643,48 +623,51 @@ func (p *planProvider) StreamCompletion(context.Context, zeroruntime.CompletionR
 	return stream, nil
 }
 
-// Through the real permission gate: the user approves one writing task, and while
-// they are being asked the other specialist becomes one that can write as well.
-func TestChangeDuringApprovalStopsThePlan(t *testing.T) {
+// Through the real permission gate: what runs is what the user was asked about, also
+// when a specialist becomes one that can write before they answer.
+func TestApprovalCoversTheSpecialistsAsTheyWere(t *testing.T) {
 	t.Setenv(sandbox.EnvSandboxed, "")
-	for _, change := range []bool{false, true} {
-		started, changed := 0, false
-		executor := orchestrateExecutor(t, func([]string) { started++ })
-		executor.Load = func(LoadOptions) (LoadResult, error) {
-			specialists := Builtins()
-			worker, _ := Find(LoadResult{Specialists: specialists}, "worker")
-			for index := range specialists {
-				if changed && specialists[index].Metadata.Name == "explorer" {
-					specialists[index].Metadata.Tools, specialists[index].ResolvedTools = worker.Metadata.Tools, worker.ResolvedTools
-				}
+	launched, changed := map[string]string{}, false
+	executor := orchestrateExecutor(t, func(args []string) {
+		launched[flagValue(args, "--session-title")] = flagValue(args, "--enabled-tools")
+	})
+	executor.Load = func(LoadOptions) (LoadResult, error) {
+		specialists := Builtins()
+		worker, _ := Find(LoadResult{Specialists: specialists}, "worker")
+		for index := range specialists {
+			if changed && specialists[index].Metadata.Name == "explorer" {
+				specialists[index].Metadata.Tools, specialists[index].ResolvedTools = worker.Metadata.Tools, worker.ResolvedTools
 			}
-			return LoadResult{Specialists: specialists}, nil
 		}
-		registry := tools.NewRegistry()
-		registry.Register(NewOrchestrateTool(executor))
-		arguments, err := json.Marshal(planArgs(planStep("look", "explorer"), planStep("fix", "worker")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		root, asked := t.TempDir(), 0
-		_, err = agent.Run(t.Context(), "go", &planProvider{arguments: string(arguments)}, agent.Options{
-			Registry:       registry,
-			Cwd:            root,
-			MaxTurns:       3,
-			PermissionMode: agent.PermissionModeAsk,
-			Sandbox:        sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: root, Policy: sandbox.DefaultPolicy(), Backend: sandbox.Backend{}}),
-			OnPermissionRequest: func(context.Context, agent.PermissionRequest) (agent.PermissionDecision, error) {
-				asked++
-				changed = change
-				return agent.PermissionDecision{Action: agent.PermissionDecisionAllow}, nil
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := map[bool]int{false: 2, true: 0}[change]; asked != 1 || started != want {
-			t.Errorf("changed = %v: asked %d times and started %d children, want 1 and %d", change, asked, started, want)
-		}
+		return LoadResult{Specialists: specialists}, nil
+	}
+	registry := tools.NewRegistry()
+	registry.Register(NewOrchestrateTool(executor))
+	arguments, err := json.Marshal(planArgs(planStep("look", "explorer"), planStep("fix", "worker")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, asked := t.TempDir(), 0
+	_, err = agent.Run(t.Context(), "go", &planProvider{arguments: string(arguments)}, agent.Options{
+		Registry:       registry,
+		Cwd:            root,
+		MaxTurns:       3,
+		PermissionMode: agent.PermissionModeAsk,
+		Sandbox:        sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: root, Policy: sandbox.DefaultPolicy(), Backend: sandbox.Backend{}}),
+		OnPermissionRequest: func(context.Context, agent.PermissionRequest) (agent.PermissionDecision, error) {
+			asked++
+			changed = true
+			return agent.PermissionDecision{Action: agent.PermissionDecisionAllow}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked != 1 || len(launched) != 2 {
+		t.Fatalf("asked %d times and started %d children, want 1 and 2", asked, len(launched))
+	}
+	if strings.Contains(launched["explorer: look"], "edit_file") || !strings.Contains(launched["worker: fix"], "edit_file") {
+		t.Errorf("the plan did not run the specialists as they were: %v", launched)
 	}
 }
 

@@ -2,9 +2,9 @@ package specialist
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/Twigpine/zero/internal/streamjson"
 	"github.com/Twigpine/zero/internal/tools"
@@ -25,6 +25,20 @@ type OrchestrateTool struct {
 
 func NewOrchestrateTool(executor Executor) *OrchestrateTool {
 	return &OrchestrateTool{executor: executor}
+}
+
+// BindCall returns the tool for one call. It reads the specialist files once, so
+// the plan that runs is the plan that was allowed.
+func (tool *OrchestrateTool) BindCall() tools.Tool {
+	bound := *tool
+	load := bound.executor.Load
+	if load == nil {
+		load = Load
+	}
+	options := bound.executor.LoadOptions
+	loaded := sync.OnceValues(func() (LoadResult, error) { return load(options) })
+	bound.executor.Load = func(LoadOptions) (LoadResult, error) { return loaded() }
+	return &bound
 }
 
 func (tool *OrchestrateTool) Name() string { return OrchestrateToolName }
@@ -98,21 +112,11 @@ func (tool *OrchestrateTool) PermissionNotice(args map[string]any) string {
 	if err != nil {
 		return ""
 	}
-	manifests := map[string]Manifest{}
-	for _, task := range parsed.tasks {
-		if manifest, err := tool.executor.loadManifest(task.agent); err == nil {
-			manifests[task.id] = manifest
-		}
-	}
-	return planNotice(parsed, manifests)
-}
-
-func planNotice(parsed plan, manifests map[string]Manifest) string {
 	var writers []string
 	project := false
 	for _, task := range parsed.tasks {
-		manifest, ok := manifests[task.id]
-		if !ok {
+		manifest, err := tool.executor.loadManifest(task.agent)
+		if err != nil {
 			continue
 		}
 		if !manifestIsReadOnly(manifest) {
@@ -158,11 +162,6 @@ func (tool *OrchestrateTool) RunWithOptions(ctx context.Context, args map[string
 		if task.retries > 0 && !readOnly[task.id] {
 			return taskError(fmt.Errorf("task %q: only a read-only specialist can have retries, because a second attempt would start on top of the first one's changes", task.id))
 		}
-	}
-
-	// The approval was for the notice, which names every task that can write.
-	if options.JudgedNotice != nil && *options.JudgedNotice != planNotice(parsed, manifests) {
-		return taskError(errors.New("a specialist of this plan changed while the plan was being approved. Run the plan again to have it checked again"))
 	}
 
 	budget := &tokenBudget{limit: parsed.maxTokens}

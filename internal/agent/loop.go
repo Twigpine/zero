@@ -1354,6 +1354,11 @@ func decodeToolArguments(arguments string, v any) error {
 
 func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCall, permissionMode PermissionMode, options Options) (ToolResult, error) {
 	tool, toolFound := registry.Get(call.Name)
+	if binder, ok := tool.(tools.CallBinder); ok {
+		tool = binder.BindCall()
+		registry = registry.Clone()
+		registry.Register(tool)
+	}
 	args := map[string]any{}
 	if call.Freeform {
 		if !toolFound || !tools.IsBuiltInApplyPatch(tool) {
@@ -1450,12 +1455,6 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 	}
 
 	permissionGranted := permissionMode == PermissionModeFullAuto
-	// Taken before the decision, so that a change while the user is being asked shows.
-	var judgedNotice *string
-	if provider, ok := tool.(tools.PermissionNoticeProvider); toolFound && ok {
-		notice := provider.PermissionNotice(args)
-		judgedNotice = &notice
-	}
 	if toolFound && effectivePermission(tool, args) == tools.PermissionAllow {
 		permissionGranted = true
 	}
@@ -1660,7 +1659,6 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 
 	result := registry.RunWithOptions(ctx, call.Name, args, tools.RunOptions{
 		PermissionGranted: permissionGranted,
-		JudgedNotice:      judgedNotice,
 		PermissionMode:    string(permissionMode),
 		Autonomy:          options.Autonomy,
 		Sandbox:           options.Sandbox,
