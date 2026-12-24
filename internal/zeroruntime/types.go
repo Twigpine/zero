@@ -42,7 +42,7 @@ const (
 	StreamEventToolCallDelta StreamEventType = "tool-call-delta"
 	StreamEventToolCallEnd   StreamEventType = "tool-call-end"
 	// StreamEventToolCallDropped signals the model attempted a tool call that
-	// was malformed (no usable name/id) and could not be dispatched. The agent
+	// was malformed (e.g. no usable name/id) and could not be dispatched. The agent
 	// uses this to ask the model to retry instead of silently ending the turn.
 	StreamEventToolCallDropped StreamEventType = "tool-call-dropped"
 	StreamEventUsage           StreamEventType = "usage"
