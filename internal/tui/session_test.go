@@ -1427,8 +1427,9 @@ func TestSessionPickerDetailComposesProjectAndModel(t *testing.T) {
 // An imported session's Cwd is already shortened for display, so the row is built
 // from the folder that is used for file operations.
 func TestSessionPickerDetailUsesTheOperationalFolder(t *testing.T) {
-	m := model{cwd: "/repo"}
-	detail := m.sessionPickerDetail(sessions.Metadata{Cwd: "/display/only", WorkspaceKey: "/repo/sub\x1b[31m/app"})
+	root := t.TempDir() // an absolute path on Windows too
+	m := model{cwd: root}
+	detail := m.sessionPickerDetail(sessions.Metadata{Cwd: "/display/only", WorkspaceKey: filepath.Join(root, "sub\x1b[31m", "app")})
 	if detail != "sub/app" {
 		t.Fatalf("detail = %q, want %q", detail, "sub/app")
 	}
