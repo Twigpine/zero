@@ -37,10 +37,7 @@ func TestLocalStreamingRealServer(t *testing.T) {
 		defer close(chunks)
 		size := chunkSizeBytes(DefaultSampleRate) // 50ms
 		for off := 0; off < len(pcm); off += size {
-			end := off + size
-			if end > len(pcm) {
-				end = len(pcm)
-			}
+			end := min(off+size, len(pcm))
 			chunks <- pcm[off:end]
 			time.Sleep(10 * time.Millisecond) // pace it a little, like a mic
 		}

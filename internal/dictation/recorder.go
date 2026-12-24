@@ -516,10 +516,7 @@ func ChunkLevel(chunk []byte) float64 {
 }
 
 func maxSeconds(d time.Duration) int {
-	sec := int(d / time.Second)
-	if sec < 1 {
-		sec = 1
-	}
+	sec := max(int(d/time.Second), 1)
 	return sec
 }
 
