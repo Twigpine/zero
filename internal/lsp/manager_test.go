@@ -287,27 +287,39 @@ func TestSessionDropsStaleVersionPublish(t *testing.T) {
 // Servers do not echo the URI of a document. They write its path in a spelling of
 // their own, and the publish must still end the wait for that document.
 func TestDiagnosticsAreFoundUnderAForeignURI(t *testing.T) {
-	for _, tc := range []struct{ name, uri, published string }{
-		{"escaped colon", PathToURI("C:/x/a.ts"), "file:///c%3A/x/a.ts"},
-		{"lower-case drive", PathToURI("C:/x/a.rs"), "file:///c:/x/a.rs"},
-		{"workspace with a lower-case drive", PathToURI("c:/x/a.rs"), "file:///C:/x/a.rs"},
-		{"escaped dollar", PathToURI("/x/routes/$id.tsx"), "file:///x/routes/%24id.tsx"},
-		{"escaped at and plus", PathToURI("/x/@types/+page.ts"), "file:///x/%40types/%2Bpage.ts"},
-		{"same spelling", PathToURI("/x/a b.go"), "file:///x/a%20b.go"},
-		{"not a file", "untitled:$id.ts", "untitled:$id.ts"},
+	previous := drivePaths
+	defer func() { drivePaths = previous }()
+	for _, tc := range []struct {
+		name, path, published string
+		windows               bool
+	}{
+		{name: "escaped colon", path: "C:/x/a.ts", published: "file:///c%3A/x/a.ts", windows: true},
+		{name: "lower-case drive", path: "C:/x/a.rs", published: "file:///c:/x/a.rs", windows: true},
+		{name: "workspace with a lower-case drive", path: "c:/x/a.rs", published: "file:///C:/x/a.rs", windows: true},
+		{name: "folder named like a drive", path: "/c:/x/main.go", published: "file:///c:/x/main.go"},
+		{name: "escaped folder named like a drive", path: "/c:/x/main.go", published: "file:///c%3A/x/main.go"},
+		{name: "escaped dollar", path: "/x/routes/$id.tsx", published: "file:///x/routes/%24id.tsx"},
+		{name: "escaped at and plus", path: "/x/@types/+page.ts", published: "file:///x/%40types/%2Bpage.ts"},
+		{name: "same spelling", path: "/x/a b.go", published: "file:///x/a%20b.go"},
+		{name: "not a file", published: "untitled:$id.ts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			drivePaths = tc.windows
+			uri := tc.published
+			if tc.path != "" {
+				uri = PathToURI(tc.path)
+			}
 			sess := newSession(errShutdownServer{})
 			params, _ := json.Marshal(PublishDiagnosticsParams{URI: tc.published, Diagnostics: []Diagnostic{{Message: "boom"}}})
 			sess.handleNotification("textDocument/publishDiagnostics", params, 1)
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if !sess.waitForDiagnostics(ctx, tc.uri, 0, 0) {
-				t.Fatalf("a publish for %s did not end the wait for %s", tc.published, tc.uri)
+			if !sess.waitForDiagnostics(ctx, uri, 0, 0) {
+				t.Fatalf("a publish for %s did not end the wait for %s", tc.published, uri)
 			}
-			if d := sess.diagnosticsFor(tc.uri); len(d) != 1 || d[0].Message != "boom" {
-				t.Fatalf("diagnostics for %s = %#v", tc.uri, d)
+			if d := sess.diagnosticsFor(uri); len(d) != 1 || d[0].Message != "boom" {
+				t.Fatalf("diagnostics for %s = %#v", uri, d)
 			}
 		})
 	}

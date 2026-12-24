@@ -102,11 +102,13 @@ func TestSelfCorrectDoesNotWaitForASilentServer(t *testing.T) {
 	const handshake = "Content-Length: 36\r\n\r\n" + `{"jsonrpc":"2.0","id":1,"result":{}}`
 	for _, tc := range []struct {
 		name, reply string
+		text        string
 		limit       time.Duration
 		cancel      bool
 	}{
 		{name: "no diagnostics", reply: handshake, limit: 500 * time.Millisecond},
 		{name: "no answer at all", limit: 500 * time.Millisecond},
+		{name: "no diagnostics for a file larger than the pipe", reply: handshake, text: strings.Repeat("x = 1\n", 100_000), limit: 500 * time.Millisecond},
 		{name: "no diagnostics, run cancelled", reply: handshake, limit: time.Minute, cancel: true},
 		{name: "no answer at all, run cancelled", limit: time.Minute, cancel: true},
 	} {
@@ -115,6 +117,11 @@ func TestSelfCorrectDoesNotWaitForASilentServer(t *testing.T) {
 			lspCheckTimeout = tc.limit
 			defer func() { lspCheckTimeout = previous }()
 			manager, file := silentLSPServer(t, tc.reply)
+			if tc.text != "" {
+				if err := os.WriteFile(file, []byte(tc.text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 			sc := newTestCorrector(NewLSPDiagnosticsChecker(manager), nil, "high", 3)
 
 			ctx, cancel := context.WithCancel(context.Background())
