@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -57,16 +59,21 @@ func (secrets serverSecrets) hide(text string) string {
 	if len(secrets) == 0 {
 		return hidden
 	}
-	plain := strings.Map(func(r rune) rune {
-		if r != '\n' && r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) {
-			return -1
-		}
-		return r
-	}, terminalSequence.ReplaceAllString(hidden, ""))
+	plain := withoutColors(hidden)
 	if replaced := secrets.replace(plain); replaced != plain {
 		return replaced
 	}
 	return hidden
+}
+
+// withoutColors drops terminal sequences and control characters, but keeps lines.
+func withoutColors(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) {
+			return -1
+		}
+		return r
+	}, terminalSequence.ReplaceAllString(text, ""))
 }
 
 func (secrets serverSecrets) replace(text string) string {
@@ -76,10 +83,14 @@ func (secrets serverSecrets) replace(text string) string {
 	return text
 }
 
+// cutSequence matches the start of a terminal sequence at the end of a text.
+var cutSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*)?$`)
+
 // hideCut is hide for text that was cut off, which can end in a part of a value.
 // That part goes first, unless the text ends in a longer complete value: a
 // shorter value inside the part would otherwise be replaced and break it up.
 func (secrets serverSecrets) hideCut(text string) string {
+	text = withoutColors(cutSequence.ReplaceAllString(text, ""))
 	for {
 		whole, part := 0, 0
 		for _, secret := range secrets {
@@ -99,24 +110,68 @@ func (secrets serverSecrets) hideCut(text string) string {
 	}
 }
 
-// hideFailure removes the values from a tool result that reports a failure. The
-// result of a working tool is what the user asked for and stays as it is.
-func (secrets serverSecrets) hideFailure(result CallToolResult) CallToolResult {
-	if !result.IsError || len(secrets) == 0 {
+// hideResult removes the values from everything a tool result can show.
+func (secrets serverSecrets) hideResult(result CallToolResult) CallToolResult {
+	if len(secrets) == 0 {
 		return result
 	}
 	content := slices.Clone(result.Content)
 	for index := range content {
-		content[index].Text = secrets.hide(content[index].Text)
-		if resource := content[index].Resource; resource != nil {
-			content[index].Resource = json.RawMessage(secrets.replace(string(resource)))
+		item := &content[index]
+		item.Text = secrets.hide(item.Text)
+		item.MimeType = secrets.hide(item.MimeType)
+		switch item.Type {
+		case "text", "image", "audio", "resource", "resource_link":
+		default:
+			item.Type = secrets.hide(item.Type) // shown when it is unknown
 		}
+		item.URI = secrets.hideJSON(item.URI)
+		item.Name = secrets.hideJSON(item.Name)
+		item.Resource = secrets.hideJSON(item.Resource)
 	}
 	result.Content = content
-	if result.StructuredContent != nil {
-		result.StructuredContent = json.RawMessage(secrets.replace(string(result.StructuredContent)))
-	}
+	result.StructuredContent = secrets.hideJSON(result.StructuredContent)
 	return result
+}
+
+// hideJSON decodes raw first, because one string can be written in many ways.
+func (secrets serverSecrets) hideJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil
+	}
+	hidden, err := json.Marshal(secrets.hideValue(value))
+	if err != nil {
+		return nil
+	}
+	return hidden
+}
+
+func (secrets serverSecrets) hideValue(value any) any {
+	switch value := value.(type) {
+	case string:
+		return secrets.hide(value)
+	case json.Number:
+		if text := value.String(); secrets.hide(text) != text {
+			return redaction.RedactedSecret
+		}
+	case []any:
+		for index := range value {
+			value[index] = secrets.hideValue(value[index])
+		}
+	case map[string]any:
+		hidden := make(map[string]any, len(value))
+		for key, item := range value {
+			hidden[secrets.hide(key)] = secrets.hideValue(item)
+		}
+		return hidden
+	}
+	return value
 }
 
 // hideError returns err with the values removed from its text. It still matches

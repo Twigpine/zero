@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +74,11 @@ func TestStdioCredentialReferencesReachChildEnvironment(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CallTool(%s) error = %v", name, err)
 		}
-		return TextContent(result.Content)
+		if text := TextContent(result.Content); strings.HasPrefix(text, "reversed:") {
+			return reversed(strings.TrimPrefix(text, "reversed:"))
+		}
+		t.Fatalf("unexpected answer: %v", result.Content)
+		return ""
 	}
 	if got := read("MEMLAWB_PASSPHRASE"); got != "correct-horse-battery-staple" {
 		t.Fatalf("child MEMLAWB_PASSPHRASE = %q, want the store's value", got)
@@ -156,7 +161,7 @@ func TestStdioWithoutReferencesNeverReadsTheCredentialStore(t *testing.T) {
 // A server that rejects its credential often says so with the value in the text.
 func TestStdioErrorsHideResolvedCredentials(t *testing.T) {
 	const secret = "correct horse \"battery\" staple\nsecond horse line"
-	for _, channel := range []string{"stderr", "stderr-cut", "stderr-colored", "stderr-quoted", "stdout", "stdout-colored", "stdout-lines", "initialize", "list", "call", "call-result", "call-structured"} {
+	for _, channel := range []string{"stderr", "stderr-cut", "stderr-colored", "stderr-quoted", "stdout", "stdout-colored", "stdout-lines", "stdout-tab", "initialize", "list", "call", "call-result", "call-structured"} {
 		t.Run(channel, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -200,6 +205,8 @@ func TestServerSecretsHideCutText(t *testing.T) {
 		{[]string{"abcdef", "cd"}, "x abcd", "x "},
 		{[]string{"abc", "cdxy"}, "x abcd", "x "},
 		{[]string{"abcdef"}, "x abcdef y", "x [REDACTED] y"},
+		{[]string{"abcdef"}, "x ab\x1b[1mcd", "x "},
+		{[]string{"abcdef"}, "x abcd\x1b[1", "x "},
 		{nil, "x", "x"},
 	} {
 		resolved := map[string]string{}
@@ -208,6 +215,36 @@ func TestServerSecretsHideCutText(t *testing.T) {
 		}
 		if got := newServerSecrets(resolved).hideCut(test.text); got != test.want {
 			t.Errorf("hideCut(%q) with %q = %q, want %q", test.text, test.values, got, test.want)
+		}
+	}
+}
+
+func TestServerSecretsHideResult(t *testing.T) {
+	const secret = "pass/word phrase"
+	secrets := newServerSecrets(map[string]string{"SECRET": secret})
+	// The same value as a server may write it in JSON.
+	for _, written := range []string{secret, `pass\/word phrase`, `pass/word\u0020phrase`, `pass/\u001b[1mword\u001b[0m phrase`} {
+		raw := json.RawMessage(`{"id":12345678901234567890,"` + written + `":["bad ` + written + `"]}`)
+		text := json.RawMessage(`"bad ` + written + `"`)
+		result := secrets.hideResult(CallToolResult{
+			Content:           []Content{{Type: "resource", MimeType: "bad " + secret, URI: text, Name: text, Resource: raw}, {Type: "bad " + secret}},
+			StructuredContent: raw,
+		})
+		item := result.Content[0]
+		if item.Type != "resource" || item.MimeType != "bad [REDACTED]" || result.Content[1].Type != "bad [REDACTED]" {
+			t.Errorf("types = %+v", result.Content)
+		}
+		for field, value := range map[string]json.RawMessage{"uri": item.URI, "name": item.Name, "resource": item.Resource, "structured": result.StructuredContent} {
+			var decoded any
+			if err := json.Unmarshal(value, &decoded); err != nil {
+				t.Fatalf("%s of %q is not JSON: %v", field, written, err)
+			}
+			if shown := fmt.Sprint(decoded); strings.Contains(shown, "word") || !strings.Contains(shown, "bad [REDACTED]") {
+				t.Errorf("%s of %q = %s", field, written, value)
+			}
+		}
+		if !strings.Contains(string(result.StructuredContent), "12345678901234567890") {
+			t.Errorf("the number changed: %s", result.StructuredContent)
 		}
 	}
 }
@@ -233,6 +270,9 @@ func TestMCPEnvHelperProcess(t *testing.T) {
 		os.Exit(1)
 	case "stderr-quoted":
 		fmt.Fprintf(os.Stderr, "bad passphrase: %q\n", secret)
+		os.Exit(1)
+	case "stdout-tab":
+		fmt.Println(strings.Replace(strings.Split(complaint, "\n")[0], "horse ", "horse\t", 1))
 		os.Exit(1)
 	case "stdout-lines":
 		fmt.Println(secret[strings.Index(secret, "\n")+1:])
@@ -299,11 +339,18 @@ func TestMCPEnvHelperProcess(t *testing.T) {
 				JSONRPC: "2.0",
 				ID:      message.ID,
 				Result: mustRaw(map[string]any{
-					"content": []map[string]any{{"type": "text", "text": os.Getenv(name)}},
+					"content": []map[string]any{{"type": "text", "text": "reversed:" + reversed(os.Getenv(name))}},
 				}),
 			})
 		default:
 			_ = writer.write(rpcMessage{JSONRPC: "2.0", ID: message.ID, Error: &rpcError{Code: -32601, Message: "method not found"}})
 		}
 	}
+}
+
+// reversed lets the helper report a credential that the client would hide.
+func reversed(text string) string {
+	letters := []byte(text)
+	slices.Reverse(letters)
+	return string(letters)
 }
