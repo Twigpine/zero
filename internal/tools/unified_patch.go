@@ -3,6 +3,8 @@ package tools
 import (
 	"fmt"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // parseUnifiedPatch converts a unified diff into the same operations a
@@ -203,7 +205,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if err := flushHeaderOnly(lineNumber); err != nil {
 				return nil, err
 			}
-			diffPath = diffGitNewPath(raw)
+			diffPath = sandbox.DiffGitNewPath(raw)
 			continue
 		case strings.HasPrefix(raw, "deleted file mode "):
 			headerOnly = 'd'
@@ -302,44 +304,6 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 		return nil, fmt.Errorf("unified diff contains no file changes")
 	}
 	return operations, nil
-}
-
-// diffGitNewPath returns the post-image path named by a "diff --git a/X b/Y"
-// line, handling git's C-quoted form; "" when it cannot be determined.
-func diffGitNewPath(line string) string {
-	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
-	if strings.HasPrefix(rest, "\"") {
-		// Two quoted tokens: skip the first, unquote the second.
-		end := strings.Index(rest[1:], "\"")
-		for end > 0 && rest[end] == '\\' {
-			next := strings.Index(rest[end+2:], "\"")
-			if next < 0 {
-				return ""
-			}
-			end += next + 2
-		}
-		if end < 0 || end+2 > len(rest) {
-			return ""
-		}
-		rest = strings.TrimSpace(rest[end+2:])
-		return stripPatchPrefix(unquoteGitPath(rest))
-	}
-	// git does not quote a name for its spaces. Without a rename both names are
-	// the same, so the space in the middle of the line separates them.
-	if middle := len(rest) / 2; middle > 0 && rest[middle] == ' ' {
-		if path := stripPatchPrefix(rest[middle+1:]); path == stripPatchPrefix(rest[:middle]) {
-			return path
-		}
-	}
-	fields := strings.Fields(rest)
-	if len(fields) != 2 {
-		return ""
-	}
-	last := fields[1]
-	if strings.HasPrefix(last, "\"") {
-		return stripPatchPrefix(unquoteGitPath(last))
-	}
-	return stripPatchPrefix(last)
 }
 
 // parseHunkRange reads "@@ -a[,b] +c[,d] @@" and returns a, b and d; a missing

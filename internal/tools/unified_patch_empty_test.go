@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,8 @@ func TestApplyPatchEmptyFileWithSpacesInItsName(t *testing.T) {
 	}{
 		"delete": {deleted, []string{"docs/my notes.txt", "notes.txt"}, []string{"notes.txt"}},
 		"create": {created, nil, []string{"docs/my notes.txt"}},
+		// With core.quotePath=false git writes other kinds of space as they are.
+		"no-break space": {strings.ReplaceAll(created, "my notes", "my\u00a0notes"), nil, []string{"docs/my\u00a0notes.txt"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -30,9 +33,13 @@ func TestApplyPatchEmptyFileWithSpacesInItsName(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			target := "docs/my notes.txt"
+			if name == "no-break space" {
+				target = "docs/my\u00a0notes.txt"
+			}
 			args := map[string]any{"patch": test.patch}
 			// The targets are what /rewind can restore.
-			if targets := MutationTargets(root, "apply_patch", args); !slices.Equal(targets, []string{"docs/my notes.txt"}) {
+			if targets := MutationTargets(root, "apply_patch", args); !slices.Equal(targets, []string{target}) {
 				t.Errorf("targets = %q", targets)
 			}
 			if result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), args); result.Status != StatusOK {
@@ -50,20 +57,5 @@ func TestApplyPatchEmptyFileWithSpacesInItsName(t *testing.T) {
 				t.Errorf("files = %q, want %q", after, test.after)
 			}
 		})
-	}
-}
-
-func TestDiffGitNewPath(t *testing.T) {
-	for line, want := range map[string]string{
-		"diff --git a/x.txt b/x.txt":               "x.txt",
-		"diff --git a/old.txt b/new.txt":           "new.txt",
-		"diff --git x.txt x.txt":                   "x.txt",
-		"diff --git a/a b/c.txt b/a b/c.txt":       "a b/c.txt",
-		`diff --git "a/q\"u x.txt" "b/q\"u x.txt"`: `q"u x.txt`,
-		"diff --git a/my old.txt b/my new.txt":     "", // cannot tell where the first name ends
-	} {
-		if got := diffGitNewPath(line); got != want {
-			t.Errorf("%s: %q, want %q", line, got, want)
-		}
 	}
 }

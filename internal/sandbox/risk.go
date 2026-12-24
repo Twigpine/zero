@@ -439,6 +439,9 @@ func patchHeaderPaths(patch string) []string {
 		inHunk = false
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
+			if path := DiffGitNewPath(line); path != "" {
+				paths = append(paths, path)
+			}
 			fields := strings.Fields(line)
 			if len(fields) >= 4 {
 				paths = append(paths, stripPatchPrefix(fields[2]), stripPatchPrefix(fields[3]))
@@ -454,6 +457,56 @@ func patchHeaderPaths(patch string) []string {
 		}
 	}
 	return paths
+}
+
+// DiffGitNewPath returns the post-image path named by a "diff --git a/X b/Y"
+// line, handling git's C-quoted form; "" when it cannot be determined.
+// apply_patch uses it too, so that the file it changes is the one checked here.
+func DiffGitNewPath(line string) string {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
+	if strings.HasPrefix(rest, "\"") {
+		// Two quoted tokens: skip the first, unquote the second.
+		end := strings.Index(rest[1:], "\"")
+		for end > 0 && rest[end] == '\\' {
+			next := strings.Index(rest[end+2:], "\"")
+			if next < 0 {
+				return ""
+			}
+			end += next + 2
+		}
+		if end < 0 || end+2 > len(rest) {
+			return ""
+		}
+		rest = strings.TrimSpace(rest[end+2:])
+		return stripPatchPrefix(unquotePatchPath(rest))
+	}
+	// git does not quote a name for its spaces. Without a rename both names are
+	// the same, so the space in the middle of the line separates them.
+	if middle := len(rest) / 2; middle > 0 && rest[middle] == ' ' {
+		if path := stripPatchPrefix(rest[middle+1:]); path == stripPatchPrefix(rest[:middle]) {
+			return path
+		}
+	}
+	fields := strings.Fields(rest)
+	if len(fields) != 2 {
+		return ""
+	}
+	last := fields[1]
+	if strings.HasPrefix(last, "\"") {
+		return stripPatchPrefix(unquotePatchPath(last))
+	}
+	return stripPatchPrefix(last)
+}
+
+// unquotePatchPath undoes git's C-style quoting of a path.
+func unquotePatchPath(path string) string {
+	path = strings.TrimSpace(path)
+	if len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
+		if unquoted, err := strconv.Unquote(path); err == nil {
+			return unquoted
+		}
+	}
+	return path
 }
 
 func parsePatchHunkCounts(line string) (int, int) {

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/sandbox"
 )
@@ -255,7 +256,7 @@ func patchHeaderPaths(patch string) []string {
 		inHunk = false
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
-			if path := diffGitNewPath(line); strings.Contains(path, " ") {
+			if path := sandbox.DiffGitNewPath(line); strings.ContainsFunc(path, unicode.IsSpace) {
 				paths = append(paths, path)
 			} else if fields := strings.Fields(line); len(fields) >= 4 {
 				paths = append(paths, stripPatchPrefix(fields[2]), stripPatchPrefix(fields[3]))
