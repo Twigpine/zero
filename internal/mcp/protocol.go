@@ -165,28 +165,29 @@ func holdsMessage(line string) bool {
 // the same names as holdsMessage, but no call waits for a request, so only an
 // answer counts. The names inside a result or a log are not looked at.
 func brokenMessage(line string) bool {
-	if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "[")), "{") {
+	if !strings.HasPrefix(strings.TrimLeft(line, "[ \t"), "{") {
 		return false
 	}
-	outer := 1 // the depth of an object to look at
-	if line[0] == '[' {
-		outer = 2
-	}
 	names, open := map[string]bool{}, []byte{}
+	object := 0 // the depth of the outer object, which can be inside arrays
 	for i := 0; i < len(line); i++ {
 		switch c := line[i]; c {
 		case '{', '[':
 			open = append(open, c)
+			if c == '{' && object == 0 {
+				object = len(open)
+				clear(names)
+			}
 		case '}', ']':
 			// In ASCII an opening bracket is two before its closing one.
 			if len(open) == 0 || open[len(open)-1] != c-2 {
 				return maybeAnswer(line)
 			}
-			if len(open) == outer {
+			if len(open) == object {
 				if names["jsonrpc"] || names["id"] && !names["method"] && (names["result"] || names["error"]) {
 					return true
 				}
-				clear(names)
+				object = 0
 			}
 			open = open[:len(open)-1]
 		case '"':
@@ -198,14 +199,14 @@ func brokenMessage(line string) bool {
 			}
 			if i >= len(line) {
 				open = append(open, c)
-			} else if len(open) == outer && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
+			} else if len(open) == object && strings.HasPrefix(strings.TrimLeft(line[i+1:], " \t"), ":") {
 				var name string
 				_ = json.Unmarshal([]byte(line[start:i+1]), &name)
 				names[name] = true
 			}
 		}
 	}
-	if names["method"] && outer == 1 {
+	if line[0] == '{' && names["method"] && !names["jsonrpc"] {
 		return false // a log that is cut off is still known by its method
 	}
 	return len(open) > 0 && maybeAnswer(line)

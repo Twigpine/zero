@@ -107,7 +107,7 @@ func TestOrdinaryTextFromAServerIsSkipped(t *testing.T) {
 			`[{"sent":{"jsonrpc":"2.0","id":3},"ms":NaN}]` + "\n" + `{"id":3,"msg":"error","ms":NaN}` + "\n"},
 		{"access log that is cut off", "lines", "", `{"id":3,"method":"GET","error":"time` + "\n"},
 		{"JSON log with the id of the call", "lines", "", `{"id":3,"msg":"lookup started"}` + "\n"},
-		{"logged messages", "lines", "", "{'jsonrpc': '2.0', 'id': 3}\n" + `[DEBUG] {"jsonrpc":"2.0","id":3}` + "\n"},
+		{"logged messages", "lines", "", "{'jsonrpc': '2.0', 'id': 3}\n" + `[DEBUG] {"jsonrpc":"2.0","id":3}` + "\n" + `[12:00:01] got {"jsonrpc":"2.0","id":3,"resu` + "\n"},
 		{"framed messages", "framed", "", ""},
 		{"answers without jsonrpc", "no version", "", ""},
 	} {
@@ -137,6 +137,8 @@ func TestBrokenAnswerEndsTheCall(t *testing.T) {
 		{"access log in the same array", `[{"method":"GET","error":"timeout"},{"id":3,"result":NaN}]`},
 		{"access log without its end in the same array", `[{"method":"GET","error":"timeout",{"id":3,"result":{}}]`},
 		{"access log with a broken text in the same array", `[{"method":"GET","error":"5" disk"},{"id":3,"result":{}}]`},
+		{"no end and a method", `{"jsonrpc":"2.0","id":3,"result":{},"method":"GET"`},
+		{"NaN in an inner array", `[{"method":"GET"},[{"id":3,"result":NaN}]]`},
 		{"array in the array", `[{"method":"GET"},[{"id":3,"result":{}}]`},
 		{"quotation mark after the answer", `{"result":{}}","id":3}`},
 		{"name with an escape", `{"id":3,"\u0072esult":{"error":NaN}}`},
