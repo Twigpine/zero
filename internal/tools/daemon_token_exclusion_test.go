@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // daemonTokenFixture builds a workspace holding the remote bridge's token file

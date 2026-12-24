@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/daemon/remote"
 )
 
 func TestProtectedReadOpenParentFallback(t *testing.T) {
@@ -394,7 +394,11 @@ func TestRootedMutationPublishDoesNotClobberRacedTokenAlias(t *testing.T) {
 					_, err = applyStructuredPatchChanges(root, ws, changes, nil)
 				}
 			default:
-				_, err = writeRootedFile(root, "notes.txt", path, ws, []byte("updated\n"), 0o644, false)
+				info, statErr := os.Stat(path)
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				err = commitRootedFileContents(root, path, "notes.txt", info, nil, "updated\n")
 			}
 			// Planning or the write-side handle check refuses the raced alias. The
 			// token must remain unchanged regardless of which layer catches it.
@@ -481,51 +485,40 @@ func TestStructuredPatchPlanningRejectsProtectedAliasHandle(t *testing.T) {
 	}
 }
 
-func TestDirectFileToolsPreserveHardLinks(t *testing.T) {
-	for _, name := range []string{"write_file", "edit_file"} {
-		t.Run(name, func(t *testing.T) {
+// An overwrite is published with a rename over the file a link leads to, so the
+// refusal has to come from the opened object and not from the name.
+func TestCommitRefusesAnAliasOfTheToken(t *testing.T) {
+	for kind, link := range map[string]func(string, string) error{"symlink": os.Symlink, "hard link": os.Link} {
+		t.Run(kind, func(t *testing.T) {
 			ws := t.TempDir()
-			path := filepath.Join(ws, "file.txt")
-			alias := filepath.Join(ws, "alias.txt")
-			if err := os.WriteFile(path, []byte("before\n"), 0o640); err != nil {
+			token, alias := filepath.Join(ws, "bridge-token"), filepath.Join(ws, "notes.txt")
+			if err := os.WriteFile(token, []byte("bridge-secret\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Link(path, alias); err != nil {
-				t.Skipf("workspace filesystem is not hard-linkable: %v", err)
+			target := token
+			if kind == "symlink" {
+				target = "bridge-token"
 			}
-
-			var result Result
-			switch name {
-			case "write_file":
-				result = NewScopedWriteFileTool(ws, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{
-					"path": "file.txt", "content": "after\n", "overwrite": true,
-				}, RunOptions{})
-			case "edit_file":
-				tracker := NewFileTracker()
-				read := NewScopedReadFileTool(ws, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{"path": "file.txt"}, RunOptions{FileTracker: tracker})
-				if read.Status != StatusOK {
-					t.Fatalf("read failed: %+v", read)
-				}
-				result = NewScopedEditFileTool(ws, nil).(optionsAwareTool).RunWithOptions(context.Background(), map[string]any{
-					"path": "file.txt", "old_string": "before", "new_string": "after",
-				}, RunOptions{FileTracker: tracker})
+			if err := link(target, alias); err != nil {
+				t.Skipf("%s unavailable: %v", kind, err)
 			}
-			if result.Status != StatusOK {
-				t.Fatalf("%s failed: %+v", name, result)
-			}
-			if content, err := os.ReadFile(alias); err != nil || string(content) != "after\n" {
-				t.Fatalf("hard-link content = %q, err=%v", content, err)
-			}
-			pathInfo, err := os.Stat(path)
+			t.Setenv("ZERO_DAEMON_REMOTE_TOKEN", "")
+			t.Setenv("ZERO_DAEMON_REMOTE_TOKEN_FILE", token)
+			root, err := os.OpenRoot(ws)
 			if err != nil {
 				t.Fatal(err)
 			}
-			aliasInfo, err := os.Stat(alias)
+			defer root.Close()
+			info, err := root.Stat("notes.txt")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !os.SameFile(pathInfo, aliasInfo) {
-				t.Fatal("tool replaced the existing inode and broke its hard link")
+			err = commitRootedFileContents(root, alias, "notes.txt", info, nil, "updated\n")
+			if err == nil || !strings.Contains(err.Error(), "remote bridge token") {
+				t.Fatalf("commit over an alias of the token = %v, want a refusal", err)
+			}
+			if content, err := os.ReadFile(token); err != nil || string(content) != "bridge-secret\n" {
+				t.Fatalf("token = %q, err=%v", content, err)
 			}
 		})
 	}

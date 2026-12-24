@@ -1,5 +1,7 @@
 package openai
 
+import "strconv"
+
 type chatCompletionRequest struct {
 	Model               string           `json:"model"`
 	Messages            []chatMessage    `json:"messages"`
@@ -121,4 +123,16 @@ type apiError struct {
 	Message string `json:"message"`
 	Type    string `json:"type"`
 	Code    any    `json:"code"`
+}
+
+// code returns the error code as text. Some servers send it as a number.
+func (err *apiError) code() string {
+	switch code := err.Code.(type) {
+	case string:
+		return code
+	case float64:
+		return strconv.Itoa(int(code))
+	default:
+		return ""
+	}
 }

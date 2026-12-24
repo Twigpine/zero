@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const (
@@ -24,6 +24,12 @@ type toolState struct {
 	// done is set once a terminal event (error) has been emitted so the post-scan
 	// path does not emit a second done after the stream already ended.
 	done bool
+	// answered is set with the first piece of an answer, also when it is still held
+	// back. From then on the request must not be sent again.
+	answered bool
+	// refusal is the error of a request that was refused before that. It has not
+	// been passed on.
+	refusal *zeroruntime.StreamEvent
 }
 
 type pendingToolCall struct {

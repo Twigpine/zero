@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/daemon/remote"
 )
 
 func TestDaemonTokenNavigationAndImageMatrix(t *testing.T) {

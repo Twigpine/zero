@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/lsp"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 // fileDiagnosticsTimeout bounds one inline post-edit diagnostics check so a
@@ -17,6 +17,7 @@ import (
 const fileDiagnosticsTimeout = 10 * time.Second
 
 type fileDiagnosticsChecker interface {
+	CanCheck(string) bool
 	Check(context.Context, string, string) ([]lsp.Diagnostic, error)
 }
 
@@ -45,6 +46,9 @@ func newFileDiagnostics(manager fileDiagnosticsChecker, workspaceRoot string) fu
 		return nil
 	}
 	return func(ctx context.Context, absPath string) string {
+		if !manager.CanCheck(absPath) {
+			return ""
+		}
 		file, _, err := tools.ProtectedReadOpen(absPath, workspaceRoot)
 		if err != nil {
 			return ""

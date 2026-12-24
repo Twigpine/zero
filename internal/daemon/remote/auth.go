@@ -25,8 +25,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/daemon"
-	"github.com/Gitlawb/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/daemon"
+	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
 // Env vars the bridge reads for its bearer token.

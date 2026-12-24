@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
 func TestLoadOpenFileChecksConsumedHandle(t *testing.T) {

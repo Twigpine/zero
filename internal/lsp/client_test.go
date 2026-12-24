@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -658,6 +659,104 @@ func TestClientFailsOnNotificationBacklogByteOverload(t *testing.T) {
 	client.notifyMu.Unlock()
 	if queuedAfter != messageCount || bytesAfter != notifyQueueByteLimit {
 		t.Fatalf("accepted backlog changed during close: %d notifications and %d accounted bytes", queuedAfter, bytesAfter)
+	}
+}
+
+// A language server that is busy leaves its input unread. A message that is larger
+// than the pipe must not hold up the caller past its context, and the server must
+// find whole messages when it reads again.
+func TestClientDoesNotWaitForAServerThatDoesNotRead(t *testing.T) {
+	clientReader, serverWriter := io.Pipe()
+	serverReader, clientWriter := io.Pipe()
+	client := NewClient(clientReader, clientWriter)
+	defer client.Close()
+	defer serverWriter.Close()
+	defer clientWriter.Close()
+
+	send := func(what string, send func(context.Context) error) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- send(ctx) }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s still waits for the server to read", what)
+			return nil
+		}
+	}
+	if err := send("Notify", func(ctx context.Context) error { return client.Notify(ctx, "first", nil) }); err != nil {
+		t.Fatalf("Notify = %v, want nil: the message is on its way", err)
+	}
+	if err := send("the next Notify", func(ctx context.Context) error { return client.Notify(ctx, "second", nil) }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Notify behind an unread message = %v, want the end of its context", err)
+	}
+	if err := send("Call", func(ctx context.Context) error { _, err := client.Call(ctx, "third", nil); return err }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Call behind an unread message = %v, want the end of its context", err)
+	}
+
+	go func() { _ = client.Notify(context.Background(), "fourth", nil) }()
+	reader := bufio.NewReader(serverReader)
+	for _, want := range []string{"first", "fourth"} {
+		body, err := readMessage(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msg incomingMessage
+		if err := json.Unmarshal(body, &msg); err != nil || msg.Method != want {
+			t.Fatalf("the server read %s (%v), want %s", body, err, want)
+		}
+	}
+	if client.IsClosed() {
+		t.Fatal("a server that was only busy must be kept")
+	}
+}
+
+// The manager replaces a session only when its client is closed.
+func TestClientGivesUpOnAServerThatStoppedReading(t *testing.T) {
+	clientReader, serverWriter := io.Pipe()
+	_, clientWriter := io.Pipe()
+	client := NewClient(clientReader, clientWriter)
+	client.stuckAfter = 20 * time.Millisecond
+	defer serverWriter.Close()
+	defer clientWriter.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- client.Notify(context.Background(), "textDocument/didOpen", nil) }()
+	select {
+	case err := <-done:
+		if err == nil || !client.IsClosed() {
+			t.Fatalf("Notify = %v, closed = %v, want an error and a closed client", err, client.IsClosed())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client still waits for the server to read")
+	}
+}
+
+// A server can close its input and keep its output open. The caller may be gone when
+// the write fails, so the client itself has to end.
+func TestClientClosesWhenAWriteFails(t *testing.T) {
+	clientReader, serverWriter := io.Pipe()
+	serverReader, clientWriter := io.Pipe()
+	client := NewClient(clientReader, clientWriter)
+	defer client.Close()
+	defer serverWriter.Close()
+
+	if err := client.Notify(context.Background(), "first", make(chan int)); err == nil || client.IsClosed() {
+		t.Fatalf("Notify = %v, closed = %v, want an error for a message that cannot be written as JSON and an open client", err, client.IsClosed())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := client.Notify(ctx, "second", nil); err != nil {
+		t.Fatalf("Notify = %v, want nil: the message is on its way", err)
+	}
+	_ = serverReader.Close()
+	select {
+	case <-client.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client is still open after a failed write")
 	}
 }
 

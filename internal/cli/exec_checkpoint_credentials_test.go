@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/remotetoken"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestExecCheckpointBeforeDeniedCredentialMutation(t *testing.T) {
@@ -40,7 +40,7 @@ func TestExecCheckpointBeforeDeniedCredentialMutation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, captured := recorder.captureCheckpoint(root, agent.ToolCall{Name: name, Arguments: string(encoded)}); captured {
+		if _, captured := recorder.captureCheckpoint(root, registry, agent.ToolCall{Name: name, Arguments: string(encoded)}); captured {
 			t.Fatalf("%s checkpoint captured protected credential", name)
 		}
 		result := registry.RunWithOptions(context.Background(), name, args, tools.RunOptions{PermissionGranted: true})

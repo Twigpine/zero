@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
 // This file implements the fine-grained AllowRead/DenyRead/AllowWrite/DenyWrite

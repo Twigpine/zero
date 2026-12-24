@@ -16,6 +16,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// Windows already moves the running binary aside during promote and manages
+// that copy using its own recovery records.
+func (staged *stagedBinary) prepareRollback(targetPath string) (string, error) {
+	return "", nil
+}
+
 // createStagedBinary stages beside targetPath under an unpredictable name. Unlike
 // POSIX this needs no private directory: Windows can rename an object through the
 // very handle it was created with (see promote), so the staging pathname never has

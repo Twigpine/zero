@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
 func newCkStore(t *testing.T) (*Store, string) {

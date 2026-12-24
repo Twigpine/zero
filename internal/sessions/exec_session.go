@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Gitlawb/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/redaction"
 )
 
 type ExecMode string
@@ -51,6 +51,9 @@ type PreparedExec struct {
 	Session       Metadata
 	ContextEvents []Event
 	Store         *Store
+	// ContextWindow is the model's window in tokens, or 0 when it is not known. A
+	// small one gets less of the earlier conversation.
+	ContextWindow int
 }
 
 func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
@@ -109,7 +112,7 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 		if session == nil {
 			return PreparedExec{}, ExecError{"Zero session not found: " + sessionID}
 		}
-		if !IsResumableKind(session.SessionKind) {
+		if !ExecResumable(*session, options.CallingSessionID, options.Tag) {
 			return PreparedExec{}, ExecError{"Zero session is not resumable: " + sessionID}
 		}
 		contextEvents, err := readExecContextEvents(store, session.SessionID)
@@ -151,6 +154,29 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 	return PreparedExec{Mode: ModeNew, Session: session, ContextEvents: []Event{}, Store: store}, nil
 }
 
+// ExecResumable reports whether `zero exec --resume` may continue session when
+// it runs with the given --calling-session-id and --tag. The exec preflight and
+// PrepareExec both ask this, so they cannot disagree.
+//
+// Any kind IsResumableKind accepts is resumable. A child session is hidden from
+// user-facing resume, but the Task tool continues a specialist by resuming the
+// child it created, so refusing every child made Task resume fail every time.
+// A child is resumable only when the resume names the child's recorded parent
+// as its calling session and carries the child's own tag. The Task tool passes
+// both. A plain `zero exec --resume <id>` passes neither and is still refused,
+// and side sessions such as /btw are never children, so they stay out too.
+func ExecResumable(session Metadata, callingSessionID string, tag string) bool {
+	if IsResumableKind(session.SessionKind) {
+		return true
+	}
+	if session.SessionKind != SessionKindChild {
+		return false
+	}
+	parent := strings.TrimSpace(callingSessionID)
+	tag = strings.TrimSpace(tag)
+	return parent != "" && parent == session.ParentSessionID && tag != "" && tag == session.Tag
+}
+
 func readExecContextEvents(store *Store, sessionID string) ([]Event, error) {
 	// The session was picked from its metadata a moment ago. Make sure it is
 	// still there, and held, before reading it to continue: see HoldToContinue.
@@ -178,12 +204,17 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 	if prepared.Mode == ModeNew || len(prepared.ContextEvents) == 0 {
 		return prompt
 	}
-	events := promptContextEvents(prepared.ContextEvents)
-
-	lines := []string{}
-	for _, event := range events {
-		lines = append(lines, fmt.Sprintf("- #%d %s: %s", event.Sequence, event.Type, summarizePayload(event.Payload)))
+	window := prepared.ContextWindow
+	if window > 0 {
+		window -= len(prompt) / 4 // the request needs its own room
+		switch {
+		case window < len(contextLeftOut)/4:
+			return prompt
+		case window < minContextTokens:
+			return contextLeftOut + "\n\n" + prompt
+		}
 	}
+	lines := promptContextLines(prepared.ContextEvents, window)
 	label := "Continuing"
 	sessionID := prepared.Session.SessionID
 	if prepared.Mode == ModeFork {
@@ -203,7 +234,8 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 }
 
 // promptContextEvents chooses what a resumed turn is told about the session so
-// far.
+// far, one line for each event and at most room bytes. leftOut is the number of
+// earlier events that did not fit.
 //
 // A RESUMED TURN NEEDS TO KNOW WHAT THE PREVIOUS ONE DID, NOT ONLY WHAT IT SAID.
 //
@@ -230,8 +262,7 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 // budget, so a tool-heavy interrupted turn can never push an earlier message out
 // of the context. That is the property #460 added this filter for and it still
 // holds.
-func promptContextEvents(events []Event) []Event {
-	const maxPromptContextEvents = 80
+func promptContextEvents(events []Event, room int) (selected []Event, leftOut int) {
 	// Enough to describe an interrupted turn's work, small enough that the
 	// conversation still dominates the prompt.
 	const maxPromptContextTailEvents = 24
@@ -263,23 +294,41 @@ func promptContextEvents(events []Event) []Event {
 		// An unrecognized event stream still says more than nothing.
 		conversation = append(conversation, events...)
 	}
-	if len(conversation) > maxPromptContextEvents {
-		conversation = conversation[len(conversation)-maxPromptContextEvents:]
+	// The newest summary stands for everything before it. It stays whatever else
+	// has to go, and the room for its text is set aside first.
+	summary, slots := newestSummary(conversation), maxPromptContextEvents
+	if summary >= 0 {
+		slots--
+		room -= summarySize(conversation[summary], room)
 	}
+	leftOut = newestThatFit(conversation, summary, slots, room)
+	if leftOut > 0 {
+		// Leaving out one more event with every message would give each prompt a new
+		// beginning, and a provider only reuses its cache for a beginning it has
+		// seen. So events go in steps of up to a quarter of what fits.
+		step := max(1, room/(4*maxContextLineBytes))
+		leftOut = min((leftOut+step-1)/step*step, len(conversation)-1)
+	}
+	kept := conversation[leftOut:]
+	for index, event := range kept {
+		if leftOut+index != summary {
+			room -= len(contextLine(event))
+		}
+	}
+	if summary >= 0 && summary < leftOut {
+		leftOut--
+		kept = append([]Event{conversation[summary]}, kept...)
+	}
+	conversation = kept
 	// Tail slots exist only when the conversation uses fewer than the 80-event
 	// cap. A session whose conversation already fills it carries no interrupted
 	// tool work, which is what every session did before tool events were admitted
 	// at all, and what the #460 cap is there to hold. Reserving a minimum tail by
 	// trimming conversation further is a product decision, not this change.
 	tailBudget := min(maxPromptContextTailEvents, maxPromptContextEvents-len(conversation))
-	if tailBudget < 0 {
-		tailBudget = 0
-	}
-	if len(tail) > tailBudget {
-		tail = tail[len(tail)-tailBudget:]
-	}
+	tail = tail[newestThatFit(tail, -1, tailBudget, room):]
 	if len(tail) == 0 {
-		return conversation
+		return conversation, leftOut
 	}
 	// Merged back into execution order: the sequence numbers are rendered, so a
 	// list that jumps backwards would read as a corrupted history.
@@ -287,7 +336,25 @@ func promptContextEvents(events []Event) []Event {
 	merged = append(merged, conversation...)
 	merged = append(merged, tail...)
 	sort.SliceStable(merged, func(i, j int) bool { return merged[i].Sequence < merged[j].Sequence })
-	return merged
+	return merged, leftOut
+}
+
+// newestThatFit returns where the newest events start whose lines fit in room
+// bytes, at most count of them. Room for the event at reserved is already set
+// aside, so it always fits.
+func newestThatFit(events []Event, reserved, count, room int) int {
+	first := len(events)
+	for ; first > 0; first-- {
+		if first-1 == reserved {
+			continue
+		}
+		room -= len(contextLine(events[first-1]))
+		if count == 0 || room < 0 {
+			break
+		}
+		count--
+	}
+	return first
 }
 
 // toolCallIdentityKeys are the argument fields that say WHAT a call was about
@@ -512,6 +579,28 @@ func forkTitle(title string) string {
 	return title + " (fork)"
 }
 
+// Project attachment counts into readable text before the generic summary walks
+// the payload. Keep other message metadata and non-message events unchanged.
+func messageContextPayload(payload json.RawMessage) any {
+	var message map[string]any
+	if json.Unmarshal(payload, &message) != nil || message["role"] != "user" {
+		return payload
+	}
+	content, ok := message["content"].(string)
+	if !ok {
+		return payload
+	}
+	var fields struct {
+		Attachments MessageAttachments `json:"attachments"`
+	}
+	if json.Unmarshal(payload, &fields) != nil {
+		return payload
+	}
+	message["content"] = fields.Attachments.WithContent(content)
+	delete(message, "attachments")
+	return message
+}
+
 func summarizePayload(payload any) string {
 	text := extractText(payload)
 	text = strings.Join(strings.Fields(text), " ")
@@ -522,10 +611,7 @@ func summarizePayload(payload any) string {
 		}
 		text = string(data)
 	}
-	if len(text) > 500 {
-		return truncateUTF8(text, 500)
-	}
-	return text
+	return truncateUTF8(text, maxContextLineBytes)
 }
 
 // truncateUTF8 returns the longest prefix of s that is at most n bytes,

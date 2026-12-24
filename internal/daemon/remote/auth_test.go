@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
 func TestTokenAuthenticator(t *testing.T) {

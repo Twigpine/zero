@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 func TestApplyPatchDeniesDaemonTokenUnderExactWhitespaceCwd(t *testing.T) {

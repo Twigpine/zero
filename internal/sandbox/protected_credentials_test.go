@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/remotetoken"
+	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
 // protectedTokenFixture writes a bridge token inside the workspace and points

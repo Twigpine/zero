@@ -15,8 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 var errNativeSandboxUnavailable = errors.New("native sandbox backend is unavailable")
@@ -169,14 +169,8 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 	}
 	backend = inferBackendCapabilities(backend)
 	preference := SandboxPreferenceAuto
-	// Re-entrancy guard: a command spawned by a process we already wrapped (both
-	// ZERO_SANDBOXED=1 and ZERO_SANDBOX_BACKEND set in its env — see
-	// IsAlreadySandboxed) must not be wrapped again — nested platform wrappers
-	// fail and a second sandbox wrapper would be redundant. Return a pass-through
-	// plan.
-	if IsAlreadySandboxed() {
-		preference = SandboxPreferenceForbid
-	}
+	// Inherited markers cannot establish an outer sandbox. Always apply this
+	// engine's normal wrapping and deny-rule checks, even for a nested Zero.
 	if policy.Mode == ModeDisabled {
 		preference = SandboxPreferenceForbid
 	}
@@ -189,7 +183,7 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 		}
 	}
 	var runtimeCleanup func()
-	if preference != SandboxPreferenceForbid && policy.Mode != ModeDisabled {
+	if preference != SandboxPreferenceForbid {
 		runtimeState, cleanup, runtimeErr := prepareSandboxRuntime(workspaceRoot)
 		if runtimeErr != nil {
 			return CommandPlan{}, runtimeErr
@@ -1139,6 +1133,23 @@ func regexpQuoteMeta(value string) string {
 	return replacer.Replace(value)
 }
 
+// ChildEnvironment filters the host environment even when the command is
+// approved to run outside the sandbox. Keep the engine's configured provider
+// variable names for that decision. A nil engine uses the shared rules.
+func (engine *Engine) ChildEnvironment() []string {
+	if engine == nil {
+		return ScrubSensitiveEnv(os.Environ())
+	}
+	return scrubSensitiveEnv(os.Environ(), engine.sensitiveEnvKeys...)
+}
+
+// ScrubSensitiveEnv removes known credential names and common secret-bearing
+// name patterns from a child environment. The result is always non-nil so
+// an empty environment cannot turn back into implicit inheritance.
+func ScrubSensitiveEnv(env []string) []string {
+	return scrubSensitiveEnv(env)
+}
+
 func scrubSensitiveEnv(env []string, additionalKeys ...string) []string {
 	// Secrets not covered by the provider catalog: cloud/VCS credentials and
 	// providers Zero talks to through generic OpenAI-compatible endpoints.
@@ -1197,14 +1208,6 @@ func scrubSensitiveEnv(env []string, additionalKeys ...string) []string {
 	return out
 }
 
-// ScrubSensitiveEnv returns a copy of env with the same credential variables
-// removed as an agent-controlled sandbox command. It is for the few external
-// processes (such as format-on-write) which are launched outside Engine but
-// must share its environment boundary.
-func ScrubSensitiveEnv(env []string, additionalKeys ...string) []string {
-	return scrubSensitiveEnv(env, additionalKeys...)
-}
-
 func normalizeSensitiveEnvKeys(keys []string) []string {
 	out := make([]string, 0, len(keys))
 	seen := make(map[string]struct{}, len(keys))
@@ -1229,12 +1232,13 @@ func normalizeSensitiveEnvKeys(keys []string) []string {
 }
 
 func isDynamicSensitiveEnvKey(key string) bool {
-	const (
-		prefix = "ZERO_OAUTH_"
-		suffix = "_CLIENT_SECRET"
-	)
-	key = strings.ToUpper(strings.TrimSpace(key))
-	return strings.HasPrefix(key, prefix) &&
-		strings.HasSuffix(key, suffix) &&
-		len(key) > len(prefix)+len(suffix)
+	// Include file pointers such as DEPLOY_TOKEN_FILE. Match whole components
+	// so innocuous names like MONKEY and TOKEN_COUNT survive.
+	key = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(key)), "_FILE")
+	for _, name := range []string{"SECRET", "TOKEN", "KEY", "PASSWORD", "PASSWD", "CREDENTIALS", "DATABASE_URL", "DB_URL"} {
+		if key == name || strings.HasSuffix(key, "_"+name) {
+			return true
+		}
+	}
+	return key == "PGPASSWORD"
 }

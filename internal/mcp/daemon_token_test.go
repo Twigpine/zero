@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/daemon/remote"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/daemon/remote"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestServeMCPNavigationAndImagesExcludeDaemonToken(t *testing.T) {

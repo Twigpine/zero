@@ -13,11 +13,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 type scriptedProvider struct {
@@ -492,6 +492,54 @@ func TestPermissionPromptAllowWritesFileAndRecordsDecision(t *testing.T) {
 	}
 }
 
+func TestPermissionPromptFreeformApplyPatchRecordsCheckpoint(t *testing.T) {
+	store := testSessionStore(t)
+	root := t.TempDir()
+	writeTestFile(t, root, "main.txt", "before\n")
+	patch := "*** Begin Patch\n*** Update File: main.txt\n@@\n-before\n+after\n*** End Patch\n"
+	provider := &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{
+		freeformApplyPatchToolScript("call_patch", patch),
+		textScript("patched"),
+	}}
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewScopedApplyPatchTool(root, nil))
+	runtimeMessageCh := make(chan tea.Msg, 8)
+	m := newPermissionTestModel(root, provider, registry, store, nil, runtimeMessageCh)
+
+	next := submitAndDrivePermissionRun(t, m, "apply the patch", "a", runtimeMessageCh, 4)
+
+	content, err := os.ReadFile(filepath.Join(root, "main.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "after\n" {
+		t.Fatalf("patched content = %q, want after newline", content)
+	}
+	events := readOnlySessionEvents(t, store)
+	if got := eventTypes(events); !equalEventTypes(got, []sessions.EventType{
+		sessions.EventMessage,
+		sessions.EventToolCall,
+		sessions.EventSessionCheckpoint,
+		sessions.EventPermissionRequest,
+		sessions.EventPermissionDecision,
+		sessions.EventToolResult,
+		sessions.EventMessage,
+	}) {
+		t.Fatalf("unexpected event sequence: %#v", got)
+	}
+	checkpoint := nthSessionEvent(t, events, sessions.EventSessionCheckpoint, 1)
+	var payload sessions.CheckpointPayload
+	if err := json.Unmarshal(checkpoint.Payload, &payload); err != nil {
+		t.Fatalf("decode checkpoint payload: %v", err)
+	}
+	if len(payload.Files) != 1 || payload.Files[0].Path != "main.txt" || payload.Files[0].Blob == "" {
+		t.Fatalf("checkpoint files = %#v, want main.txt with a blob", payload.Files)
+	}
+	if !transcriptContains(next.transcript, "permission: apply_patch allow") {
+		t.Fatalf("expected allow decision in transcript, got %#v", next.transcript)
+	}
+}
+
 func TestPermissionPromptAlwaysPersistsGrantAndSkipsLaterPrompt(t *testing.T) {
 	store := testSessionStore(t)
 	root := t.TempDir()
@@ -652,6 +700,17 @@ func writeFileToolScript(callID string, path string, content string) []zerorunti
 	}
 }
 
+// freeformApplyPatchToolScript emits a native freeform apply_patch call: the raw
+// patch rides in ArgumentsFragment instead of a JSON object.
+func freeformApplyPatchToolScript(callID string, patch string) []zeroruntime.StreamEvent {
+	return []zeroruntime.StreamEvent{
+		{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: callID, ToolName: "apply_patch", ToolCallFreeform: true},
+		{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: callID, ArgumentsFragment: patch},
+		{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: callID},
+		{Type: zeroruntime.StreamEventDone},
+	}
+}
+
 func textScript(text string) []zeroruntime.StreamEvent {
 	return []zeroruntime.StreamEvent{
 		{Type: zeroruntime.StreamEventText, Content: text},
@@ -786,7 +845,7 @@ func TestRewindRefreshesInMemorySessionState(t *testing.T) {
 	}
 	eventsBefore := len(m.sessionEvents)
 
-	m, out := m.handleRewindCommand("latest")
+	m, out, _ := m.handleRewindCommand("latest")
 	if !strings.Contains(out, "Rewound") {
 		t.Fatalf("expected a rewind summary, got %q", out)
 	}
@@ -805,6 +864,47 @@ func TestRewindRefreshesInMemorySessionState(t *testing.T) {
 	// The crux: the next prompt must NOT re-send the rewound-away content.
 	if prompt := m.sessionPrompt("next request"); strings.Contains(prompt, "DROPPED-AFTER-CHECKPOINT") {
 		t.Fatalf("rewound-away content leaked into the next prompt: %q", prompt)
+	}
+}
+
+// After /compact, only the summary and what follows it go into the next prompt.
+// A rewind or a goal run reads the session again and must keep it that way.
+func TestReloadingACompactedSessionKeepsItCompacted(t *testing.T) {
+	store := testSessionStore(t)
+	session, err := store.Create(sessions.CreateInput{Title: "Compacted", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		appendTestEvent(t, store, session.SessionID, sessions.EventMessage, map[string]any{"role": "user", "content": "COVERED BY THE SUMMARY"})
+	}
+	appendTestEvent(t, store, session.SessionID, sessions.EventMessage, map[string]any{"role": "assistant", "content": "kept answer"})
+	plan, err := store.PlanCompaction(session.SessionID, sessions.CompactionOptions{PreserveLast: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordCompaction(session.SessionID, sessions.RecordCompactionInput{Plan: plan, Summary: "the summary"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CreateGoal(session.SessionID, "finish the uploader", 0); err != nil {
+		t.Fatal(err)
+	}
+	appendTestEvent(t, store, session.SessionID, sessions.EventSessionCheckpoint, map[string]any{"tool": "write_file", "files": []any{}})
+
+	resumed, _ := newModel(context.Background(), Options{SessionStore: store}).handleResumeCommand(session.SessionID)
+	rewound, _, _ := resumed.handleRewindCommand("latest")
+	for name, m := range map[string]model{
+		"resume":   resumed,
+		"goal run": resumed.reconcileGoalAfterRun(nil, nil),
+		"rewind":   rewound,
+	} {
+		prompt := m.sessionPrompt("next request")
+		if !strings.Contains(prompt, "the summary") || !strings.Contains(prompt, "kept answer") {
+			t.Errorf("after a %s the prompt has no summary or no recent answer:\n%s", name, prompt)
+		}
+		if strings.Contains(prompt, "COVERED BY THE SUMMARY") {
+			t.Errorf("after a %s the prompt repeats what the summary covers", name)
+		}
 	}
 }
 
@@ -1252,6 +1352,15 @@ func assertPayloadFieldContains(t *testing.T, event sessions.Event, key string, 
 }
 
 func TestRelativeAgeFormatsLastActivity(t *testing.T) {
+	// Temporarily set time.Local to a time zone west of UTC to verify that
+	// relativeAge formats according to now.Location() and does not break
+	// when the process local time zone is west of UTC (issue #1229).
+	origLocal := time.Local
+	time.Local = time.FixedZone("BRT", -3*3600)
+	t.Cleanup(func() {
+		time.Local = origLocal
+	})
+
 	now := time.Date(2026, 9, 12, 15, 0, 0, 0, time.UTC)
 	cases := []struct {
 		name string
@@ -1433,5 +1542,24 @@ func TestGenericPickerMouseSelectsItemFromDetailLine(t *testing.T) {
 	}
 	if target.Value != "s2" {
 		t.Fatalf("detail-line click selected %q, want s2", target.Value)
+	}
+}
+
+func TestSessionPromptFitsTheModelWindow(t *testing.T) {
+	m := newModel(context.Background(), Options{ModelName: "small-local-model"})
+	m.activeSession = sessions.Metadata{SessionID: "s"}
+	payload, err := json.Marshal(map[string]any{"role": "assistant", "content": strings.Repeat("The retry loop doubles its wait. ", 90)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for sequence := 1; sequence <= 10; sequence++ {
+		m.sessionEvents = append(m.sessionEvents, sessions.Event{Sequence: sequence, Type: sessions.EventMessage, Payload: payload})
+	}
+	if got := len(m.sessionPrompt("go on")); got < 25_000 {
+		t.Fatalf("prompt = %d bytes when the window is not known, want every message whole", got)
+	}
+	m.ollamaContextWindowByModel = map[string]int{"small-local-model": 8_000}
+	if got := len(m.sessionPrompt("go on")); got > 8_500 {
+		t.Fatalf("prompt = %d bytes for a window of 8,000 tokens, want at most a quarter of it", got)
 	}
 }

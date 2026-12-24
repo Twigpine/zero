@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // Format-on-write for the mutating file tools. When enabled, a successful
@@ -78,7 +78,7 @@ func (result formatOnWriteResult) notice(relativePath string) string {
 // the resolved formatter binary lives under a granted write root.
 const formatSkippedInsideWriteRoot = "skipped, binary resolves inside the workspace"
 
-type writtenFileFormatter func(ctx context.Context, root *os.Root, relativePath, absolutePath, workspaceRoot string, scope PathScope, writtenContent string, mode os.FileMode) formatOnWriteResult
+type writtenFileFormatter func(ctx context.Context, root *os.Root, relativePath, absolutePath, workspaceRoot string, scope PathScope, writtenContent string) formatOnWriteResult
 
 const formatterPathPlaceholder = "{zero_file_path}"
 
@@ -140,7 +140,7 @@ func formatOnWriteEnabled() bool {
 // through the rooted, credential-checked write path. The destination pathname is
 // passed only through each formatter's filename-hint option so project settings
 // resolve from the same ancestors as the real file.
-func maybeFormatWrittenFile(ctx context.Context, root *os.Root, relativePath, absolutePath, workspaceRoot string, scope PathScope, writtenContent string, mode os.FileMode) formatOnWriteResult {
+func maybeFormatWrittenFile(ctx context.Context, root *os.Root, relativePath, absolutePath, workspaceRoot string, scope PathScope, writtenContent string) formatOnWriteResult {
 	unformatted := formatOnWriteResult{Content: writtenContent}
 	if !formatOnWriteEnabled() {
 		return unformatted
@@ -166,6 +166,12 @@ func maybeFormatWrittenFile(ctx context.Context, root *os.Root, relativePath, ab
 	arguments := make([]string, len(command)-1)
 	for index, argument := range command[1:] {
 		arguments[index] = strings.ReplaceAll(argument, formatterPathPlaceholder, absolutePath)
+	}
+	// The formatted bytes replace what was just written and nothing newer, so
+	// the file is identified before the formatter gets its time to run.
+	written, err := root.Stat(relativePath)
+	if err != nil {
+		return unformatted
 	}
 	formatCtx, cancel := context.WithTimeout(ctx, formatOnWriteTimeout)
 	defer cancel()
@@ -195,7 +201,7 @@ func maybeFormatWrittenFile(ctx context.Context, root *os.Root, relativePath, ab
 	if len(bytes.TrimSpace(formatted)) == 0 && strings.TrimSpace(writtenContent) != "" {
 		return unformatted
 	}
-	if _, err := writeRootedFile(root, relativePath, absolutePath, workspaceRoot, formatted, mode, false); err != nil {
+	if err := commitRootedFileContents(root, absolutePath, relativePath, written, &writtenContent, string(formatted)); err != nil {
 		return unformatted
 	}
 	return formatOnWriteResult{Content: string(formatted), Formatter: command[0]}

@@ -8,10 +8,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/errhint"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const goalContinuationPrompt = "Continue pursuing the active goal. Review the existing session context, make concrete progress, and use update_goal when the objective is complete or genuinely blocked."
@@ -351,7 +351,7 @@ func (m model) reconcileGoalAfterRun(usageEvents []zeroruntime.Usage, runErr err
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: message})
 	}
 	m.activeSession = *loaded
-	if events, readErr := m.sessionStore.ReadEvents(loaded.SessionID); readErr == nil {
+	if events, readErr := m.resumeEvents(loaded.SessionID); readErr == nil {
 		m.sessionEvents = events
 	}
 	return m

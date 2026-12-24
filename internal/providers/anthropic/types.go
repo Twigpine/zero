@@ -10,17 +10,34 @@ type messagesRequest struct {
 	System any `json:"system,omitempty"`
 	// Thinking enables extended thinking when a reasoning effort was requested.
 	// Omitted (nil) for normal requests so behavior is unchanged.
-	Thinking *thinkingConfig `json:"thinking,omitempty"`
-	Tools    []anthropicTool `json:"tools,omitempty"`
-	Stream   bool            `json:"stream"`
+	Thinking     *thinkingConfig `json:"thinking,omitempty"`
+	OutputConfig *outputConfig   `json:"output_config,omitempty"`
+	Tools        []anthropicTool `json:"tools,omitempty"`
+	Stream       bool            `json:"stream"`
+
+	// Not sent: what setThinking was asked for, the part of MaxTokens that is meant
+	// for thinking, and the encoded request.
+	effort       string
+	thinkingRoom int
+	body         []byte
 }
 
-// thinkingConfig requests extended thinking with a token budget. Type is always
-// "enabled"; BudgetTokens is how many tokens the model may spend thinking (it is
-// counted against max_tokens).
+// thinkingConfig requests extended thinking: "enabled" with a token budget, or
+// "adaptive" with output_config.effort. See expectsAdaptiveThinking.
 type thinkingConfig struct {
-	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens"`
+	Type         string        `json:"type"`
+	BudgetTokens int           `json:"budget_tokens,omitempty"`
+	BlockBinding *blockBinding `json:"block_binding,omitempty"`
+}
+
+// blockBinding says what the server does with a replayed thinking block when the
+// history before it has changed. It needs bindingBeta.
+type blockBinding struct {
+	PrefixMismatch string `json:"prefix_mismatch_behavior"`
+}
+
+type outputConfig struct {
+	Effort string `json:"effort"`
 }
 
 type anthropicMessage struct {
@@ -96,5 +113,6 @@ type usage struct {
 
 type apiError struct {
 	Type    string `json:"type"`
+	Code    any    `json:"code"` // only sent by other vendors, as text or as a number
 	Message string `json:"message"`
 }

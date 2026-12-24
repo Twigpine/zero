@@ -41,7 +41,7 @@ func TestPostWriteEvidenceUsesVerifiedFinalFile(t *testing.T) {
 				if read.Status != StatusOK {
 					t.Fatal(read.Output)
 				}
-				formatter := func(context.Context, *os.Root, string, string, string, PathScope, string, os.FileMode) formatOnWriteResult {
+				formatter := func(context.Context, *os.Root, string, string, string, PathScope, string) formatOnWriteResult {
 					if err := os.Remove(target); err != nil {
 						t.Fatal(err)
 					}
@@ -62,7 +62,7 @@ func TestPostWriteEvidenceUsesVerifiedFinalFile(t *testing.T) {
 					return formatOnWriteResult{Content: "unverified formatter claim"}
 				}
 				diagnosticsCalled := false
-				options := RunOptions{FileTracker: tracker, Diagnostics: func(context.Context, string) string {
+				options := RunOptions{FileTracker: tracker, FileDiffs: true, Diagnostics: func(context.Context, string) string {
 					diagnosticsCalled = true
 					return ""
 				}}
@@ -201,7 +201,7 @@ func TestFormatOnWriteSkipsUnknownExtensions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	formatting := maybeFormatWrittenFile(context.Background(), root, "notes.xyz", filepath.Join(dir, "notes.xyz"), dir, nil, "raw   text", 0o644)
+	formatting := maybeFormatWrittenFile(context.Background(), root, "notes.xyz", filepath.Join(dir, "notes.xyz"), dir, nil, "raw   text")
 	if formatting.Content != "raw   text" {
 		t.Fatalf("unknown extension must pass through: %q", formatting.Content)
 	}
@@ -223,7 +223,7 @@ func TestFormatOnWriteFormatterLookupFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	formatting := maybeFormatWrittenFile(context.Background(), root, filepath.Base(targetPath), targetPath, filepath.Dir(targetPath), nil, uglyContent, 0o644)
+	formatting := maybeFormatWrittenFile(context.Background(), root, filepath.Base(targetPath), targetPath, filepath.Dir(targetPath), nil, uglyContent)
 	if formatting.Content != uglyContent {
 		t.Fatalf("missing formatter must return written content, got %q", formatting.Content)
 	}
@@ -274,7 +274,7 @@ printf 'formatted\n'
 		t.Fatal(err)
 	}
 	defer root.Close()
-	formatting := maybeFormatWrittenFile(context.Background(), root, "target.mock", target, dir, nil, "raw\n", 0o644)
+	formatting := maybeFormatWrittenFile(context.Background(), root, "target.mock", target, dir, nil, "raw\n")
 	if formatting.Content != "formatted\n" {
 		t.Fatalf("stdin formatter result = %q, want formatted content", formatting.Content)
 	}
@@ -434,7 +434,7 @@ func TestFormatOnWriteRejectsDestinationSwapDuringFormatter(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX formatter fixture")
 	}
-	for _, kind := range []string{"control", "symlink", "hardlink"} {
+	for _, kind := range []string{"control", "symlink", "hardlink", "saved"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			token, target := filepath.Join(dir, "token"), filepath.Join(dir, "ordinary.mock")
@@ -450,6 +450,7 @@ set -eu
 case "$3" in
 symlink) rm "$1"; ln -s "$2" "$1";;
 hardlink) rm "$1"; ln "$2" "$1";;
+saved) printf newer >"$1";;
 esac
 cat >/dev/null
 printf formatted
@@ -476,10 +477,15 @@ printf formatted
 				t.Fatal(err)
 			}
 			defer root.Close()
-			formatting := maybeFormatWrittenFile(context.Background(), root, "ordinary.mock", target, dir, nil, "raw", 0o600)
+			formatting := maybeFormatWrittenFile(context.Background(), root, "ordinary.mock", target, dir, nil, "raw")
 			want := "raw"
 			if kind == "control" {
 				want = "formatted"
+			} else if kind == "saved" {
+				// Someone else saved the file while the formatter ran.
+				if data, err := os.ReadFile(target); err != nil || string(data) != "newer" {
+					t.Fatalf("formatter output replaced a newer save: %q, %v", data, err)
+				}
 			} else if targetInfo, err := os.Stat(target); err != nil {
 				t.Fatal(err)
 			} else if tokenInfo, err := os.Stat(token); err != nil || !os.SameFile(targetInfo, tokenInfo) {
@@ -537,7 +543,7 @@ func TestPostWriteFormatterSwapCannotPublishOrObserveToken(t *testing.T) {
 				}}
 				var result Result
 				formatterCalled := false
-				formatter := func(_ context.Context, _ *os.Root, _, _, _ string, _ PathScope, written string, _ os.FileMode) formatOnWriteResult {
+				formatter := func(_ context.Context, _ *os.Root, _, _, _ string, _ PathScope, written string) formatOnWriteResult {
 					formatterCalled = true
 					// The injected formatter boundary is entered only after the rooted
 					// write and returns immediately before publication/post-write read.

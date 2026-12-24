@@ -3,7 +3,7 @@ package tools
 import (
 	"os"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // readExcluder skips read-denied paths (the sandbox DenyRead policy) during a

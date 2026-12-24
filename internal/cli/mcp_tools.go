@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/mcp"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/mcp"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 type mcpToolListItem struct {
@@ -60,6 +63,45 @@ func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot 
 	options.WorkspaceRoot = workspaceRoot
 	runtime, err := deps.registerMCPTools(ctx, registry, cfg, options)
 	return runtime, skip, err
+}
+
+// skipDefaultMCPServer answers mcp.RegisterOptions.SkipDefault for a headless
+// run. Its permission mode and tool filters are fixed at the start, so a server
+// whose tools they hide can be left alone. Whatever is not certain connects.
+func skipDefaultMCPServer(options execOptions, permissionMode agent.PermissionMode, registry *tools.Registry, deferThreshold int, deps appDeps) func(tools.Tool, string) bool {
+	return func(example tools.Tool, namePrefix string) bool {
+		// The earlier conversation may have used the tools.
+		if options.resume != "" || options.resumeLatest || options.fork != "" {
+			return false
+		}
+		// A filter is checked against the registered tools, so one that names a
+		// tool of this server needs the server.
+		ofServer := func(name string) bool { return strings.HasPrefix(name, namePrefix) }
+		if slices.ContainsFunc(options.enabledTools, ofServer) || slices.ContainsFunc(options.disabledTools, ofServer) {
+			return false
+		}
+		if len(options.enabledTools) > 0 {
+			return true
+		}
+		if agent.ToolAdvertised(example, permissionMode) {
+			return false
+		}
+		// tool_search also finds tools that the mode hides, and the refused call
+		// tells the model that they need an approval. Only an approved tool of
+		// another server could still raise this count, and with a stored approval
+		// this function is not asked.
+		if deferThreshold > 0 && deferredEligibleCount(registry, permissionMode, options.enabledTools, options.disabledTools) >= deferThreshold {
+			return false
+		}
+		// "Always allow" in the terminal UI is stored with the sandbox grants. It
+		// lets a call through although the tool is not listed.
+		store, err := deps.newSandboxStore()
+		if err != nil {
+			return false
+		}
+		grants, err := store.List()
+		return err == nil && !slices.ContainsFunc(grants, func(grant sandbox.Grant) bool { return ofServer(grant.ToolName) })
+	}
 }
 
 func execMCPAutonomy(options execOptions) mcp.PermissionAutonomy {

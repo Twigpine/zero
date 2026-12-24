@@ -1,14 +1,11 @@
 package tools
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // This file is the mandatory, engine-independent half of the daemon-token
@@ -18,10 +15,9 @@ import (
 //
 // Reads open through an os.Root tied to the selected workspace/scope root, then
 // compare metadata from that same handle with the protected credential set.
-// Writes open through the same root, verify the opened identity before
-// truncation, and exclusively create new files. Consequently path resolution
-// cannot be redirected to the token between authorization and use, while an
-// ordinary existing file keeps its inode-level metadata and hard links.
+// Writes open through the same root, verify the opened identity before the file
+// is replaced, and exclusively create new files. Consequently path resolution
+// cannot be redirected to the token between authorization and use.
 
 // protectedReadOpen opens path through the workspace root and verifies the
 // identity obtained from that same handle before any content is consumed.
@@ -88,53 +84,14 @@ func protectedRootRead(root *os.Root, relative, absolute, workspaceRoot string) 
 }
 
 // protectedMutationDenied is the early, lexical refusal. Existing files are
-// checked again from the handle that writeRootedFile will modify, closing a
-// swap race without replacing the file's inode and losing its metadata.
+// checked again from the handle that commitRootedFileContents opens, closing a
+// swap race.
 func protectedMutationDenied(path, workspaceRoot string) error {
 	exclusions := sandbox.ProtectedCredentialExclusions(workspaceRoot)
 	if exclusions.PathExcluded(path) {
 		return protectedCredentialErr(path, "writable")
 	}
 	return nil
-}
-
-func writeRootedFile(root *os.Root, relative, absolute, workspaceRoot string, content []byte, mode os.FileMode, createOnly bool) (bool, error) {
-	parent := filepath.Dir(relative)
-	if err := root.MkdirAll(parent, 0o755); err != nil {
-		return false, err
-	}
-	flags := os.O_WRONLY
-	if createOnly {
-		flags |= os.O_CREATE | os.O_EXCL
-	}
-	file, err := root.OpenFile(relative, flags, mode.Perm())
-	if err != nil {
-		return false, err
-	}
-	committed := createOnly
-	if !createOnly {
-		info, statErr := file.Stat()
-		if statErr != nil {
-			file.Close()
-			return false, statErr
-		}
-		exclusions := sandbox.ProtectedCredentialExclusions(workspaceRoot)
-		if exclusions.FileHandleExcluded(absolute, file, info) {
-			file.Close()
-			return false, protectedCredentialErr(absolute, "writable")
-		}
-		if err := file.Truncate(0); err != nil {
-			file.Close()
-			return false, err
-		}
-		committed = true
-	}
-	_, writeErr := io.Copy(file, bytes.NewReader(content))
-	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil {
-		return committed, errors.Join(writeErr, closeErr)
-	}
-	return true, nil
 }
 
 func protectedCredentialErr(path, verb string) error {

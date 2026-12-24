@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // CheckpointsDir is the per-session subdirectory holding content-addressed blobs.

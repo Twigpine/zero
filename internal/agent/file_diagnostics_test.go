@@ -4,10 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/lsp"
 )
 
 type recordingDiagnosticsChecker struct {
@@ -15,10 +16,48 @@ type recordingDiagnosticsChecker struct {
 	text   string
 }
 
+func (checker *recordingDiagnosticsChecker) CanCheck(string) bool { return true }
+
 func (checker *recordingDiagnosticsChecker) Check(_ context.Context, _ string, text string) ([]lsp.Diagnostic, error) {
 	checker.called = true
 	checker.text = text
 	return nil, nil
+}
+
+// The check runs after every edit and the next request waits for it. A language
+// server that is not installed must not cost a search of PATH each time, also
+// when another manager of the process looked for it.
+func TestFileDiagnosticsRemembersAMissingServer(t *testing.T) {
+	folder := t.TempDir()
+	t.Setenv("PATH", folder)
+	file := filepath.Join(t.TempDir(), "main.zig")
+	if err := os.WriteFile(file, []byte("const x = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	edited := func() {
+		t.Helper()
+		manager := lsp.NewManager(filepath.Dir(file))
+		defer manager.Shutdown(context.Background())
+		if got := NewFileDiagnostics(manager, filepath.Dir(file))(context.Background(), file); got != "" {
+			t.Fatalf("diagnostics without a server = %q", got)
+		}
+	}
+	edited()
+
+	// A server that shows up now only starts if PATH is searched again.
+	started := filepath.Join(folder, "started")
+	name, script := "zls", "#!/bin/sh\n: > \""+started+"\"\n"
+	if runtime.GOOS == "windows" {
+		t.Setenv("PATHEXT", ".BAT")
+		name, script = "zls.bat", "@type nul > \""+started+"\"\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(folder, name), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	edited()
+	if _, err := os.Stat(started); err == nil {
+		t.Fatal("PATH was searched again for a server that was missing a moment ago")
+	}
 }
 
 // Diagnostics are model-facing: absolute paths would leak the local username
