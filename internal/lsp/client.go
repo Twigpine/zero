@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // NotificationHandler receives server->client notifications (e.g.
@@ -27,8 +28,11 @@ type NotificationHandler func(method string, params json.RawMessage, seq int64)
 // stdout/stdin, and tests wire it to in-memory pipes. Safe for concurrent Call /
 // Notify from multiple goroutines.
 type Client struct {
-	writeMu sync.Mutex // serializes outgoing frames
-	writer  io.Writer
+	writeTurn chan struct{} // holds one value while a frame is being written
+	writer    io.Writer
+	// stuckAfter is how long one frame may take before the client gives up on the
+	// server (see write).
+	stuckAfter time.Duration
 
 	mu      sync.Mutex // guards nextID + pending + handler
 	nextID  int64
@@ -139,7 +143,9 @@ type incomingMessage struct {
 // server process exits); call Close to stop using the client.
 func NewClient(r io.Reader, w io.Writer) *Client {
 	client := &Client{
+		writeTurn:           make(chan struct{}, 1),
 		writer:              w,
+		stuckAfter:          stuckServerLimit,
 		pending:             make(map[int64]chan rpcResponse),
 		closed:              make(chan struct{}),
 		notifyReady:         make(chan struct{}, 1),
@@ -176,7 +182,7 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 	c.pending[id] = ch
 	c.mu.Unlock()
 
-	if err := c.write(outgoingRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}); err != nil {
+	if err := c.write(ctx, outgoingRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
@@ -199,9 +205,10 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 	}
 }
 
-// Notify sends a notification (no response expected).
-func (c *Client) Notify(_ context.Context, method string, params any) error {
-	return c.write(outgoingNotification{JSONRPC: "2.0", Method: method, Params: params})
+// Notify sends a notification (no response expected). When ctx ends while the
+// server is still taking the message, Notify returns nil: the rest of it follows.
+func (c *Client) Notify(ctx context.Context, method string, params any) error {
+	return c.write(ctx, outgoingNotification{JSONRPC: "2.0", Method: method, Params: params})
 }
 
 // Close stops the client and fails any in-flight calls.
@@ -235,7 +242,7 @@ func (c *Client) readLoop(reader *bufio.Reader) {
 		case msg.Method != "" && hasID:
 			// Server->client request. We don't implement these yet, but a reply is
 			// required or the server can block waiting on it (e.g. registerCapability).
-			_ = c.write(outgoingReply{JSONRPC: "2.0", ID: msg.ID, Result: nil})
+			_ = c.write(context.Background(), outgoingReply{JSONRPC: "2.0", ID: msg.ID, Result: nil})
 		case msg.Method != "":
 			c.enqueueNotification(notification{method: msg.Method, params: msg.Params, seq: seq})
 		case hasID:
@@ -478,7 +485,34 @@ func (c *Client) IsClosed() bool {
 	}
 }
 
-func (c *Client) write(payload any) error {
+// stuckServerLimit is how long a server may leave one frame unread. A server that
+// is busy, for example while it loads a project, reads again after some seconds,
+// and a new one would have to do the same work first.
+const stuckServerLimit = 30 * time.Second
+
+// takeTurn waits until turn is free, ctx ends or the client is closed. The turn is
+// given back by receiving from it.
+func (c *Client) takeTurn(ctx context.Context, turn chan struct{}) error {
+	select {
+	case turn <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closed:
+		return c.readError()
+	}
+}
+
+// write sends one frame. The server may not be reading, so the caller waits no
+// longer than ctx allows. A frame that was started is always finished, because
+// the server could not read anything after half a frame. If that fails or takes
+// longer than stuckAfter, the client is closed and the manager starts a new server.
+func (c *Client) write(ctx context.Context, payload any) error {
 	// Reject writes once the client is closed so Notify (and Call's request write)
 	// can't keep pushing frames onto a dead connection.
 	select {
@@ -486,9 +520,35 @@ func (c *Client) write(payload any) error {
 		return c.readError()
 	default:
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return writeMessage(c.writer, payload)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if err := c.takeTurn(ctx, c.writeTurn); err != nil {
+		return err
+	}
+
+	stuck := time.AfterFunc(c.stuckAfter, func() {
+		c.failPending(errors.New("lsp server stopped reading"))
+	})
+	written := make(chan error, 1)
+	go func() {
+		err := writeFrame(c.writer, data)
+		stuck.Stop()
+		if err != nil {
+			c.failPending(err)
+		}
+		<-c.writeTurn
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		return err
+	case <-ctx.Done():
+		return nil
+	case <-c.closed:
+		return c.readError()
+	}
 }
 
 // writeMessage frames a JSON-RPC payload with the LSP Content-Length header.
@@ -497,10 +557,14 @@ func writeMessage(w io.Writer, payload any) error {
 	if err != nil {
 		return err
 	}
+	return writeFrame(w, data)
+}
+
+func writeFrame(w io.Writer, data []byte) error {
 	if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(data)); err != nil {
 		return err
 	}
-	_, err = w.Write(data)
+	_, err := w.Write(data)
 	return err
 }
 

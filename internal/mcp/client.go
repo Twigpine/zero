@@ -19,6 +19,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/imageinput"
+	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -295,28 +296,9 @@ func (client *Client) Close() error {
 		err = stdin.Close()
 	}
 	if cmd != nil && cmd.Process != nil {
-		waitDone := make(chan error, 1)
-		go func() {
-			waitDone <- cmd.Wait()
-		}()
-
-		select {
-		case waitErr := <-waitDone:
-			if err == nil && waitErr != nil {
-				err = waitErr
-			}
-		case <-time.After(stdioCloseWaitTimeout):
-			killed := false
-			killErr := cmd.Process.Kill()
-			if killErr == nil {
-				killed = true
-			} else if err == nil && !errors.Is(killErr, os.ErrProcessDone) {
-				err = killErr
-			}
-			waitErr := <-waitDone
-			if err == nil && waitErr != nil && !killed {
-				err = waitErr
-			}
+		waitErr := waitOrKill(cmd.Wait, cmd.Process.Kill, stdioCloseWaitTimeout)
+		if err == nil {
+			err = waitErr
 		}
 	}
 	if client.cleanup != nil {
@@ -325,6 +307,30 @@ func (client *Client) Close() error {
 	}
 	client.finishWriterShutdown()
 	return err
+}
+
+// waitOrKill waits for a process to exit and kills it after timeout. It returns
+// how the process ended, or nil if the kill ended it.
+//
+// A failed kill is not an error of its own. wait has returned by then, so the
+// process is gone, and a process that exits just as the timeout fires makes the
+// kill fail: Windows reports "Access is denied" until the exit is collected.
+func waitOrKill(wait, kill func() error, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- wait()
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(timeout):
+	}
+	killed := kill() == nil
+	if err := <-done; !killed {
+		return err
+	}
+	return nil
 }
 
 func (client *Client) request(ctx context.Context, method string, params any, target any) error {
@@ -735,7 +741,9 @@ func (client *Client) notify(method string, params any) error {
 }
 
 func mergeProcessEnv(env map[string]string) []string {
-	merged := append([]string{}, os.Environ()...)
+	// Only inherit filtered host values. A server can still receive credentials
+	// supplied explicitly for it, subject to the execution backend's policy.
+	merged := sandbox.ScrubSensitiveEnv(os.Environ())
 	for key, value := range env {
 		merged = append(merged, key+"="+value)
 	}

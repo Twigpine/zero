@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -142,8 +143,7 @@ type model struct {
 	prState                     PrState
 	prWatcherStop               func()
 	runtimeMessageSink          func(tea.Msg)
-	prepareRunCompletionWarning func()
-	runCompletionWarning        func() string
+	prepareRunCompletionWarning func(context.Context) func() string
 	agentOptions                agent.Options
 	notifier                    *notify.Notifier
 	permissionMode              agent.PermissionMode
@@ -361,7 +361,10 @@ type model struct {
 	// contaminate the new session's log with the old run's events. The
 	// agentResponseMsg handler persists each such run's session events (only) so
 	// the checkpoints stay referenced, then removes the id.
-	flushRunIDs     map[int]string
+	flushRunIDs map[int]string
+	// finishedAnswer is the answer of the active run once it has one and is only
+	// being checked for files it left behind (see agentAnswerMsg).
+	finishedAnswer  []transcriptRow
 	liveUsageCounts map[int]int
 	// swarmSessionMap maps a swarm task id to its member's durable child session
 	// id (carried up by swarm_collect's Meta), so the AGENTS sidebar rows can drill
@@ -506,6 +509,9 @@ type model struct {
 	// rather than "/command" matches, so completion inserts a path token instead
 	// of replacing the whole input.
 	suggestionsAreFiles bool
+	// fileListTruncated is true when the "@file" list does not cover the whole
+	// project, so a search without a match can say so.
+	fileListTruncated bool
 	// suggestionsAreSpecialists is true when the overlay is showing leading
 	// "@specialist" matches; completion inserts "@name " and the submit path
 	// expands the mention into a Task-delegation directive (launchPrompt).
@@ -714,6 +720,8 @@ type agentResponseMsg struct {
 	// ttft is time-to-first-token for the turn (0 when nothing streamed — a
 	// tool-only or errored turn). Set only on the success path.
 	ttft time.Duration
+	// completionWarning is the notice about files the run left behind, or "".
+	completionWarning string
 }
 
 // usageModelIDAt is the model in force when usageEvents[index] fired. The
@@ -767,6 +775,14 @@ func isPeerDelivery(msg tea.Msg) bool {
 type agentRowMsg struct {
 	runID int
 	row   transcriptRow
+}
+
+// agentAnswerMsg carries the final answer of a run, and the notices below it, that
+// is only being checked for files it left behind. The run ends with its
+// agentResponseMsg as always; this one is for a cancel in between.
+type agentAnswerMsg struct {
+	runID int
+	rows  []transcriptRow
 }
 
 // planUpdateMsg carries a snapshot of plan items from the update_plan tool
@@ -1131,7 +1147,6 @@ func newModel(ctx context.Context, options Options) model {
 		input:                       input,
 		spinner:                     runSpinner,
 		prepareRunCompletionWarning: options.PrepareRunCompletionWarning,
-		runCompletionWarning:        options.RunCompletionWarning,
 		now:                         time.Now,
 		notifier:                    notifier,
 		altScreen:                   options.AltScreen,
@@ -2921,6 +2936,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runCancel = nil
 		m.activeRunID = 0
+		m.finishedAnswer = nil
 		m.terminalAutoAttach = nil
 		m.plan.frozenAt = m.now() // freeze the plan clock while idle (no run in flight)
 		// A fully successful turn means the task is done. Weaker models often
@@ -2984,10 +3000,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				turnElapsed: msg.turnElapsed,
 			})
 		}
-		if m.runCompletionWarning != nil {
-			if notice := strings.TrimSpace(m.runCompletionWarning()); notice != "" {
-				m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
-			}
+		if notice := strings.TrimSpace(msg.completionWarning); notice != "" {
+			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
 		}
 		m.streamingText = nil
 		m.streamingReasoning = nil
@@ -3194,6 +3208,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
+		return m, nil
+	case agentAnswerMsg:
+		if msg.runID == m.activeRunID {
+			m.finishedAnswer = msg.rows
+		}
 		return m, nil
 	case agentRowMsg:
 		if msg.runID != m.activeRunID {
@@ -5778,9 +5797,6 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 // turnStartedAt previously dropped the elapsed timer on spec-mode runs.
 func (m model) beginRun(cancel context.CancelFunc) model {
 	m = m.cancelIdleRecap()
-	if m.prepareRunCompletionWarning != nil {
-		m.prepareRunCompletionWarning()
-	}
 	m.runID++
 	m.activeRunID = m.runID
 	m.terminalAutoAttach = nil
@@ -5915,7 +5931,13 @@ func (m *model) cancelRun() {
 		if row, ok := reasoningTranscriptRow("", m.activeRunID, m.streamingReasoningString()); ok {
 			m.transcript = appendTranscriptRow(m.transcript, row)
 		}
-		if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
+		// A run that already has its answer shows that instead: it holds all of the
+		// streamed text, and also exists when nothing was streamed.
+		if len(m.finishedAnswer) > 0 {
+			for _, row := range m.finishedAnswer {
+				m.transcript = appendTranscriptRow(m.transcript, row)
+			}
+		} else if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
 			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowAssistant, text: text})
 		}
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: "Run cancelled."})
@@ -5942,6 +5964,7 @@ func (m *model) cancelRun() {
 	m.pending = false
 	m.runCancel = nil
 	m.activeRunID = 0
+	m.finishedAnswer = nil
 	m.terminalAutoAttach = nil
 	m.cancelConfirmActive = false // whatever path got here, there's nothing left to confirm cancelling
 	m.plan.frozenAt = m.now()     // freeze the plan clock while idle (no run in flight)
@@ -5990,10 +6013,45 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 	}
 	catalog := m.modelCatalog
 
-	return func() tea.Msg {
+	return func() (msg tea.Msg) {
 		started := m.now()
 		if m.turnTimer != nil {
 			m.turnTimer.start(started)
+		}
+		// awaitStartingState has to be called before the run does anything that can
+		// change files, so that nothing it changes ends up in its own starting state.
+		awaitStartingState := func() {}
+		if m.prepareRunCompletionWarning != nil {
+			// This can take a while in a large repository, so the model request goes
+			// out meanwhile. The state stays with this run: a cancelled run that is
+			// still winding down cannot replace the one the next run compares against.
+			var completionWarning func() string
+			recorded := make(chan struct{})
+			go func() {
+				defer close(recorded)
+				completionWarning = m.prepareRunCompletionWarning(runCtx)
+			}()
+			awaitStartingState = func() { <-recorded }
+			defer func() {
+				response, ok := msg.(agentResponseMsg)
+				if !ok || runCtx.Err() != nil {
+					return
+				}
+				m.sendFinishedAnswer(runID, response.rows)
+				awaitStartingState()
+				if runCtx.Err() == nil {
+					response.completionWarning = completionWarning()
+				}
+				// The turn stays open during the check, so the time it settles on
+				// has to include it.
+				response.turnElapsed = m.activeTurnElapsed(started)
+				for index := range response.rows {
+					if response.rows[index].final {
+						response.rows[index].turnElapsed = response.turnElapsed
+					}
+				}
+				msg = response
+			}()
 		}
 		// firstTokenElapsed is stamped from the pause-aware turn timer when the
 		// first reasoning or text token streams, so TTFT and total elapsed use
@@ -6020,6 +6078,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			m.awaitToolReadiness(runCtx)
 		}
 		options := m.agentOptions
+		if options.Hooks.HasHooks() {
+			awaitStartingState()
+		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
 			sessions.IsResumableKind(m.activeSession.SessionKind)
@@ -6314,6 +6375,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 
 		onToolCall := options.OnToolCall
 		options.OnToolCall = func(call agent.ToolCall) {
+			if options.Registry.Capabilities(call.Name).Effect != tools.EffectReadOnly {
+				awaitStartingState()
+			}
 			flushReasoning(m.now())
 			toolCalls++
 			callSeq[call.ID]++
@@ -6605,6 +6669,20 @@ func tuiPermissionEventType(event agent.PermissionEvent) sessions.EventType {
 		return sessions.EventPermissionDecision
 	}
 	return sessions.EventPermission
+}
+
+// sendFinishedAnswer tells the screen about the final answer in rows, if there is
+// one, before the run is over. The rows are copied: the run still changes its own.
+func (m model) sendFinishedAnswer(runID int, rows []transcriptRow) {
+	if m.runtimeMessageSink == nil {
+		return
+	}
+	for index, row := range rows {
+		if row.final {
+			m.runtimeMessageSink(agentAnswerMsg{runID: runID, rows: slices.Clone(rows[index:])})
+			return
+		}
+	}
 }
 
 func (m model) sendAgentRow(runID int, row transcriptRow) {

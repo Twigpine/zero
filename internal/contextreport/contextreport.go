@@ -207,7 +207,7 @@ func contextWindowForModel(modelID string, apiModel string) int {
 	}
 	for _, candidate := range []string{modelID, apiModel} {
 		if model, ok := registry.Get(candidate); ok {
-			return model.ContextLimits.ContextWindow
+			return model.ContextLimits.PromptLimit()
 		}
 	}
 	return 0

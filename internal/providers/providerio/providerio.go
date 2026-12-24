@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -531,11 +532,14 @@ func ClassifiedError(statusCode int, message string, secrets ...string) string {
 // heuristic in Redact only scrubs an actual token, not ordinary words.
 var tokenShape = regexp.MustCompile(`^[A-Za-z0-9._\-]{16,}$`)
 
+// tokenPunctuation is what a sentence may put around a token.
+const tokenPunctuation = ".,;:\"'`)("
+
 // looksLikeToken reports whether w is credential-shaped: long, token-charset, and
 // either very long or containing a digit (so "Bearer authentication" / "Bearer
 // token" in upstream help text is not mangled, while real keys/JWTs are redacted).
 func looksLikeToken(w string) bool {
-	w = strings.Trim(w, ".,;:\"'`)(")
+	w = strings.Trim(w, tokenPunctuation)
 	if !tokenShape.MatchString(w) {
 		return false
 	}
@@ -545,23 +549,84 @@ func looksLikeToken(w string) bool {
 	return strings.ContainsAny(w, "0123456789")
 }
 
-// Redact removes known API-key and bearer-token forms from provider messages.
-func Redact(message string, secrets ...string) string {
-	for _, secret := range secrets {
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
+// minHeaderSecretLength is the shortest custom header value treated as a
+// credential when the header's name does not suggest one. Built-in headers carry
+// values as short as "zero", and masking those would garble ordinary messages.
+const minHeaderSecretLength = 8
+
+// CredentialValues returns the configured values an error must not repeat: the
+// API key, the auth header value and the custom header values. A server may
+// quote only the token of a value such as "Token abc", so the part after the
+// scheme is listed too.
+func CredentialValues(apiKey, authHeaderValue string, customHeaders map[string]string) []string {
+	values := []string{strings.TrimSpace(apiKey)}
+	add := func(value string, credential bool) {
+		value = strings.TrimSpace(value)
+		if credential || len(value) >= minHeaderSecretLength {
+			values = append(values, value)
+		}
+		if fields := strings.Fields(value); len(fields) == 2 && (credential || looksLikeToken(fields[1])) {
+			values = append(values, fields[1])
 		}
 	}
+	add(authHeaderValue, true)
+	for name, value := range customHeaders {
+		add(value, credentialHeaderName(name))
+	}
+	return values
+}
+
+// HasCredential reports whether a profile sets a credential of its own, as an API key, an
+// auth header or a custom header with the name of one.
+func HasCredential(apiKey, authHeaderValue string, customHeaders map[string]string) bool {
+	if strings.TrimSpace(apiKey) != "" || strings.TrimSpace(authHeaderValue) != "" {
+		return true
+	}
+	for name, value := range customHeaders {
+		if strings.TrimSpace(value) != "" && credentialHeaderName(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func credentialHeaderName(name string) bool {
+	if redaction.IsSensitiveKey(name, redaction.Options{}) {
+		return true
+	}
+	name = strings.ToLower(name)
+	return strings.Contains(name, "auth") || strings.Contains(name, "key") || strings.Contains(name, "token")
+}
+
+// bearerTokens returns each distinct token that follows the word "Bearer" in
+// message. A server can repeat one token thousands of times in an error body,
+// and searching for it once is enough to mask every occurrence.
+func bearerTokens(message string) []string {
+	var tokens []string
+	seen := map[string]bool{}
 	words := strings.Fields(message)
 	for index := 0; index < len(words)-1; index++ {
 		// Only redact the word after "Bearer" when it is actually token-shaped, so the
 		// provider's own help text ("use Bearer authentication", "Bearer token") is no
 		// longer corrupted into "authorization [REDACTED]". (AUDIT-H7)
-		if strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") && looksLikeToken(words[index+1]) {
-			words[index+1] = "[REDACTED]"
+		if !strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") || !looksLikeToken(words[index+1]) {
+			continue
+		}
+		if token := strings.Trim(words[index+1], tokenPunctuation); !seen[token] {
+			seen[token] = true
+			tokens = append(tokens, token)
 		}
 	}
-	return strings.Join(words, " ")
+	return tokens
+}
+
+// Redact removes known API-key and bearer-token forms from provider messages.
+func Redact(message string, secrets ...string) string {
+	// Mask the bearer tokens together with the configured values. Masking the
+	// values first would break up a token that contains a short one, and the
+	// rest of it would no longer look like a token.
+	message = redaction.RedactSecretValues(message, append(bearerTokens(message), secrets...)...)
+	return strings.Join(strings.Fields(message), " ")
 }
 
 // upstreamFailureMarkers are transport-level failures that mean a request never

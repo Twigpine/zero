@@ -41,6 +41,7 @@ type execSpecDraftRun struct {
 	runMetadata        execRunMetadata
 	provider           zeroruntime.Provider
 	sandboxEngine      *sandbox.Engine
+	workspaceScan      *agent.WorkspaceScan
 	prompt             string
 	sessionTitle       string
 	images             []zeroruntime.ImageBlock
@@ -130,6 +131,7 @@ func runExecSpecDraft(run execSpecDraftRun) int {
 		ReasoningEffort: run.reasoningEffort,
 		Profile:         run.profilePolicy,
 		Cwd:             run.workspaceRoot,
+		WorkspaceScan:   run.workspaceScan,
 		SystemPrompt:    specmode.DraftSystemPrompt,
 		Images:          run.images,
 		Registry:        run.registry,

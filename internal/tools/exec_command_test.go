@@ -441,7 +441,9 @@ func TestExecCommandReapsFinishedUnpolledSession(t *testing.T) {
 		t.Fatalf("session_id is not numeric: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	// On Windows with -race the command alone takes most of two seconds. The loop
+	// ends as soon as the session is gone, so a long limit costs nothing.
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		if _, ok := manager.Snapshot(sessionID); !ok {
 			return

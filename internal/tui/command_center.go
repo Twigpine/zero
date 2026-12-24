@@ -514,13 +514,11 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 	}
 	// Drop a known-unsupported preference, void any profile bookkeeping the
 	// drop erased, and re-derive an active profile's per-model effort fill.
-	// The ring is authoritative only for catalog-resolved targets
-	// (target.entry non-nil); live-discovered/custom targets carry no support
-	// knowledge, so an explicit preference survives onto them. resetEffort
-	// reports a dropped preference nothing refilled (shown as a reset to
-	// auto).
+	// An explicit preference survives onto a model whose levels are not known.
+	// resetEffort reports a dropped preference nothing refilled (shown as a
+	// reset to auto).
 	var resetEffort bool
-	m, resetEffort = m.reconcileEffortForModelSwitch(target.reasoningEfforts, target.entry != nil)
+	m, resetEffort = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	effortLine := "effort: " + m.effortDisplay()
 	if resetEffort {
 		// Preference was dropped: show "auto" (model default applies), not a
@@ -603,13 +601,10 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	m.providerName = target.Name
 	m.modelName = target.Model
 	m.serviceTier = ""
-	// An active profile's effort fill is per-model: re-derive it for the
-	// destination, exactly like handleModelCommand does. No generic
-	// unsupported-drop here: cross-provider targets are often custom models
-	// the catalog cannot vouch for either way, so an explicit preference is
-	// carried (pre-existing behavior) while the profile's own fill stays
-	// conservative — it only ever applies where support is known.
-	m = m.reconcileProfileAfterModelSwitch(m.availableReasoningEfforts())
+	// Exactly like handleModelCommand: a level the destination is known not to
+	// have is dropped, and an active profile's fill is derived again.
+	var resetEffort bool
+	m, resetEffort = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	// Keep sub-agent child processes on the same provider we just switched to.
 	config.SetActiveProviderEnv(target.Name)
 	path := strings.TrimSpace(m.userConfigPath)
@@ -642,6 +637,9 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 		}
 	}
 	status := fmt.Sprintf("Model\nSwitched to %s · %s", target.Name, target.Model)
+	if resetEffort {
+		status += " · effort auto (reset)"
+	}
 	if path != "" && persistErr == nil {
 		status += " · saved"
 	} else if persistErr != nil {
@@ -765,20 +763,18 @@ func (m model) persistSelectedModel(profile config.ProviderProfile) (bool, error
 }
 
 type modelSwitchTarget struct {
-	modelID          string
-	entry            *modelregistry.ModelEntry
-	notice           string
-	reasoningEfforts []modelregistry.ReasoningEffort
+	modelID string
+	entry   *modelregistry.ModelEntry
+	notice  string
 }
 
 func (m model) resolveModelSwitchTarget(registry modelregistry.Registry, args string) (modelSwitchTarget, bool) {
 	entry, notice, ok := registry.ResolveWithFallback(args)
 	if ok {
 		return modelSwitchTarget{
-			modelID:          entry.ID,
-			entry:            &entry,
-			notice:           notice,
-			reasoningEfforts: entry.ReasoningEfforts,
+			modelID: entry.ID,
+			entry:   &entry,
+			notice:  notice,
 		}, true
 	}
 	if provider, ok := m.activeProviderDescriptor(); ok {

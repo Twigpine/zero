@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
 const WindowsSandboxSetupName = "zero-windows-sandbox-setup.exe"
@@ -468,7 +470,7 @@ func writeWindowsSandboxSetupMarkerFile(config WindowsSandboxSetupConfig, marker
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("close windows sandbox setup marker temp file: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := fsutil.RenameWithRetry(tmpPath, path, nil); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("replace windows sandbox setup marker: %w", err)
 	}
@@ -481,7 +483,7 @@ func ValidateWindowsSandboxSetupMarker(config WindowsSandboxSetupConfig) error {
 		return err
 	}
 	path := WindowsSandboxSetupMarkerPath(config.SandboxHome)
-	bytes, err := os.ReadFile(path)
+	bytes, err := fsutil.ReadFileWithRetry(path, nil)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("windows sandbox is not initialized for this workspace — run `zero sandbox setup` from an elevated (Administrator) terminal (missing %s)", filepath.Base(path))
