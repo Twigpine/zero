@@ -932,9 +932,25 @@ func TestFilePaletteSaysWhenTheListIsIncomplete(t *testing.T) {
 	if got := suggestionNames(open("read @manage.py")); !slices.Equal(got, []string{"@manage.py"}) {
 		t.Errorf("@manage.py offers %v", got)
 	}
-	if plain := plainRender(t, open("@missing").View()); !strings.Contains(plain, notice) {
+	m := open("@missing")
+	if plain := plainRender(t, m.View()); !strings.Contains(plain, notice) {
 		t.Errorf("want %q in %q", notice, plain)
 	}
+	for _, width := range []int{57, 40, 24} {
+		// Without the frame, a notice on several rows reads as one line.
+		words := strings.Fields(strings.ReplaceAll(plainRender(t, m.suggestionOverlay(width)), "│", " "))
+		if text := strings.Join(words, " "); !strings.Contains(text, notice) {
+			t.Errorf("at width %d: want %q in %q", width, notice, text)
+		}
+	}
+}
+
+func fileSuggestions(cwd, partial string) []commandSuggestion {
+	return fileSuggestionsBounded(cwd, partial, maxFileWalk)
+}
+
+func fileSuggestionsBounded(cwd, partial string, maxVisited int) []commandSuggestion {
+	return rankedFileSuggestions(cachedFileSuggestionsIndex(cwd, maxVisited), partial, maxFileSuggestions)
 }
 
 func suggestionTokens(s []commandSuggestion) []string {

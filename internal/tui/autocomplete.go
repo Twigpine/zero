@@ -107,8 +107,9 @@ func (m *model) recomputeSuggestions() {
 		m.commandPaletteOpen = false
 		m.filePaletteOpen = true
 		m.suggestionsAreFiles = true
-		m.suggestions = fileSuggestions(m.cwd, query.Query)
-		m.fileListTruncated = cachedFileSuggestionsIndex(m.cwd, maxFileWalk).truncated
+		index := cachedFileSuggestionsIndex(m.cwd, maxFileWalk)
+		m.suggestions = rankedFileSuggestions(index, query.Query, maxFileSuggestions)
+		m.fileListTruncated = index.truncated
 		if m.suggestionIdx >= len(m.suggestions) || m.suggestionIdx < 0 {
 			m.suggestionIdx = 0
 		}
@@ -514,21 +515,9 @@ func completePathQueryWithTrailingSpace(value string, cursorPos int, selectedPat
 // keystroke so a large workspace tree can't stall the TUI.
 const maxFileWalk = 4000
 
-// fileSuggestions lists ranked workspace files and directories for the "@file"
-// picker. The walk skips VCS/dependency directories, is TTL-cached, and is
-// bounded so it stays responsive. Each suggestion's Name is the "@<relpath>"
-// token that completion inserts.
-func fileSuggestions(cwd, partial string) []commandSuggestion {
-	return fileSuggestionsBounded(cwd, partial, maxFileWalk)
-}
-
-// fileSuggestionsBounded is fileSuggestions with an explicit walk budget so the
-// per-keystroke bound is unit-testable without materializing maxFileWalk entries.
-func fileSuggestionsBounded(cwd, partial string, maxVisited int) []commandSuggestion {
-	index := cachedFileSuggestionsIndex(cwd, maxVisited)
-	return rankedFileSuggestions(index, partial, maxFileSuggestions)
-}
-
+// cachedFileSuggestionsIndex lists the workspace files and directories for the
+// "@file" picker. The walk skips VCS/dependency directories, visits at most
+// maxVisited entries, and is kept for fileIndexTTL.
 func cachedFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {

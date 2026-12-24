@@ -735,7 +735,9 @@ func renderSuggestionPalette(items []selectableListItem, selected, width int, ti
 		lines = append(lines, fillPaletteLine(line, innerWidth, surface))
 	}
 	if len(visible) == 0 {
-		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(noMatch), innerWidth, transparentSurface))
+		for _, line := range wrapPlainText(noMatch, innerWidth-searchInset) {
+			lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(line), innerWidth, transparentSurface))
+		}
 	}
 
 	if footer = strings.TrimSpace(footer); footer != "" {
