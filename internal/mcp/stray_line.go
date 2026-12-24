@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	// maxStrayLineScan bounds the part of a stray line that is searched for secrets.
-	maxStrayLineScan = 16 * 1024
+	// maxStrayLine is the length up to which a stray line can be shown. A longer one
+	// is not searched for secrets, and the start of it could end in half of one.
+	maxStrayLine = 16 * 1024
 	// maxStrayLineShown bounds, in characters, what an error text shows of it.
 	maxStrayLineShown = 200
 )
@@ -50,9 +51,8 @@ var terminalSequence = regexp.MustCompile(`\x1b\[(?:[0-?]+[ -/]*[@-~]|[HJKm])|\x
 // showableLine returns the start of line without control characters and secrets,
 // or "" when nothing can be shown.
 func showableLine(line string) string {
-	cut := len(line) > maxStrayLineScan
-	if cut {
-		line = line[:maxStrayLineScan]
+	if len(line) > maxStrayLine {
+		return ""
 	}
 	line = terminalSequence.ReplaceAllString(line, "\x00")
 	shown := strings.TrimSpace(redaction.RedactString(withoutControls(line), redaction.Options{}))
@@ -64,10 +64,6 @@ func showableLine(line string) string {
 	}
 	if runes := []rune(shown); len(runes) > maxStrayLineShown {
 		return string(runes[:maxStrayLineShown]) + "..."
-	}
-	if cut {
-		// The end of the scanned part can be half of a secret.
-		return ""
 	}
 	return shown
 }

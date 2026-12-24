@@ -126,9 +126,8 @@ func (reader *messageReader) skip(trimmed string) bool {
 	if isJSONStart(trimmed) && json.Valid([]byte(trimmed)) {
 		return !holdsMessage(trimmed)
 	}
-	if strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, `"jsonrpc"`) {
-		// A broken message. Without the error a call waits for an answer that
-		// has already come.
+	if brokenMessage(trimmed) {
+		// Without the error a call waits for an answer that has already come.
 		return false
 	}
 	if _, ok := headerValue(trimmed, "content-length"); ok {
@@ -156,6 +155,17 @@ func holdsMessage(line string) bool {
 		}
 	}
 	return false
+}
+
+// brokenMessage reports whether a line that is not valid JSON was meant as a
+// message, or as an array that starts with one. It looks for the names of
+// holdsMessage, except "method", because no call waits for such a message.
+func brokenMessage(line string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "[")), "{") {
+		return false
+	}
+	has := func(name string) bool { return strings.Contains(line, `"`+name+`"`) }
+	return has("jsonrpc") || has("id") && (has("result") || has("error"))
 }
 
 // headerValue returns the value of a header line with this name.

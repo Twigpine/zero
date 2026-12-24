@@ -99,6 +99,7 @@ func TestOrdinaryTextFromAServerIsSkipped(t *testing.T) {
 		{"JSON that is no message", "lines", `{"level":"info","msg":"ready"}` + "\n", ""},
 		{"JSON log with an error", "lines", `{"level":"error","error":"dial tcp 127.0.0.1:6379: refused"}` + "\n", ""},
 		{"JSON array", "lines", `["ready", {"port": 3000}]` + "\n", ""},
+		{"broken JSON logs", "lines", "", `{"level":"info","ms":NaN}` + "\n" + `[{"ms":NaN,"id":3}]` + "\n" + `{"id":3,"msg":"lookup",}` + "\n"},
 		{"JSON log with the id of the call", "lines", "", `{"id":3,"msg":"lookup started"}` + "\n"},
 		{"logged messages", "lines", "", "{'jsonrpc': '2.0', 'id': 3}\n" + `[DEBUG] {"jsonrpc":"2.0","id":3}` + "\n"},
 		{"framed messages", "framed", "", ""},
@@ -122,6 +123,10 @@ func TestBrokenAnswerEndsTheCall(t *testing.T) {
 		{"error of the wrong type", `{"jsonrpc":"2.0","id":3,"error":"no"}`},
 		{"array", "[1," + answer + "]"},
 		{"array without jsonrpc", `[{"id":3,"result":{}}]`},
+		{"NaN in an array", `[{"jsonrpc":"2.0","id":3,"result":{"distance":NaN}}]`},
+		{"NaN without jsonrpc", `{"id":3,"result":{"distance":NaN}}`},
+		{"broken error without jsonrpc", `{"id":3,"error":{"message":"no" "code":1}}`},
+		{"NaN in an array without jsonrpc", `[ {"id":3,"result":{"distance":NaN}}]`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := registerForReconnect(t, textServer(t, "lines", "", test.printed+"\n"))("lookup")
@@ -137,7 +142,9 @@ func TestConnectErrorQuotesTheFirstLineOfText(t *testing.T) {
 	for _, test := range []struct{ name, printed, want string }{
 		{"usage", "Usage: docs-mcp --port N\nOptions:\n", "Usage: docs-mcp --port N"},
 		{"no newline at the end", "[docs-mcp] unknown option", "[docs-mcp] unknown option"},
-		{"long line", strings.Repeat("x", 20_000) + "\n", strings.Repeat("x", 200) + "..."},
+		{"long line", strings.Repeat("x", 10_000) + "\n", strings.Repeat("x", 200) + "..."},
+		{"very long line", strings.Repeat("x", 20_000) + "\nUsage: docs-mcp\n", "Usage: docs-mcp"},
+		{"secret at 16 KB", strings.Repeat("\x00", 16_183) + strings.Repeat("x", 170) + " " + secret + "\nUsage: docs-mcp\n", "Usage: docs-mcp"},
 		{"colors and a title", "\x1b]0;docs\x07\x1b[1;31mError:\x1b[0m\tno\u202e \u009bport\x07\n", "Error: no port"},
 		{"secret", "\x1b[31mBad token\x1b[m \x1b[33m" + secret + "\x1b[0m\n", "Bad token [REDACTED]"},
 		{"secret in two parts", "Bad token " + secret[:20] + "\x00" + secret[20:] + "\n", "Bad token [REDACTED]"},
