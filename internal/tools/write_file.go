@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // writePreimageBeforeObserve is a deterministic test hook. Production leaves
@@ -151,6 +152,9 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 		// silently destroy exactly what this read exists to preserve.
 		if rerr != nil {
 			return errorResult("Error writing file " + relativePath + ": cannot read the existing file to preserve its line endings and BOM: " + rerr.Error())
+		}
+		if strings.Contains(content, "\uFFFD") && !utf8.Valid(current) {
+			return errorResult("Error writing file " + relativePath + ": not overwritten, because the new content holds U+FFFD. " + notUTF8Note)
 		}
 		// Prefer the identity from the opened object over root.Stat. Both
 		// capture it at observation time; the opened object is the one whose
