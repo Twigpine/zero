@@ -43,6 +43,7 @@ func installACPTestContext(t *testing.T) context.CancelFunc {
 }
 
 func TestRunACPCancellationPreservesTerminalReadError(t *testing.T) {
+	isolateCLIUserState(t)
 	cancel := installACPTestContext(t)
 	wantErr := errors.New("transport read failed")
 	reader := acpTestReader(func(p []byte) (int, error) {
@@ -86,6 +87,7 @@ func TestRunACPCancellationPreservesTerminalReadError(t *testing.T) {
 }
 
 func TestRunACPIdleCancellationExitsCleanly(t *testing.T) {
+	isolateCLIUserState(t)
 	cancel := installACPTestContext(t)
 	pipeReader, pipeWriter := io.Pipe()
 	t.Cleanup(func() { _ = pipeWriter.Close() })

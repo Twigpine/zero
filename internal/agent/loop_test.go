@@ -971,6 +971,10 @@ func TestResultTruncationNotice(t *testing.T) {
 			if (notice != "") != tc.wantNotice {
 				t.Fatalf("notice = %q, wantNotice = %v", notice, tc.wantNotice)
 			}
+			// Zero has no setting for the output limit.
+			if strings.Contains(notice, "Raise") {
+				t.Fatalf("notice advises something that cannot be done: %q", notice)
+			}
 		})
 	}
 }
@@ -2706,9 +2710,7 @@ func TestRunAlwaysAllowWithoutSandboxStillAllowsCall(t *testing.T) {
 }
 
 func windowsTestUsesPowerShell() bool {
-	executable, _ := tools.HostShellCommand("")
-	name := strings.ToLower(filepath.Base(executable))
-	return strings.Contains(name, "powershell") || strings.HasPrefix(name, "pwsh")
+	return strings.HasPrefix(tools.ShellEnvironmentGuidance(nil), "Shell syntax: PowerShell")
 }
 
 func containsPermissionDecision(decisions []PermissionDecisionAction, want PermissionDecisionAction) bool {
@@ -2749,7 +2751,7 @@ func TestRunGrantsPromptToolInUnsafeMode(t *testing.T) {
 
 	result, err := Run(context.Background(), "write notes", provider, Options{
 		Registry:       registry,
-		PermissionMode: PermissionModeUnsafe,
+		PermissionMode: PermissionModeFullAuto,
 		OnPermission: func(event PermissionEvent) {
 			permissionEvents = append(permissionEvents, event)
 		},
@@ -2775,7 +2777,7 @@ func TestRunGrantsPromptToolInUnsafeMode(t *testing.T) {
 	if event.Action != PermissionActionAllow || !event.PermissionGranted {
 		t.Fatalf("expected unsafe approval permission event, got %#v", event)
 	}
-	if event.ToolName != "write_file" || event.PermissionMode != PermissionModeUnsafe {
+	if event.ToolName != "write_file" || event.PermissionMode != PermissionModeFullAuto {
 		t.Fatalf("unexpected unsafe approval metadata: %#v", event)
 	}
 }
@@ -2980,7 +2982,7 @@ func TestRunAppliesSandboxEvenInUnsafeMode(t *testing.T) {
 
 	result, err := Run(context.Background(), "write outside", provider, Options{
 		Registry:       registry,
-		PermissionMode: PermissionModeUnsafe,
+		PermissionMode: PermissionModeFullAuto,
 		Autonomy:       "high",
 		Sandbox: sandbox.NewEngine(sandbox.EngineOptions{
 			WorkspaceRoot: root,
@@ -3257,6 +3259,20 @@ func TestBuildSystemPromptInjectsHostShellContext(t *testing.T) {
 		}
 	} else if !strings.Contains(prompt, "/bin/sh syntax") {
 		t.Fatalf("expected POSIX shell guidance in prompt, got %q", prompt)
+	}
+}
+
+// With the sandbox off the shell tools use the user's own shell, and the prompt
+// has to name the same one.
+func TestBuildSystemPromptNamesTheShellOfTheTools(t *testing.T) {
+	registry := tools.NewRegistry()
+	for _, tool := range tools.CoreShellToolsScoped(t.TempDir(), nil) {
+		registry.Register(tool)
+	}
+	tools.UseHostShell(registry)
+	prompt := buildSystemPrompt(Options{Cwd: t.TempDir(), Registry: registry})
+	if want := tools.ShellEnvironmentGuidance(registry); !strings.Contains(prompt, want) {
+		t.Fatalf("the prompt does not contain %q", want)
 	}
 }
 

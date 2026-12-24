@@ -244,7 +244,7 @@ func TestTheReferenceBoundarySurvivesTheResumeDigestWindow(t *testing.T) {
 	}
 
 	t.Run("short import after continuation", func(t *testing.T) {
-		store, result := importTurns(t, 4)
+		store, result := importTurns(t, 40)
 		native := func(n int) {
 			inputs := make([]sessions.AppendEventInput, 0, n)
 			for i := 0; i < n; i++ {
@@ -259,13 +259,14 @@ func TestTheReferenceBoundarySurvivesTheResumeDigestWindow(t *testing.T) {
 			}
 		}
 		// Enough native turns to push the boundary note out of the 80-event
-		// window while imported turns are still inside it.
+		// window while imported turns are still inside it. Events leave in steps
+		// of up to 20, so the import has to be longer than one step.
 		native(80 - (result.Events - 1))
 		got := prompt(t, store, result.Session.SessionID)
 		if !strings.Contains(got, label) {
 			t.Fatalf("boundary was lost while imported history was still in the window:\n%s", got)
 		}
-		if !strings.Contains(got, "turn 4") {
+		if !strings.Contains(got, "turn 40") {
 			t.Fatalf("imported history that should still be retained is gone:\n%s", got)
 		}
 		// And enough to push every imported turn out: then there is nothing

@@ -44,14 +44,18 @@ type LaunchBackgroundFunc func(binaryPath string, args []string, outputFile stri
 type BackgroundManagerFunc func() (*background.Manager, error)
 
 type Executor struct {
-	NewSessionID          NewSessionIDFunc
-	WritePromptFile       WritePromptFileFunc
-	PromptFileMaxSize     int
-	Load                  LoadFunc
-	RunChild              RunChildFunc
-	LaunchBackground      LaunchBackgroundFunc
-	BinaryPath            string
-	Paths                 Paths
+	NewSessionID      NewSessionIDFunc
+	WritePromptFile   WritePromptFileFunc
+	PromptFileMaxSize int
+	Load              LoadFunc
+	RunChild          RunChildFunc
+	LaunchBackground  LaunchBackgroundFunc
+	BinaryPath        string
+	LoadOptions       LoadOptions
+	// TrustRoot is the directory children check workspace trust against when it
+	// is not the workspace they run in, as in a --worktree run. Empty means the
+	// workspace itself.
+	TrustRoot             string
 	SessionStore          *sessions.Store
 	BackgroundManager     *background.Manager
 	BackgroundManagerFunc BackgroundManagerFunc
@@ -151,6 +155,11 @@ type BuildResumeArgsInput struct {
 	ParentModel           string
 	ParentReasoningEffort string
 	PermissionMode        string
+	// ParentSessionID is the session resuming the child. exec resumes a child
+	// session only for its recorded parent (sessions.PrepareExec), so without
+	// it every Task resume is refused as "not resumable".
+	ParentSessionID string
+	ParentToolUseID string
 }
 
 type BuildArgsResult struct {
@@ -204,7 +213,7 @@ type TaskRunOptions struct {
 // for a caller that omitted it.) The child's authority never exceeds the parent's.
 func specialistAutonomy(permissionMode string) string {
 	switch strings.TrimSpace(permissionMode) {
-	case string(permissionModeUnsafe):
+	case string(permissionModeFullAuto), string(permissionModeUnsafe):
 		return "high"
 	default:
 		return "low" // unset/unknown modes do NOT inherit unsafe autonomy
@@ -231,7 +240,7 @@ func memberAwareAutonomy(permissionMode string, member bool) string {
 // childPermissionModeFlag returns the --permission-mode value to pass a child
 // process, or "" when the child's tool set must be driven by --auto alone.
 // Only plan and spec-draft require the flag: resolveExecPermissionMode prefers
-// --permission-mode over --auto, so forwarding auto/ask/member/unsafe would
+// --permission-mode over --auto, so forwarding auto/ask/member/full-auto would
 // discard the member rung and widen headless ask children.
 func childPermissionModeFlag(permissionMode string) string {
 	switch strings.TrimSpace(permissionMode) {
@@ -242,10 +251,18 @@ func childPermissionModeFlag(permissionMode string) string {
 	}
 }
 
-// permissionModeUnsafe mirrors agent.PermissionModeUnsafe without importing the
-// agent package (which would create an import cycle): exec resolves "--auto high"
-// to this mode.
-const permissionModeUnsafe = "unsafe"
+// permissionModeFullAuto mirrors agent.PermissionModeFullAuto without importing
+// the agent package (which would create an import cycle): exec resolves
+// "--auto high" to this mode.
+//
+// permissionModeUnsafe is what that mode used to be called. Both are matched
+// because the value crosses this boundary as a raw string, so the deprecated Go
+// alias in the agent package does not apply to it. Recognizing only one spelling
+// silently drops a full-auto parent's specialists to read-only "low" autonomy.
+const (
+	permissionModeFullAuto = "full-auto"
+	permissionModeUnsafe   = "unsafe"
+)
 
 // readOnlySpecialistTools are the tools a "safe" specialist may hold — pure reads
 // plus planning. A specialist whose resolved tools are ALL in this set cannot
@@ -387,9 +404,7 @@ func (executor Executor) BuildArgs(input BuildArgsInput) (BuildArgsResult, error
 	} else {
 		args = append(args, "--session-title", name)
 	}
-	if cwd := strings.TrimSpace(input.Cwd); cwd != "" {
-		args = append(args, "--cwd", cwd)
-	}
+	args = executor.appendWorkspaceArgs(args, input.Cwd)
 	return BuildArgsResult{Args: args, SessionID: sessionID, PromptFile: promptFile}, nil
 }
 
@@ -440,10 +455,27 @@ func (executor Executor) BuildResumeArgs(input BuildResumeArgsInput) (BuildArgsR
 	}
 	args = append(args, "--enabled-tools", strings.Join(toolAllowlist, ","))
 	args = append(args, "--depth", strconv.Itoa(input.CurrentDepth+1), "--tag", sessionTagSpecialist)
-	if cwd := strings.TrimSpace(input.Cwd); cwd != "" {
+	if parentSessionID := strings.TrimSpace(input.ParentSessionID); parentSessionID != "" {
+		args = append(args, "--calling-session-id", parentSessionID)
+	}
+	if parentToolUseID := strings.TrimSpace(input.ParentToolUseID); parentToolUseID != "" {
+		args = append(args, "--calling-tool-use-id", parentToolUseID)
+	}
+	args = executor.appendWorkspaceArgs(args, input.Cwd)
+	return BuildArgsResult{Args: args, SessionID: sessionID, PromptFile: promptFile}, nil
+}
+
+// appendWorkspaceArgs names the directory a child runs in and, when they differ,
+// the directory its trust check applies to. The child does that check itself, so
+// this passes on where to look and not a verdict.
+func (executor Executor) appendWorkspaceArgs(args []string, cwd string) []string {
+	if cwd = strings.TrimSpace(cwd); cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
-	return BuildArgsResult{Args: args, SessionID: sessionID, PromptFile: promptFile}, nil
+	if executor.TrustRoot != "" {
+		args = append(args, "--trust-root", executor.TrustRoot)
+	}
+	return args
 }
 
 func (executor Executor) runFresh(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
@@ -488,19 +520,23 @@ func (executor Executor) freshManifest(params TaskParameters) (Manifest, error) 
 	return executor.loadManifest(params.Name)
 }
 
-func (executor Executor) runResume(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
+func (executor Executor) resumeManifest(params TaskParameters) (Manifest, error) {
 	session, err := executor.resumeSession(params.Resume)
 	if err != nil {
-		return ExecResult{}, err
+		return Manifest{}, err
 	}
 	specialistName := strings.TrimSpace(session.AgentName)
 	if specialistName == "" {
-		return ExecResult{}, fmt.Errorf("resume session %q does not identify a specialist", session.SessionID)
+		return Manifest{}, fmt.Errorf("resume session %q does not identify a specialist", session.SessionID)
 	}
 	if requestedName := strings.TrimSpace(params.Name); requestedName != "" && requestedName != specialistName {
-		return ExecResult{}, fmt.Errorf("resume session %q belongs to specialist %q, not %q", session.SessionID, specialistName, requestedName)
+		return Manifest{}, fmt.Errorf("resume session %q belongs to specialist %q, not %q", session.SessionID, specialistName, requestedName)
 	}
-	manifest, err := executor.loadManifest(specialistName)
+	return executor.loadManifest(specialistName)
+}
+
+func (executor Executor) runResume(ctx context.Context, params TaskParameters, options TaskRunOptions) (ExecResult, error) {
+	manifest, err := executor.resumeManifest(params)
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -513,6 +549,8 @@ func (executor Executor) runResume(ctx context.Context, params TaskParameters, o
 		ParentModel:           options.ParentModel,
 		ParentReasoningEffort: options.ParentReasoningEffort,
 		PermissionMode:        options.PermissionMode,
+		ParentSessionID:       options.ParentSessionID,
+		ParentToolUseID:       options.ToolCallID,
 	})
 	if err != nil {
 		return ExecResult{}, err
@@ -769,12 +807,17 @@ func (executor Executor) loadManifest(name string) (Manifest, error) {
 	if load == nil {
 		load = Load
 	}
-	result, err := load(LoadOptions{Paths: executor.Paths})
+	result, err := load(executor.LoadOptions)
 	if err != nil {
 		return Manifest{}, err
 	}
 	manifest, ok := Find(result, name)
 	if !ok {
+		for _, dropped := range result.Unavailable {
+			if dropped.Name == name {
+				return Manifest{}, fmt.Errorf("%s. Available: %s", dropped, availableSpecialistList(result))
+			}
+		}
 		// Corrective error: a model that invents a specialist name (e.g.
 		// "validator-runner", "file-writer") otherwise gets an opaque "not found"
 		// and keeps retrying made-up names. List the ACTUALLY-registered ones so it

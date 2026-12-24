@@ -42,6 +42,10 @@ type ProviderProfile struct {
 	Model           string            `json:"model,omitempty"`
 	ParseThinkTags  *bool             `json:"parseThinkTags,omitempty"`
 	Description     string            `json:"description,omitempty"`
+
+	// A project-defined profile has no user-approved binding to a saved
+	// login. Set only by the resolver, never read from configuration.
+	projectOnly bool
 }
 
 func HasProviderProfile(profile ProviderProfile) bool {
@@ -463,6 +467,9 @@ type ResolveOptions struct {
 	ProviderCommand   string
 	Env               map[string]string
 	Overrides         Overrides
+	// TrustProjectProviders permits the project to select or modify providers
+	// and set turn and swarm budgets. Callers must establish workspace trust first.
+	TrustProjectProviders bool
 	// ExcludeProject drops the project config layer (ProjectConfigPath) from MCP
 	// resolution when the workspace is untrusted, so a cloned repo's ./.zero/config.json
 	// cannot spawn stdio MCP servers. It is fail-closed: only a trusted workspace sets
@@ -471,6 +478,9 @@ type ResolveOptions struct {
 }
 
 type Overrides struct {
+	// WorktreeSource is the original launch directory for --worktree. Trust
+	// follows that directory even though the config is read from the worktree.
+	WorktreeSource      string
 	ActiveProvider      string
 	Providers           []ProviderProfile
 	Provider            ProviderProfile
@@ -522,6 +532,9 @@ type MCPServerConfig struct {
 	Auth     string            `json:"auth,omitempty"`
 	OAuth    *MCPOAuthConfig   `json:"oauth,omitempty"`
 	Disabled bool              `json:"disabled,omitempty"`
+	// ToolTimeoutSeconds is how long one tool call may take. 0 means the
+	// default of five minutes.
+	ToolTimeoutSeconds int `json:"toolTimeoutSeconds,omitempty"`
 	// ProjectConfigured marks servers touched by project config. It is runtime
 	// metadata, not persisted config.
 	ProjectConfigured bool `json:"-"`
@@ -740,6 +753,8 @@ func (server MCPServerConfig) MarshalJSON() ([]byte, error) {
 		Auth     string            `json:"auth,omitempty"`
 		OAuth    *MCPOAuthConfig   `json:"oauth,omitempty"`
 		Disabled *bool             `json:"disabled,omitempty"`
+
+		ToolTimeoutSeconds int `json:"toolTimeoutSeconds,omitempty"`
 	}
 	raw := rawServer{
 		Type:    server.Type,
@@ -750,6 +765,8 @@ func (server MCPServerConfig) MarshalJSON() ([]byte, error) {
 		Headers: server.Headers,
 		Auth:    server.Auth,
 		OAuth:   server.OAuth,
+
+		ToolTimeoutSeconds: server.ToolTimeoutSeconds,
 	}
 	if server.disabledSet || server.Disabled {
 		raw.Disabled = &server.Disabled
@@ -768,6 +785,8 @@ func (server *MCPServerConfig) UnmarshalJSON(data []byte) error {
 		Auth     string            `json:"auth"`
 		OAuth    *MCPOAuthConfig   `json:"oauth"`
 		Disabled *bool             `json:"disabled"`
+
+		ToolTimeoutSeconds int `json:"toolTimeoutSeconds"`
 	}
 
 	var raw rawServer
@@ -782,6 +801,7 @@ func (server *MCPServerConfig) UnmarshalJSON(data []byte) error {
 	server.Headers = raw.Headers
 	server.Auth = raw.Auth
 	server.OAuth = raw.OAuth
+	server.ToolTimeoutSeconds = raw.ToolTimeoutSeconds
 	server.Disabled = false
 	server.disabledSet = false
 	if raw.Disabled != nil {

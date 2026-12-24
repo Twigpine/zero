@@ -172,8 +172,8 @@ type Result struct {
 	// workspace-relative would be ambiguous there.
 	ChangedFiles []string
 	// FileDiffs carries exact, bounded before/after text for built-in file
-	// mutations. A missing entry means the client must fall back to ChangedFiles
-	// rather than inventing a partial diff.
+	// mutations, when RunOptions.FileDiffs asks for it. A missing entry means the
+	// client must fall back to ChangedFiles rather than inventing a partial diff.
 	FileDiffs []FileDiff
 	// ChangeSummaries contains bounded generated-tree changes. These are shown
 	// in session evidence and the Files panel but are never treated as files to
@@ -283,6 +283,12 @@ func IsBuiltInApplyPatch(tool Tool) bool {
 // stricter permission whenever it cannot prove the call is safe.
 type ArgsPermissioner interface {
 	PermissionForArgs(args map[string]any) Permission
+}
+
+// PermissionNoticeProvider lets a tool add context to an approval prompt without
+// changing the policy decision or its grant scope.
+type PermissionNoticeProvider interface {
+	PermissionNotice(args map[string]any) string
 }
 
 // PrePermissionRejecter lets a tool reject a call that cannot safely or validly

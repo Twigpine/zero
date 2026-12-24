@@ -120,6 +120,14 @@ var infoExitFlags = map[string]bool{
 	"--help":    true,
 }
 
+// stdinPrograms read a script, queries or remote commands from standard input
+// and exit at its end. They wait for a person only when nothing gives them input.
+var stdinPrograms = map[string]bool{
+	"python": true, "python3": true, "node": true, "ruby": true, "php": true,
+	"psql": true, "mysql": true, "sqlite3": true, "redis-cli": true,
+	"mongo": true, "mongosh": true, "ssh": true,
+}
+
 // interactiveSegments are multi-word interactive invocations. The detector
 // matches them as substrings (after normalizing whitespace) so flags like
 // `git rebase -i` or `tail -f` are caught even mid-pipeline.
@@ -156,6 +164,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 	}
 
 	normalized := normalizeWhitespace(command)
+	input := &commandInput{command: command, goos: goos}
 
 	// Multi-word interactive invocations (flags/subcommands) take priority so
 	// the more specific message wins. Match only at a real command boundary —
@@ -182,7 +191,8 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 
 	// Inspect each shell segment (split on &&, ||, ;, |) so an interactive
 	// program hidden behind an operator is still caught.
-	for _, segment := range splitShellSegments(normalized) {
+	segments, piped := splitPipedSegments(normalized)
+	for i, segment := range segments {
 		fields := strings.Fields(segment)
 		first := firstProgram(fields)
 		if first == "" {
@@ -207,6 +217,9 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 		if hasNonInteractiveFlag(first, fields) {
 			continue
 		}
+		if input.given(first, piped[i]) {
+			continue
+		}
 		suggestion := program.suggestion
 		if goos == "windows" && program.windowsSuggestion != "" {
 			suggestion = program.windowsSuggestion
@@ -229,7 +242,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 	// the parser cannot handle (Windows cmd.exe, obfuscation) yields no commands
 	// and falls through unchanged — the guard never hard-blocks on a parse error.
 	for _, fields := range astCommandFields(command) {
-		if result, ok := inspectCommandFields(fields, goos); ok {
+		if result, ok := inspectCommandFields(fields, goos, input); ok {
 			return result
 		}
 	}
@@ -243,7 +256,8 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 // non-interactive suppressions (hasNonInteractiveFlag covers REPL flags and
 // trailing-command clients like ssh). It mirrors the hand-written passes above
 // so an AST-extracted command is classified identically to a plainly-split one.
-func inspectCommandFields(fields []string, goos string) (InteractiveCommandResult, bool) {
+// input belongs to the command the fields come from.
+func inspectCommandFields(fields []string, goos string, input *commandInput) (InteractiveCommandResult, bool) {
 	body := strings.ToLower(commandBody(fields))
 	for _, seg := range interactiveSegments {
 		if body == seg.match || strings.HasPrefix(body, seg.match+" ") {
@@ -268,7 +282,7 @@ func inspectCommandFields(fields []string, goos string) (InteractiveCommandResul
 	if !ok || (program.windowsOnly && goos != "windows") {
 		return InteractiveCommandResult{}, false
 	}
-	if hasNonInteractiveFlag(first, fields) {
+	if hasNonInteractiveFlag(first, fields) || input.given(first, false) {
 		return InteractiveCommandResult{}, false
 	}
 	suggestion := program.suggestion
@@ -313,6 +327,11 @@ var wrapperValueOptionsByProg = map[string]map[string]bool{
 func wrapperConsumesValue(wrapper, option string) bool {
 	if strings.Contains(option, "=") {
 		return false
+	}
+	if wrapper == "exec" {
+		// The name for -a is the next word when -a ends the option, as in -cla.
+		letters, isName := strings.CutSuffix(option, "a")
+		return isName && strings.Trim(letters, "-cl") == ""
 	}
 	opts, ok := wrapperValueOptionsByProg[wrapper]
 	return ok && opts[option]
@@ -650,13 +669,24 @@ func programIndex(program string, fields []string) int {
 // Real, unquoted operators still split, so a genuinely interactive command behind
 // a separator is still caught (no new false negatives).
 func splitShellSegments(command string) []string {
+	segments, _ := splitPipedSegments(command)
+	return segments
+}
+
+// splitPipedSegments is splitShellSegments that also reports, for each segment,
+// whether it directly follows a single |.
+func splitPipedSegments(command string) ([]string, []bool) {
 	segments := make([]string, 0)
+	piped := make([]bool, 0)
+	afterPipe := false
 	var current strings.Builder
 	flush := func() {
 		if seg := strings.TrimSpace(current.String()); seg != "" {
 			segments = append(segments, seg)
+			piped = append(piped, afterPipe)
 		}
 		current.Reset()
+		afterPipe = false
 	}
 
 	inSingle := false
@@ -744,8 +774,16 @@ func splitShellSegments(command string) []string {
 		// also covers ||), and && — never a lone & (background).
 		if !inDouble {
 			switch {
-			case c == ';' || c == '|':
+			case c == ';':
 				flush()
+				continue
+			case c == '|':
+				flush()
+				if i+1 < len(runes) && runes[i+1] == '|' {
+					i++
+				} else {
+					afterPipe = true
+				}
 				continue
 			case c == '&' && i+1 < len(runes) && runes[i+1] == '&':
 				flush()
@@ -757,7 +795,7 @@ func splitShellSegments(command string) []string {
 		current.WriteRune(c)
 	}
 	flush()
-	return segments
+	return segments, piped
 }
 
 func normalizeWhitespace(value string) string {

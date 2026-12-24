@@ -83,6 +83,8 @@ func newServeRegistry(workspaceRoot string, scope tools.PathScope, allowUnsafeTo
 	for _, tool := range toolset {
 		registry.Register(tool)
 	}
+	// The MCP server runs commands without the sandbox.
+	tools.UseHostShell(registry)
 	return registry
 }
 

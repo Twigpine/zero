@@ -37,16 +37,17 @@ func StartServer(ctx context.Context, command []string, rootPath string) (*Serve
 	if err != nil {
 		return nil, err
 	}
-	// The server's stderr is diagnostic noise for our purposes; discard it so it
-	// can't block on a full pipe.
-	cmd.Stderr = io.Discard
+	// The server's stderr is diagnostic noise for our purposes; a nil cmd.Stderr
+	// sends it to the null device. With a writer here, Shutdown would also wait for
+	// the server's child processes, which outlive a kill when the command is only a
+	// wrapper script, such as the .cmd files of npm on Windows.
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 
 	server := &Server{cmd: cmd, client: NewClient(stdout, stdin), stdin: stdin}
 	if err := performInitialize(ctx, server.client, rootPath); err != nil {
-		_ = server.Shutdown(context.Background())
+		_ = server.Shutdown(ctx)
 		return nil, err
 	}
 	return server, nil

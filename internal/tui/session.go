@@ -409,6 +409,7 @@ func (m model) sessionPrompt(prompt string) string {
 		Mode:          sessions.ModeResume,
 		Session:       m.activeSession,
 		ContextEvents: append([]sessions.Event{}, m.sessionEvents...),
+		ContextWindow: m.modelContextWindow(m.modelName),
 	})
 	if m.activeSession.SessionKind == sessions.SessionKindSide {
 		return btwContextBoundary + "\n\n" + formatted
@@ -849,8 +850,10 @@ func sessionPickerLabel(when, title string) string {
 // not a disambiguator.
 func (m model) sessionPickerDetail(meta sessions.Metadata) string {
 	parts := make([]string, 0, 3)
-	if project := displayPath(m.cwd, meta.Cwd); project != "" {
-		parts = append(parts, project)
+	// An imported session keeps its real folder apart from the display-safe Cwd,
+	// so shorten the real one and make the result safe to show.
+	if project := displayPath(m.cwd, sessions.OperationalCwd(meta)); project != "" {
+		parts = append(parts, agentsessions.DisplayField(project))
 	}
 	if modelID := strings.TrimSpace(meta.ModelID); modelID != "" {
 		parts = append(parts, modelID)
@@ -1169,13 +1172,20 @@ func permissionEventFromPayload(payload map[string]any) agent.PermissionEvent {
 		DecisionAction:    agent.PermissionDecisionAction(payloadString(payload, "decisionAction")),
 		Permission:        payloadString(payload, "permission"),
 		PermissionGranted: payloadBool(payload, "permissionGranted"),
-		PermissionMode:    agent.PermissionMode(payloadString(payload, "permissionMode")),
-		Autonomy:          payloadString(payload, "autonomy"),
-		SideEffect:        payloadString(payload, "sideEffect"),
-		Reason:            payloadString(payload, "reason"),
-		Scope:             payloadString(payload, "scope"),
-		DecisionReason:    payloadString(payload, "decisionReason"),
-		GrantMatched:      payloadBool(payload, "grantMatched"),
+		// NORMALISED ON THE WAY IN, so the legacy "unsafe" spelling and the
+		// canonical "full-auto" are one value here. The only consumer is the
+		// render cache's fingerprint (render_cache.go), where two spellings of the
+		// same mode would otherwise look like a mode change and evict for nothing.
+		// An earlier note justified leaving this raw by saying the value also
+		// feeds transcript rendering; it does not — grepping every reader of
+		// PermissionMode in this package returns the fingerprint and nothing else.
+		PermissionMode: agent.NormalizePermissionMode(agent.PermissionMode(payloadString(payload, "permissionMode"))),
+		Autonomy:       payloadString(payload, "autonomy"),
+		SideEffect:     payloadString(payload, "sideEffect"),
+		Reason:         payloadString(payload, "reason"),
+		Scope:          payloadString(payload, "scope"),
+		DecisionReason: payloadString(payload, "decisionReason"),
+		GrantMatched:   payloadBool(payload, "grantMatched"),
 	}
 	if risk, ok := payloadMap(payload, "risk"); ok {
 		event.Risk = sandbox.Risk{

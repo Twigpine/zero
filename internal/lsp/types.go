@@ -8,8 +8,13 @@ package lsp
 import (
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
+
+// drivePaths reports whether a path can start with a drive letter. Elsewhere "c:"
+// is the name of a folder. A var so tests can cover both.
+var drivePaths = runtime.GOOS == "windows"
 
 // Position is a zero-based line/character offset in a document.
 type Position struct {
@@ -79,7 +84,8 @@ type PublishDiagnosticsParams struct {
 
 // PathToURI converts an absolute filesystem path to a file:// URI, handling the
 // Windows drive-letter form (C:\x -> file:///C:/x). It is the inverse of
-// URIToPath; the pair round-trips for any absolute path.
+// URIToPath; the pair round-trips for any absolute path, except that the drive
+// letter becomes upper case so that one file has one URI.
 func PathToURI(path string) string {
 	if path == "" {
 		return ""
@@ -87,8 +93,8 @@ func PathToURI(path string) string {
 	slashed := filepath.ToSlash(path)
 	// Windows absolute paths ("C:/x") need a leading slash so the drive becomes
 	// part of the URI path: /C:/x.
-	if len(slashed) >= 2 && slashed[1] == ':' {
-		slashed = "/" + slashed
+	if drivePaths && len(slashed) >= 2 && slashed[1] == ':' {
+		slashed = "/" + strings.ToUpper(slashed[:1]) + slashed[1:]
 	}
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
@@ -109,8 +115,19 @@ func URIToPath(uri string) string {
 	}
 	path := parsed.Path
 	// Strip the synthetic leading slash from a Windows drive path: /C:/x -> C:/x.
-	if len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+	if drivePaths && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
 		path = path[1:]
 	}
 	return filepath.FromSlash(path)
+}
+
+// normalizeURI spells a file:// URI the way PathToURI does. Servers may escape
+// other characters or write the drive letter in lower case, as in
+// file:///c%3A/x. A non-file URI is returned unchanged.
+func normalizeURI(uri string) string {
+	path := URIToPath(uri)
+	if path == uri {
+		return uri
+	}
+	return PathToURI(path)
 }

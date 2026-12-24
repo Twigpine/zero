@@ -773,12 +773,13 @@ func TestFormatExecPromptTruncatesConversationMessagesAfterFilteringNoise(t *tes
 		Payload:  json.RawMessage(`{"name":"bash","output":"trailing noisy tool result"}`),
 	})
 
-	contextEvents := promptContextEvents(events)
-	if len(contextEvents) != 80 {
-		t.Fatalf("expected prompt context to keep 80 events, got %d", len(contextEvents))
+	contextEvents, _ := promptContextEvents(events, promptContextBytes)
+	if len(contextEvents) > 80 {
+		t.Fatalf("expected prompt context to keep at most 80 events, got %d", len(contextEvents))
 	}
-	if contextEvents[0].Sequence != 6 || contextEvents[len(contextEvents)-1].Sequence != 85 {
-		t.Fatalf("expected prompt context to keep message sequences 6-85, got first=%d last=%d", contextEvents[0].Sequence, contextEvents[len(contextEvents)-1].Sequence)
+	// The oldest go 20 at a time.
+	if contextEvents[0].Sequence != 21 {
+		t.Fatalf("expected prompt context to start at message sequence 21, got %d", contextEvents[0].Sequence)
 	}
 
 	prompt := FormatExecPrompt("continue", PreparedExec{
@@ -790,7 +791,7 @@ func TestFormatExecPromptTruncatesConversationMessagesAfterFilteringNoise(t *tes
 	if got, want := strings.Count(prompt, "- #"), len(contextEvents); got != want {
 		t.Fatalf("expected prompt to contain %d context event lines, got %d in %q", want, got, prompt)
 	}
-	for _, want := range []string{"conversation message 006", "conversation message 085", "Current user request:", "continue"} {
+	for _, want := range []string{"[20 earlier events are left out", "conversation message 021", "conversation message 085", "Current user request:", "continue"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("expected prompt to contain %q, got %q", want, prompt)
 		}
@@ -801,6 +802,7 @@ func TestFormatExecPromptTruncatesConversationMessagesAfterFilteringNoise(t *tes
 		"conversation message 003",
 		"conversation message 004",
 		"conversation message 005",
+		"conversation message 020",
 		"noisy tool result",
 		"trailing noisy tool result",
 	} {

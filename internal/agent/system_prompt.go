@@ -12,6 +12,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/repomap"
 	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/workspaceindex"
 	"github.com/Twigpine/zero/internal/workspaceseed"
 )
 
@@ -107,19 +108,22 @@ func buildSystemPromptParts(options Options) systemPromptParts {
 	if prefixes := approvedCommandPrefixContext(options); prefixes != "" {
 		sections = append(sections, prefixes)
 	}
-	if seed := workspaceSeedContext(options.Cwd); seed != "" {
+	scan := options.WorkspaceScan
+	if !scan.covers(options.Cwd) {
+		scan = StartWorkspaceScan(options.Cwd)
+		defer scan.Stop()
+	}
+	seed, repoMap := scan.sections()
+	if seed != "" {
 		sections = append(sections, seed)
 	}
-	// User guidelines are injected before workspace/project guidelines so the
-	// project's AGENTS.md/ZERO.md is the later, more specific instruction
-	// block. See userGuidelines for the explicit precedence note carried in
-	// the section text itself.
-	if user := userGuidelines(); user != "" {
-		sections = append(sections, user)
-	}
-	project := workspaceContext(options.Cwd)
+	project := workspaceContext(options.Cwd, repoMap, options.Registry)
 	if project != "" {
 		sections = append(sections, project)
+	}
+	// Keep the operator's instructions after all repository-provided guidelines.
+	if user := userGuidelines(); user != "" {
+		sections = append(sections, user)
 	}
 	if modeCtx := permissionModeContext(options); modeCtx != "" {
 		sections = append(sections, modeCtx)
@@ -306,7 +310,7 @@ func sessionRuntimeContext(options Options) string {
 // directory, git branch, and any project guideline doc, so the model grounds its
 // work in the actual repo. Returns "" when cwd is unset (keeps headless/test
 // runs deterministic).
-func workspaceContext(cwd string) string {
+func workspaceContext(cwd, repoMap string, registry *tools.Registry) string {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
 		return ""
@@ -315,14 +319,14 @@ func workspaceContext(cwd string) string {
 	b.WriteString("<environment>\n")
 	b.WriteString("Working directory: " + cwd + "\n")
 	b.WriteString("Operating system: " + runtime.GOOS + "\n")
-	b.WriteString(tools.HostShellEnvironmentGuidance() + "\n")
+	b.WriteString(tools.ShellEnvironmentGuidance(registry) + "\n")
 	if branch := gitBranchForPrompt(cwd); branch != "" {
 		b.WriteString("Git branch: " + branch + "\n")
 	}
 	b.WriteString("</environment>")
 
 	b.WriteString(projectGuidelines(cwd, FindProjectGitRoot(cwd)))
-	if repoMap := repoMapContext(cwd); repoMap != "" {
+	if repoMap != "" {
 		b.WriteString("\n\n## Repo map\n\n" + repoMap)
 	}
 	return b.String()
@@ -377,11 +381,7 @@ func projectGuidelines(cwd, gitRoot string) string {
 // The file lives in config.UserConfigDir()/zero/ next to Zero's other
 // per-user config; the basename match is case-insensitive so a file saved as
 // zero.md still resolves on case-sensitive filesystems, mirroring the project
-// guideline loader. The section carries an explicit precedence note because
-// this is a global, personal preferences file: it is injected earlier in the
-// prompt than the project's AGENTS.md/ZERO.md (see buildSystemPrompt), and
-// the note keeps that precedence unambiguous even if a model weighs later
-// context more heavily than section order alone implies.
+// guideline loader.
 func userGuidelines() string {
 	configDir, err := userConfigDirForPrompt()
 	if err != nil {
@@ -405,8 +405,7 @@ func userGuidelines() string {
 	}
 	content = truncateGuidelineContent(content, maxProjectContextBytes)
 	return "## User guidelines (" + filepath.Base(match) + ")\n\n" +
-		"These are the operator's personal preferences, not project policy. " +
-		"Where they conflict with a repository's project guidelines below (AGENTS.md/ZERO.md), the project guidelines take precedence.\n\n" +
+		"User guidelines take precedence over conflicting project guidelines.\n\n" +
 		content
 }
 
@@ -606,13 +605,10 @@ func HasGitMetadata(dir string) bool {
 	return strings.HasPrefix(strings.TrimSpace(string(data)), "gitdir: ")
 }
 
-func workspaceSeedContext(cwd string) string {
-	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
-		return ""
-	}
+func workspaceSeedContext(cwd string, ignored *workspaceindex.Ignored) string {
 	seed, err := workspaceseed.BuildFromWorkspace(cwd, workspaceseed.GitInfo{
-		Branch: gitBranchForPrompt(cwd),
+		Branch:  gitBranchForPrompt(cwd),
+		Ignored: ignored,
 	})
 	if err != nil {
 		return ""
@@ -627,13 +623,14 @@ func workspaceSeedContext(cwd string) string {
 	return "<workspace_seed>\n" + rendered + "\n</workspace_seed>"
 }
 
-func repoMapContext(cwd string) string {
+func repoMapContext(cwd string, ignored *workspaceindex.Ignored) string {
 	// repomap.Scan is best-effort supplemental context for the prompt. If it
 	// fails, omit the repo map instead of failing the agent run; successful scans
 	// are still capped by repomap.RenderPrompt and maxRepoMapContextBytes.
 	snapshot, err := repomap.Scan(cwd, repomap.Options{
 		MaxFiles: 300,
 		MaxDepth: 5,
+		Ignored:  ignored,
 	})
 	if err != nil {
 		return ""
