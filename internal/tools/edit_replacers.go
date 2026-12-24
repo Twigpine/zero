@@ -327,14 +327,10 @@ func fitReplacement(content, span, find, replacement string) (fitted string, del
 		// The span has all the line breaks of find, so they are deleted with it.
 		return adaptReplacementToSpan(span, find, replacement), false
 	}
-	start := strings.Index(content, span)
-	if after == "" && start+len(span) == len(content) && !strings.HasSuffix(content, "\n") {
-		// The file ends here without a line break, so none stays behind the span.
-		find = strings.TrimSuffix(strings.TrimSuffix(find, "\n"), "\r")
-	}
 	deletesLines = replacement == "" && spanLeavesLineBreak(span, find)
 
 	indent := ""
+	start := strings.Index(content, span)
 	inFront := content[strings.LastIndexByte(content[:start], '\n')+1 : start]
 	if old := firstIndent(find); inFront != "" && old != "" && firstIndent(span) == "" {
 		indent = old
@@ -382,6 +378,21 @@ func extraBlankLine(content, span, find string) (before, after string) {
 // part of the span, so that it stays in the file after the replacement.
 func spanLeavesLineBreak(span, find string) bool {
 	return strings.Count(trailingBlank(span), "\n") < strings.Count(trailingBlank(find), "\n")
+}
+
+// missingLineBreak returns what has to be added at the end of the file. The last
+// line break of replacement is dropped when the one of find stays behind the span,
+// but none does if the file ends there without one.
+func missingLineBreak(content, span, find, replacement string) string {
+	if !spanLeavesLineBreak(span, find) || !strings.HasSuffix(content, span) || strings.HasSuffix(content, "\n") {
+		return ""
+	}
+	for _, lineBreak := range []string{"\r\n", "\n"} {
+		if strings.HasSuffix(replacement, lineBreak) {
+			return lineBreak
+		}
+	}
+	return ""
 }
 
 // spanWithLineBreak returns the span together with the line break behind it. ok

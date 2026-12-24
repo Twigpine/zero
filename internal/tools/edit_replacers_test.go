@@ -389,6 +389,8 @@ func TestEditReplacementTakesTheShapeOfTheFile(t *testing.T) {
 			want: "f() {\r\n\tb()\r\n\tc()\r\n"},
 		{name: "file without a line break at the end, span with the blank line in front of it", file: "x\n\na  = 1\nb", old: "a = 1\nb\n", new: "A\nB\n",
 			want: "x\n\nA\nB\n"},
+		{name: "file without a line break at the end, replace_all", file: "a  \nb\na  ", old: "a\n", new: "A\n", all: true,
+			want: "A\nb\nA\n"},
 		{name: "file without a line break at the end, new_string without one", file: "x\na", old: "a\n", new: "A",
 			want: "x\nA"},
 

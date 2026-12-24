@@ -120,7 +120,7 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	// indentation drift, escape normalization) to locate the span the model
 	// intended. These transformations must preserve non-whitespace content; a
 	// merely similar interior is not safe to replace.
-	deletesLines := false
+	deletesLines, lineBreakAtEnd := false, ""
 	if occurrences == 0 {
 		findOld, findNew := oldString, newString
 		if strings.Contains(content, "\r\n") && !strings.Contains(findOld, "\r\n") {
@@ -140,6 +140,7 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 			// indentation; re-shape it to the span actually being replaced so a
 			// tolerant match never strips indentation or a trailing CR.
 			newString, deletesLines = fitReplacement(content, search, findOld, findNew)
+			lineBreakAtEnd = missingLineBreak(content, search, findOld, findNew)
 			occurrences = strings.Count(content, search)
 		case errors.Is(ferr, errEditFuzzyAmbiguous):
 			return errorResult("Error: old_string matches multiple locations in " + relativePath + " even after fuzzy matching. Provide more surrounding context to make the match unique, or pass replace_all: true.")
@@ -174,10 +175,12 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 		updated = strings.ReplaceAll(content, oldString, newString)
 		replacedCount = occurrences
 	}
+	updated += lineBreakAtEnd
 	if updated == content {
 		return okResult("No changes: new_string is identical to old_string.")
 	}
 	editedSpans := replacementByteSpans(content, oldString, newString, replaceAll)
+	editedSpans[len(editedSpans)-1].end += len(lineBreakAtEnd)
 	if err := recheckScopedWriteTarget(tool.workspaceRoot, tool.scope, requestedPath); err != nil {
 		return errorResult("Error writing " + relativePath + ": " + err.Error())
 	}
