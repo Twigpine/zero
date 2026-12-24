@@ -140,7 +140,9 @@ func (reader *messageReader) skip(trimmed string) bool {
 }
 
 // holdsMessage reports whether a line of valid JSON is a message, or an array
-// with one in it. Some servers leave out "jsonrpc" in their answers.
+// with one in it. Some servers leave out "jsonrpc" in their answers. A request has
+// a method, an answer has a result or an error. A line with both is a log, such as
+// {"level":"error","method":"GET","error":"timeout"}.
 func holdsMessage(line string) bool {
 	decoder := json.NewDecoder(strings.NewReader(line))
 	if line[0] == '[' {
@@ -150,7 +152,8 @@ func holdsMessage(line string) bool {
 		var fields struct{ JSONRPC, Method, ID, Result, Error json.RawMessage }
 		// The only possible error is an element that is no object.
 		_ = decoder.Decode(&fields)
-		if fields.JSONRPC != nil || fields.Method != nil || fields.ID != nil && (fields.Result != nil || fields.Error != nil) {
+		answer := fields.Result != nil || fields.Error != nil
+		if fields.JSONRPC != nil || fields.Method != nil && !answer || fields.Method == nil && fields.ID != nil && answer {
 			return true
 		}
 	}
@@ -158,14 +161,14 @@ func holdsMessage(line string) bool {
 }
 
 // brokenMessage reports whether a line that is not valid JSON was meant as a
-// message, or as an array that starts with one. It looks for the names of
-// holdsMessage, except "method", because no call waits for such a message.
+// message, or as an array that starts with one. It goes by the same names as
+// holdsMessage, but no call waits for a request, so only an answer counts.
 func brokenMessage(line string) bool {
 	if !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(line, "[")), "{") {
 		return false
 	}
 	has := func(name string) bool { return strings.Contains(line, `"`+name+`"`) }
-	return has("jsonrpc") || has("id") && (has("result") || has("error"))
+	return has("jsonrpc") || has("id") && !has("method") && (has("result") || has("error"))
 }
 
 // headerValue returns the value of a header line with this name.
