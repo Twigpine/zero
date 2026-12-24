@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 type editFileTool struct {
@@ -139,7 +140,11 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	}
 
 	if occurrences == 0 {
-		return errorResult("Error: Could not find the exact string to replace in " + relativePath + ". The old_string must match the file byte-for-byte.")
+		message := "Error: Could not find the exact string to replace in " + relativePath + ". The old_string must match the file byte-for-byte."
+		if strings.Contains(oldString, "\uFFFD") && !utf8.Valid(contentBytes) {
+			message += " " + notUTF8Note
+		}
+		return errorResult(message)
 	}
 	if !replaceAll && occurrences > 1 {
 		return errorResult(fmt.Sprintf("Error: old_string matches %d locations in %s. Either make old_string more specific, or pass replace_all: true to replace every occurrence.", occurrences, relativePath))
