@@ -489,11 +489,11 @@ func planStructuredPatch(root *os.Root, operations []structuredPatchOperation, t
 				}
 			}
 			if operation.kind == structuredPatchUpdate || operation.kind == structuredPatchCopy {
-				updated, err := applyStructuredPatchUpdate(change.before, from.relative, operation.chunks)
+				updated, err := applyStructuredPatchUpdate(change.before, from.relative, operation.chunks, operation.eofNewline)
 				if err != nil {
 					return nil, err
 				}
-				change.after = applyEOFNewline(updated, operation.eofNewline)
+				change.after = updated
 				if operation.kind == structuredPatchCopy && from.absolute == to.absolute {
 					return nil, fmt.Errorf("cannot copy %s onto itself", from.relative)
 				}
@@ -526,13 +526,17 @@ func resolveStructuredPatchTarget(root, path string) (structuredPatchTarget, err
 	return structuredPatchTarget{requested: path, absolute: absolute, relative: relative}, nil
 }
 
-func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchChunk) (string, error) {
+func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchChunk, eofNewline eofNewlineMode) (string, error) {
 	lineEnding := structuredPatchLineEnding(content)
 	if lineEnding == "\r\n" {
 		content = strings.ReplaceAll(content, "\r\n", "\n")
 	}
 	lines := strings.Split(content, "\n")
 	trailingNewline := content != "" && len(lines) > 0 && lines[len(lines)-1] == ""
+	if content == "" && len(chunks) > 0 && chunks[0].hasHint {
+		// A unified diff says so when its last line has no line ending.
+		trailingNewline = true
+	}
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
@@ -608,6 +612,14 @@ func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchCh
 	if len(lines) == 0 {
 		return "", nil
 	}
+	// Decided from the lines and not from the joined text: that also ends with a
+	// line ending when the last line is empty.
+	switch eofNewline {
+	case eofNewlinePresent:
+		trailingNewline = true
+	case eofNewlineAbsent:
+		trailingNewline = false
+	}
 	updated := strings.Join(lines, lineEnding)
 	if trailingNewline {
 		updated += lineEnding
@@ -656,21 +668,6 @@ func sequenceMatchesAt(lines, wanted []string, start int) bool {
 		}
 	}
 	return true
-}
-
-// applyEOFNewline forces or strips a single trailing line ending when a
-// unified diff's end-of-file marker asked for it.
-func applyEOFNewline(content string, mode eofNewlineMode) string {
-	switch mode {
-	case eofNewlinePresent:
-		if content != "" && !strings.HasSuffix(content, "\n") {
-			return content + structuredPatchLineEnding(content)
-		}
-	case eofNewlineAbsent:
-		content = strings.TrimSuffix(content, "\n")
-		content = strings.TrimSuffix(content, "\r")
-	}
-	return content
 }
 
 func structuredPatchReplacement(chunk structuredPatchChunk, source []string, start int) ([]string, error) {
