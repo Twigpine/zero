@@ -137,6 +137,12 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 		if info.IsDir() {
 			continue
 		}
+		// Reading a named pipe would wait until something writes to it.
+		if info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice) != 0 {
+			entry.Skipped = true
+			files = append(files, entry)
+			continue
+		}
 		// Compare sizes as int64 so a file larger than the cap is never silently
 		// truncated past the cap via an int overflow on a 32-bit platform.
 		if info.Size() > capBytes {

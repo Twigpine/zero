@@ -278,15 +278,12 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 			return nil
 		}
 		// The scan skips a file it cannot open. For the one file that was asked for
-		// that would read as "No matches found.". A pipe is left alone, because
-		// opening it here would take the data away from the scan.
-		if info.Mode().IsRegular() {
-			handle, err := os.Open(resolved)
-			if err != nil {
-				return err
-			}
-			_ = handle.Close()
+		// that would read as "No matches found.".
+		handle, err := openFile(resolved)
+		if err != nil {
+			return err
 		}
+		_ = handle.Close()
 		// A single explicit file is matched by its base name so a pattern like
 		// "*.go" applies regardless of how deep the file sits under the workspace.
 		if globMatcher == nil || globMatcher.MatchString(filepath.Base(target)) {
@@ -512,7 +509,7 @@ func openGrepFile(folders *grepFolders, resolvedRoot string, file string) (handl
 	}
 	// Read the symlink-RESOLVED path that confineGrepFile validated, not the
 	// raw candidate, so a symlink swapped in after the check can't escape.
-	handle, err := os.Open(resolvedPath)
+	handle, err := openFile(resolvedPath)
 	if err != nil {
 		return nil, "", "", false
 	}
