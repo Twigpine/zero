@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -259,6 +260,41 @@ func modelDeps(t *testing.T, model answeringModel) Deps {
 
 const closingRequest = "You have reached the tool-turn limit"
 
+// sendOnce sends one message in a new session. It returns the stop reason and all
+// the text the editor got for it.
+func sendOnce(t *testing.T, answer func(asked string) []zeroruntime.StreamEvent) (string, string) {
+	t.Helper()
+	const last = "[last message]"
+	deps := modelDeps(t, answeringModel{func(_ context.Context, asked string) []zeroruntime.StreamEvent {
+		if strings.HasSuffix(asked, last) {
+			return modelSays(last, "")
+		}
+		return slices.Clone(answer(asked))
+	}})
+	deps.ContextWindow = func(context.Context, config.ProviderProfile) int { return 200_000 }
+	h := newHarness(t, deps)
+	defer h.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var session NewSessionResult
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: t.TempDir()}, &session); err != nil {
+		t.Fatal(err)
+	}
+	prompt := func(text string) string {
+		t.Helper()
+		var result PromptResult
+		if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{SessionID: session.SessionID, Prompt: []ContentBlock{TextBlock(text)}}, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.StopReason
+	}
+	reason := prompt("go")
+	// The second message shows that nothing else came for the first.
+	prompt(last)
+	shown := drainTextUntil(t, h.updates, func(text string) bool { return strings.HasSuffix(text, last) })
+	return reason, strings.TrimSuffix(shown, last)
+}
+
 // The editor learns why a run ended. When the run did not end by itself, it also
 // gets a sentence about it, and it gets an answer it already has only once.
 func TestACPReportsWhyTheRunEnded(t *testing.T) {
@@ -282,39 +318,53 @@ func TestACPReportsWhyTheRunEnded(t *testing.T) {
 		{"no output", nil, nil, StopEndTurn, "\n\nAgent stopped after 3 turns with no output (no visible text and no tool calls) to avoid consuming tokens without making progress."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const last = "[last message]"
-			h := newHarness(t, modelDeps(t, answeringModel{func(_ context.Context, asked string) []zeroruntime.StreamEvent {
-				switch {
-				case strings.HasSuffix(asked, last):
-					return modelSays(last, "")
-				case strings.HasPrefix(asked, closingRequest):
-					return slices.Clone(tc.closing)
+			reason, shown := sendOnce(t, func(asked string) []zeroruntime.StreamEvent {
+				if strings.HasPrefix(asked, closingRequest) {
+					return tc.closing
 				}
-				return slices.Clone(tc.working)
-			}}))
-			defer h.stop()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			var session NewSessionResult
-			if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: t.TempDir()}, &session); err != nil {
-				t.Fatal(err)
+				return tc.working
+			})
+			if reason != tc.wantReason {
+				t.Errorf("stop reason %q, want %q", reason, tc.wantReason)
 			}
-			prompt := func(text string) string {
-				t.Helper()
-				var result PromptResult
-				if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{SessionID: session.SessionID, Prompt: []ContentBlock{TextBlock(text)}}, &result); err != nil {
-					t.Fatal(err)
+			if shown != tc.wantText {
+				t.Errorf("the editor shows %q, want %q", shown, tc.wantText)
+			}
+		})
+	}
+}
+
+// When a conversation turns out to be too long in the middle of the answer, it is
+// shortened and the model answers again. The editor only gets what is new.
+func TestACPShowsAnAnswerThatWasAskedForAgain(t *testing.T) {
+	for _, tc := range []struct{ name, first, second, want string }{
+		{"same start", "Summary: ", "Summary: fixed", "Summary: fixed"},
+		{"same answer", "Summary: fixed", "Summary: fixed", "Summary: fixed"},
+		{"other words", "Summary: ", "All fixed", "Summary: \n\nAll fixed"},
+		{"nothing at first", "", "All fixed", "\n\nAll fixed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			reason, shown := sendOnce(t, func(string) []zeroruntime.StreamEvent {
+				switch requests++; requests {
+				case 1, 2, 3, 4, 5:
+					call := modelCalls("update_plan", fmt.Sprintf(`{"plan":[{"content":"step %d %s","status":"pending"}]}`, requests, strings.Repeat("look around ", 200)))
+					return append(modelSays("Looking. ", ""), call...)
+				case 6:
+					return []zeroruntime.StreamEvent{
+						{Type: zeroruntime.StreamEventText, Content: tc.first},
+						{Type: zeroruntime.StreamEventError, Error: "maximum context length exceeded"},
+					}
+				case 7:
+					return modelSays("notes about the conversation", "")
 				}
-				return result.StopReason
+				return modelSays(tc.second, "")
+			})
+			if requests != 8 {
+				t.Fatalf("the model got %d requests, want 5 steps, the answer, the summary and the answer again", requests)
 			}
-			if got := prompt("go"); got != tc.wantReason {
-				t.Errorf("stop reason %q, want %q", got, tc.wantReason)
-			}
-			// The second message shows that nothing else came for the first.
-			prompt(last)
-			got := drainTextUntil(t, h.updates, func(text string) bool { return strings.HasSuffix(text, last) })
-			if got = strings.TrimSuffix(got, last); got != tc.wantText {
-				t.Errorf("the editor shows %q, want %q", got, tc.wantText)
+			if want := strings.Repeat("Looking. ", 5) + tc.want; reason != StopEndTurn || shown != want {
+				t.Errorf("stop reason %q, the editor shows %q, want %q", reason, shown, want)
 			}
 		})
 	}

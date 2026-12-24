@@ -587,6 +587,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 
 	window := a.contextWindow(ctx, sess, resolved.Provider)
 	var shown strings.Builder // the answer text the client got
+	sinceTool := 0            // where the text after the last tool call starts in shown
 	started := false          // the model answered: some text, some reasoning or a tool call
 	opts := agent.Options{
 		ContextWindow:  window,
@@ -626,6 +627,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		},
 		OnToolCall: func(call agent.ToolCall) {
 			started = true
+			sinceTool = shown.Len()
 			queue(toolCallEvent(call))
 			note.toolCall(call)
 		},
@@ -674,10 +676,16 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		sess.window = 0
 		return "", RPCError(codeInternalError, stopErr.Error())
 	}
-	// When a run is stopped, the loop writes the final answer itself instead of
-	// streaming one, so the client did not get it yet.
+	// The client did not get a final answer that the loop wrote itself because it
+	// stopped the run, or one that was asked for again after the first stream broke
+	// off. The start of the second one can be on the screen already.
 	if !strings.HasSuffix(shown.String(), result.FinalAnswer) {
-		note.text("\n\n" + result.FinalAnswer)
+		start := shown.String()[sinceTool:]
+		if rest, ok := strings.CutPrefix(result.FinalAnswer, start); ok && start != "" {
+			note.text(rest)
+		} else {
+			note.text("\n\n" + result.FinalAnswer)
+		}
 	}
 	if reason == StopMaxTurnRequests {
 		note.text(fmt.Sprintf("\n\n[zero warning] Stopped at the limit of %d turns for one message (maxTurns in the config). "+
