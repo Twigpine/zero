@@ -61,7 +61,7 @@ func TestDeleteLeavesASessionThatOthersWereCreatedFrom(t *testing.T) {
 	createFinishedSession(t, root, "parent", pruneNow, "")
 	createFinishedSession(t, root, "fork", pruneNow, "parent")
 	for _, dryRun := range []bool{true, false} {
-		if report := mustDelete(t, pruneStore(root), "parent", dryRun); report.Deleted || report.Refused != DeleteRefusedChildren {
+		if report := mustDelete(t, pruneStore(root), "parent", dryRun); report.Deleted || report.Refused != DeleteRefusedChildren || strings.Join(report.Children, " ") != "fork" {
 			t.Fatalf("dry run %v: %+v, want it refused for its fork", dryRun, report)
 		}
 	}
@@ -129,5 +129,61 @@ func TestDeleteChecksAgainUnderTheLocks(t *testing.T) {
 	}
 	if report := mustDelete(t, pruneStore(root), "two", false); report.Deleted || report.Refused != DeleteRefusedNotFound {
 		t.Fatalf("a session that another process removed first: %+v", report)
+	}
+}
+
+// A session whose metadata cannot be read may be a fork of the one to delete.
+func TestDeleteStopsWhenItCannotReadWhatMayBeAChild(t *testing.T) {
+	root := t.TempDir()
+	createFinishedSession(t, root, "parent", pruneNow, "")
+	createFinishedSession(t, root, "fork", pruneNow, "parent")
+	path := pruneStore(root).metadataPath("fork")
+	whole, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, whole[:len(whole)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		report, err := pruneStore(root).Delete("parent", dryRun)
+		if err == nil || !strings.Contains(err.Error(), "fork") || report.Deleted {
+			t.Fatalf("dry run %v: %+v, %v, want an error that names fork", dryRun, report, err)
+		}
+	}
+	if err := os.WriteFile(path, whole, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pruneStore(root).Lineage("fork"); err != nil {
+		t.Fatalf("lineage once the fork is readable again: %v", err)
+	}
+	// A folder with no metadata at all is not a session, and is in nobody's way.
+	if err := os.Mkdir(filepath.Join(root, "empty"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"fork", "parent"} {
+		if report := mustDelete(t, pruneStore(root), id, false); !report.Deleted {
+			t.Fatalf("%s: %+v", id, report)
+		}
+	}
+}
+
+// List does not show a link in the session folder, so Delete does not follow one.
+func TestDeleteDoesNotFollowALinkedFolder(t *testing.T) {
+	root, elsewhere := t.TempDir(), t.TempDir()
+	createFinishedSession(t, elsewhere, "real", pruneNow, "")
+	if err := os.Symlink(filepath.Join(elsewhere, "real"), filepath.Join(root, "alias")); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	before, err := os.ReadDir(filepath.Join(elsewhere, "real"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report := mustDelete(t, pruneStore(root), "alias", false); report.Deleted || report.Refused != DeleteRefusedNotFound {
+		t.Errorf("report = %+v, want not found", report)
+	}
+	after, err := os.ReadDir(filepath.Join(elsewhere, "real"))
+	if err != nil || len(after) != len(before) {
+		t.Errorf("the linked folder had %v and now has %v, %v", before, after, err)
 	}
 }

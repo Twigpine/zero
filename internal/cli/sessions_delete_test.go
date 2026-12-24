@@ -35,7 +35,7 @@ func TestSessionsDeleteSaysWhyItRefuses(t *testing.T) {
 		code                 int
 	}{
 		{"fork", "open", "is open in a Zero process", exitCrash},
-		{"old-session", "has_children", "zero sessions children old-session", exitCrash},
+		{"old-session", "has_children", "delete those first: fork", exitCrash},
 		{"missing", "not_found", "Zero session missing not found", exitUsage},
 	} {
 		code, stdout, stderr := runPruneCLI(t, deps, "delete", test.id)

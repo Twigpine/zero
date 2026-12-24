@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sessions"
@@ -31,7 +32,7 @@ func runSessionsDelete(store *sessions.Store, sessionID string, options sessionC
 	case sessions.DeleteRefusedOpen:
 		return writeAppError(stderr, fmt.Sprintf("session %s is open in a Zero process; close it there and try again", id), exitCrash)
 	case sessions.DeleteRefusedChildren:
-		return writeAppError(stderr, fmt.Sprintf("other sessions were created from session %s; delete those first (zero sessions children %s)", id, id), exitCrash)
+		return writeAppError(stderr, fmt.Sprintf("other sessions were created from session %s; delete those first: %s", id, redact(strings.Join(report.Children, ", "))), exitCrash)
 	default:
 		return writeAppError(stderr, fmt.Sprintf("session %s was not deleted: %s", id, report.Refused), exitCrash)
 	}
