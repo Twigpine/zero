@@ -175,12 +175,14 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 		updated = strings.ReplaceAll(content, oldString, newString)
 		replacedCount = occurrences
 	}
-	updated += lineBreakAtEnd
+	editedSpans := replacementByteSpans(content, oldString, newString, replaceAll)
+	if last := &editedSpans[len(editedSpans)-1]; last.end == len(updated) {
+		updated += lineBreakAtEnd
+		last.end = len(updated)
+	}
 	if updated == content {
 		return okResult("No changes: new_string is identical to old_string.")
 	}
-	editedSpans := replacementByteSpans(content, oldString, newString, replaceAll)
-	editedSpans[len(editedSpans)-1].end += len(lineBreakAtEnd)
 	if err := recheckScopedWriteTarget(tool.workspaceRoot, tool.scope, requestedPath); err != nil {
 		return errorResult("Error writing " + relativePath + ": " + err.Error())
 	}

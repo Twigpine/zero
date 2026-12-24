@@ -391,6 +391,10 @@ func TestEditReplacementTakesTheShapeOfTheFile(t *testing.T) {
 			want: "x\n\nA\nB\n"},
 		{name: "file without a line break at the end, replace_all", file: "a  \nb\na  ", old: "a\n", new: "A\n", all: true,
 			want: "A\nb\nA\n"},
+		{name: "file without a line break at the end, match in front of its last line", file: "a  \nb", old: "a\n", new: "A\n",
+			want: "A\nb"},
+		{name: "file without a line break at the end, overlapping matches, replace_all", file: "a a a", old: "a  a\n", new: "A\n", all: true,
+			want: "A a"},
 		{name: "file without a line break at the end, new_string without one", file: "x\na", old: "a\n", new: "A",
 			want: "x\nA"},
 

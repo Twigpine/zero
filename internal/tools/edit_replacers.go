@@ -380,11 +380,11 @@ func spanLeavesLineBreak(span, find string) bool {
 	return strings.Count(trailingBlank(span), "\n") < strings.Count(trailingBlank(find), "\n")
 }
 
-// missingLineBreak returns what has to be added at the end of the file. The last
-// line break of replacement is dropped when the one of find stays behind the span,
-// but none does if the file ends there without one.
+// missingLineBreak returns what has to be added at the end of the file if the
+// last replacement ends there. The last line break of replacement is dropped when
+// the one of find stays behind the span, but such a file may not have one there.
 func missingLineBreak(content, span, find, replacement string) string {
-	if !spanLeavesLineBreak(span, find) || !strings.HasSuffix(content, span) || strings.HasSuffix(content, "\n") {
+	if !spanLeavesLineBreak(span, find) || strings.HasSuffix(content, "\n") {
 		return ""
 	}
 	for _, lineBreak := range []string{"\r\n", "\n"} {
