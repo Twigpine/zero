@@ -54,6 +54,9 @@ type Options struct {
 type Policy struct {
 	Model          string
 	PermissionMode string
+	// DisabledTools are the tools the orchestrator's run was told to hide.
+	// Members do not get them either.
+	DisabledTools []string
 }
 
 // Swarm is the façade the swarm tools call. It owns the agent roster, the task
@@ -576,6 +579,7 @@ func (s *Swarm) buildSpec(pol Policy, memberID, taskID, team string, def Definit
 		Cwd:            cwd,
 		Model:          resolveModel(pol, def),
 		PermissionMode: resolvePermissionMode(pol, def),
+		DisabledTools:  pol.DisabledTools,
 		SystemPrompt:   prompt,
 	}
 }
