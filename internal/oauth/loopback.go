@@ -82,6 +82,13 @@ func (l *LoopbackListener) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code, err := parseCallback(r.URL.Query(), l.state)
+	if errors.Is(err, ErrStateMismatch) {
+		// Not an answer to this login: any page in the browser can send one. Keep
+		// waiting for the real callback.
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, "This request does not belong to the login that is waiting. You may close this window.")
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, "Authorization failed. You may close this window.")

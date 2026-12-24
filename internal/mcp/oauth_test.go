@@ -635,6 +635,14 @@ func TestFullFlowUsesProtectedResourceDiscovery(t *testing.T) {
 		state := parsed.Query().Get("state")
 		redirect := parsed.Query().Get("redirect_uri")
 		go func() {
+			// Any page in the browser can send a request here. One with a wrong
+			// state must not end the login.
+			if response, requestErr := http.Get(redirect + "?code=other&state=WRONG"); requestErr == nil {
+				if response.StatusCode != http.StatusBadRequest {
+					t.Errorf("callback with a wrong state: status %d, want 400", response.StatusCode)
+				}
+				response.Body.Close()
+			}
 			callbackURL := redirect + "?code=authorization-code-secret&state=" + url.QueryEscape(state)
 			for attempt := 0; attempt < 20; attempt++ {
 				response, requestErr := http.Get(callbackURL)
