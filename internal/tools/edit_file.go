@@ -109,25 +109,37 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 		}
 	}
 
+	// An old_string of one line, or one with CRLF, matches a CRLF file as it is,
+	// so the line breaks of new_string have to be translated here.
+	if occurrences > 0 && !strings.Contains(newString, "\r\n") && matchUsesCRLF(content, oldString) {
+		newString = strings.ReplaceAll(newString, "\n", "\r\n")
+	}
+
 	// Fuzzy fallback: when the exact string (and its CRLF translation) is absent,
 	// run a cascade of tolerant matchers (trimmed lines, collapsed whitespace,
 	// indentation drift, escape normalization) to locate the span the model
 	// intended. These transformations must preserve non-whitespace content; a
 	// merely similar interior is not safe to replace.
+	deletesLines := false
 	if occurrences == 0 {
 		findOld, findNew := oldString, newString
 		if strings.Contains(content, "\r\n") && !strings.Contains(findOld, "\r\n") {
 			findOld = strings.ReplaceAll(findOld, "\n", "\r\n")
-			findNew = strings.ReplaceAll(findNew, "\n", "\r\n")
+			if !strings.Contains(findNew, "\r\n") {
+				findNew = strings.ReplaceAll(findNew, "\n", "\r\n")
+			}
 		}
 		search, ferr := fuzzyEditMatch(content, findOld, replaceAll)
 		switch {
 		case ferr == nil:
 			oldString = search
+			if !strings.Contains(findNew, "\r\n") && matchUsesCRLF(content, search) {
+				findNew = strings.ReplaceAll(findNew, "\n", "\r\n")
+			}
 			// The model's new_string was written at old_string's (mismatched)
 			// indentation; re-shape it to the span actually being replaced so a
 			// tolerant match never strips indentation or a trailing CR.
-			newString = adaptReplacementToSpan(search, findOld, findNew)
+			newString, deletesLines = fitReplacement(content, search, findOld, findNew)
 			occurrences = strings.Count(content, search)
 		case errors.Is(ferr, errEditFuzzyAmbiguous):
 			return errorResult("Error: old_string matches multiple locations in " + relativePath + " even after fuzzy matching. Provide more surrounding context to make the match unique, or pass replace_all: true.")
@@ -146,6 +158,14 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	}
 	if options.FileTracker != nil && !allOccurrencesSeen(options.FileTracker, absolutePath, content, oldString, replaceAll) {
 		return errorResult(fileUnseenMessage(relativePath))
+	}
+
+	// This comes after the check above because that check would count a line
+	// break at the end of the span as part of the next line.
+	if deletesLines {
+		if lines, ok := spanWithLineBreak(content, oldString, occurrences); ok {
+			oldString, newString = lines, ""
+		}
 	}
 
 	updated := strings.Replace(content, oldString, newString, 1)
