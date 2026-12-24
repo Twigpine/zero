@@ -24,6 +24,26 @@ func TestRedactErrorWithholdsCredentialDamagedByEscapeSequence(t *testing.T) {
 	}
 }
 
+// A secret that only the display holds must not make up for one that it damages.
+func TestRedactErrorWithholdsDamagedCredentialBesideAWholeOne(t *testing.T) {
+	const before, after = "opaque-old-subscription", "opaque-new-subscription"
+	for _, message := range []string{
+		"opaque-\x1b[31mold-subscription and opaque-\x1b[new-subscription",
+		"opaque-\x1b[new-subscription and opaque-\x1b[31mold-subscription",
+		"opaque-\x1b[31mnew-subscription and opaque-\x1b[new-subscription",
+		"opaque-\x1b[31mold-subscription and \x1b[opaque-new-subscription",
+	} {
+		if err := RedactError(errors.New(message), before, after); !errors.Is(err, errWithheldDiscoveryDetails) {
+			t.Errorf("RedactError(%q) = %q, want withheld", message, err)
+		}
+	}
+
+	const whole = "\x1b[31mopaque-old-subscription\x1b[0m, opaque-\x1b[1mnew-subscription, caf\u00e9"
+	if got := RedactError(errors.New(whole), before, after).Error(); got != "[REDACTED], [REDACTED], caf\u00e9" {
+		t.Errorf("whole credentials: got %q", got)
+	}
+}
+
 func TestRedactErrorKeepsVisibleGapsAndOrdinaryText(t *testing.T) {
 	const secret = "opaque-subscription-bearer"
 	// A whole sequence between the halves leaves a visible gap in both

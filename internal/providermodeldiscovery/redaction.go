@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/charmbracelet/x/ansi"
@@ -39,11 +40,44 @@ func RedactError(err error, secrets ...string) error {
 	options := redaction.Options{ExtraSecretValues: secrets, Replacement: redactionSentinel}
 	shown := strings.Count(redaction.RedactString(displayed, options), redactionSentinel)
 	for _, keepParameters := range []bool{true, false} {
-		if strings.Count(redaction.RedactString(rawErrorText(message, keepParameters), options), redactionSentinel) > shown {
+		raw, offsets := rawErrorText(message, keepParameters)
+		// The totals can agree although the matches differ, when another secret, or
+		// another copy of the same one, is only in the display. So each match is
+		// also checked where it stands.
+		if strings.Count(redaction.RedactString(raw, options), redactionSentinel) > shown ||
+			damagesSecret(message, raw, offsets, secrets) {
 			return errWithheldDiscoveryDetails
 		}
 	}
 	return fmt.Errorf("%s", redaction.RedactString(displayed, redaction.Options{ExtraSecretValues: secrets}))
+}
+
+// damagesSecret reports whether the display loses a part of a secret that raw
+// holds. offsets has the position in message of each byte of raw.
+func damagesSecret(message, raw string, offsets []int, secrets []string) bool {
+	for _, secret := range secrets {
+		if strings.TrimSpace(secret) == "" {
+			continue
+		}
+		for start := 0; ; start++ {
+			at := strings.Index(raw[start:], secret)
+			if at < 0 {
+				break
+			}
+			start += at
+			// An escape introducer right in front of the match can consume its first
+			// bytes, so the part to display starts behind the byte before the match.
+			from := 0
+			if start > 0 {
+				from = offsets[start-1] + 1
+			}
+			to := offsets[start+len(secret)-1] + 1
+			if !strings.Contains(displayedErrorText(message[from:to]), secret) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // invisibleRune reports runes that render as nothing, so they would split a
@@ -74,11 +108,19 @@ func displayedErrorText(message string) string {
 // other controls, keeping every byte a terminal sequence would consume. A CSI
 // parameter such as the 9 in ESC [ 9 n can belong to the sequence or to the
 // secret, so callers read the text both with and without CSI parameter bytes.
-func rawErrorText(message string, keepParameters bool) string {
+// offsets has the position in message of each byte of the text.
+func rawErrorText(message string, keepParameters bool) (text string, offsets []int) {
 	var raw strings.Builder
 	for i := 0; i < len(message); i++ {
 		if message[i] != '\x1b' {
-			raw.WriteByte(message[i])
+			char, size := utf8.DecodeRuneInString(message[i:])
+			if !droppedControl(char) {
+				raw.WriteString(message[i : i+size])
+				for offset := i; offset < i+size; offset++ {
+					offsets = append(offsets, offset)
+				}
+			}
+			i += size - 1
 			continue
 		}
 		if i+1 < len(message) && message[i+1] == ']' {
@@ -92,17 +134,18 @@ func rawErrorText(message string, keepParameters bool) string {
 			}
 		}
 	}
-	return stripControls(raw.String())
+	return raw.String(), offsets
 }
 
 func stripControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' {
-			return r
-		}
-		if unicode.IsControl(r) || invisibleRune(r) {
+		if droppedControl(r) {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+func droppedControl(r rune) bool {
+	return r != '\n' && r != '\r' && r != '\t' && (unicode.IsControl(r) || invisibleRune(r))
 }
