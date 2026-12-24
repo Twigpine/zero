@@ -397,6 +397,10 @@ func TestEditReplacementTakesTheShapeOfTheFile(t *testing.T) {
 			want: "A a"},
 		{name: "file without a line break at the end, new_string without one", file: "x\na", old: "a\n", new: "A",
 			want: "x\nA"},
+		{name: "blank line in old_string that the end of the file does not have", file: "a  \n", old: "a\n\n", new: "A\n",
+			want: "A\n"},
+		{name: "blank line in old_string, file without a line break at the end", file: "x\na  ", old: "x\na\n\n", new: "A\n",
+			want: "A  \n"},
 
 		// The same with an empty new_string.
 		{name: "delete the last line of a file without a line break at the end", file: "x\na", old: "a\n",

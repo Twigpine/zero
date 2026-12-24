@@ -140,7 +140,7 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 			// indentation; re-shape it to the span actually being replaced so a
 			// tolerant match never strips indentation or a trailing CR.
 			newString, deletesLines = fitReplacement(content, search, findOld, findNew)
-			lineBreakAtEnd = missingLineBreak(content, search, findOld, findNew)
+			lineBreakAtEnd = droppedLineBreak(search, findOld, findNew)
 			occurrences = strings.Count(content, search)
 		case errors.Is(ferr, errEditFuzzyAmbiguous):
 			return errorResult("Error: old_string matches multiple locations in " + relativePath + " even after fuzzy matching. Provide more surrounding context to make the match unique, or pass replace_all: true.")
@@ -176,7 +176,7 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 		replacedCount = occurrences
 	}
 	editedSpans := replacementByteSpans(content, oldString, newString, replaceAll)
-	if last := &editedSpans[len(editedSpans)-1]; last.end == len(updated) {
+	if last := &editedSpans[len(editedSpans)-1]; strings.Trim(updated[last.end:], " \t") == "" {
 		updated += lineBreakAtEnd
 		last.end = len(updated)
 	}
