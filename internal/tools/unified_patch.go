@@ -324,11 +324,18 @@ func diffGitNewPath(line string) string {
 		rest = strings.TrimSpace(rest[end+2:])
 		return stripPatchPrefix(unquoteGitPath(rest))
 	}
+	// git does not quote a name for its spaces. Without a rename both names are
+	// the same, so the space in the middle of the line separates them.
+	if middle := len(rest) / 2; middle > 0 && rest[middle] == ' ' {
+		if path := stripPatchPrefix(rest[middle+1:]); path == stripPatchPrefix(rest[:middle]) {
+			return path
+		}
+	}
 	fields := strings.Fields(rest)
-	if len(fields) < 2 {
+	if len(fields) != 2 {
 		return ""
 	}
-	last := fields[len(fields)-1]
+	last := fields[1]
 	if strings.HasPrefix(last, "\"") {
 		return stripPatchPrefix(unquoteGitPath(last))
 	}
