@@ -794,6 +794,10 @@ func TestTextOfAResourceReachesTheModel(t *testing.T) {
 			`{"max_tokens":4096,"password":null,"password_required":true}`},
 		{"sensitive keys in JSON lines", `{"structuredContent":{"log":"ok \"\n{\"pass\\u0077ord\" : -1.5e3,  \"n\": 1}\n{\"n\": 2}"}}`,
 			`{"log":"ok \"\n{\"pass\\u0077ord\" : \"[REDACTED]\",  \"n\": 1}\n{\"n\": 2}"}`},
+		{"JSON after a quotation mark", `{"structuredContent":{"a":"5\" {\"password\":123456,\"n\":1}","b":"\"C:\\work {\"password\":123456}","c":"\"C:\\\"password\":[1]"}}`,
+			`{"a":"5\" {\"password\":\"[REDACTED]\",\"n\":1}","b":"\"C:\\work {\"password\":\"[REDACTED]\"}","c":"\"C:\\\"password\":\"[REDACTED]\""}`},
+		{"quotation marks without a secret", `{"structuredContent":{"a":"5\" {\"n\":\"\",\"m\":\"x\\ty\"} \\ \""}}`,
+			`{"a":"5\" {\"n\":\"\",\"m\":\"x\\ty\"} \\ \""}`},
 
 		{"text with an unexpected name", `{"content":[{"type":"text","text":"the answer","name":7,"uri":{},"resource":[]}]}`, "the answer"},
 		{"resource with an unexpected text", `{"content":[{"type":"text","text":"the answer"},{"type":"resource","resource":{"uri":"file:///a","text":{"a":1}}}]}`,

@@ -818,6 +818,9 @@ var (
 // from JSON inside a string, and the whole value under a key such as "password".
 // Keys and patterns must be read without escapes: "pass\u0077ord" is the same key,
 // and the n of \n hides the start of a token that follows a line break.
+//
+// A string can hold anything around its JSON, also a single quotation mark, so the
+// quotation mark that ends one string is always tried as the start of the next.
 func redactJSONStrings(text string) string {
 	var clean strings.Builder
 	for {
@@ -827,27 +830,25 @@ func redactJSONStrings(text string) string {
 			return clean.String()
 		}
 		clean.WriteString(text[:at[0]])
-		quoted := text[at[0]:at[1]]
-		text = text[at[1]:]
+		quoted, rest := text[at[0]:at[1]], text[at[1]:]
 
-		var value string
-		if json.Unmarshal([]byte(quoted), &value) != nil {
-			clean.WriteString(quoted)
-			continue
+		value := quoted[1 : len(quoted)-1]
+		if json.Unmarshal([]byte(quoted), &value) == nil {
+			if redacted := redaction.RedactString(redactJSONStrings(value), redaction.Options{}); redacted != value {
+				quoted = jsonText(redacted)
+			}
 		}
-		if redacted := redaction.RedactString(redactJSONStrings(value), redaction.Options{}); redacted != value {
-			quoted = jsonText(redacted)
-		}
-		clean.WriteString(quoted)
 
-		colon := jsonColon.FindString(text)
-		if colon == "" || !redaction.IsSensitiveKey(value, redaction.Options{}) {
-			continue
+		key := value[strings.LastIndexByte(value, '"')+1:]
+		if colon := jsonColon.FindString(rest); colon != "" && redaction.IsSensitiveKey(key, redaction.Options{}) {
+			if length := secretLength(rest[len(colon):]); length > 0 {
+				clean.WriteString(quoted + colon + jsonText(redaction.RedactedSecret))
+				text = rest[len(colon)+length:]
+				continue
+			}
 		}
-		if length := secretLength(text[len(colon):]); length > 0 {
-			clean.WriteString(colon + jsonText(redaction.RedactedSecret))
-			text = text[len(colon)+length:]
-		}
+		clean.WriteString(quoted[:len(quoted)-1])
+		text = text[at[1]-1:]
 	}
 }
 
