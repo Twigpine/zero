@@ -114,6 +114,8 @@ func TestShouldReconnectClassification(t *testing.T) {
 		// may have already processed the completion POST before giving up.
 		"503 Service Unavailable", "502 Bad Gateway",
 		"504 Gateway Timeout", "500 Internal Server Error",
+		// The words of a quoted web page say nothing about the connection.
+		"provider stream error: the server did not answer with an event stream. It sent: unexpected EOF, timeout",
 	}
 	for _, m := range notDisconnects {
 		if shouldReconnect(ctx, errors.New(m)) {

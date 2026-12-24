@@ -251,7 +251,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 	if err != nil {
 		state.flushBufferedContent(events)
 		state.closeBufferedOpen(events)
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
+		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: providerio.ScanErrorMessage(err, provider.redact)})
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
