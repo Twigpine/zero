@@ -399,7 +399,8 @@ func FrontmatterValue(frontmatter string, key string) string {
 		}
 		value := strings.TrimSpace(trimmed[len(prefix):])
 		block := isBlockMarker(value)
-		words := strings.Fields(value)
+		// Text on the line of the key stays as it is written.
+		words := []string{value}
 		if block {
 			words = nil
 		}
@@ -409,7 +410,7 @@ func FrontmatterValue(frontmatter string, key string) string {
 			}
 			words = append(words, strings.Fields(next)...)
 		}
-		value = strings.Join(words, " ")
+		value = strings.TrimSpace(strings.Join(words, " "))
 		if block {
 			// Quotes in a block are part of the text.
 			return value

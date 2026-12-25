@@ -111,6 +111,7 @@ func TestFrontmatterValueKeepsOneLineText(t *testing.T) {
 	for line, want := range map[string]string{
 		`description: "Say hi"`:                  "Say hi",
 		"description: > 5 files, use this":       "> 5 files, use this",
+		`description: "two  spaces"`:             "two  spaces",
 		"description: |pipe| first":              "|pipe| first",
 		"description: >-\n  \"Fix it\" requests": `"Fix it" requests`,
 		"description: >-":                        "",
