@@ -300,6 +300,17 @@ func firstArgString(args map[string]any, keys ...string) string {
 }
 
 func requestPaths(request Request) []string {
+	return requestPathsAs(request, argString)
+}
+
+// untrimmedArg returns a string argument as the file tools use it. Spaces around a
+// path can change where it leads: " /../x" is x in the workspace, "/../x" is not.
+func untrimmedArg(args map[string]any, key string) string {
+	value, _ := args[key].(string)
+	return value
+}
+
+func requestPathsAs(request Request, read func(args map[string]any, key string) string) []string {
 	paths := []string{}
 	// Keep this aligned with the path-arg alias lists the tools accept (see
 	// aliasedStringArg in write_file/edit_file/read_file/grep/glob/list). The
@@ -307,22 +318,25 @@ func requestPaths(request Request) []string {
 	// does not inspect would let a model route a write/read around the
 	// workspace+symlink boundary.
 	for _, key := range []string{"path", "file", "file_path", "filepath", "filename", "cwd", "workdir", "dir", "directory"} {
-		if value := argString(request.Args, key); value != "" {
+		if value := read(request.Args, key); value != "" {
 			paths = append(paths, value)
 		}
 	}
 	if request.ToolName == "apply_patch" {
-		paths = append(paths, applyPatchRequestPaths(request.Args)...)
+		paths = append(paths, applyPatchPathsBelow(read(request.Args, "cwd"), request.Args)...)
 	}
 	return paths
 }
 
 func applyPatchRequestPaths(args map[string]any) []string {
+	return applyPatchPathsBelow(firstArgString(args, "cwd"), args)
+}
+
+func applyPatchPathsBelow(cwd string, args map[string]any) []string {
 	patch := firstArgString(args, "patch", "diff")
 	if patch == "" {
 		return nil
 	}
-	cwd := firstArgString(args, "cwd")
 	var paths []string
 	for _, path := range applyPatchPaths(patch) {
 		if path == "" || path == "/dev/null" {
@@ -407,9 +421,14 @@ func structuredPatchHeaderPaths(patch string) []string {
 		trimmed := strings.TrimSpace(line)
 		for _, prefix := range []string{"*** Add File: ", "*** Delete File: ", "*** Update File: ", "*** Move to: "} {
 			if path, ok := strings.CutPrefix(trimmed, prefix); ok {
-				path = strings.ReplaceAll(filepath.ToSlash(strings.TrimSpace(path)), "\\", "/")
+				path = filepath.ToSlash(strings.TrimSpace(path))
 				if path != "" {
 					paths = append(paths, path)
+				}
+				// Outside Windows a backslash is part of a name, and the tool uses it
+				// that way. A Windows path in a patch is still checked as one.
+				if slashed := strings.ReplaceAll(path, "\\", "/"); slashed != path {
+					paths = append(paths, slashed)
 				}
 				break
 			}
@@ -422,6 +441,7 @@ func patchHeaderPaths(patch string) []string {
 	var paths []string
 	oldRemaining, newRemaining := 0, 0
 	inHunk := false
+	patch = strings.TrimPrefix(patch, "\ufeff")
 	for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
 		if inHunk && (oldRemaining > 0 || newRemaining > 0) {
 			switch {
@@ -443,17 +463,88 @@ func patchHeaderPaths(patch string) []string {
 			if len(fields) >= 4 {
 				paths = append(paths, stripPatchPrefix(fields[2]), stripPatchPrefix(fields[3]))
 			}
+			paths = append(paths, DiffGitNewPath(line))
 		case strings.HasPrefix(line, "@@"):
 			oldRemaining, newRemaining = parsePatchHunkCounts(line)
 			inHunk = oldRemaining > 0 || newRemaining > 0
 		case strings.HasPrefix(line, "--- "), strings.HasPrefix(line, "+++ "):
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				paths = append(paths, stripPatchPrefix(fields[1]))
+			paths = append(paths, stripPatchPrefix(PatchFileHeaderPath(line)))
+		default:
+			if path := PatchRenamePath(line); path != "" {
+				paths = append(paths, path)
 			}
 		}
 	}
 	return paths
+}
+
+// PatchFileHeaderPath returns the path a "--- " or "+++ " line names. The
+// apply_patch tool reads its targets with this and the two functions below, so
+// the sandbox checks the same paths the tool writes.
+func PatchFileHeaderPath(line string) string {
+	if len(line) < len("--- ") {
+		return ""
+	}
+	rest := line[len("--- "):] // "--- " and "+++ " are both 4 bytes
+	if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
+		rest = rest[:tab]
+	}
+	return strings.TrimSpace(unquoteGitPath(rest))
+}
+
+// PatchRenamePath returns the path a rename or copy header line names, or "" for
+// any other line.
+func PatchRenamePath(line string) string {
+	for _, prefix := range []string{"rename from ", "rename to ", "copy from ", "copy to "} {
+		if path, ok := strings.CutPrefix(line, prefix); ok {
+			return strings.TrimSpace(unquoteGitPath(path))
+		}
+	}
+	return ""
+}
+
+// DiffGitNewPath returns the post-image path named by a "diff --git a/X b/Y"
+// line, handling git's C-quoted form; "" when it cannot be determined.
+func DiffGitNewPath(line string) string {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
+	if strings.HasPrefix(rest, "\"") {
+		// Two quoted tokens: skip the first, unquote the second.
+		end := strings.Index(rest[1:], "\"")
+		for end > 0 && rest[end] == '\\' {
+			next := strings.Index(rest[end+2:], "\"")
+			if next < 0 {
+				return ""
+			}
+			end += next + 2
+		}
+		if end < 0 || end+2 > len(rest) {
+			return ""
+		}
+		rest = strings.TrimSpace(rest[end+2:])
+		return stripPatchPrefix(unquoteGitPath(rest))
+	}
+	fields := strings.Fields(rest)
+	if len(fields) < 2 {
+		return ""
+	}
+	last := fields[len(fields)-1]
+	if strings.HasPrefix(last, "\"") {
+		return stripPatchPrefix(unquoteGitPath(last))
+	}
+	return stripPatchPrefix(last)
+}
+
+// unquoteGitPath undoes git's C-style quoting of a diff path. Git wraps a path in
+// double quotes and backslash-escapes special bytes (spaces, tabs, high bytes as
+// octal) when it contains anything unusual; an unquoted path is returned as-is.
+func unquoteGitPath(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if unquoted, err := strconv.Unquote(s); err == nil {
+			return unquoted
+		}
+	}
+	return s
 }
 
 func parsePatchHunkCounts(line string) (int, int) {

@@ -263,23 +263,12 @@ func patchHeaderPaths(patch string) []string {
 			oldRemaining, newRemaining = parseHunkCounts(line)
 			inHunk = oldRemaining > 0 || newRemaining > 0
 		case strings.HasPrefix(line, "--- "), strings.HasPrefix(line, "+++ "):
-			if p := patchFileHeaderPath(line); p != "" && p != "/dev/null" {
+			if p := sandbox.PatchFileHeaderPath(line); p != "" && p != "/dev/null" {
 				paths = append(paths, stripPatchPrefix(p))
 			}
 		}
 	}
 	return paths
-}
-
-func patchFileHeaderPath(line string) string {
-	if len(line) < len("--- ") {
-		return ""
-	}
-	rest := line[len("--- "):] // "--- " and "+++ " are both 4 bytes
-	if tab := strings.IndexByte(rest, '\t'); tab >= 0 {
-		rest = rest[:tab]
-	}
-	return strings.TrimSpace(unquoteGitPath(rest))
 }
 
 // parseHunkCounts reads the old/new line counts from a "@@ -a,b +c,d @@" header.
@@ -321,19 +310,6 @@ func hunkCount(spec string) int {
 		return 0
 	}
 	return 1
-}
-
-// unquoteGitPath undoes git's C-style quoting of a diff path. Git wraps a path in
-// double quotes and backslash-escapes special bytes (spaces, tabs, high bytes as
-// octal) when it contains anything unusual; an unquoted path is returned as-is.
-func unquoteGitPath(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if unquoted, err := strconv.Unquote(s); err == nil {
-			return unquoted
-		}
-	}
-	return s
 }
 
 func stripPatchPrefix(path string) string {

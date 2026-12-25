@@ -3,6 +3,8 @@ package tools
 import (
 	"fmt"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // parseUnifiedPatch converts a unified diff into the same operations a
@@ -203,7 +205,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if err := flushHeaderOnly(lineNumber); err != nil {
 				return nil, err
 			}
-			diffPath = diffGitNewPath(raw)
+			diffPath = sandbox.DiffGitNewPath(raw)
 			continue
 		case strings.HasPrefix(raw, "deleted file mode "):
 			headerOnly = 'd'
@@ -216,7 +218,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 		case strings.HasPrefix(raw, "similarity index "), strings.HasPrefix(raw, "dissimilarity index "):
 			continue
 		case strings.HasPrefix(raw, "rename from "), strings.HasPrefix(raw, "copy from "):
-			pendingFrom = strings.TrimSpace(unquoteGitPath(strings.TrimPrefix(strings.TrimPrefix(raw, "rename from "), "copy from ")))
+			pendingFrom = sandbox.PatchRenamePath(raw)
 			pendingKind = structuredPatchUpdate
 			if strings.HasPrefix(raw, "copy from ") {
 				pendingKind = structuredPatchCopy
@@ -225,7 +227,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 				return nil, fmt.Errorf("invalid unified diff at line %d: missing source path", lineNumber)
 			}
 		case strings.HasPrefix(raw, "rename to "), strings.HasPrefix(raw, "copy to "):
-			to := strings.TrimSpace(unquoteGitPath(strings.TrimPrefix(strings.TrimPrefix(raw, "rename to "), "copy to ")))
+			to := sandbox.PatchRenamePath(raw)
 			if pendingFrom == "" || to == "" {
 				return nil, fmt.Errorf("invalid unified diff at line %d: rename/copy destination without a source", lineNumber)
 			}
@@ -237,13 +239,13 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 		case strings.HasPrefix(raw, "Binary files "), strings.HasPrefix(raw, "GIT binary patch"):
 			return nil, fmt.Errorf("invalid unified diff at line %d: binary patches are not supported", lineNumber)
 		case strings.HasPrefix(raw, "--- "):
-			oldPath = stripPatchPrefix(patchFileHeaderPath(raw))
+			oldPath = stripPatchPrefix(sandbox.PatchFileHeaderPath(raw))
 			newPath = ""
 			if oldPath == "" {
 				return nil, fmt.Errorf("invalid unified diff at line %d: missing path in --- header", lineNumber)
 			}
 		case strings.HasPrefix(raw, "+++ "):
-			newPath = stripPatchPrefix(patchFileHeaderPath(raw))
+			newPath = stripPatchPrefix(sandbox.PatchFileHeaderPath(raw))
 			if newPath == "" {
 				return nil, fmt.Errorf("invalid unified diff at line %d: missing path in +++ header", lineNumber)
 			}
@@ -302,37 +304,6 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 		return nil, fmt.Errorf("unified diff contains no file changes")
 	}
 	return operations, nil
-}
-
-// diffGitNewPath returns the post-image path named by a "diff --git a/X b/Y"
-// line, handling git's C-quoted form; "" when it cannot be determined.
-func diffGitNewPath(line string) string {
-	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
-	if strings.HasPrefix(rest, "\"") {
-		// Two quoted tokens: skip the first, unquote the second.
-		end := strings.Index(rest[1:], "\"")
-		for end > 0 && rest[end] == '\\' {
-			next := strings.Index(rest[end+2:], "\"")
-			if next < 0 {
-				return ""
-			}
-			end += next + 2
-		}
-		if end < 0 || end+2 > len(rest) {
-			return ""
-		}
-		rest = strings.TrimSpace(rest[end+2:])
-		return stripPatchPrefix(unquoteGitPath(rest))
-	}
-	fields := strings.Fields(rest)
-	if len(fields) < 2 {
-		return ""
-	}
-	last := fields[len(fields)-1]
-	if strings.HasPrefix(last, "\"") {
-		return stripPatchPrefix(unquoteGitPath(last))
-	}
-	return stripPatchPrefix(last)
 }
 
 // parseHunkRange reads "@@ -a[,b] +c[,d] @@" and returns a, b and d; a missing
