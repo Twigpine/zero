@@ -13,6 +13,9 @@ const (
 	WindowsACLAllowWrite WindowsACLAction = "allow-write"
 	WindowsACLDenyRead   WindowsACLAction = "deny-read"
 	WindowsACLDenyWrite  WindowsACLAction = "deny-write"
+	// WindowsACLDenyDelete keeps a folder where it is: a command can neither delete nor
+	// rename it. See windowsDenyDeleteEntries.
+	WindowsACLDenyDelete WindowsACLAction = "deny-delete"
 	// WindowsACLRevokeCapability removes any existing ACE (allow or deny) for
 	// Capability at Path, without itself granting or denying anything (applied
 	// via SetEntriesInAclW's SET_ACCESS mode with a zero mask, not
@@ -111,7 +114,63 @@ func BuildWindowsACLPlan(config WindowsSandboxCommandConfig) (WindowsACLPlan, er
 		}
 	}
 
+	entries = append(entries, windowsDenyDeleteEntries(writeCapabilities, entries)...)
 	return WindowsACLPlan{Entries: dedupeWindowsACLEntries(entries)}, nil
+}
+
+// windowsDenyDeleteEntries returns the entries that keep the folders above a
+// protected path in place, up to and including the write root. The write root's entry
+// lets a command delete and rename, and a command that may rename a folder can move
+// everything in it away and put its own files at the old path. The protected paths
+// themselves need nothing here, their entries also refuse deletes.
+func windowsDenyDeleteEntries(roots []windowsWriteRootCapability, entries []WindowsACLEntry) []WindowsACLEntry {
+	key := func(path, capability string) string {
+		return windowsCapabilityPathKey(path) + "\x00" + strings.ToLower(capability)
+	}
+	isRoot := map[string]bool{}
+	for _, root := range roots {
+		isRoot[windowsCapabilityPathKey(root.Root)] = true
+	}
+	refused := map[string]bool{}
+	var protected []WindowsACLEntry
+	for _, entry := range entries {
+		if entry.Action == WindowsACLDenyWrite {
+			refused[key(entry.Path, entry.Capability)] = true
+			protected = append(protected, entry)
+		}
+	}
+	var out []WindowsACLEntry
+	for _, entry := range protected {
+		for _, root := range roots {
+			if !pathWithinRoot(root.Root, entry.Path) {
+				continue
+			}
+			relative, err := filepath.Rel(root.Root, entry.Path)
+			if err != nil {
+				continue
+			}
+			for relative != "." {
+				relative = filepath.Dir(relative)
+				path := root.Root
+				if relative != "." {
+					path = filepath.Join(root.Root, relative)
+				}
+				if refused[key(path, entry.Capability)] {
+					continue
+				}
+				refused[key(path, entry.Capability)] = true
+				anchor := root.Root
+				if isRoot[windowsCapabilityPathKey(path)] {
+					// Named by the user, like in the entry that allows writing.
+					anchor = ""
+				}
+				out = append(out, WindowsACLEntry{
+					Action: WindowsACLDenyDelete, Path: path, Capability: entry.Capability, NoInherit: true, Anchor: anchor,
+				})
+			}
+		}
+	}
+	return out
 }
 
 type windowsWriteRootCapability struct {

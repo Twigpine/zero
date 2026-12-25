@@ -986,9 +986,10 @@ func TestSearchCommandUsesSessionStore(t *testing.T) {
 	updated, cmd := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
 
-	if cmd != nil {
+	if next.pending {
 		t.Fatal("expected /search to be handled without starting an agent run")
 	}
+	next = runSearch(t, next, cmd)
 	if !transcriptContains(next.transcript, "Found 1 local session event") || !transcriptContains(next.transcript, "needle appears here") {
 		t.Fatalf("expected search hit in transcript, got %#v", next.transcript)
 	}
