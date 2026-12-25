@@ -2,9 +2,11 @@ package cli
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/specialist"
 )
@@ -33,7 +35,7 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 				return options, false, err
 			}
 			options.permissionMode = value
-		case arg == "--skip-permissions-unsafe":
+		case arg == "--skip-permissions-unsafe", arg == "--full-auto":
 			options.skipPermissionsUnsafe = true
 		case arg == "--list-tools":
 			options.listTools = true
@@ -181,7 +183,11 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 			options.reasoningEffort = strings.TrimSpace(value)
 			index = next
 		case strings.HasPrefix(arg, "--reasoning-effort="):
-			options.reasoningEffort = strings.TrimSpace(strings.TrimPrefix(arg, "--reasoning-effort="))
+			value := strings.TrimSpace(strings.TrimPrefix(arg, "--reasoning-effort="))
+			if err := checkExecReasoningEffort("--reasoning-effort", value); value != "" && err != nil {
+				return options, false, err
+			}
+			options.reasoningEffort = value
 		case arg == "--use-spec":
 			options.useSpec = true
 		case arg == "--plan":
@@ -208,6 +214,9 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 			index = next
 		case strings.HasPrefix(arg, "--spec-reasoning-effort="):
 			value, err := requiredInlineFlagValue(arg, "--spec-reasoning-effort")
+			if err == nil {
+				err = checkExecReasoningEffort("--spec-reasoning-effort", value)
+			}
 			if err != nil {
 				return options, false, err
 			}
@@ -306,6 +315,19 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 			index = next
 		case strings.HasPrefix(arg, "--fork="):
 			options.fork = strings.TrimSpace(strings.TrimPrefix(arg, "--fork="))
+		case arg == "--trust-root":
+			_, next, err := nextFlagValue(args, index, arg)
+			if err != nil {
+				return options, false, err
+			}
+			// Untrimmed: this path decides trust, so it has to stay the one given.
+			options.trustRoot = args[next]
+			index = next
+		case strings.HasPrefix(arg, "--trust-root="):
+			if _, err := requiredInlineFlagValue(arg, "--trust-root"); err != nil {
+				return options, false, err
+			}
+			options.trustRoot = strings.TrimPrefix(arg, "--trust-root=")
 		case arg == "--calling-session-id":
 			value, next, err := nextFlagValue(args, index, arg)
 			if err != nil {
@@ -482,6 +504,17 @@ func parseExecArgs(args []string) (execOptions, bool, error) {
 	if options.worktreeDir != "" && !options.worktree {
 		return options, false, execUsageError{"--worktree-dir requires --worktree."}
 	}
+	if options.trustRoot != "" {
+		if !strings.EqualFold(options.tag, specialist.SessionTagSpecialist) {
+			return options, false, execUsageError{"--trust-root is only for specialist child runs (--tag specialist)."}
+		}
+		if options.worktree {
+			return options, false, execUsageError{"--trust-root cannot be combined with --worktree."}
+		}
+		if !filepath.IsAbs(options.trustRoot) {
+			return options, false, execUsageError{"--trust-root requires an absolute path."}
+		}
+	}
 	if options.initSessionID != "" && !sessions.ValidSessionID(options.initSessionID) {
 		return options, false, execUsageError{fmt.Sprintf("invalid --init-session-id %q", options.initSessionID)}
 	}
@@ -553,11 +586,9 @@ func nextFlagValue(args []string, index int, flag string) (string, int, error) {
 		default:
 			return "", index, execUsageError{fmt.Sprintf("Invalid input format %q. Expected text or stream-json.", next)}
 		}
-	case "--reasoning-effort", "--spec-reasoning-effort":
-		switch strings.ToLower(next) {
-		case "low", "medium", "high":
-		default:
-			return "", index, execUsageError{fmt.Sprintf("invalid %s %q. Expected low, medium, or high.", flag, next)}
+	case "-r", "--reasoning-effort", "--spec-reasoning-effort":
+		if err := checkExecReasoningEffort(flag, next); err != nil {
+			return "", index, err
 		}
 	case "--depth":
 		if _, err := strconv.Atoi(next); err != nil {
@@ -570,6 +601,15 @@ func nextFlagValue(args []string, index int, flag string) (string, int, error) {
 	}
 
 	return next, index + 1, nil
+}
+
+// checkExecReasoningEffort refuses a level that no model has. Whether the chosen
+// model has it is known only later, see execReasoningEffort.
+func checkExecReasoningEffort(flag string, value string) error {
+	if !modelregistry.ValidReasoningEffort(modelregistry.ReasoningEffort(strings.ToLower(value))) {
+		return execUsageError{fmt.Sprintf("invalid %s %q. Expected none, minimal, low, medium, high, xhigh, max, or ultra.", flag, value)}
+	}
+	return nil
 }
 
 func requiredInlineFlagValue(arg string, flag string) (string, error) {

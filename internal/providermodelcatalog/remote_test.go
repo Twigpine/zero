@@ -67,12 +67,27 @@ func TestParseModelsDevProviderScopesAndMapsMetadata(t *testing.T) {
 	}
 }
 
+// TestParseOpenGatewayCatalogSkipsRetiredModels checks that retired gateway
+// models are dropped and that null metadata on "auto" parses as unknown.
 func TestParseOpenGatewayCatalogSkipsRetiredModels(t *testing.T) {
 	// Mirrors GET https://api.twigpine.com/v1/models?status=all once the gateway
-	// retires models: an active entry plus a retired one carrying a successor.
+	// retires models: the smart router (listed with null metadata, since the
+	// serving model varies per request), an active entry, plus a retired one
+	// carrying a successor.
 	body := []byte(`{
 		"object": "list",
 		"data": [
+			{
+				"id": "auto",
+				"object": "model",
+				"name": "Auto (smart routing)",
+				"description": "picks the cheapest capable model",
+				"aliases": ["twigpine/auto", "gitlawb/auto"],
+				"context_window": null,
+				"pricing": null,
+				"supports_tools": null,
+				"status": "active"
+			},
 			{
 				"id": "xiaomi/mimo-v2.6-pro",
 				"object": "model",
@@ -100,8 +115,14 @@ func TestParseOpenGatewayCatalogSkipsRetiredModels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseOpenGatewayCatalog returned error: %v", err)
 	}
-	if got := strings.Join(modelIDs(models), ","); got != "xiaomi/mimo-v2.6-pro" {
-		t.Fatalf("models = %q, want only the active entry", got)
+	// Sorted by description label (flagship…, picks…).
+	if got := strings.Join(modelIDs(models), ","); got != "xiaomi/mimo-v2.6-pro,auto" {
+		t.Fatalf("models = %q, want only the active entries", got)
+	}
+	// The router's null context window and pricing parse as unknown (0), not
+	// as an error or a guessed value.
+	if auto := models[1]; auto.ContextWindow != 0 || auto.InputCost != 0 || auto.OutputCost != 0 {
+		t.Fatalf("auto metadata = %#v, want unknown context window and pricing", auto)
 	}
 	descriptor, ok := providercatalog.Get("gitlawb-opengateway")
 	if !ok {
@@ -303,6 +324,7 @@ func TestModelsDevProviderIDMapsZeroAliases(t *testing.T) {
 		"zai-cn":       "zai",
 		"minimaxi-cn":  "minimax",
 		"fireworks":    "fireworks-ai",
+		"kilocode":     "kilo",
 	}
 	for zeroID, want := range tests {
 		provider, ok := providercatalog.Get(zeroID)
@@ -312,5 +334,46 @@ func TestModelsDevProviderIDMapsZeroAliases(t *testing.T) {
 		if got := ModelsDevProviderID(provider); got != want {
 			t.Fatalf("ModelsDevProviderID(%q) = %q, want %q", zeroID, got, want)
 		}
+	}
+}
+
+func TestCatalogsKeepTheModelsNextToAnOddEntry(t *testing.T) {
+	const odd = `{"id": "coder-odd", "name": 7, "pricing": {"prompt": 0.5}, "limit": "a lot", "modalities": "text", "tool_call": true}`
+	list := []byte(`{"data": [{"id": "coder-a", "context_length": 1000}, null, 7, {"id": 7}, ` + odd + `]}`)
+	for name, parse := range map[string]func() ([]Model, error){
+		"OpenGateway": func() ([]Model, error) { return ParseOpenGatewayCatalog(list) },
+		"OpenRouter":  func() ([]Model, error) { return ParseOpenRouterCatalog(list) },
+		"models.dev": func() ([]Model, error) {
+			return ParseModelsDevProvider([]byte(`{"groq": {"models": {"coder-a": {"limit": {"context": 1000}}, "coder-odd": `+odd+`}}}`), "groq")
+		},
+	} {
+		models, err := parse()
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := strings.Join(modelIDs(models), ","); got != "coder-a,coder-odd" || models[0].ContextWindow != 1000 || !models[1].ToolCall {
+			t.Errorf("%s: models = %+v, want both with what can be read", name, models)
+		}
+	}
+	if _, err := ParseOpenGatewayCatalog([]byte(`["coder-a"]`)); err == nil || !strings.Contains(err.Error(), "cannot unmarshal array") {
+		t.Errorf("error = %v, want one that says what the answer is", err)
+	}
+}
+
+// A text model whose output is named "text/plain" is still a coding model, and
+// one that takes "audio/wav" is still a transcriber.
+func TestCatalogsReadMediaTypesAsModalities(t *testing.T) {
+	models, err := ParseOpenRouterCatalog([]byte(`{"data": [{"id": "coder-a", "architecture": {"input_modalities": ["text", "image/png", "image/webp"], "output_modalities": ["text/plain"]}}]}`))
+	if err != nil || strings.Join(models[0].InputModalities, ",") != "text,image" || strings.Join(models[0].OutputModalities, ",") != "text" {
+		t.Errorf("OpenRouter: models = %+v, error: %v, want text and image in, text out", models, err)
+	}
+	models, err = ParseModelsDevProvider([]byte(`{"groq": {"models": {"coder-a": {"modalities": {"input": ["text", "image/*"], "output": ["text"]}}}}}`), "groq")
+	if err != nil || strings.Join(models[0].InputModalities, ",") != "text,image" {
+		t.Errorf("models.dev: models = %+v, error: %v, want text and image in", models, err)
+	}
+	models, err = ParseOpenGatewayCatalog([]byte(`{"data": [{"id": "voice-1", "architecture": {"input_modalities": ["audio/wav"], "output_modalities": ["text/plain"]}}]}`))
+	if err != nil || !IsSTTModel(models[0]) {
+		t.Errorf("OpenGateway: models = %+v, error: %v, want a transcriber", models, err)
 	}
 }

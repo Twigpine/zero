@@ -5,7 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -269,6 +271,40 @@ func TestMergeLiveModelsUsesLiveDefaultsAndReasoningCapability(t *testing.T) {
 	}
 }
 
+// models.dev adds what it knows about a model that the provider lists. It
+// neither removes models nor overrules the window of the provider.
+func TestMergeLiveModelsTrustsTheProvider(t *testing.T) {
+	models := mergeLiveModels(
+		providercatalog.Descriptor{ID: "aimlapi"},
+		[]Model{
+			{ID: "smaller", ContextWindow: 32_768},
+			{ID: "larger", ContextWindow: 500_000},
+			{ID: "same", ContextWindow: 400_000},
+			{ID: "unsaid", ToolCall: true},
+			{ID: "qwen-new"},
+			{ID: "text-embedding-new"},
+			{ID: "unknown-new"},
+		},
+		[]Model{
+			{ID: "smaller", ContextWindow: 400_000, MaxInputTokens: 272_000, ToolCall: true, InputCost: 2},
+			{ID: "larger", ContextWindow: 400_000, MaxInputTokens: 272_000, ToolCall: true},
+			{ID: "same", ContextWindow: 400_000, MaxInputTokens: 272_000, ToolCall: true},
+			{ID: "unsaid", ContextWindow: 400_000, MaxInputTokens: 272_000, Reasoning: true},
+		},
+	)
+	if got, want := strings.Join(modelIDs(models), ","), "smaller,larger,same,unsaid,qwen-new"; got != want {
+		t.Fatalf("models = %s, want %s", got, want)
+	}
+	for index, want := range []int{32_768, 500_000, 272_000, 272_000} {
+		if got := models[index]; got.PromptLimit() != want || !got.ToolCall {
+			t.Errorf("%s: prompt limit %d and tools %v, want %d and true", got.ID, got.PromptLimit(), got.ToolCall, want)
+		}
+	}
+	if models[0].InputCost != 2 {
+		t.Errorf("%s: cost %v, want that of models.dev", models[0].ID, models[0].InputCost)
+	}
+}
+
 func TestMergeLocalModelsKeepsLiveOnlyEntries(t *testing.T) {
 	models := mergeLiveModels(
 		providercatalog.Descriptor{ID: "lmstudio", Local: true},
@@ -346,18 +382,27 @@ func TestDiscoverCatalogOpenGatewayUsesLiveListWithoutKey(t *testing.T) {
 	}
 }
 
+// TestDiscoverCatalogOpenGatewayDropsRetiredAndKeepsDefault checks that live
+// OpenGateway discovery hides retired models and still returns the default.
 func TestDiscoverCatalogOpenGatewayDropsRetiredAndKeepsDefault(t *testing.T) {
-	// Both the catalog fetch and the live /v1/models probe return one active and
-	// one retired entry. Users must only ever see the active one, and the
-	// catalog's default model must be among the ids discovery returns (onboarding
-	// keeps the default selected only on an exact id match).
+	// Both the catalog fetch and the live /v1/models probe return the smart
+	// router, active and retired entries, and a paid model whose id sorts
+	// before "auto", as the live list does. Users must only ever see the active
+	// ones, and the catalog's default model must be among the ids discovery
+	// returns (onboarding and the provider wizard keep the default selected only
+	// on an exact id match). It need not be first: results are sorted by id.
 	const body = `{"object":"list","data":[
+		{"id":"auto","name":"Auto (smart routing)","context_window":null,"pricing":null,"supports_tools":null,"status":"active"},
+		{"id":"anthropic/claude-haiku-5.5","name":"Claude Haiku 5.5","context_window":204800,"supports_tools":true,"status":"active"},
 		{"id":"xiaomi/mimo-v2.6-pro","name":"MiMo V2.6-Pro","context_window":262144,"supports_tools":true,"status":"active"},
 		{"id":"qwen/qwen-plus","name":"Qwen Plus","context_window":131072,"status":"retired","successor":"qwen/qwen3.7-max"}
 	]}`
+	var mu sync.Mutex
 	var paths []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/catalog/v1/models", "/v1/models":
 			_, _ = w.Write([]byte(body))
@@ -385,14 +430,15 @@ func TestDiscoverCatalogOpenGatewayDropsRetiredAndKeepsDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverCatalog: %v", err)
 	}
-	if got := strings.Join(modelIDs(models), ","); got != "xiaomi/mimo-v2.6-pro" {
-		t.Fatalf("models = %q, want only the active entry", got)
+	if got := strings.Join(modelIDs(models), ","); got != "anthropic/claude-haiku-5.5,auto,xiaomi/mimo-v2.6-pro" {
+		t.Fatalf("models = %q, want only the active entries", got)
 	}
-	if models[0].ID != descriptor.DefaultModel {
+	if !slices.Contains(modelIDs(models), descriptor.DefaultModel) {
 		t.Fatalf("default model %q missing from discovered %v", descriptor.DefaultModel, modelIDs(models))
 	}
+	slices.Sort(paths) // both are asked at the same time
 	if strings.Join(paths, ",") != "/catalog/v1/models,/v1/models" {
-		t.Fatalf("requests = %v, want catalog fetch then live probe", paths)
+		t.Fatalf("requests = %v, want one live probe and one catalog fetch", paths)
 	}
 }
 
@@ -699,9 +745,9 @@ func TestDiscoverAnthropicCompatibleModelsFetchesModelsEndpoint(t *testing.T) {
 }
 
 func TestDiscoverOpenAICompatibleModelsRedactsSecretsInErrors(t *testing.T) {
-	const apiKey = "sk-live-secret"
+	const apiKey, gatewayToken, headerKey = "sk-live-secret", "gw-token-1", "hdr-key-2"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "bad key "+apiKey, http.StatusUnauthorized)
+		http.Error(w, "bad key "+apiKey+" "+gatewayToken+" "+headerKey, http.StatusUnauthorized)
 	}))
 	defer server.Close()
 
@@ -710,12 +756,18 @@ func TestDiscoverOpenAICompatibleModelsRedactsSecretsInErrors(t *testing.T) {
 		ProviderKind: config.ProviderKindOpenAICompatible,
 		BaseURL:      server.URL + "/v1",
 		APIKey:       apiKey,
+
+		AuthHeader:      "X-Gateway-Auth",
+		AuthHeaderValue: "Token " + gatewayToken,
+		CustomHeaders:   map[string]string{"X-Api-Key": headerKey},
 	}, Options{HTTPClient: server.Client()})
 	if err == nil {
 		t.Fatal("Discover should return an error for non-2xx status")
 	}
-	if strings.Contains(err.Error(), apiKey) {
-		t.Fatalf("error leaked API key: %v", err)
+	for _, secret := range []string{apiKey, gatewayToken, headerKey} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked %q: %v", secret, err)
+		}
 	}
 	if !strings.Contains(err.Error(), "[REDACTED]") {
 		t.Fatalf("error should contain redacted marker, got: %v", err)

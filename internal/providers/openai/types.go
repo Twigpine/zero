@@ -1,5 +1,7 @@
 package openai
 
+import "strconv"
+
 type chatCompletionRequest struct {
 	Model               string           `json:"model"`
 	Messages            []chatMessage    `json:"messages"`
@@ -35,6 +37,8 @@ type chatMessage struct {
 	Content    any               `json:"content"`
 	ToolCalls  []requestToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string            `json:"tool_call_id,omitempty"`
+	// ReasoningContent is left out when there is none. Some servers refuse it empty.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 // contentPart is one element of an OpenAI multimodal `content` array. A part is
@@ -121,4 +125,16 @@ type apiError struct {
 	Message string `json:"message"`
 	Type    string `json:"type"`
 	Code    any    `json:"code"`
+}
+
+// code returns the error code as text. Some servers send it as a number.
+func (err *apiError) code() string {
+	switch code := err.Code.(type) {
+	case string:
+		return code
+	case float64:
+		return strconv.Itoa(int(code))
+	default:
+		return ""
+	}
 }

@@ -2,10 +2,13 @@ package perfbench
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSummarizeSamplesSortsAndRounds(t *testing.T) {
@@ -119,8 +122,38 @@ func TestPerfBenchHelperProcess(t *testing.T) {
 	if os.Getenv("ZERO_PERF_HELPER") != "1" {
 		return
 	}
-	fmt.Println("zero 0.1.0")
+	if stream := os.Getenv("ZERO_PERF_HELPER_STREAM"); stream != "" {
+		if stream == "stderr" {
+			fmt.Fprintln(os.Stderr, "zero 0.1.0")
+		} else {
+			fmt.Println("zero 0.1.0")
+		}
+		time.Sleep(400 * time.Millisecond)
+	} else {
+		fmt.Println("zero 0.1.0")
+	}
 	os.Exit(0)
+}
+
+func TestMeasureFirstOutputCapturesFirstByteTiming(t *testing.T) {
+	for _, stream := range []string{"stdout", "stderr"} {
+		t.Run(stream, func(t *testing.T) {
+			command := []string{os.Args[0], "-test.run=^TestPerfBenchHelperProcess$"}
+			t.Setenv("ZERO_PERF_HELPER", "1")
+			t.Setenv("ZERO_PERF_HELPER_STREAM", stream)
+			sample, err := MeasureFirstOutput(context.Background(), command)
+			if err != nil {
+				t.Fatalf("MeasureFirstOutput returned error: %v", err)
+			}
+			// Process startup latency is not bounded here: a slow runner can take
+			// longer than the helper's delay just to start it. The drain interval
+			// is what fails when the first-output timestamp is taken only after the
+			// process finishes.
+			if sample.ProcessDrainMs < 250 {
+				t.Fatalf("process drain = %fms, want delayed exit time", sample.ProcessDrainMs)
+			}
+		})
+	}
 }
 
 func equalFloatSlices(left []float64, right []float64) bool {
@@ -133,4 +166,28 @@ func equalFloatSlices(left []float64, right []float64) bool {
 		}
 	}
 	return true
+}
+
+func TestCommandErrorKeepsCleanupFailures(t *testing.T) {
+	command := []string{"zero", "--version"}
+	exitErr := &exec.ExitError{}
+
+	cleanup := commandError(command, errors.Join(exitErr, exec.ErrWaitDelay), "ready", "")
+	if !errors.Is(cleanup, exec.ErrWaitDelay) {
+		t.Fatalf("commandError = %v, want exec.ErrWaitDelay kept", cleanup)
+	}
+	if strings.Contains(cleanup.Error(), "exited with") {
+		t.Fatalf("commandError = %q describes a cleanup failure as an ordinary exit", cleanup)
+	}
+
+	waitDelay := commandError(command, exec.ErrWaitDelay, "ready", "")
+	if !errors.Is(waitDelay, exec.ErrWaitDelay) {
+		t.Fatalf("commandError = %v, want exec.ErrWaitDelay kept", waitDelay)
+	}
+
+	ordinary := commandError(command, exitErr, "", "boom")
+	var gotExit *exec.ExitError
+	if !errors.As(ordinary, &gotExit) || !strings.Contains(ordinary.Error(), "exited with -1: boom") {
+		t.Fatalf("commandError = %q, want an ordinary exit that keeps its exit error", ordinary)
+	}
 }

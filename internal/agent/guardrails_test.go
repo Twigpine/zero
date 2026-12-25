@@ -87,6 +87,35 @@ func TestRunStopsAfterConsecutiveEmptyTurns(t *testing.T) {
 	}
 }
 
+// A refused turn can contain thinking and nothing else. The thinking must not
+// keep the run going until the turn limit.
+func TestRunStopsWhenThinkingEndsWithoutAnswer(t *testing.T) {
+	for _, reason := range []string{zeroruntime.FinishReasonContentFilter, zeroruntime.FinishReasonLength} {
+		t.Run(reason, func(t *testing.T) {
+			thinkingOnly := []zeroruntime.StreamEvent{{
+				Type:            zeroruntime.StreamEventDone,
+				FinishReason:    reason,
+				ReasoningBlocks: []zeroruntime.ReasoningBlock{{Provider: "anthropic", Type: "thinking", Signature: "sig"}},
+			}}
+			provider := &mockProvider{}
+			for range 12 {
+				provider.turns = append(provider.turns, thinkingOnly)
+			}
+
+			result, err := Run(context.Background(), "go", provider, Options{Registry: tools.NewRegistry(), MaxTurns: 12})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(provider.requests) != maxEmptyTurns {
+				t.Errorf("asked %d times, want %d", len(provider.requests), maxEmptyTurns)
+			}
+			if result.TruncationNotice() == "" {
+				t.Errorf("result does not say why there is no answer: %+v", result)
+			}
+		})
+	}
+}
+
 func TestRunResetsEmptyTurnCounterOnVisibleOutput(t *testing.T) {
 	provider := &mockProvider{
 		turns: [][]zeroruntime.StreamEvent{

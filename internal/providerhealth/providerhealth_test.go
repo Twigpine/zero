@@ -67,6 +67,47 @@ func TestProbeConnectivityOpenAIModelsEndpointPasses(t *testing.T) {
 	}
 }
 
+// A server can answer every unknown path with its web page and status 200.
+func TestProbeConnectivityWarnsAboutAWebPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+		want                    Status
+	}{
+		{"page", "", "\n<!DOCTYPE html>\n<html></html>", StatusWarn},
+		{"page after a byte order mark", "", "\ufeff<!DOCTYPE html>\n<html></html>", StatusWarn},
+		{"page after an XML line", "text/html; charset=utf-8", "<?xml version=\"1.0\"?>\n<!DOCTYPE html>", StatusWarn},
+		{"page without html", "Application/XHTML+XML", "\ufeff\n<meta charset=\"utf-8\">", StatusWarn},
+		{"JSON labeled as a page", "text/html; charset=utf-8", `{"data":[]}`, StatusPass},
+		{"XML", "application/xml", "<?xml version=\"1.0\"?><models/>", StatusPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+					Header:     http.Header{"Content-Type": {tc.contentType}},
+				}, nil
+			})}
+			result := Probe(context.Background(), Options{
+				Profile: config.ProviderProfile{
+					Name:         "gateway",
+					ProviderKind: config.ProviderKindOpenAICompatible,
+					BaseURL:      "https://api.example.com",
+					APIKey:       "sk-test-secret",
+					Model:        "gpt-4.1",
+				},
+				Connectivity: true,
+				HTTPClient:   client,
+				Resolver:     staticResolver{addr: netip.MustParseAddr("93.184.216.34")},
+			})
+			check := result.Check("provider.connectivity")
+			if check == nil || check.Status != tc.want || strings.Contains(check.Message, "Check the base URL") != (tc.want == StatusWarn) {
+				t.Errorf("connectivity = %#v, want the status %q", check, tc.want)
+			}
+		})
+	}
+}
+
 func TestProbeConnectivityClassifiesAndRedactsAuthError(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -542,4 +583,18 @@ func (resolver staticResolver) LookupNetIP(context.Context, string, string) ([]n
 		return nil, resolver.err
 	}
 	return []netip.Addr{resolver.addr}, nil
+}
+
+func TestRedactKeepsOrdinaryWords(t *testing.T) {
+	profile := config.ProviderProfile{
+		AuthHeaderValue: "Token gw-token-1",
+		CustomHeaders: map[string]string{
+			"X-AIMLAPI-Integration-Version": "zero",
+			"X-Api-Key":                     "k-22",
+		},
+	}
+	got := redact("Run `zero providers check`: gw-token-1 and k-22 were refused", profile)
+	if want := "Run `zero providers check`: [REDACTED] and [REDACTED] were refused"; got != want {
+		t.Fatalf("redact = %q, want %q", got, want)
+	}
 }

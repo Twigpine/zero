@@ -51,7 +51,7 @@ func RequestDeviceCode(ctx context.Context, client *http.Client, cfg Config, now
 	}
 	// Refuse redirects so a device-authorization redirect can't replay the
 	// client_id/client_secret POST body to an unvalidated origin.
-	client = withoutRedirects(client)
+	client = WithoutRedirects(client)
 	if now == nil {
 		now = time.Now
 	}
@@ -159,7 +159,7 @@ func pollDeviceOnce(ctx context.Context, client *http.Client, cfg Config, device
 	}
 	// Refuse redirects so a poll redirect can't replay the device_code/secret
 	// POST body to an unvalidated origin.
-	client = withoutRedirects(client)
+	client = WithoutRedirects(client)
 	form := url.Values{}
 	form.Set("grant_type", deviceGrantType)
 	form.Set("device_code", deviceCode)

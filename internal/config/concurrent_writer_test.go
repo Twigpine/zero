@@ -27,6 +27,15 @@ func readTestConfig(t *testing.T, path string) FileConfig {
 	return cfg
 }
 
+// waitLongForConfigLock is for tests in which many write at once, much more than real
+// commands do.
+func waitLongForConfigLock(t *testing.T) {
+	t.Helper()
+	limit := configLockTimeout
+	configLockTimeout = 2 * time.Minute
+	t.Cleanup(func() { configLockTimeout = limit })
+}
+
 func seedTestConfig(t *testing.T, path string) {
 	t.Helper()
 	if _, err := UpsertProvider(path, ProviderProfile{Name: "seed", Model: "seed-model"}, true); err != nil {
@@ -45,6 +54,7 @@ func seedTestConfig(t *testing.T, path string) {
 // zero value in exactly one of the fields, with valid JSON either way — which
 // is what made the bug silent.
 func TestConcurrentMutationsDoNotLoseUpdates(t *testing.T) {
+	waitLongForConfigLock(t)
 	path := filepath.Join(t.TempDir(), "config.json")
 	seedTestConfig(t, path)
 
@@ -147,6 +157,7 @@ func TestConcurrentMutationsDoNotLoseUpdates(t *testing.T) {
 // that contend on ONE field: every call must succeed and the file must end with
 // exactly one of the written values, never a merged or truncated document.
 func TestConcurrentSameFieldMutationsSerialize(t *testing.T) {
+	waitLongForConfigLock(t)
 	path := filepath.Join(t.TempDir(), "config.json")
 	seedTestConfig(t, path)
 
@@ -180,6 +191,7 @@ func TestConcurrentSameFieldMutationsSerialize(t *testing.T) {
 // directly: N distinct providers added at once. Each add is an independent
 // successful mutation, so all N must be present afterwards.
 func TestConcurrentProviderUpsertsAllSurvive(t *testing.T) {
+	waitLongForConfigLock(t)
 	path := filepath.Join(t.TempDir(), "config.json")
 	seedTestConfig(t, path)
 

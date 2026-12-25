@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/execution"
@@ -270,6 +271,7 @@ func (m model) sessionPrompt(prompt string) string {
 		Mode:          sessions.ModeResume,
 		Session:       m.activeSession,
 		ContextEvents: append([]sessions.Event{}, m.sessionEvents...),
+		ContextWindow: m.modelContextWindow(m.modelName),
 	})
 	if m.activeSession.SessionKind == sessions.SessionKindSide {
 		return btwContextBoundary + "\n\n" + formatted
@@ -695,6 +697,13 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 				rows = append(rows, transcriptRow{kind: rowSystem, text: summary})
 			}
 		case sessions.EventSessionFork:
+			// The events above are copies with the time of the fork, not the time
+			// at which the specialists ran.
+			for _, row := range rows {
+				if row.specialistInfo != nil {
+					row.specialistInfo.startedAt = time.Time{}
+				}
+			}
 			parentID := payloadString(payload, "parentSessionId")
 			if parentID != "" {
 				rows = append(rows, transcriptRow{kind: rowSystem, text: "forked from session: " + parentID})
@@ -702,18 +711,24 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 		case sessions.EventSpecialistStart:
 			info := specialistInfoFromPayload(payload)
 			if info != nil {
+				info.startedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				rows = append(rows, transcriptRow{kind: rowSpecialist, specialistInfo: info})
 			}
 		case sessions.EventSpecialistStop:
 			info := specialistInfoFromPayload(payload)
 			if info != nil {
+				info.completedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				// Reconcile: update the existing Start row with the same
 				// childSessionID instead of appending a duplicate. On resume
 				// this prevents two cards per specialist (running + completed).
+				// A specialist that was resumed has one Start row for each run,
+				// so take the latest one that has no Stop yet.
 				found := false
-				for i := range rows {
+				for i := len(rows) - 1; i >= 0; i-- {
 					if rows[i].kind == rowSpecialist && rows[i].specialistInfo != nil &&
-						rows[i].specialistInfo.childSessionID == info.childSessionID {
+						rows[i].specialistInfo.childSessionID == info.childSessionID &&
+						rows[i].specialistInfo.completedAt.IsZero() {
+						info.startedAt = rows[i].specialistInfo.startedAt
 						rows[i].specialistInfo = info
 						found = true
 						break
@@ -749,13 +764,20 @@ func permissionEventFromPayload(payload map[string]any) agent.PermissionEvent {
 		DecisionAction:    agent.PermissionDecisionAction(payloadString(payload, "decisionAction")),
 		Permission:        payloadString(payload, "permission"),
 		PermissionGranted: payloadBool(payload, "permissionGranted"),
-		PermissionMode:    agent.PermissionMode(payloadString(payload, "permissionMode")),
-		Autonomy:          payloadString(payload, "autonomy"),
-		SideEffect:        payloadString(payload, "sideEffect"),
-		Reason:            payloadString(payload, "reason"),
-		Scope:             payloadString(payload, "scope"),
-		DecisionReason:    payloadString(payload, "decisionReason"),
-		GrantMatched:      payloadBool(payload, "grantMatched"),
+		// NORMALISED ON THE WAY IN, so the legacy "unsafe" spelling and the
+		// canonical "full-auto" are one value here. The only consumer is the
+		// render cache's fingerprint (render_cache.go), where two spellings of the
+		// same mode would otherwise look like a mode change and evict for nothing.
+		// An earlier note justified leaving this raw by saying the value also
+		// feeds transcript rendering; it does not — grepping every reader of
+		// PermissionMode in this package returns the fingerprint and nothing else.
+		PermissionMode: agent.NormalizePermissionMode(agent.PermissionMode(payloadString(payload, "permissionMode"))),
+		Autonomy:       payloadString(payload, "autonomy"),
+		SideEffect:     payloadString(payload, "sideEffect"),
+		Reason:         payloadString(payload, "reason"),
+		Scope:          payloadString(payload, "scope"),
+		DecisionReason: payloadString(payload, "decisionReason"),
+		GrantMatched:   payloadBool(payload, "grantMatched"),
 	}
 	if risk, ok := payloadMap(payload, "risk"); ok {
 		event.Risk = sandbox.Risk{

@@ -80,6 +80,13 @@ func (tool listDirectoryTool) run(args map[string]any, directBudget bool) Result
 		return errorResult("Error listing directory " + requestedPath + ": " + err.Error())
 	}
 
+	// The path check does not see where a junction leads, and os.ReadDir would
+	// follow it. The workspace and a folder that the user added or allowed to read
+	// may be one, because the user chose them.
+	if info, err := os.Lstat(absolutePath); err == nil && !info.IsDir() && !isChosenRoot(tool.workspaceRoot, tool.scope, absolutePath) {
+		return errorResult("Error listing directory " + relativePath + ": " + notFolderError(absolutePath, relativePath).Error())
+	}
+
 	entries, err := listDirectoryEntries(absolutePath, 0, maxDepth)
 	if err != nil {
 		return errorResult("Error listing directory " + relativePath + ": " + err.Error())
@@ -109,14 +116,16 @@ func listDirectoryEntries(path string, depth int, maxDepth int) ([]string, error
 
 	results := make([]string, 0, len(dirEntries))
 	for _, entry := range dirEntries {
-		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {
-			continue
-		}
-
 		indent := strings.Repeat("  ", depth)
 		if entry.IsDir() {
-			results = append(results, indent+entry.Name()+"/")
-			if depth < maxDepth {
+			name := indent + entry.Name() + "/"
+			// A folder like node_modules is not opened here, but it is there.
+			skip := shouldSkipDirectory(entry.Name())
+			if skip && depth < maxDepth {
+				name += " (not listed)"
+			}
+			results = append(results, name)
+			if depth < maxDepth && !skip {
 				children, err := listDirectoryEntries(filepath.Join(path, entry.Name()), depth+1, maxDepth)
 				if err == nil {
 					results = append(results, children...)

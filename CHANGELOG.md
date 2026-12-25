@@ -6,6 +6,106 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once the first release is
 tagged. Until then, source builds report the version `dev`.
 
+## [0.15.1](https://github.com/Twigpine/zero/compare/v0.15.0...v0.15.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **execution:** say why a command with a terminal did not start ([#1333](https://github.com/Twigpine/zero/issues/1333)) ([219d269](https://github.com/Twigpine/zero/commit/219d26980cfd3e0976cc07e74803977fecc0e1db))
+* **release:** pin helper overrides and package releases in PR CI ([#1335](https://github.com/Twigpine/zero/issues/1335)) ([89ec2fa](https://github.com/Twigpine/zero/commit/89ec2fa35dba1e6683cc59dfaa21695c9344990b))
+
+## [0.15.0](https://github.com/Twigpine/zero/compare/v0.14.0...v0.15.0) (2026-12-23)
+
+
+### Features
+
+* **measurements:** check a report's timings against the run's own ([#909](https://github.com/Twigpine/zero/issues/909)) ([06b3978](https://github.com/Twigpine/zero/commit/06b397846a4779135e52250aa8766ba427823672))
+* **providers:** default Twigpine OpenGateway to the auto smart-routing model ([#1220](https://github.com/Twigpine/zero/issues/1220)) ([8288ae8](https://github.com/Twigpine/zero/commit/8288ae81bd6a4315e80131db4c2629d887ec7aae))
+* **tui:** full-auto permission mode, and classify local dev servers separately ([#883](https://github.com/Twigpine/zero/issues/883)) ([89c91b9](https://github.com/Twigpine/zero/commit/89c91b9d4084708bfe132fb94878f1b27a7fa9c7))
+
+
+### Bug Fixes
+
+* **acp:** run hooks and keep file changes in editor sessions ([#1322](https://github.com/Twigpine/zero/issues/1322)) ([0e7fc4e](https://github.com/Twigpine/zero/commit/0e7fc4ea6dacbde89c33234ef9236f1ddb6af143))
+* **agent:** compact before the input limit of a model is reached ([#1318](https://github.com/Twigpine/zero/issues/1318)) ([4018f63](https://github.com/Twigpine/zero/commit/4018f6330e97f429c3da6060c52fab3f3b06ea4c))
+* **agent:** keep a session's summary and don't compact on a rate limit ([#1327](https://github.com/Twigpine/zero/issues/1327)) ([605a32d](https://github.com/Twigpine/zero/commit/605a32d918f5d3ed5247fd25dc0545558cac5aba))
+* **agent:** keep the user's request word for word across compaction ([#1289](https://github.com/Twigpine/zero/issues/1289)) ([eae726a](https://github.com/Twigpine/zero/commit/eae726a470d3e5676ccb2e41ab6bc7b481acec0c))
+* **agent:** wait out a network drop instead of ending the run ([#1288](https://github.com/Twigpine/zero/issues/1288)) ([41cd5a6](https://github.com/Twigpine/zero/commit/41cd5a6fb6d213ecbea6d078f451cc5bcf93ba32))
+* bump Go to 1.26.12 for three net/http advisories ([#1260](https://github.com/Twigpine/zero/issues/1260)) ([91f5a0f](https://github.com/Twigpine/zero/commit/91f5a0fed3511adb3957d69ac0567d27f9994c11))
+* **cli:** ask the provider for a model's context window first ([#1299](https://github.com/Twigpine/zero/issues/1299)) ([ee864e3](https://github.com/Twigpine/zero/commit/ee864e313e83d32bf414e225bca5f0a23e55131e))
+* **cli:** take reasoning effort levels from one place ([#1326](https://github.com/Twigpine/zero/issues/1326)) ([49fb5cf](https://github.com/Twigpine/zero/commit/49fb5cf749e5854300020aef1e849cc56e1a3bc8))
+* **deps:** refresh the lockfile to patched cross-spawn and ws ([#1285](https://github.com/Twigpine/zero/issues/1285)) ([94cde6d](https://github.com/Twigpine/zero/commit/94cde6d65eb69588bc9696e4e99c267b81014e66))
+* **exec:** stop background commands when the run ends ([#1301](https://github.com/Twigpine/zero/issues/1301)) ([0e6d144](https://github.com/Twigpine/zero/commit/0e6d1448ec9181fd0afda4dea52f2f48b37c7847))
+* **execution:** don't report untouched files at the hash limit as modified ([#1304](https://github.com/Twigpine/zero/issues/1304)) ([c95dc20](https://github.com/Twigpine/zero/commit/c95dc2067296b9c0cfe76130dd363867bd4196c7))
+* **execution:** give commands without a terminal empty input ([#1311](https://github.com/Twigpine/zero/issues/1311)) ([fff035e](https://github.com/Twigpine/zero/commit/fff035e145f02e54e6fcde0f01b493835aeda669))
+* **execution:** stop everything a background command started on Windows ([#1320](https://github.com/Twigpine/zero/issues/1320)) ([31c775f](https://github.com/Twigpine/zero/commit/31c775fe86fe624c08781182cc405e7a00539127))
+* **hooks:** serialize config mutations across processes and publish durably ([#1166](https://github.com/Twigpine/zero/issues/1166)) ([633dab3](https://github.com/Twigpine/zero/commit/633dab33ca0426866c0b750dcad2f52548e81b01))
+* **mcp:** don't fail Close when the server exits just before the kill ([#1286](https://github.com/Twigpine/zero/issues/1286)) ([e914168](https://github.com/Twigpine/zero/commit/e91416854db1ef77debf6f922e1748b04ef003db))
+* **mcp:** open a new connection when an MCP server goes away ([#1293](https://github.com/Twigpine/zero/issues/1293)) ([abd6e08](https://github.com/Twigpine/zero/commit/abd6e082d892320f7224d87b4c0504c24b8c0408))
+* **mcp:** survive an HTTP server restart and bound tool calls ([#1287](https://github.com/Twigpine/zero/issues/1287)) ([e7d5069](https://github.com/Twigpine/zero/commit/e7d50697885f77b1bbde6c74a30b388fb607d91e))
+* **modelregistry:** remove the cache temp file when its rename fails ([#1278](https://github.com/Twigpine/zero/issues/1278)) ([45f31f8](https://github.com/Twigpine/zero/commit/45f31f80254dc663edd7e14bbc5e2adbeb0cce1e)), closes [#1254](https://github.com/Twigpine/zero/issues/1254)
+* **openai:** report errors and usage from ChatGPT login streams ([#1315](https://github.com/Twigpine/zero/issues/1315)) ([9f61e47](https://github.com/Twigpine/zero/commit/9f61e471628b6f0da68d0cf5f0f132fb8c1d36fd))
+* **openai:** send reasoning back when a ChatGPT response chain restarts ([#1302](https://github.com/Twigpine/zero/issues/1302)) ([74d434c](https://github.com/Twigpine/zero/commit/74d434c60ce81041ef3cb1036a379e5c0236fa69))
+* **permissions:** keep writing commands off another command's approval ([#1310](https://github.com/Twigpine/zero/issues/1310)) ([c07d2df](https://github.com/Twigpine/zero/commit/c07d2dfa16a97e2a04be40708bdacb7680b29621))
+* **process:** bound context command cleanup ([#987](https://github.com/Twigpine/zero/issues/987)) ([2c509ce](https://github.com/Twigpine/zero/commit/2c509ce9dcef1dd57388edf359ef7e40d498cf47))
+* **providers:** keep a run going when its history changed ([#1325](https://github.com/Twigpine/zero/issues/1325)) ([f54527f](https://github.com/Twigpine/zero/commit/f54527f32bbeed52805112abbe14753d4a19ccf9))
+* **providers:** redact custom header credentials from provider errors ([#1284](https://github.com/Twigpine/zero/issues/1284)) ([a38f68c](https://github.com/Twigpine/zero/commit/a38f68c3dd490358333f561a08730f128925a9a5))
+* **providers:** send reasoning effort in the form the model accepts ([#1317](https://github.com/Twigpine/zero/issues/1317)) ([ce9edf8](https://github.com/Twigpine/zero/commit/ce9edf8b6b5f37169c3d34774b9db6316944db56))
+* **providers:** summarize OpenAI sessions with gpt-6-luna ([#1290](https://github.com/Twigpine/zero/issues/1290)) ([5ea3a3a](https://github.com/Twigpine/zero/commit/5ea3a3afda93146da2b63e01a89fd8960a694020)), closes [#1257](https://github.com/Twigpine/zero/issues/1257)
+* **providers:** use the model list for output limits the registry does not have ([#1316](https://github.com/Twigpine/zero/issues/1316)) ([cda89f2](https://github.com/Twigpine/zero/commit/cda89f285e8a4f04f6e497f04e86cead49ee2db8))
+* **providers:** use the model list on disk, it outgrew the limit ([#1321](https://github.com/Twigpine/zero/issues/1321)) ([ad787f3](https://github.com/Twigpine/zero/commit/ad787f36d3d2e49a8b1f2e8b02934078dbfa1d2e))
+* **sandbox:** let commands that start together share the Windows state files ([#1303](https://github.com/Twigpine/zero/issues/1303)) ([5b2abd7](https://github.com/Twigpine/zero/commit/5b2abd7103635b5cdbc80edc73815a6ee81d393a))
+* **sandbox:** refuse a call when the saved approvals cannot be read ([#1309](https://github.com/Twigpine/zero/issues/1309)) ([7a090c6](https://github.com/Twigpine/zero/commit/7a090c6426bba8977ca7d2184c6f9aa3e68c41e8))
+* **security:** harden workspace trust, credential handling and updates ([#1281](https://github.com/Twigpine/zero/issues/1281)) ([04cbc2f](https://github.com/Twigpine/zero/commit/04cbc2f259db34cc5453b9a7069e5b5c99f4f1c8))
+* **sessions:** keep earlier messages whole when a session continues ([#1292](https://github.com/Twigpine/zero/issues/1292)) ([e12c9a7](https://github.com/Twigpine/zero/commit/e12c9a7522500b096d3066c0e0351923967b2ddf))
+* **tools:** do not run a tool call cut off by the output limit ([#1324](https://github.com/Twigpine/zero/issues/1324)) ([5594644](https://github.com/Twigpine/zero/commit/55946444a27de5cba183f1aa58fec0d7965d0564))
+* **tools:** keep a file's access control when an overwrite replaces it on Windows ([#1241](https://github.com/Twigpine/zero/issues/1241)) ([5289824](https://github.com/Twigpine/zero/commit/5289824df9db1ae4bb73b34935eaa9c0c1713288))
+* **tools:** keep a file's attributes when an overwrite replaces it on Windows ([#1248](https://github.com/Twigpine/zero/issues/1248)) ([fca2d51](https://github.com/Twigpine/zero/commit/fca2d51753415350b3baf0069c06f0ea480839ab))
+* **tools:** let grep search saved output and approved folders ([#1319](https://github.com/Twigpine/zero/issues/1319)) ([2070ef7](https://github.com/Twigpine/zero/commit/2070ef705c0d61bcf6ac6a0923b867226a1e555f))
+* **tools:** preserve file encoding on overwrite ([#988](https://github.com/Twigpine/zero/issues/988)) ([5fe99e0](https://github.com/Twigpine/zero/commit/5fe99e05d8e02403b5d2122e504f16be6192ae97))
+* **tools:** use a shell that starts inside the Windows sandbox ([#1298](https://github.com/Twigpine/zero/issues/1298)) ([d34a438](https://github.com/Twigpine/zero/commit/d34a4386cbac7d1bf63f74347e9af4694b57aff6))
+* **tui:** format relativeAge using now's location instead of process local time ([#1229](https://github.com/Twigpine/zero/issues/1229)) ([#1243](https://github.com/Twigpine/zero/issues/1243)) ([b744df5](https://github.com/Twigpine/zero/commit/b744df5686f3b066de7b175d2c960bc584101e5d))
+* **tui:** preserve UTF-8 when copying transcript selection on WSL ([#1247](https://github.com/Twigpine/zero/issues/1247)) ([feb627b](https://github.com/Twigpine/zero/commit/feb627b2ba6ef2db3c534ebaec05546b2bbe8d96))
+
+
+### Performance Improvements
+
+* **agent:** skip work after an edit that nobody uses ([#1330](https://github.com/Twigpine/zero/issues/1330)) ([8f67920](https://github.com/Twigpine/zero/commit/8f679205dc741b210ddd848ee66b5b9a9fb245f8))
+* **cli:** ask git about scratch files only when a run can leave some ([#1329](https://github.com/Twigpine/zero/issues/1329)) ([ffb07e9](https://github.com/Twigpine/zero/commit/ffb07e99d35cf9154400401414a40d440b142551))
+* **exec:** look at the workspace while the MCP servers connect ([#1323](https://github.com/Twigpine/zero/issues/1323)) ([9ced062](https://github.com/Twigpine/zero/commit/9ced0626a55e85f3514903738dcf22ab153c7a90))
+* **execution:** read files side by side in the workspace snapshot ([#1294](https://github.com/Twigpine/zero/issues/1294)) ([6ca0ed4](https://github.com/Twigpine/zero/commit/6ca0ed4ca1c601837bd909abcf2dab1472b48014))
+* **sandbox:** stop rewriting the temp folder's permissions for every workspace ([#1295](https://github.com/Twigpine/zero/issues/1295)) ([ee1c1ff](https://github.com/Twigpine/zero/commit/ee1c1ffa9a731761601537284deb871d59d7b448))
+* **tools:** open grep files through the workspace root ([#1314](https://github.com/Twigpine/zero/issues/1314)) ([3b7042c](https://github.com/Twigpine/zero/commit/3b7042c20087dd955aafef2441c7e2dc4bbb81a4))
+* **tui:** keep git off the update thread when a run starts and ends ([#1313](https://github.com/Twigpine/zero/issues/1313)) ([b2204c7](https://github.com/Twigpine/zero/commit/b2204c737cf05cdd941ad626d116b4c85d9f5d6a))
+
+## [0.14.0](https://github.com/Twigpine/zero/compare/v0.13.0...v0.14.0) (2026-11-17)
+
+
+### Features
+
+* **memory:** durable note store and memory tool ([#1224](https://github.com/Twigpine/zero/issues/1224)) ([ffd7bb2](https://github.com/Twigpine/zero/commit/ffd7bb21798919f5f975fd5886a6c099be0be64a))
+* **pets:** built-in companions drawn by Zero ([#1227](https://github.com/Twigpine/zero/issues/1227)) ([b2bc283](https://github.com/Twigpine/zero/commit/b2bc2838f7d18764d04c670489697f63d9ba0b9e))
+* **pets:** text companions for terminals without images, and moods that follow the agent ([#1228](https://github.com/Twigpine/zero/issues/1228)) ([dbfd2ea](https://github.com/Twigpine/zero/commit/dbfd2ea5eaf4528b9647ae7a8691de2db85b1eea))
+* **pets:** text companions for terminals without images, and moods that follow the agent ([#1228](https://github.com/Twigpine/zero/issues/1228)) ([5942518](https://github.com/Twigpine/zero/commit/5942518f216e0904f87ab3423dcabcdf0b25e005))
+
+
+### Bug Fixes
+
+* **agent:** stop a denied tool looping past the repeated-failure halt ([#866](https://github.com/Twigpine/zero/issues/866)) ([b32f7ce](https://github.com/Twigpine/zero/commit/b32f7ce4d6e21a5cae1fb4d63079cd0ff7b54886))
+* bump Go to 1.26.11 for GO-2026-6859 ([#1218](https://github.com/Twigpine/zero/issues/1218)) ([9117d77](https://github.com/Twigpine/zero/commit/9117d77cd8c9254948a93d7f2acdbf36aa7ca51c))
+* **codex:** forward tool input that only arrives whole on an output item ([#1215](https://github.com/Twigpine/zero/issues/1215)) ([15ff170](https://github.com/Twigpine/zero/commit/15ff1704a4c1807f6ad9fe68ef87c510cdb31e18)), closes [#1194](https://github.com/Twigpine/zero/issues/1194)
+* **deps:** override tuistory's @hono/node-server to 2.1.8 ([#1231](https://github.com/Twigpine/zero/issues/1231)) ([b10940e](https://github.com/Twigpine/zero/commit/b10940e8dd205364ff7100033c317f567790e525))
+* **deps:** resolve the Dependabot alerts in the vendored tuistory helper ([#1230](https://github.com/Twigpine/zero/issues/1230)) ([c4e99cd](https://github.com/Twigpine/zero/commit/c4e99cd580bfb076b499cdb6ca2df80568a10625))
+* **mcp:** scrub the injected AI/ML API key from server responses ([#1197](https://github.com/Twigpine/zero/issues/1197)) ([8e9c3ec](https://github.com/Twigpine/zero/commit/8e9c3ec4ce385a69e1ae831df24981eee6dc5ebd))
+* **specialist:** let Task resume continue its own specialist child ([#1222](https://github.com/Twigpine/zero/issues/1222)) ([bf2a925](https://github.com/Twigpine/zero/commit/bf2a9256010e65e277568e63cf541e4b46ed783c)), closes [#1209](https://github.com/Twigpine/zero/issues/1209)
+* **tools:** publish file writes atomically instead of truncating in place ([#1214](https://github.com/Twigpine/zero/issues/1214)) ([88ec97d](https://github.com/Twigpine/zero/commit/88ec97d5630be8721e0a3d956f5b198868d0da84))
+* **update:** authenticate GitHub release checks (supersedes [#504](https://github.com/Twigpine/zero/issues/504)) ([#1216](https://github.com/Twigpine/zero/issues/1216)) ([17fcd26](https://github.com/Twigpine/zero/commit/17fcd26602dc685fd1596739c4d718932d856d9e))
+
+
+### Performance Improvements
+
+* **tui:** cache transcript row renders, grow caches with the live tail, and scan the provider catalog without cloning ([#1223](https://github.com/Twigpine/zero/issues/1223)) ([426867d](https://github.com/Twigpine/zero/commit/426867ddd4c7a2e07376ab0113de169c418538ab))
+
 ## [0.13.0](https://github.com/Twigpine/zero/compare/v0.12.0...v0.13.0) (2026-11-09)
 
 
