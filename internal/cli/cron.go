@@ -135,13 +135,16 @@ func cronAdd(store *cron.Store, now func() time.Time, args []string, stdout io.W
 		fmt.Fprintln(stderr, err.Error())
 		return exitUsage
 	}
+	// Save an absolute folder: `cron run` may start somewhere else (system cron,
+	// another repository), and the job has to run where it was added.
+	cwd, err = resolveWorkspaceRoot(cwd, appDeps{getwd: os.Getwd})
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return exitUsage
+	}
 	if prompt == "" {
 		home, _ := os.UserHomeDir()
-		jobCwd := cwd
-		if jobCwd == "" {
-			jobCwd, _ = os.Getwd()
-		}
-		prompt, err = cron.ResolveLoopPrompt(jobCwd, home)
+		prompt, err = cron.ResolveLoopPrompt(cwd, home)
 		if err != nil {
 			fmt.Fprintln(stderr, err.Error())
 			return exitCrash
@@ -164,6 +167,7 @@ func cronAdd(store *cron.Store, now func() time.Time, args []string, stdout io.W
 		return exitCrash
 	}
 	fmt.Fprintf(stdout, "Added cron job %s (%s); next run %s.\n", job.ID, expr, formatCronTime(job.NextRunAt))
+	fmt.Fprintf(stdout, "It runs in %s.\n", job.Cwd)
 	fmt.Fprintln(stdout, "Note: the prompt is stored in plaintext on disk — do not embed secrets.")
 	return exitSuccess
 }
@@ -292,6 +296,7 @@ Usage:
   zero cron pause <id> | resume <id> | rm <id>
   zero cron run [--once] [--catch-up] [id...]
 
+A job runs in the folder it was added from, or in --cwd D.
 Cron expression: standard 5 fields "minute hour day-of-month month day-of-week".
 `)
 }
