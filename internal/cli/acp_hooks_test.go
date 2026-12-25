@@ -329,7 +329,7 @@ func TestACPRunsProjectHooksOnlyInATrustedFolder(t *testing.T) {
 	check("in the second folder", second, "second", false)
 	editor.setMode(t, first, agent.PermissionModePlan)
 	check("in plan mode", first, "first", true)
-	if err := workspacetrust.Untrust(folders["first"]); err != nil {
+	if _, err := workspacetrust.Untrust(folders["first"]); err != nil {
 		t.Fatal(err)
 	}
 	check("after the trust is taken back", first, "first", false)

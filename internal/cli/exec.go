@@ -693,7 +693,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if hookDispatcher.HasHooks() {
 		workspaceWork.filesMayChange()
 	}
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip(), treeSkip(workspaceRoot, trustRoot))
 	specialistRuntime.emitUnavailable(stderr)
 	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
 	preparedSession.ContextWindow = contextWindow

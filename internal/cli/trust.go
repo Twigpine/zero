@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 
 	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
@@ -49,15 +51,24 @@ func trustCurrentDir(stdout io.Writer, stderr io.Writer, deps appDeps) int {
 		// Flatten with %s: ErrorMessage stringifies inline, so %w would be a no-op.
 		return writeAppError(stderr, redaction.ErrorMessage(fmt.Errorf("resolve workspace: %s", err), redaction.Options{}), exitCrash)
 	}
-	suspended := workspacetrust.IsSuspended(cwd)
+	// In the Windows sandbox a command can make .zero where there is none, also one that
+	// still runs. And it can change a new .zero until the next command starts.
+	onWindows := deps.selectSandboxBackend(sandbox.BackendOptions{}).Name == sandbox.BackendWindowsRestrictedToken
+	if onWindows {
+		if _, err := os.Lstat(filepath.Join(cwd, ".zero")); errors.Is(err, os.ErrNotExist) {
+			return writeAppError(stderr, "there is no .zero in "+cwd+" to trust yet. Add your settings first, then run zero trust again.", exitUsage)
+		} else if err != nil {
+			return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
+		}
+	}
 	if err := workspacetrust.Trust(cwd); err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 	}
 	if _, err := fmt.Fprintf(stdout, "Trusted %s\n", cwd); err != nil {
 		return exitCrash
 	}
-	if _, err := os.Lstat(filepath.Join(cwd, ".zero")); suspended && err == nil {
-		if _, err := fmt.Fprintln(stdout, "There was no .zero here when Zero last ran a command, so a command can have made it. Look at it before you start Zero here."); err != nil {
+	if onWindows {
+		if _, err := fmt.Fprintln(stdout, "Look at .zero before you start Zero here, if you did not make all of it. A command that Zero ran can have made it, and one that still runs can change it."); err != nil {
 			return exitCrash
 		}
 	}
@@ -107,8 +118,15 @@ func trustRemove(args []string, stdout io.Writer, stderr io.Writer, deps appDeps
 		}
 		return exitUsage
 	}
-	if err := workspacetrust.Untrust(target); err != nil {
+	removed, err := workspacetrust.Untrust(target)
+	if err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
+	}
+	if !removed {
+		if _, err := fmt.Fprintf(stdout, "%s was not trusted. zero trust list shows all trusted paths.\n", target); err != nil {
+			return exitCrash
+		}
+		return exitSuccess
 	}
 	if _, err := fmt.Fprintf(stdout, "Untrusted %s\n", target); err != nil {
 		return exitCrash
@@ -126,7 +144,8 @@ Trust lets Zero run project hooks, plugins, MCP servers and specialists
 (./.zero/specialists). It also lets the project select providers and models
 and set turn and swarm limits in ./.zero/config.json. Trust is exact per directory.
 
-On Windows a sandboxed command can make ./.zero where there is none. So trust in a
-directory without it ends when Zero runs a command there.
+On Windows a sandboxed command can make ./.zero where there is none. So a directory
+needs ./.zero before you can trust it, and the trust ends when Zero runs a command
+while ./.zero is missing.
 `)
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/workspacetrust"
+	"github.com/Twigpine/zero/internal/worktrees"
 )
 
 // trustSkip reports whether a runtime chokepoint dropped the project layer because
@@ -24,6 +26,17 @@ type trustSkip struct {
 	// read error rather than a clean untrusted verdict, so the caller can name
 	// the error in its notice.
 	trustCheckErrored bool
+	// folder is where the user has to run zero trust, if that is not the current one.
+	folder string
+}
+
+// treeSkip names a linked working tree for the notice if the tree is not trusted although
+// its repository is.
+func treeSkip(workspaceRoot, trustRoot string) trustSkip {
+	if trusted, err := workspacetrust.IsTrusted(trustRoot, trustRoot); err == nil && trusted && otherFolder(workspaceRoot, trustRoot) {
+		return trustSkip{folder: workspaceRoot}
+	}
+	return trustSkip{}
 }
 
 // resolveTrust computes the fail-closed trust verdict for a chokepoint. It treats
@@ -49,7 +62,8 @@ func resolveTrust(workspaceRoot, trustRoot string) (excludeProject bool, trustCh
 }
 
 // suspendTrust returns what the sandbox does before a command that could make the missing
-// .zero in one of the roots. The settings in there would run outside the sandbox.
+// .zero in one of the roots. The settings in there would have the trust that the user
+// gave to the project before.
 func suspendTrust(workspaceRoot, trustRoot string) func(roots []string) error {
 	return func(roots []string) error {
 		for _, root := range roots {
@@ -63,6 +77,17 @@ func suspendTrust(workspaceRoot, trustRoot string) func(roots []string) error {
 		}
 		return nil
 	}
+}
+
+// prepareWorktree prepares a linked working tree. A new one can be in the same place as an
+// earlier one in which the trust has ended.
+func prepareWorktree(ctx context.Context, options worktrees.Options) (worktrees.Result, error) {
+	result, err := worktrees.Prepare(ctx, options)
+	if err == nil && !result.Reused {
+		// If this fails, the tree stays without trust and the notice says so.
+		_ = workspacetrust.Renew(result.Path)
+	}
+	return result, err
 }
 
 // otherFolder reports whether two paths, which can be spelled differently, are known to
@@ -167,7 +192,11 @@ func emitTrustNotice(stderr io.Writer, skips ...trustSkip) {
 	}
 	excluded := false
 	storeErrored := false
+	where := ""
 	for _, skip := range skips {
+		if skip.folder != "" {
+			where = " in " + skip.folder
+		}
 		excluded = excluded || skip.excludedProjectConfig
 		storeErrored = storeErrored || skip.trustCheckErrored
 	}
@@ -178,5 +207,5 @@ func emitTrustNotice(stderr io.Writer, skips ...trustSkip) {
 		_, _ = fmt.Fprintln(stderr, "zero: the workspace-trust store could not be read; ignoring project hooks/plugins/MCP servers/specialists (fail-closed). Run 'zero trust' to enable.")
 		return
 	}
-	_, _ = fmt.Fprintln(stderr, "zero: ignoring project hooks/plugins/MCP servers/specialists in an untrusted workspace. Run 'zero trust' to enable.")
+	_, _ = fmt.Fprintf(stderr, "zero: ignoring project hooks/plugins/MCP servers/specialists in an untrusted workspace. Run 'zero trust'%s to enable.\n", where)
 }

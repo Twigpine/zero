@@ -919,3 +919,28 @@ func TestEngineScrubsConfiguredSensitiveEnvKeys(t *testing.T) {
 		t.Fatalf("SAFE_VAR = %q, want hello", got)
 	}
 }
+
+// A folder that cannot be looked at may have settings, so its trust does not end, and the
+// command that could change them does not run.
+func TestNoCommandRunsIfSettingsCannotBeLookedFor(t *testing.T) {
+	root := t.TempDir()
+	scope, err := NewScope(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope.extraRoots = []string{filepath.Join(root, "a\x00b")} // no system takes such a name
+	engine := NewEngine(EngineOptions{
+		WorkspaceRoot:   root,
+		Policy:          DefaultPolicy(),
+		Scope:           scope,
+		Backend:         Backend{Name: BackendWindowsRestrictedToken, Available: true, Executable: "sandbox", Platform: "windows"},
+		MissingSettings: func(roots []string) error { t.Errorf("no settings in %q", roots); return nil },
+	})
+	plan, err := engine.BuildCommandPlan(CommandSpec{Name: "command", Dir: root})
+	if err == nil {
+		plan.Cleanup()
+	}
+	if err == nil || !strings.Contains(err.Error(), "look for the settings of a project") {
+		t.Errorf("error = %v", err)
+	}
+}

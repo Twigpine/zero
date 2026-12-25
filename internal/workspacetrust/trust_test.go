@@ -1,10 +1,12 @@
 package workspacetrust
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -122,8 +124,8 @@ func TestUntrust(t *testing.T) {
 	if err := Trust(dir); err != nil {
 		t.Fatalf("Trust() error = %v", err)
 	}
-	if err := Untrust(dir); err != nil {
-		t.Fatalf("Untrust() error = %v", err)
+	if removed, err := Untrust(dir); err != nil || !removed {
+		t.Fatalf("Untrust() = %v, %v, want true", removed, err)
 	}
 
 	trusted, err := IsTrusted(dir, dir)
@@ -140,8 +142,8 @@ func TestUntrustAbsentIsNoOp(t *testing.T) {
 	dir := t.TempDir()
 
 	// Untrust on an absent path (empty store) must not error.
-	if err := Untrust(dir); err != nil {
-		t.Fatalf("Untrust() on absent path error = %v, want nil", err)
+	if removed, err := Untrust(dir); err != nil || removed {
+		t.Fatalf("Untrust() on absent path = %v, %v, want false", removed, err)
 	}
 
 	// And also when the store exists but does not contain the path.
@@ -149,8 +151,8 @@ func TestUntrustAbsentIsNoOp(t *testing.T) {
 	if err := Trust(other); err != nil {
 		t.Fatalf("Trust() error = %v", err)
 	}
-	if err := Untrust(dir); err != nil {
-		t.Fatalf("Untrust() on absent-but-nonempty store error = %v, want nil", err)
+	if removed, err := Untrust(dir); err != nil || removed {
+		t.Fatalf("Untrust() on absent-but-nonempty store = %v, %v, want false", removed, err)
 	}
 }
 
@@ -331,12 +333,12 @@ func TestSuspend(t *testing.T) {
 		}
 	}
 
-	// Nothing to end, and nothing is written.
+	// Nothing to end. Nothing is written then, and no command waits for the lock.
 	must(Suspend(other, other))
 	path, err := storeFilePath()
 	must(err)
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Errorf("the store was written: %v", err)
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Errorf("the folder of the store was made: %v", err)
 	}
 
 	// A linked working tree has the trust of its repository, which keeps it.
@@ -345,14 +347,23 @@ func TestSuspend(t *testing.T) {
 	must(Suspend(repository, tree))
 	wantTrust(t, repository, tree, false)
 	wantTrust(t, repository, repository, true)
-	if !IsSuspended(tree) || IsSuspended(repository) {
-		t.Error("only the tree is suspended")
-	}
+
+	// It stays so when the tree is away while the trust in another folder ends.
+	must(Trust(other))
+	must(os.Rename(tree, tree+"-away"))
+	must(Suspend(other, other))
+	must(os.Rename(tree+"-away", tree))
+	wantTrust(t, repository, tree, false)
 
 	// It ends for good, also after a new trust in the repository.
-	must(Untrust(repository))
+	_, err = Untrust(repository)
+	must(err)
 	must(Trust(repository))
 	wantTrust(t, repository, tree, false)
+	// Zero has made the tree again.
+	must(Renew(tree))
+	wantTrust(t, repository, tree, true)
+	must(Suspend(repository, tree))
 	must(Trust(tree))
 	wantTrust(t, tree, tree, true)
 	wantTrust(t, repository, tree, true)
@@ -363,16 +374,49 @@ func TestSuspend(t *testing.T) {
 		t.Errorf("List() = %q, %v, want only the tree", list, err)
 	}
 
-	// Trees that were removed do not pile up.
-	must(os.Remove(repository))
-	must(Suspend(tree, tree))
-	if s, err := loadStore(); err != nil || len(s.Suspended) != 1 || len(s.Trusted) != 0 {
-		t.Errorf("store = %+v, %v", s, err)
-	}
-
-	must(os.WriteFile(path, []byte("{"), 0o600))
+	must(os.Remove(path))
+	must(os.Mkdir(path, 0o700))
 	if err := Suspend(tree, tree); err == nil {
 		t.Error("Suspend reports no error for a store that cannot be read")
+	}
+}
+
+// A damaged store stops neither commands nor a new trust, and what was in it is not
+// trusted again.
+func TestDamagedStoreIsSetAside(t *testing.T) {
+	for name, content := range map[string]string{"empty": "", "zeros": "\x00\x00\x00", "half": "{\"trusted\": ["} {
+		t.Run(name, func(t *testing.T) {
+			setUserConfigRoot(t)
+			path, err := storeFilePath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			for _, change := range []func() error{
+				func() error { return Suspend(root, root) },
+				func() error { return Trust(root) },
+			} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if trusted, err := IsTrusted(root, root); err == nil || trusted {
+					t.Errorf("IsTrusted() = %v, %v, want an error", trusted, err)
+				}
+				if err := change(); err != nil {
+					t.Error(err)
+				}
+				if got, err := os.ReadFile(path + ".damaged"); err != nil || string(got) != content {
+					t.Errorf("the damaged store is now %q, %v", got, err)
+				}
+				if s, err := loadStore(); err != nil || len(s.Suspended) != 0 {
+					t.Errorf("store = %+v, %v", s, err)
+				}
+			}
+			wantTrust(t, root, root, true)
+		})
 	}
 }
 
@@ -418,8 +462,8 @@ func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantTrust(t, link, link, false)
-	if err := Untrust(link); err != nil {
-		t.Fatal(err)
+	if removed, err := Untrust(link); err != nil || !removed {
+		t.Fatal(removed, err)
 	}
 	if list, err := List(); err != nil || len(list) != 0 {
 		t.Errorf("List() = %q, %v", list, err)
@@ -436,15 +480,41 @@ func TestSuspendInManySessionsAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Every command in another project reads the store meanwhile.
+	other, done := t.TempDir(), make(chan struct{})
+	var readers sync.WaitGroup
+	for range 3 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if err := Suspend(other, other); err != nil {
+					t.Error("in another project: ", err)
+					return
+				}
+			}
+		})
+	}
 	errs := make(chan error, len(roots))
 	for _, root := range roots {
-		go func() { errs <- Suspend(root, root) }()
+		go func() {
+			err := Suspend(root, root)
+			for range 4 {
+				err = errors.Join(err, Trust(root), Suspend(root, root))
+			}
+			errs <- err
+		}()
 	}
 	for range roots {
 		if err := <-errs; err != nil {
 			t.Error(err)
 		}
 	}
+	close(done)
+	readers.Wait()
 	for _, root := range roots {
 		wantTrust(t, root, root, false)
 	}

@@ -24,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -33,6 +34,14 @@ type store struct {
 	// Suspended are the roots whose settings are not trusted until the user trusts them
 	// again, not even if they are used with the trust of another root.
 	Suspended []string `json:"suspended,omitempty"`
+}
+
+// errDamaged is returned for a store that is not valid JSON.
+var errDamaged = errors.New("the trust store is damaged")
+
+// trusts reports whether settings may be used with the trust in root.
+func (s store) trusts(root, settings string) bool {
+	return slices.Contains(s.Trusted, root) && !slices.Contains(s.Suspended, settings)
 }
 
 // storeFilePath returns <UserConfigDir>/zero/trust.json, reusing the config
@@ -75,7 +84,8 @@ func loadStore() (store, error) {
 	if err != nil {
 		return store{}, err
 	}
-	data, err := os.ReadFile(path)
+	// Another session can be replacing the store.
+	data, err := fsutil.ReadFileWithRetry(path, nil)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return store{}, nil
@@ -84,7 +94,7 @@ func loadStore() (store, error) {
 	}
 	var s store
 	if err := json.Unmarshal(data, &s); err != nil {
-		return store{}, fmt.Errorf("parse trust store %s: %w", path, err)
+		return store{}, fmt.Errorf("parse trust store %s: %w: %w", path, errDamaged, err)
 	}
 	return s, nil
 }
@@ -139,10 +149,14 @@ func saveStore(s store) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write trust store: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write trust store: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("write trust store: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := fsutil.RenameWithRetry(tmpPath, path, nil); err != nil {
 		return fmt.Errorf("publish trust store: %w", err)
 	}
 	return nil
@@ -150,6 +164,7 @@ func saveStore(s store) error {
 
 // changeStore applies change to the store. Several sessions can do that at once, so the
 // store stays locked from reading to writing. Nothing is written if change returns false.
+// Nobody can use the trust in a damaged store, so it is set aside for an empty one.
 func changeStore(change func(s *store) bool) (err error) {
 	path, err := storeFilePath()
 	if err != nil {
@@ -161,6 +176,9 @@ func changeStore(change func(s *store) bool) (err error) {
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
 	s, err := loadStore()
+	if errors.Is(err, errDamaged) {
+		err = fsutil.RenameWithRetry(path, path+".damaged", nil)
+	}
 	if err != nil || !change(&s) {
 		return err
 	}
@@ -199,24 +217,18 @@ func IsTrusted(workspaceRoot, settingsRoot string) (bool, error) {
 	// check, so a trusted path later replaced by a symlink to attacker content
 	// would re-resolve to the new target and match (a false positive). Only the
 	// incoming query is normalized.
-	return slices.Contains(s.Trusted, query) && !slices.Contains(s.Suspended, settings), nil
-}
-
-// IsSuspended reports whether Suspend has ended the trust in the settings of a root.
-func IsSuspended(settingsRoot string) bool {
-	settings, err := normalize(settingsRoot)
-	if err != nil {
-		return false
-	}
-	s, err := loadStore()
-	return err == nil && slices.Contains(s.Suspended, settings)
+	return s.trusts(query, settings), nil
 }
 
 // Suspend ends the trust in the settings of settingsRoot, where there are none yet. It
 // changes nothing if workspaceRoot, whose trust they would have, is not trusted.
 func Suspend(workspaceRoot, settingsRoot string) error {
 	// Read without the lock first, because this runs before every command.
-	if trusted, err := IsTrusted(workspaceRoot, settingsRoot); err != nil || !trusted {
+	if trusted, err := IsTrusted(workspaceRoot, settingsRoot); !trusted && !errors.Is(err, errDamaged) {
+		return err
+	}
+	root, err := normalize(workspaceRoot)
+	if err != nil {
 		return err
 	}
 	settings, err := normalize(settingsRoot)
@@ -224,14 +236,30 @@ func Suspend(workspaceRoot, settingsRoot string) error {
 		return err
 	}
 	return changeStore(func(s *store) bool {
+		if !s.trusts(root, settings) {
+			return false
+		}
 		s.Trusted = remove(s.Trusted, settings)
-		// Trees that are gone would only add up.
-		s.Suspended = slices.DeleteFunc(s.Suspended, func(root string) bool {
-			_, err := os.Lstat(root)
-			return errors.Is(err, os.ErrNotExist)
-		})
+		// Roots that are gone stay in the list. A command can move a tree away and back.
 		s.Suspended = append(s.Suspended, settings)
 		return true
+	})
+}
+
+// Renew undoes Suspend for a linked working tree that Zero has just made again in the same
+// place. What is in it comes from the repository.
+func Renew(tree string) error {
+	settings, err := normalize(tree)
+	if err != nil {
+		return err
+	}
+	if s, err := loadStore(); err == nil && !slices.Contains(s.Suspended, settings) {
+		return nil
+	}
+	return changeStore(func(s *store) bool {
+		before := len(s.Suspended)
+		s.Suspended = remove(s.Suspended, settings)
+		return len(s.Suspended) < before
 	})
 }
 
@@ -249,24 +277,26 @@ func Trust(workspaceRoot string) error {
 	})
 }
 
-// Untrust removes workspaceRoot's normalized root from the store. Removing an
-// absent path is a no-op and returns nil.
-func Untrust(workspaceRoot string) error {
+// Untrust removes workspaceRoot's normalized root from the store and reports whether it
+// was there. It is not found by the name of a junction or drive that is gone.
+func Untrust(workspaceRoot string) (removed bool, err error) {
 	target, err := normalize(workspaceRoot)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Up to 0.15.1 a junction was stored by its own name. Such an entry has no effect
 	// any more, but the list still shows it.
 	name, err := filepath.Abs(workspaceRoot)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return changeStore(func(s *store) bool {
+	err = changeStore(func(s *store) bool {
 		before := len(s.Trusted)
 		s.Trusted = remove(remove(s.Trusted, target), name)
-		return len(s.Trusted) < before
+		removed = len(s.Trusted) < before
+		return removed
 	})
+	return removed && err == nil, err
 }
 
 // List returns the sorted normalized trusted roots. A missing store returns an

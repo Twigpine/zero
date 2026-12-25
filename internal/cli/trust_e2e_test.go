@@ -276,11 +276,18 @@ func TestExecSpecSurfacesMCPTrustNotice(t *testing.T) {
 // "glob" tool so dispatchBeforeTool fires inside the real exec-built registry.
 func runExecTrust(t *testing.T, extraArgs []string, launchDir, worktreeDir string) int {
 	t.Helper()
+	code, _ := runExecInTree(t, extraArgs, launchDir, worktreeDir)
+	return code
+}
+
+// runExecInTree also returns what exec wrote to stderr.
+func runExecInTree(t *testing.T, extraArgs []string, launchDir, worktreeDir string) (int, string) {
+	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	args := append([]string{"exec", "--worktree", "--skip-permissions-unsafe", "--max-turns", "3"}, extraArgs...)
 	args = append(args, "go")
 	var out, errBuf bytes.Buffer
-	return runWithDeps(args, &out, &errBuf, appDeps{
+	code := runWithDeps(args, &out, &errBuf, appDeps{
 		getwd: func() (string, error) { return launchDir, nil },
 		prepareWorktree: func(context.Context, worktrees.Options) (worktrees.Result, error) {
 			return worktrees.Result{Path: worktreeDir}, nil
@@ -292,6 +299,7 @@ func runExecTrust(t *testing.T, extraArgs []string, launchDir, worktreeDir strin
 			return toolThenTextProvider{toolName: "glob"}, nil
 		},
 	})
+	return code, errBuf.String()
 }
 
 // TestExecWorktreeInheritsTrustEndToEnd closes gap #1 for the exec path: trust is
