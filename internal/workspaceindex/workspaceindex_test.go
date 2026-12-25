@@ -1,6 +1,7 @@
 package workspaceindex
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -132,6 +133,39 @@ func TestScanHonorsTraversalCaps(t *testing.T) {
 			t.Fatal("Truncated=false want true")
 		}
 	})
+}
+
+func TestRootEntriesLooksIntoTheFirstFoldersOnly(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no git
+	root := t.TempDir()
+	for _, dir := range []string{"a-empty", "z-empty"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"b/image.png", "c/main.go", "d/guide.md", "d/lower.md", "d/sub.md/x.go", "node_modules/x.js", "zz.go"} {
+		writeFile(t, root, rel, "")
+	}
+	for i := range 300 { // more than one read of the folder returns
+		writeFile(t, root, fmt.Sprintf("d/%03d.png", i), "")
+	}
+	files := []string{"zz.go", "d/guide.md", "d/LOWER.md", "d/sub.md", "d/missing.md", "node_modules/x.js"}
+	for _, tc := range []struct {
+		maxFolders int
+		want       []string
+	}{
+		{0, []string{"a-empty/", "b/", "c/", "d/", "z-empty/", "zz.go", "d/guide.md"}},
+		{2, []string{"c/", "d/", "z-empty/", "zz.go", "d/guide.md"}},
+		{5, []string{"c/", "d/", "zz.go", "d/guide.md"}},
+	} {
+		got, err := RootEntries(root, nil, tc.maxFolders, files...)
+		if err != nil {
+			t.Fatalf("RootEntries: %v", err)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("with %d folders: got %v want %v", tc.maxFolders, got, tc.want)
+		}
+	}
 }
 
 func TestHelpersClassifySharedWorkspaceRules(t *testing.T) {
