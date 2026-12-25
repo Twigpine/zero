@@ -162,6 +162,53 @@ func TestExecutorRecordsStartedChildErrorExitCode(t *testing.T) {
 	requirePayloadInt(t, stopPayload, "exitCode", 7)
 }
 
+// A child can be killed after its run_end. The stored stop then says what the
+// Task result says: it failed, without the exit code that the child reported.
+func TestExecutorRecordsKilledChildAsFailed(t *testing.T) {
+	for _, reported := range []struct {
+		status   string
+		exitCode int
+	}{{"success", 0}, {"error", 3}} {
+		store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir()})
+		parent, err := store.Create(sessions.CreateInput{SessionID: "parent_session"})
+		if err != nil {
+			t.Fatalf("Create parent returned error: %v", err)
+		}
+		executor := Executor{
+			BinaryPath:   "/usr/local/bin/zero",
+			SessionStore: store,
+			NewSessionID: func() (string, error) { return "child_task", nil },
+			Load: func(LoadOptions) (LoadResult, error) {
+				return LoadResult{Specialists: []Manifest{{
+					Metadata:      Metadata{Name: "worker", Description: "Does focused work"},
+					SystemPrompt:  "Work carefully.",
+					ResolvedTools: []string{"read_file"},
+				}}}, nil
+			},
+			RunChild: func(context.Context, string, []string, func(streamjson.Event)) (ChildRunResult, error) {
+				return ChildRunResult{Started: true, ExitCode: -1, Signal: "signal: killed", Events: []streamjson.Event{
+					{Type: streamjson.EventRunStart, RunID: "run_1", SessionID: "child_task"},
+					{Type: streamjson.EventRunEnd, RunID: "run_1", Status: reported.status, ExitCode: &reported.exitCode},
+				}}, nil
+			},
+		}
+		result, err := executor.Run(context.Background(), TaskParameters{Name: "worker", Prompt: "inspect auth"}, TaskRunOptions{ParentSessionID: parent.SessionID})
+		if err != nil || result.Result.Status != tools.StatusError {
+			t.Fatalf("Run = %+v, %v, want an error result", result.Result, err)
+		}
+		events, err := store.ReadEvents(parent.SessionID)
+		if err != nil {
+			t.Fatalf("ReadEvents returned error: %v", err)
+		}
+		stops := eventsOfType(events, sessions.EventSpecialistStop)
+		if len(stops) != 1 {
+			t.Fatalf("stop events = %#v", events)
+		}
+		requirePayloadString(t, eventPayload(t, stops[0]), "status", "error")
+		requirePayloadInt(t, eventPayload(t, stops[0]), "exitCode", -1)
+	}
+}
+
 func TestOutputToolRollsUpCompletedBackgroundUsageOnce(t *testing.T) {
 	store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir()})
 	parent, err := store.Create(sessions.CreateInput{SessionID: "parent_session"})

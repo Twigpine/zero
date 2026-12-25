@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Twigpine/zero/internal/streamjson"
 	"github.com/Twigpine/zero/internal/tools"
 )
 
@@ -106,6 +107,11 @@ func TestBuildFinalResultSurfacesKillSignal(t *testing.T) {
 	}, "\n")))
 	if err != nil {
 		t.Fatalf("ParseStream returned error: %v", err)
+	}
+	exitCode := 3
+	reported := append(events, streamjson.Event{Type: streamjson.EventRunEnd, RunID: "run_1", Status: "error", ExitCode: &exitCode})
+	if got, ok := BuildFinalResult(reported, "", -1, "signal: killed").Meta["exit_code"]; ok {
+		t.Fatalf("exit_code = %q, want none when the child was killed after its run_end", got)
 	}
 	result := BuildFinalResult(events, "", -1, "signal: killed")
 	if result.Status != tools.StatusError {

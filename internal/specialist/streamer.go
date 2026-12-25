@@ -140,7 +140,7 @@ func BuildFinalResult(events []streamjson.Event, stderrOutput string, processExi
 		fmt.Fprintf(&builder, "\n%s\n", text)
 	}
 	result := tools.Result{Status: tools.StatusError, Output: strings.TrimSpace(builder.String())}
-	if summary.ExitCode > 0 {
+	if summary.ExitCode > 0 && strings.TrimSpace(signalDesc) == "" {
 		result.Meta = map[string]string{"exit_code": strconv.Itoa(summary.ExitCode)}
 	}
 	return result

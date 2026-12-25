@@ -776,7 +776,13 @@ func (executor Executor) runBuiltArgs(ctx context.Context, built BuildArgsResult
 	}
 	summary := SummarizeStream(run.Events, run.ExitCode)
 	rolledUp := executor.rollUpSpecialistUsage(accounting, summary)
-	executor.recordSpecialistStop(accounting, summary, summary.Status, summary.ExitCode, nil, rolledUp)
+	status, exitCode := summary.Status, summary.ExitCode
+	if strings.TrimSpace(run.Signal) != "" {
+		// As in BuildFinalResult: a child killed after its run_end has failed, and
+		// the exit code it reported is not how it ended.
+		status, exitCode = "error", run.ExitCode
+	}
+	executor.recordSpecialistStop(accounting, summary, status, exitCode, nil, rolledUp)
 	return ExecResult{
 		Result:    BuildFinalResult(run.Events, run.Stderr, run.ExitCode, run.Signal),
 		SessionID: built.SessionID,
