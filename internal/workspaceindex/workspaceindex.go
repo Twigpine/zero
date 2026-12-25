@@ -208,14 +208,15 @@ func RootEntries(root string, ignored *Ignored, maxFolders int, files ...string)
 		return ShouldSkipFile(rel)
 	}
 	// holds looks for a file in dir, or without a name for anything not skipped. It
-	// stops at the first match, because a folder can have very many entries.
+	// stops at the first match, because a folder can have very many entries, and when the
+	// context ends.
 	holds := func(dir, file string) bool {
 		folder, err := os.Open(filepath.Join(cleanRoot, dir))
 		if err != nil {
 			return false
 		}
 		defer folder.Close()
-		for {
+		for ignored.ctx.Err() == nil {
 			children, err := folder.ReadDir(256)
 			if slices.ContainsFunc(children, func(child fs.DirEntry) bool {
 				wanted := file == "" || (child.Name() == file && !child.IsDir())
@@ -227,6 +228,7 @@ func RootEntries(root string, ignored *Ignored, maxFolders int, files ...string)
 				return false
 			}
 		}
+		return false
 	}
 	entries, err := os.ReadDir(cleanRoot)
 	if err != nil {
@@ -255,6 +257,9 @@ func RootEntries(root string, ignored *Ignored, maxFolders int, files ...string)
 		if dir, base := path.Split(file); slices.Contains(names, dir) && holds(dir, base) {
 			names = append(names, file)
 		}
+	}
+	if err := ignored.ctx.Err(); err != nil {
+		return nil, err
 	}
 	return names, nil
 }

@@ -285,6 +285,12 @@ func TestBuildFromWorkspaceEndsWithTheContextOfItsLookup(t *testing.T) {
 	for _, rel := range []string{"a/1/2/3/4/5/6/7/main.go", "b/main.go", "go.mod"} {
 		writeSeedFile(t, root, rel, "")
 	}
+	// Read in parts of 256, once for each of the two project files that docs can hold.
+	const images = 600
+	for i := range images {
+		writeSeedFile(t, root, fmt.Sprintf("docs/%d.png", i), "")
+	}
+	writeSeedFile(t, root, "docs/z.md", "")
 	ctx := &endingContext{Context: context.Background(), left: math.MaxInt}
 	ignored := workspaceindex.LookUpIgnored(ctx, root)
 
@@ -293,11 +299,19 @@ func TestBuildFromWorkspaceEndsWithTheContextOfItsLookup(t *testing.T) {
 		t.Fatalf("Scan: %v", err)
 	}
 	scan := start - ctx.left
+	start = ctx.left
+	if _, err := BuildFromWorkspace(root, GitInfo{Ignored: ignored}); err != nil {
+		t.Fatalf("BuildFromWorkspace: %v", err)
+	}
+	reading := start - ctx.left - scan
+	if parts := 2 * (images/256 + 1); reading < parts {
+		t.Errorf("looked %d times whether to go on, want at least %d for the parts of docs", reading, parts)
+	}
 	// The scan still gets to its end, and the reading of the root does not.
-	for entries := range 3 {
-		ctx.left = scan + entries
+	for looks := range reading {
+		ctx.left = scan + looks
 		if got, err := BuildFromWorkspace(root, GitInfo{Ignored: ignored}); !errors.Is(err, context.Canceled) {
-			t.Errorf("done after %d entries of the root: got %+v, %v", entries, got, err)
+			t.Errorf("done after %d looks: got %+v, %v", looks, got, err)
 		}
 	}
 }
