@@ -399,16 +399,17 @@ func FrontmatterValue(frontmatter string, key string) string {
 		}
 		value := strings.TrimSpace(trimmed[len(prefix):])
 		block := isBlockMarker(value)
+		words := strings.Fields(value)
 		if block {
-			value = ""
+			words = nil
 		}
 		for _, next := range lines[index+1:] {
 			if strings.TrimSpace(next) != "" && indentation(next) <= top {
 				break
 			}
-			value += " " + next
+			words = append(words, strings.Fields(next)...)
 		}
-		value = strings.Join(strings.Fields(value), " ")
+		value = strings.Join(words, " ")
 		if block {
 			// Quotes in a block are part of the text.
 			return value
@@ -425,11 +426,12 @@ func indentation(line string) int {
 // isBlockMarker reports whether value is the header of a YAML block scalar: `>`
 // or `|`, then optional indentation and chomping indicators and a comment.
 func isBlockMarker(value string) bool {
-	marker, rest, _ := strings.Cut(value, " ")
-	if rest = strings.TrimSpace(rest); rest != "" && rest[0] != '#' {
+	words := strings.Fields(value)
+	if len(words) == 0 || len(words) > 1 && words[1][0] != '#' {
 		return false
 	}
-	return marker != "" && strings.ContainsRune(">|", rune(marker[0])) &&
+	marker := words[0]
+	return strings.ContainsRune(">|", rune(marker[0])) &&
 		strings.Trim(marker[1:], "+-123456789") == ""
 }
 

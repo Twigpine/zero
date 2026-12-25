@@ -86,6 +86,7 @@ func TestLoadReadsDescriptionsOverSeveralLines(t *testing.T) {
 		"folded":          "name: deploy\ndescription: >\n  Deploy the site.\n  Use when: the user asks to ship.\nlicense: MIT",
 		"folded stripped": "name: deploy\ndescription: >-\n  Deploy the site.\n\n  Use when: the user asks to ship.",
 		"literal":         "name: deploy\ndescription: |2+ # shown in the list\n    Deploy the site.\n  Use when: the user asks to ship.\n",
+		"tab and comment": "name: deploy\ndescription: >-\t# shown in the list\n  Deploy the site.\n  Use when: the user asks to ship.",
 		"plain":           "name: deploy\ndescription: Deploy the site.\n  Use when: the user asks to ship.",
 		"next line":       "name: deploy\ndescription:\n  Deploy the site. Use when: the user asks to ship.",
 		"quoted":          "name: deploy\ndescription: \"Deploy the site.\n  Use when: the user asks to ship.\"",
