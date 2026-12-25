@@ -587,7 +587,7 @@ func (p *CodexProvider) streamResponses(
 	if err != nil && !errors.Is(err, context.Canceled) {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
-			Error: p.redact("provider stream error: " + err.Error()),
+			Error: providerio.ScanErrorMessage(err, p.redact),
 		})
 		return nil
 	}

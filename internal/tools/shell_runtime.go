@@ -209,7 +209,7 @@ func shellGuidanceForRuntime(shell shellRuntime) string {
 		return guidance + legacyPowerShellChainGuidance(shell)
 	}
 	if shell.GOOS == "windows" {
-		return "Uses " + shell.Syntax + " syntax on Windows because " + shell.powerShellProblem() + "; prefer cwd/workdir over cd when changing directories. To include | & > < or other metacharacters in an argument value, wrap the value in double quotes (e.g. --jq \".a | b\"); single quotes do not protect metacharacters in cmd.exe. MSYS/Cygwin coreutils on PATH (Git for Windows usr\\bin) are not sandbox-compatible; prefer native Zero file tools."
+		return "Uses " + shell.Syntax + " syntax on Windows because " + shell.powerShellProblem() + "; prefer cwd/workdir over cd when changing directories. To include | & > < or other metacharacters in an argument value, wrap the value in double quotes (e.g. --jq \".a | b\"); single quotes do not protect metacharacters in cmd.exe. A command can have only one line: join commands with && or &, and put text of several lines in a file (git commit -F message.txt). MSYS/Cygwin coreutils on PATH (Git for Windows usr\\bin) are not sandbox-compatible; prefer native Zero file tools."
 	}
 	guidance := "Uses " + shell.Syntax + " syntax."
 	if shell.GOOS == "darwin" {
@@ -433,6 +433,14 @@ func detectShellCommandIssueForRuntime(command string, shell shellRuntime) *shel
 		return nil
 	}
 	trimmed := strings.TrimSpace(command)
+	// This comes before the MSYS check, whose issue is ignored outside the sandbox.
+	if shell.Kind == shellKindCmd && strings.ContainsAny(trimmed, "\r\n") {
+		return &shellIssue{
+			Kind:       "windows_shell_syntax",
+			Message:    "Command has several lines, but Windows cmd.exe runs only one. Nothing was run.",
+			Suggestion: "Join commands with && or &. Put text of several lines in a file, for example git commit -F message.txt.",
+		}
+	}
 	// Blank out double-quoted spans before matching, so a `cd /foo`-shaped
 	// string that only appears inside a quoted argument value (e.g. a `gh`
 	// or `git commit` message) is not mistaken for an actual command cmd.exe

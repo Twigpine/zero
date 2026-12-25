@@ -164,6 +164,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 	}
 
 	normalized := normalizeWhitespace(command)
+	input := &commandInput{command: command, goos: goos}
 
 	// Multi-word interactive invocations (flags/subcommands) take priority so
 	// the more specific message wins. Match only at a real command boundary —
@@ -216,7 +217,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 		if hasNonInteractiveFlag(first, fields) {
 			continue
 		}
-		if inputGiven(command, first, piped[i], goos) {
+		if input.given(first, piped[i]) {
 			continue
 		}
 		suggestion := program.suggestion
@@ -241,7 +242,7 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 	// the parser cannot handle (Windows cmd.exe, obfuscation) yields no commands
 	// and falls through unchanged — the guard never hard-blocks on a parse error.
 	for _, fields := range astCommandFields(command) {
-		if result, ok := inspectCommandFields(command, fields, goos); ok {
+		if result, ok := inspectCommandFields(fields, goos, input); ok {
 			return result
 		}
 	}
@@ -255,8 +256,8 @@ func DetectInteractiveCommand(command string, goos string) InteractiveCommandRes
 // non-interactive suppressions (hasNonInteractiveFlag covers REPL flags and
 // trailing-command clients like ssh). It mirrors the hand-written passes above
 // so an AST-extracted command is classified identically to a plainly-split one.
-// command is the text the fields come from.
-func inspectCommandFields(command string, fields []string, goos string) (InteractiveCommandResult, bool) {
+// input belongs to the command the fields come from.
+func inspectCommandFields(fields []string, goos string, input *commandInput) (InteractiveCommandResult, bool) {
 	body := strings.ToLower(commandBody(fields))
 	for _, seg := range interactiveSegments {
 		if body == seg.match || strings.HasPrefix(body, seg.match+" ") {
@@ -281,7 +282,7 @@ func inspectCommandFields(command string, fields []string, goos string) (Interac
 	if !ok || (program.windowsOnly && goos != "windows") {
 		return InteractiveCommandResult{}, false
 	}
-	if hasNonInteractiveFlag(first, fields) || inputGiven(command, first, false, goos) {
+	if hasNonInteractiveFlag(first, fields) || input.given(first, false) {
 		return InteractiveCommandResult{}, false
 	}
 	suggestion := program.suggestion

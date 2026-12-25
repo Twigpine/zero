@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unsafe"
@@ -341,7 +342,19 @@ func applyWindowsACLPathGroupWithStamp(group windowsACLPathGroup, stamp *windows
 	if err != nil {
 		return fail(fmt.Errorf("read windows DACL for %s: %w", path, err))
 	}
-	baseDACL, accessEntries, err := prepareWindowsACLPathGroupEntries(group.Entries, isDir, oldDACL)
+	// The entries name each identity only by its address. Nothing else would keep it in
+	// memory until the list is made.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	knownDACL := oldDACL
+	if knownDACL == nil {
+		// Without a list everyone may do everything. A new list with only our
+		// entries would lock out everybody else.
+		if knownDACL, err = windowsMissingDACL(isDir); err != nil {
+			return fail(fmt.Errorf("build windows ACL for %s: %w", path, err))
+		}
+	}
+	baseDACL, accessEntries, err := prepareWindowsACLPathGroupEntries(group.Entries, isDir, knownDACL, &pinner)
 	if err != nil {
 		return fail(err)
 	}
@@ -370,7 +383,13 @@ func applyWindowsACLPathGroupWithStamp(group windowsACLPathGroup, stamp *windows
 		_ = windows.CloseHandle(handle)
 		return windowsACLSnapshot{}, false, nil
 	}
-	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, nextDACL, nil); err != nil {
+	information := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
+	if oldDACL == nil {
+		// Without a list nothing came from the folder above. Now its entries would, also
+		// for the private files in this folder.
+		information |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+	}
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, information, nil, nil, nextDACL, nil); err != nil {
 		return fail(fmt.Errorf("apply windows ACL for %s: %w", path, err))
 	}
 	// The apply is committed; the retained descriptor is the rollback baseline.
@@ -404,6 +423,47 @@ func applyWindowsACLPathGroupWithStamp(group windowsACLPathGroup, stamp *windows
 	identity := windowsIdentityFromHandle(handle)
 	_ = windows.CloseHandle(handle)
 	return windowsACLSnapshot{Path: path, Descriptor: descriptor, Materialized: materialized, Identity: identity}, true, nil
+}
+
+// windowsMissingDACL is the list that says what a missing one means: everyone may do
+// everything with the folder or file itself. A missing list says nothing about what
+// is in a folder, where files are private to who makes them, SYSTEM and
+// administrators, so the list must not open them to everyone.
+func windowsMissingDACL(isDir bool) (*windows.ACL, error) {
+	inside := uint32(windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+	grants := []struct {
+		sid         windows.WELL_KNOWN_SID_TYPE
+		inheritance uint32
+	}{
+		{windows.WinWorldSid, windows.NO_INHERITANCE},
+		{windows.WinCreatorOwnerSid, inside | windows.INHERIT_ONLY},
+		{windows.WinLocalSystemSid, inside | windows.INHERIT_ONLY},
+		{windows.WinBuiltinAdministratorsSid, inside | windows.INHERIT_ONLY},
+	}
+	if !isDir {
+		grants = grants[:1]
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	entries := make([]windows.EXPLICIT_ACCESS, 0, len(grants))
+	for _, grant := range grants {
+		sid, err := windows.CreateWellKnownSid(grant.sid)
+		if err != nil {
+			return nil, err
+		}
+		pinner.Pin(sid)
+		entries = append(entries, windows.EXPLICIT_ACCESS{
+			AccessPermissions: windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff, // FILE_ALL_ACCESS
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       grant.inheritance,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+				TrusteeValue: windows.TrusteeValueFromSID(sid),
+			},
+		})
+	}
+	return windows.ACLFromEntries(entries, nil)
 }
 
 // sameWindowsDACL reports whether both lists hold the same entries in the same
@@ -496,7 +556,8 @@ func windowsACLGroupRequiresExistingTarget(group windowsACLPathGroup) bool {
 	return false
 }
 
-func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, oldDACL *windows.ACL) (*windows.ACL, []windows.EXPLICIT_ACCESS, error) {
+// The caller unpins when it no longer uses the entries.
+func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, oldDACL *windows.ACL, pinner *runtime.Pinner) (*windows.ACL, []windows.EXPLICIT_ACCESS, error) {
 	baseDACL := oldDACL
 	var out []windows.EXPLICIT_ACCESS
 	for _, entry := range entries {
@@ -540,6 +601,7 @@ func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, ol
 		if isDir && !entry.NoInherit {
 			inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 		}
+		pinner.Pin(sid)
 		out = append(out, windows.EXPLICIT_ACCESS{
 			AccessPermissions: permissions,
 			AccessMode:        accessMode,

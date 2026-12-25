@@ -76,6 +76,9 @@ func Run(options Options) Report {
 	checks = append(checks, modelCheck)
 	checks = append(checks, connectivityCheck(options.Provider, options.Connectivity, modelCheck.Status, options.ProviderHealth))
 	checks = append(checks, sandboxBackendCheck(options.GOOS, options.LookupExecutable, options.WorkspaceRoot, options.Sandbox))
+	if check := windowsSharedFoldersCheck(options.GOOS); check != nil {
+		checks = append(checks, *check)
+	}
 	checks = append(checks, lspServersCheck(options.LookupExecutable))
 
 	report := Report{

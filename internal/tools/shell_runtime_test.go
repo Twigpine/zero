@@ -492,6 +492,56 @@ func TestShellIssueBlockResultMsysCommand(t *testing.T) {
 	}
 }
 
+func TestCmdRefusesCommandsWithSeveralLines(t *testing.T) {
+	shell := shellRuntime{GOOS: "windows", Executable: "cmd.exe", Syntax: "Windows cmd.exe", Kind: shellKindCmd}
+	for _, command := range []string{
+		"echo one> a.txt\necho two> b.txt",
+		"echo one> a.txt\r\necho two> b.txt",
+		"echo one> a.txt& echo \"title\n\nbody\"",
+		"echo one> a.txt& echo two ^\n> b.txt",
+		"echo one> a.txt| cat\necho two> b.txt",
+	} {
+		root := t.TempDir()
+		for _, tool := range []Tool{NewExecCommandTool(root, nil), NewScopedBashTool(root, nil)} {
+			result := tool.(interface {
+				withShell(func() shellRuntime) Tool
+			}).withShell(func() shellRuntime { return shell }).Run(context.Background(), map[string]any{"cmd": command})
+			if result.Status != StatusError || result.Meta["shell_issue"] != "windows_shell_syntax" {
+				t.Errorf("%s ran %q: status %s, output %q", tool.Name(), command, result.Status, result.Output)
+				continue
+			}
+			for _, want := range []string{"Nothing was run", "&&", "git commit -F message.txt"} {
+				if !strings.Contains(result.Output, want) {
+					t.Errorf("%s: the hint for %q has no %q: %q", tool.Name(), command, want, result.Output)
+				}
+			}
+		}
+		if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+			t.Errorf("%q left files: %v %v", command, files, err)
+		}
+	}
+	if guidance := shellGuidanceForRuntime(shell); !strings.Contains(guidance, "only one line") {
+		t.Errorf("the guidance does not say that a command has one line: %q", guidance)
+	}
+}
+
+func TestDetectShellCommandIssueAllowsLineBreaks(t *testing.T) {
+	const lines = "echo one\r\necho two\necho three"
+	for _, test := range []struct {
+		command string
+		shell   shellRuntime
+	}{
+		{"\r\n\necho one& echo two\r\n", shellRuntime{GOOS: "windows", Executable: "cmd.exe", Kind: shellKindCmd}},
+		{lines, shellRuntime{GOOS: "windows", Executable: "powershell.exe", Kind: shellKindPowerShell}},
+		{lines, shellRuntime{GOOS: "windows", Executable: "pwsh.exe", Kind: shellKindPowerShell}},
+		{lines, shellRuntime{GOOS: "linux", Executable: "/bin/sh", Kind: shellKindPOSIX}},
+	} {
+		if issue := detectShellCommandIssueForRuntime(test.command, test.shell); issue != nil {
+			t.Errorf("%s: %q was refused: %#v", test.shell.Executable, test.command, issue)
+		}
+	}
+}
+
 func TestMsysProneCommandName(t *testing.T) {
 	if !MsysProneCommandName("HEAD") || !MsysProneCommandName("bash") || MsysProneCommandName("echo") {
 		t.Fatalf("unexpected MsysProneCommandName results")

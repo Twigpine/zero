@@ -49,6 +49,7 @@ func TestClassify(t *testing.T) {
 		{"dns failure", "provider stream error: Post \"https://api...\": dial tcp: lookup api.foo.com: no such host", Connectivity},
 		{"connection refused", "provider stream error: dial tcp 127.0.0.1:443: connection refused", Connectivity},
 		{"deadline", "provider stream error: context deadline exceeded (Client.Timeout exceeded)", Connectivity},
+		{"web page instead of an answer", "provider stream error: the server did not answer with an event stream but with a web page. Check the base URL. It sent: <html><script>setTimeout(load)</script> API key, rate limit, maximum context length", Unknown},
 		{"provider-marked but no sub-signature", "provider error: something totally unexpected happened", Unknown},
 
 		// An incidental number that merely contains a status-code digit run must NOT
