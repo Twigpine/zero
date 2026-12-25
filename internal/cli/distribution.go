@@ -234,7 +234,7 @@ func runPluginAdd(args []string, dir string, stdout io.Writer, stderr io.Writer)
 	lines = append(lines, "  source: "+result.Source)
 	lines = append(lines, "  path: "+result.ManifestPath)
 	if !result.Enabled {
-		lines = append(lines, fmt.Sprintf("  state: disabled (turn it on with: zero plugins enable %s)", result.ID))
+		lines = append(lines, fmt.Sprintf("  state: disabled (turn it on with: zero plugins enable %s --user)", result.ID))
 	}
 	lines = append(lines, "Activation gates each tool through the normal permission flow; no install script was run.")
 	if _, err := fmt.Fprintln(stdout, redaction.RedactString(strings.Join(lines, "\n"), redaction.Options{})); err != nil {

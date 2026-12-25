@@ -267,7 +267,7 @@ func TestRunPluginAddSaysWhenThePluginStaysDisabled(t *testing.T) {
 	if _, err := plugins.SetEnabledByID(roots, "zero.demo", false); err != nil {
 		t.Fatal(err)
 	}
-	if out := run("plugin", "add", src); !strings.Contains(out, "state: disabled") || !strings.Contains(out, "zero plugins enable zero.demo") {
+	if out := run("plugin", "add", src); !strings.Contains(out, "state: disabled") || !strings.Contains(out, "zero plugins enable zero.demo --user)") {
 		t.Fatalf("add must say the plugin stays disabled and how to enable it:\n%s", out)
 	}
 	if out := run("plugin", "add", src, "--json"); !strings.Contains(out, `"enabled": false`) {
