@@ -452,7 +452,14 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 		}
 	}
 	if !filepath.IsAbs(requestedPath) {
-		return validateWorkspacePath(roots[0], requestedPath)
+		block := validateWorkspacePath(roots[0], requestedPath)
+		if runtime.GOOS == "windows" && block != nil && block.Code == BlockSymlinkTraversal && len(roots) > 1 &&
+			s.validateAgainstRoots(filepath.Join(roots[0], requestedPath), roots[1:]) == nil {
+			// The link leads into a folder the user added. The patch and shell
+			// tools follow a junction there, also when it has a relative name.
+			return nil
+		}
+		return block
 	}
 	// For each root, normalize the leading path prefix so that platform-level
 	// symlinks (e.g. macOS /var -> /private/var) are resolved before comparing
@@ -544,14 +551,20 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 			// Non-existent component — append rest verbatim.
 			return filepath.Join(append([]string{current}, parts[i:]...)...)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		link, resolve := info.Mode()&os.ModeSymlink != 0, filepath.EvalSymlinks
+		if info.Mode()&os.ModeIrregular != 0 && !pathWithinRoot(next, resolvedRoot) {
+			// A Windows junction, which EvalSymlinks leaves as it is. One that is
+			// part of the root's own name stays, so the two still compare equal.
+			link, resolve = true, PhysicalPath
+		}
+		if link {
 			// Symlink. Only resolve it if we're still outside the root.
 			if pathWithinRoot(resolvedRoot, current) {
 				// Inside root — leave this symlink for validateWorkspacePath.
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
 			// Outside root (or a jump into the root) — resolve this platform-level symlink.
-			resolved, err := filepath.EvalSymlinks(next)
+			resolved, err := resolve(next)
 			if err != nil {
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
@@ -610,7 +623,17 @@ func normalizeScopeRoot(path string) (string, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
+		// On Windows this also fails for a folder that lies below a junction.
+		resolved, err = PhysicalPath(absolute)
+	}
+	if err != nil {
 		return "", fmt.Errorf("write root must exist: %w", err)
+	}
+	if info, err := os.Lstat(resolved); err == nil && info.Mode()&os.ModeIrregular != 0 {
+		// A Windows junction. Grant the folder it leads to, as for a symlink.
+		if resolved, err = PhysicalPath(resolved); err != nil {
+			return "", err
+		}
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {

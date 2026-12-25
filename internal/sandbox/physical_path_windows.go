@@ -9,9 +9,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// physicalPath reports where the file or folder that path opens really lives.
+// PhysicalPath reports where the file or folder that path opens really lives.
 // filepath.EvalSymlinks does not follow a junction on Windows, opening it does.
-func physicalPath(path string) (string, error) {
+func PhysicalPath(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err

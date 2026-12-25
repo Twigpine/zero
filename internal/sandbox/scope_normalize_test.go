@@ -50,9 +50,10 @@ func TestNormalizePrefixForRootAgreesWithEvalSymlinks(t *testing.T) {
 	}
 }
 
-// EvalSymlinks does not follow a junction and cannot name what is below one. Such a path
-// stays as it was written, so that nothing looks as if it were somewhere else.
-func TestNormalizePrefixForRootLeavesWhatIsBelowAJunction(t *testing.T) {
+// A junction outside of the root is followed, as a symlink is. EvalSymlinks stops at a
+// junction that a symlink leads to. What is below that one stays as it was written, so
+// that nothing looks as if it were somewhere else.
+func TestNormalizePrefixForRootFollowsAJunction(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("only Windows has junctions")
 	}
@@ -70,12 +71,12 @@ func TestNormalizePrefixForRootLeavesWhatIsBelowAJunction(t *testing.T) {
 	if output, err := mklink.CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, output)
 	}
-	folders := []string{filepath.Join(base, "JUNCTION")}
+	want := map[string]string{filepath.Join(base, "JUNCTION"): filepath.Join(target, "Inner", "Deep")}
 	if link := filepath.Join(base, "Link"); os.Symlink(junction, link) == nil {
-		folders = append(folders, link)
+		want[link] = filepath.Join(junction, "INNER", "deep")
 	}
-	for _, folder := range folders {
-		if got, want := NormalizePrefixForRoot(filepath.Join(folder, "INNER", "deep"), t.TempDir()), filepath.Join(junction, "INNER", "deep"); got != want {
+	for folder, want := range want {
+		if got := NormalizePrefixForRoot(filepath.Join(folder, "INNER", "deep"), t.TempDir()); got != want {
 			t.Errorf("in %q: got %q, want %q", folder, got, want)
 		}
 	}
