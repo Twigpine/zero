@@ -430,6 +430,63 @@ func TestGrantThroughALinkIsForTheRealFolder(t *testing.T) {
 	}
 }
 
+// An entry of the path lists may name a link too. It is about the folder behind
+// the link, under whatever name that folder is used, as a grant is.
+func TestPathListsNameTheFolderBehindALink(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, data := filepath.Join(base, "work"), filepath.Join(base, "data")
+	for _, dir := range []string{workspace, filepath.Join(data, "sub", "public")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(data, "sub", "secret.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "blocked")
+	linkFolder(t, data, link)
+	scope, err := NewScope(workspace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scope.Add(link); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []string{link, filepath.Join(link, "sub"), filepath.Join(link, "sub", "secret.txt")} {
+		for _, path := range []string{file, filepath.Join(link, "sub", "secret.txt")} {
+			block := validateWritePath(scope, Policy{DenyWrite: []string{entry}}, true, workspace, path)
+			if block == nil || block.Code != BlockDenied {
+				t.Errorf("DenyWrite %s, write to %s: %+v, want a refusal by DenyWrite", entry, path, block)
+			}
+			if !readDenied(Policy{DenyRead: []string{entry}}, workspace, path) {
+				t.Errorf("DenyRead %s does not cover %s", entry, path)
+			}
+		}
+	}
+
+	policy := Policy{Mode: ModeEnforce, EnforceWorkspace: true, DenyRead: []string{link}, AllowRead: []string{filepath.Join(link, "sub", "public")}}
+	rx := NewEngine(EngineOptions{WorkspaceRoot: workspace, Policy: policy}).ReadExclusions()
+	for _, dir := range []string{data, link} {
+		if rx.DirExcluded(filepath.Join(dir, "sub")) {
+			t.Errorf("a search skips %s, although a folder in it may be read", filepath.Join(dir, "sub"))
+		}
+		if !rx.PathExcluded(filepath.Join(dir, "sub", "secret.txt")) || rx.PathExcluded(filepath.Join(dir, "sub", "public", "a.txt")) {
+			t.Errorf("AllowRead %v inside DenyRead %v is not followed below %s", policy.AllowRead, policy.DenyRead, dir)
+		}
+	}
+	allowed := Policy{AllowWrite: []string{link}}
+	other, err := NewScope(workspace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(data, "new.txt"), filepath.Join(link, "new.txt")} {
+		if block := validateWritePath(other, allowed, true, workspace, path); block != nil {
+			t.Errorf("AllowWrite %s, write to %s: refused: %s", link, path, block.Reason)
+		}
+	}
+}
+
 func TestDenyWriteCoversAFolderBehindALink(t *testing.T) {
 	root := protectedMetadataWorkspace(t, "real")
 	linkFolder(t, filepath.Join(root, "real"), filepath.Join(root, "in"))

@@ -605,6 +605,21 @@ func normalizeWorkspaceRootBestEffort(workspaceRoot string) string {
 	return filepath.Clean(absolute)
 }
 
+// resolveLinks is filepath.EvalSymlinks that follows Windows junctions as well.
+// Everything that names a folder for the policy, a grant or a refusal, goes
+// through it, so that two names of one folder stay equal.
+func resolveLinks(absolute string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		// On Windows this also fails for a path that lies below a junction.
+		return PhysicalPath(absolute)
+	}
+	if info, err := os.Lstat(resolved); err == nil && info.Mode()&os.ModeIrregular != 0 {
+		return PhysicalPath(resolved)
+	}
+	return resolved, nil
+}
+
 func normalizeScopeRoot(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -621,19 +636,9 @@ func normalizeScopeRoot(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		// On Windows this also fails for a folder that lies below a junction.
-		resolved, err = PhysicalPath(absolute)
-	}
+	resolved, err := resolveLinks(absolute)
 	if err != nil {
 		return "", fmt.Errorf("write root must exist: %w", err)
-	}
-	if info, err := os.Lstat(resolved); err == nil && info.Mode()&os.ModeIrregular != 0 {
-		// A Windows junction. Grant the folder it leads to, as for a symlink.
-		if resolved, err = PhysicalPath(resolved); err != nil {
-			return "", err
-		}
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
