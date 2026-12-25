@@ -2,6 +2,9 @@ package cli
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -80,5 +83,24 @@ func TestSessionsDeleteRedactsItsErrors(t *testing.T) {
 	code, stdout, stderr := runPruneCLI(t, deps, "delete", "api_key=example-value")
 	if code != exitUsage || stdout != "" || !strings.Contains(stderr, "invalid zero session id") || strings.Contains(stderr, "example-value") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+func TestSessionsDeleteThatLeavesFilesIsNotAUsageError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory that cannot be emptied")
+	}
+	root, _, deps := pruneCLIFixture(t)
+	kept := filepath.Join(root, "recent-session", "not found")
+	if err := os.MkdirAll(filepath.Join(kept, "file"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(kept, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(kept, 0o700) })
+	code, _, stderr := runPruneCLI(t, deps, "delete", "recent-session")
+	if code != exitCrash || !strings.Contains(stderr, "some of its files are left") || !strings.Contains(stderr, "not found") {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
 	}
 }

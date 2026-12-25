@@ -20,7 +20,7 @@ func runSessionsDelete(store *sessions.Store, sessionID string, options sessionC
 	}
 	if err != nil {
 		if report.Deleted {
-			err = fmt.Errorf("session %s was deleted, but some of its files are left; delete it again to remove them: %w", redact(report.SessionID), err)
+			return writeAppError(stderr, redact(fmt.Sprintf("session %s was deleted, but some of its files are left; delete it again to remove them: %v", report.SessionID, err)), exitCrash)
 		}
 		return writeSessionCommandError(stderr, err)
 	}
