@@ -102,14 +102,30 @@ type model struct {
 	// other language servers) stay warm — a fresh manager per run would cold-start
 	// the server on the first edit of every turn. Nil when cwd is unknown; runs then
 	// fall back to a per-run manager. Torn down in quit().
-	lspManager           *lsp.Manager
-	sessionStore         *sessions.Store
-	peerService          *peermsg.Service
-	peerInbox            []peermsg.InboundMessage
-	peerApprovalQueue    []peermsg.InboundMessage
-	peerPendingApproval  *peermsg.InboundMessage
-	sandboxStore         *sandbox.GrantStore
-	mcpConfig            config.MCPConfig
+	lspManager          *lsp.Manager
+	sessionStore        *sessions.Store
+	peerService         *peermsg.Service
+	peerInbox           []peermsg.InboundMessage
+	peerApprovalQueue   []peermsg.InboundMessage
+	peerPendingApproval *peermsg.InboundMessage
+	sandboxStore        *sandbox.GrantStore
+	mcpConfig           config.MCPConfig
+	mcpSkipped          []internalmcp.SkippedServer
+	// mcpSkippedCredentials fingerprints the credential material that existed
+	// when mcpSkipped was captured, so a later render cannot re-derive a weaker
+	// redaction for the same retained error. See staleMCPObservation.
+	mcpSkippedCredentials string
+	// mcpLateSkipped pulls failures that were recorded after this model was
+	// built, and mcpStartupConfig is the configuration they were observed
+	// against, so the same invalidation the startup snapshot gets can be applied
+	// to them. mcpLateSkippedCount is what the cached view state was built from,
+	// so a new arrival invalidates the cache without a config change.
+	mcpLateSkipped func() []internalmcp.SkippedServer
+	// mcpStartupCompleted closes when the background registration finishes, so an
+	// already-open manager can be told to rebuild rather than waiting for input.
+	mcpStartupCompleted  <-chan struct{}
+	mcpStartupConfig     config.MCPConfig
+	mcpLateSkippedCount  int
 	mcpPermissionStore   *internalmcp.PermissionStore
 	mcpTokenStore        *internalmcp.TokenStore
 	mcpCommand           func(context.Context, []string) MCPCommandResult
@@ -879,6 +895,11 @@ type doctorCommandResultMsg struct {
 	text string
 }
 
+type searchCommandResultMsg struct {
+	rowID string
+	text  string
+}
+
 type sandboxSetupCommandResultMsg struct {
 	id     int
 	result SandboxSetupCommandResult
@@ -1117,6 +1138,11 @@ func newModel(ctx context.Context, options Options) model {
 		peerService:                 options.PeerService,
 		sandboxStore:                sandboxStore,
 		mcpConfig:                   options.MCPConfig,
+		mcpSkipped:                  options.MCPSkipped,
+		mcpLateSkipped:              options.MCPLateSkipped,
+		mcpStartupCompleted:         options.MCPStartupCompleted,
+		mcpStartupConfig:            options.MCPConfig,
+		mcpSkippedCredentials:       mcpCredentialFingerprint(options.MCPTokenStore.CredentialMaterial()),
 		mcpPermissionStore:          options.MCPPermissionStore,
 		mcpTokenStore:               options.MCPTokenStore,
 		mcpCommand:                  options.MCPCommand,
@@ -1291,6 +1317,9 @@ func (m model) armComposerBlink() (model, tea.Cmd) {
 
 func (m model) Init() tea.Cmd {
 	cmds := []tea.Cmd{textinput.Blink, composerBlinkCmd(m.composerBlinkSeq)}
+	if m.mcpStartupCompleted != nil {
+		cmds = append(cmds, waitForMCPStartupCompletion(m.mcpStartupCompleted))
+	}
 	if m.petAnimation != nil && !m.reducedMotion {
 		cmds = append(cmds, petTickCmd(m.petTickSeq, m.petFrameDelay()))
 	}
@@ -1663,6 +1692,13 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, dragEdgeScrollTickCmd(m.edgeScrollSeq)
 	case providerWizardOAuthMsg:
 		return m.applyProviderWizardOAuth(msg)
+	case mcpStartupCompletedMsg:
+		// The background registration is done, so the observations it produced are
+		// available now. Rebuilding HERE is what makes an already-open manager show
+		// them: nothing else schedules a render once Bubble Tea is idle, so a getter
+		// that reports late failures is not on its own enough.
+		m.refreshMCPViewState()
+		return m, nil
 	case aimlapiOnboardMsg:
 		return m.applyAimlapiOnboard(msg)
 	case aimlapiExistingBalanceMsg:
@@ -1971,9 +2007,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dictation.active() && !wasConfirmingCancel {
 				return m.cancelDictation()
 			}
-			// Subchat view exits on Esc (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			// Subchat view exits on Esc (returns to main chat), a detailed view over it first.
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -1996,8 +2032,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.transcriptDetailed {
-				m.transcriptDetailed = false
-				return m, nil
+				return m.toggleDetailedTranscript(), nil
 			}
 			// Esc on an ask-user prompt: from the "type my own" free-text it steps
 			// back to the selector for that question; otherwise it cancels the
@@ -2125,8 +2160,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Enter on file suggestions inserts the @file token for continued
 			// composing. Command suggestions execute only when the selected command
 			// is self-contained; commands that require a value are inserted so the
-			// user can finish the argument first.
-			if m.suggestionsActive() {
+			// user can finish the argument first. A file picker without rows has
+			// nothing to insert, so Enter sends the message.
+			if m.suggestionsActive() && (!m.suggestionsAreFiles || len(m.suggestions) > 0) {
 				return m.chooseSuggestion()
 			}
 			// Timing-based paste protection: under Termux, context-menu paste
@@ -2373,8 +2409,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case keyIs(msg, tea.KeyUp):
 			// ArrowUp exits subchat view (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -3345,6 +3381,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.setDoctorStatusRow(msg.text)
 		}
 		return m, nil
+	case searchCommandResultMsg:
+		return m.showSearchResult(msg), nil
 	case sandboxSetupCommandResultMsg:
 		if msg.id == 0 || msg.id == m.sandboxSetupSeq {
 			m.sandboxSetupInFlight = false
@@ -4049,9 +4087,11 @@ func (m model) chatViewportHeight() int {
 
 // resetChatScrollToBottom snaps the viewport to the tail for a real submission
 // and, if a full-file reload is pending, records the same intent so completion
-// cannot restore the reader's pre-submission position.
+// cannot restore the reader's pre-submission position. The answer goes to the
+// main chat, so its saved place behind an open child session is reset as well.
 func (m model) resetChatScrollToBottom() model {
 	m.chatScrollOffset = 0
+	m.subchat.parentPlace = scrollPlace{}
 	if m.fileView.loading {
 		m.fileView.preservedScrollOffset = 0
 	}
@@ -4067,22 +4107,23 @@ func (m model) chatScrollMetrics() (int, int) {
 }
 
 func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
+	_, viewport, ok := m.chatTranscriptLayout()
+	return viewport, ok
+}
+
+// chatTranscriptLayout measures the rows of the view on screen.
+func (m model) chatTranscriptLayout() (transcriptBodyLayout, transcriptViewport, bool) {
 	if !m.altScreen || m.height <= 0 {
-		return transcriptViewport{}, false
+		return transcriptBodyLayout{}, transcriptViewport{}, false
 	}
-	width := m.chatColumnWidth()
+	header, items, width := m.transcriptHitTestSource()
+	footer := m.footerView(width)
 	if m.transcriptDetailed {
-		items := m.transcriptBodyItems(width, "", true)
-		body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-		header := detailedTranscriptHeader(width) + "\n" + zeroTheme.line.Render(strings.Repeat("-", width))
-		footer := m.detailedTranscriptFooter(width)
-		frame := m.scrollableTranscriptFrame(header, footer)
-		return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+		footer = m.detailedTranscriptFooter(width)
 	}
-	items := m.transcriptBodyItems(width, "", false)
 	body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-	frame := m.scrollableTranscriptFrame(m.pinnedTitleBar(width), m.footerView(width))
-	return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+	frame := m.scrollableTranscriptFrame(header, footer)
+	return body, transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
 }
 
 // syncChatScroll pins the viewport to what the user is reading. The scroll offset
@@ -5347,8 +5388,7 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 	case commandDoctor:
 		return m.startDoctorCommand(command.text)
 	case commandSearch:
-		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.searchText(command.text)})
-		return m, nil
+		return m.startSearchCommand(command.text)
 	case commandResume:
 		if m.pending {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{

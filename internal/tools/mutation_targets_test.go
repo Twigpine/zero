@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -120,6 +121,25 @@ func TestMutationTargetsApplyPatchPrefixesCwd(t *testing.T) {
 	got = MutationTargets(root, "apply_patch", map[string]any{"patch": patch})
 	if !reflect.DeepEqual(got, []string{"d.txt"}) {
 		t.Fatalf("no cwd: got %v, want [d.txt]", got)
+	}
+}
+
+// The names have to be those the tool writes, or /rewind cannot bring the files back.
+func TestMutationTargetsApplyPatchQuotedAndRenamed(t *testing.T) {
+	root := t.TempDir()
+	for _, test := range []struct {
+		patch string
+		want  []string
+	}{
+		{"diff --git \"a/caf\\303\\251 notes.txt\" \"b/caf\\303\\251 notes.txt\"\nnew file mode 100644\n", []string{"café notes.txt"}},
+		{"diff --git a/my notes.txt b/old/my notes.txt\nsimilarity index 100%\nrename from my notes.txt\nrename to old/my notes.txt\n", []string{"my notes.txt", "old/my notes.txt"}},
+	} {
+		got := MutationTargets(root, "apply_patch", map[string]any{"patch": test.patch})
+		for _, want := range test.want {
+			if !slices.Contains(got, want) {
+				t.Errorf("got %q, want %q in it for\n%s", got, want, test.patch)
+			}
+		}
 	}
 }
 

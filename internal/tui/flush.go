@@ -59,9 +59,9 @@ func (m model) settledRow(row transcriptRow, rc rowContext) bool {
 		// decision lands or its run ends.
 		return !m.pending || row.runID == 0 || row.runID != m.activeRunID
 	default:
-		// User/system/error/assistant/ask-user rows are appended in final form;
+		// Other rows are appended in final form unless they wait for a result;
 		// welcome rows render nothing and settle trivially.
-		return true
+		return !row.waiting
 	}
 }
 

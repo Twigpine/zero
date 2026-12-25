@@ -338,3 +338,169 @@ func TestScopeValidateKeepsSymlinkTraversalProtection(t *testing.T) {
 		t.Fatalf("block.Code=%q want %q", block.Code, BlockSymlinkTraversal)
 	}
 }
+
+// A link is judged by the folder it leads to. On Windows the links are junctions,
+// which anyone may create and which os.Lstat does not report as symlinks.
+func TestScopeFollowsLinksToTheirRealFolder(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, added, outside := filepath.Join(base, "work"), filepath.Join(base, "added"), filepath.Join(base, "outside")
+	for _, dir := range []string{filepath.Join(workspace, "real", "sub"), filepath.Join(outside, "sub"), added} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkFolder(t, outside, filepath.Join(workspace, "out"))
+	linkFolder(t, filepath.Join(workspace, "real"), filepath.Join(workspace, "in"))
+	linkFolder(t, added, filepath.Join(workspace, "added"))
+	linkFolder(t, outside, filepath.Join(added, "out"))
+	linkFolder(t, workspace, filepath.Join(base, "alias"))
+
+	for _, root := range []string{workspace, filepath.Join(base, "alias")} {
+		scope, err := NewScope(root, []string{added})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for path, leadsTo := range map[string]string{
+			"new.txt":            "",
+			"in":                 "",
+			"in/sub/new.txt":     "",
+			"added/new.txt":      "",
+			"out":                outside,
+			"out/new.txt":        outside,
+			"out/sub/new.txt":    filepath.Join(outside, "sub"),
+			"out/none/new.txt":   outside,
+			"added/out/new.txt":  outside,
+			"real/../out/a/../b": outside,
+		} {
+			for _, requested := range []string{path, filepath.Join(root, path)} {
+				leadsTo := leadsTo
+				if requested == "added/new.txt" && runtime.GOOS != "windows" {
+					leadsTo = added // There only the full path may be used.
+				}
+				for name, block := range map[string]*pathBlock{"write": scope.validate(requested), "read": scope.validateRead(requested)} {
+					switch {
+					case leadsTo == "" && block != nil:
+						t.Errorf("%s %s: refused, want it allowed: %s", name, requested, block.Reason)
+					case leadsTo != "" && block == nil:
+						t.Errorf("%s %s: allowed, but it leads to %s", name, requested, leadsTo)
+					case leadsTo != "" && (block.Code != BlockSymlinkTraversal || !strings.HasSuffix(block.Reason, " leads to "+leadsTo)):
+						t.Errorf("%s %s: %s %q, want a refusal that names %s", name, requested, block.Code, block.Reason, leadsTo)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A folder may be added or approved under the name of a link. The grant is for
+// the folder behind it, and the user sees that name in the question.
+func TestGrantThroughALinkIsForTheRealFolder(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, outside := filepath.Join(base, "work"), filepath.Join(base, "outside")
+	for _, dir := range []string{workspace, filepath.Join(outside, "sub")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, link := range []string{filepath.Join(workspace, "out"), filepath.Join(base, "alias")} {
+		linkFolder(t, outside, link)
+		for _, below := range []string{"", "sub"} {
+			named, real := filepath.Join(link, below), filepath.Join(outside, below)
+			scope, err := NewScope(workspace, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile, err := RequestPermissionGrantProfile(RequestPermissionProfile{FileSystem: &FileSystemPermissions{Write: []string{named}}})
+			if err != nil {
+				t.Errorf("the question for %s: %v", named, err)
+				continue
+			}
+			if got := profile.FileSystem.Write; len(got) != 1 || got[0] != real {
+				t.Fatalf("the question for %s names %v, want %s", named, got, real)
+			}
+			if root, err := scope.Add(named); err != nil || root != real {
+				t.Fatalf("Add(%s) = %q, %v, want %s", named, root, err, real)
+			}
+			for _, path := range []string{filepath.Join(named, "new.txt"), filepath.Join(real, "new.txt")} {
+				if block := scope.validate(path); block != nil {
+					t.Errorf("%s is refused after %s was added: %s", path, named, block.Reason)
+				}
+			}
+		}
+	}
+}
+
+// An entry of the path lists may name a link too. It is about the folder behind
+// the link, under whatever name that folder is used, as a grant is.
+func TestPathListsNameTheFolderBehindALink(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, data := filepath.Join(base, "work"), filepath.Join(base, "data")
+	for _, dir := range []string{workspace, filepath.Join(data, "sub", "public")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(data, "sub", "secret.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "blocked")
+	linkFolder(t, data, link)
+	names := []string{file, filepath.Join(link, "sub", "secret.txt")}
+	// A link to the link. On Windows that is a symlink to a junction.
+	if second := filepath.Join(base, "second"); madeSymlink(t, link, second) {
+		names = append(names, filepath.Join(second, "sub", "secret.txt"))
+	}
+	scope, err := NewScope(workspace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scope.Add(link); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []string{link, filepath.Join(link, "sub"), filepath.Join(link, "sub", "secret.txt")} {
+		for _, path := range names {
+			block := validateWritePath(scope, Policy{DenyWrite: []string{entry}}, true, workspace, path)
+			if block == nil || block.Code != BlockDenied {
+				t.Errorf("DenyWrite %s, write to %s: %+v, want a refusal by DenyWrite", entry, path, block)
+			}
+			if !readDenied(Policy{DenyRead: []string{entry}}, workspace, path) {
+				t.Errorf("DenyRead %s does not cover %s", entry, path)
+			}
+		}
+	}
+
+	policy := Policy{Mode: ModeEnforce, EnforceWorkspace: true, DenyRead: []string{link}, AllowRead: []string{filepath.Join(link, "sub", "public")}}
+	rx := NewEngine(EngineOptions{WorkspaceRoot: workspace, Policy: policy}).ReadExclusions()
+	for _, dir := range []string{data, link} {
+		if rx.DirExcluded(filepath.Join(dir, "sub")) {
+			t.Errorf("a search skips %s, although a folder in it may be read", filepath.Join(dir, "sub"))
+		}
+		if !rx.PathExcluded(filepath.Join(dir, "sub", "secret.txt")) || rx.PathExcluded(filepath.Join(dir, "sub", "public", "a.txt")) {
+			t.Errorf("AllowRead %v inside DenyRead %v is not followed below %s", policy.AllowRead, policy.DenyRead, dir)
+		}
+	}
+	allowed := Policy{AllowWrite: []string{link}}
+	other, err := NewScope(workspace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(data, "new.txt"), filepath.Join(link, "new.txt")} {
+		if block := validateWritePath(other, allowed, true, workspace, path); block != nil {
+			t.Errorf("AllowWrite %s, write to %s: refused: %s", link, path, block.Reason)
+		}
+	}
+}
+
+func TestDenyWriteCoversAFolderBehindALink(t *testing.T) {
+	root := protectedMetadataWorkspace(t, "real")
+	linkFolder(t, filepath.Join(root, "real"), filepath.Join(root, "in"))
+	policy := DefaultPolicy()
+	policy.DenyWrite = []string{filepath.Join(root, "real")}
+	scope := newScopeBestEffort(root)
+	for _, path := range []string{"real/new.txt", "in/new.txt", filepath.Join(root, "in", "new.txt")} {
+		if block := validateWritePath(scope, policy, true, root, path); block == nil || block.Code != BlockDenied {
+			t.Errorf("%s: block = %+v, want a refusal by DenyWrite", path, block)
+		}
+	}
+}

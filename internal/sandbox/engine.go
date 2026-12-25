@@ -622,54 +622,6 @@ func requestPathsTouchProtectedMetadata(scope *Scope, workspaceRoot string, path
 	return false
 }
 
-func pathTouchesProtectedMetadata(scope *Scope, workspaceRoot string, path string) bool {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return false
-	}
-	if !filepath.IsAbs(path) {
-		return relativePathTouchesProtectedMetadata(path)
-	}
-	roots := []string{}
-	if scope != nil {
-		roots = scope.Roots()
-	} else if workspaceRoot != "" {
-		roots = []string{workspaceRoot}
-	}
-	for _, root := range roots {
-		root = normalizeWorkspaceRootBestEffort(root)
-		if root == "" {
-			continue
-		}
-		normalized := NormalizePrefixForRoot(filepath.Clean(path), root)
-		relative, err := filepath.Rel(root, normalized)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-			continue
-		}
-		if relativePathTouchesProtectedMetadata(relative) {
-			return true
-		}
-	}
-	return false
-}
-
-func relativePathTouchesProtectedMetadata(path string) bool {
-	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimSpace(path)))
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
-		return false
-	}
-	first := cleaned
-	if index := strings.Index(first, string(filepath.Separator)); index >= 0 {
-		first = first[:index]
-	}
-	for _, protected := range protectedMetadataNames {
-		if first == protected {
-			return true
-		}
-	}
-	return false
-}
-
 func deny(request Request, risk Risk, code BlockCode, path string, reason string, recoverable bool) Decision {
 	block := &Block{
 		Code:        code,

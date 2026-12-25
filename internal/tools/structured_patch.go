@@ -127,17 +127,17 @@ func isStructuredPatch(patch string) bool {
 	return sandbox.IsStructuredPatch(patch)
 }
 
-// applyPatchOperations applies parsed operations (from either patch format)
+// applyOperations applies parsed operations (from either patch format)
 // through an opened workspace root: every stat, read, create and write is
 // descriptor-relative and refuses to follow a link out of the root, so there
 // is no pathname check-to-use window between validation and write.
-func applyPatchOperations(applyRoot, relativeRoot string, operations []structuredPatchOperation, options RunOptions) Result {
-	workspace, err := os.OpenRoot(applyRoot)
+func (tool applyPatchTool) applyOperations(applyRoot, relativeRoot string, operations []structuredPatchOperation, options RunOptions) Result {
+	workspace, err := openScopedWriteFolder(tool.workspaceRoot, tool.scope, applyRoot)
 	if err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
 	defer workspace.Close()
-	changes, err := planStructuredPatch(workspace, operations, options.FileTracker)
+	changes, err := planStructuredPatch(workspace, applyRoot, operations, options.FileTracker)
 	if err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
@@ -429,17 +429,17 @@ func structuredPatchOperationPaths(operations []structuredPatchOperation) []stri
 	return paths
 }
 
-func planStructuredPatch(root *os.Root, operations []structuredPatchOperation, tracker *FileTracker) ([]structuredPatchChange, error) {
+func planStructuredPatch(root *os.Root, applyRoot string, operations []structuredPatchOperation, tracker *FileTracker) ([]structuredPatchChange, error) {
 	seen := make(map[string]struct{})
 	var changes []structuredPatchChange
 	for _, operation := range operations {
-		from, err := resolveStructuredPatchTarget(root.Name(), operation.path)
+		from, err := resolveStructuredPatchTarget(applyRoot, operation.path)
 		if err != nil {
 			return nil, err
 		}
 		to := from
 		if operation.movePath != "" {
-			to, err = resolveStructuredPatchTarget(root.Name(), operation.movePath)
+			to, err = resolveStructuredPatchTarget(applyRoot, operation.movePath)
 			if err != nil {
 				return nil, err
 			}

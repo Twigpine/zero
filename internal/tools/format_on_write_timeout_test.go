@@ -28,7 +28,7 @@ import (
 // the same route, deterministically and in microseconds.
 func TestFormatOnWriteReportsATimeout(t *testing.T) {
 	formatter := installFakeFormatter(t, ".fastfmt", "fastfmt", succeedingFormatterScript())
-	shortenFormatOnWriteTimeout(t, time.Nanosecond)
+	setFormatOnWriteTimeout(t, time.Nanosecond)
 	t.Setenv("ZERO_FORMAT_ON_WRITE", "1")
 
 	target := filepath.Join(t.TempDir(), "subject.fastfmt")
@@ -128,6 +128,7 @@ func TestFormatOnWriteStaysQuietWhenTheFormatterFails(t *testing.T) {
 // table for the test's duration, returning the binary name the notice carries.
 func installFakeFormatter(t *testing.T, extension, name, script string) string {
 	t.Helper()
+	setFormatOnWriteTimeout(t, time.Minute)
 	binaryName := name + formatterScriptExtension()
 	directory := t.TempDir()
 	if err := os.WriteFile(filepath.Join(directory, binaryName), []byte(script), 0o755); err != nil {
@@ -178,8 +179,8 @@ func failingFormatterScript() string {
 	return "#!/bin/sh\nexit 3\n"
 }
 
-// shortenFormatOnWriteTimeout narrows the production deadline for one test.
-func shortenFormatOnWriteTimeout(t *testing.T, timeout time.Duration) {
+// setFormatOnWriteTimeout replaces the production deadline for one test.
+func setFormatOnWriteTimeout(t *testing.T, timeout time.Duration) {
 	t.Helper()
 	previous := formatOnWriteTimeout
 	formatOnWriteTimeout = timeout
@@ -252,7 +253,7 @@ func TestFormatOnWriteKeepsContentWhenTheFormatterPrintsNothing(t *testing.T) {
 // npm-installed formatter on Windows is a .cmd shim hosting node.exe.
 func TestFormatOnWriteDeadlineBoundsAShimmedFormatter(t *testing.T) {
 	installFakeFormatter(t, ".shimfmt", "shimfmt", shimmedSlowFormatterScript())
-	shortenFormatOnWriteTimeout(t, 500*time.Millisecond)
+	setFormatOnWriteTimeout(t, 500*time.Millisecond)
 	t.Setenv("ZERO_FORMAT_ON_WRITE", "1")
 
 	target := filepath.Join(t.TempDir(), "subject.shimfmt")

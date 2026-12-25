@@ -461,6 +461,11 @@ func parseDiffGitPaths(line string) (string, string, bool) {
 			continue
 		}
 		source, destination := line[:separator], line[separator+1:]
+		if strings.HasPrefix(destination, "\"") {
+			// Git always quotes a name with a quote in it, so this is a quoted
+			// name that could not be read above.
+			continue
+		}
 		if validDiffGitPaths(source, destination) {
 			candidates = append(candidates, candidate{source: source, destination: destination})
 		}
@@ -473,6 +478,13 @@ func parseDiffGitPaths(line string) (string, string, bool) {
 	}
 	if len(prefixed) == 1 {
 		return prefixed[0].source, prefixed[0].destination, true
+	}
+	// Git does not quote a name for its spaces, so a name like "a b/c" splits in
+	// more than one place. Without a rename both names are the same.
+	for _, candidate := range prefixed {
+		if candidate.source[2:] == candidate.destination[2:] {
+			return candidate.source, candidate.destination, true
+		}
 	}
 	var same []candidate
 	for _, candidate := range candidates {

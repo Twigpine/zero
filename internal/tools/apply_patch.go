@@ -205,7 +205,7 @@ func (tool applyPatchTool) RunWithOptions(ctx context.Context, args map[string]a
 	if err := validatePatchPaths(applyRoot, prepared.paths); err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
-	return applyPatchOperations(applyRoot, relativeRoot, prepared.operations, options)
+	return tool.applyOperations(applyRoot, relativeRoot, prepared.operations, options)
 }
 
 // normalizePatchPathForRoot resolves platform-level symlinks (macOS /var ->

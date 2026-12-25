@@ -15,9 +15,8 @@ const windowsStartCheckSID = "S-1-5-21-0-0-0-0"
 
 // StartsInWindowsSandbox reports whether the program at path starts and exits
 // with 0 under the token that every sandboxed command gets. A program can work
-// for the user and still not start there: Windows PowerShell 5.1 stops with
-// "Starting the CLR failed with HRESULT 80070005", because it creates objects
-// at startup that the token may not create.
+// for the user and still not start there: the shells of Git for Windows create
+// objects at startup that the token may not create.
 //
 // The error is set when the check gave no answer, also because ctx ended before
 // the program did.

@@ -17,10 +17,14 @@ func TestApplyPatchPathBlockOnlyRejectsRelativeTraversal(t *testing.T) {
 		"relative":                  structured("main.js"),
 		"decorated markers":         "*** Begin Patch ***\n*** Update File: main.js\n@@\n-a\n+b\n*** End Patch ***",
 		"no-space marker":           "***Begin Patch\n*** Update File: main.js\n@@\n-a\n+b\n***End Patch",
+		"word like a parent folder": "diff --git a/notes about ../file.txt b/notes about ../file.txt\n--- a/notes about ../file.txt\n+++ b/notes about ../file.txt\n@@ -1 +1 @@\n-a\n+b\n",
 	} {
 		path := "main.js"
-		if name == "absolute inside workspace" {
+		switch name {
+		case "absolute inside workspace":
 			path = inside
+		case "word like a parent folder":
+			path = "notes about ../file.txt"
 		}
 		request := Request{ToolName: "apply_patch", WorkspaceRoot: root, SideEffect: SideEffectWrite, Args: map[string]any{"patch": patch}, PatchPaths: []string{path}}
 		if block := applyPatchPathBlock(request); block != nil {
@@ -28,7 +32,11 @@ func TestApplyPatchPathBlockOnlyRejectsRelativeTraversal(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"../escape.js", ".."} {
-		for name, patch := range map[string]string{"canonical": structured(path), "no-space": "***Begin Patch\n*** Update File: " + path + "\n@@\n-a\n+b\n***End Patch"} {
+		for name, patch := range map[string]string{
+			"canonical":  structured(path),
+			"no-space":   "***Begin Patch\n*** Update File: " + path + "\n@@\n-a\n+b\n***End Patch",
+			"empty file": "diff --git a/" + path + " b/" + path + "\nnew file mode 100644\n",
+		} {
 			request := Request{ToolName: "apply_patch", WorkspaceRoot: root, SideEffect: SideEffectWrite, Args: map[string]any{"patch": patch}, PatchPaths: []string{path}}
 			block := applyPatchPathBlock(request)
 			if block == nil || block.Code != BlockOutsideWorkspace {

@@ -389,7 +389,7 @@ func TestRootedMutationPublishDoesNotClobberRacedTokenAlias(t *testing.T) {
 					t.Fatal(perr)
 				}
 				var changes []structuredPatchChange
-				changes, err = planStructuredPatch(root, operations, nil)
+				changes, err = planStructuredPatch(root, root.Name(), operations, nil)
 				if err == nil {
 					_, err = applyStructuredPatchChanges(root, ws, changes, nil)
 				}
@@ -433,7 +433,7 @@ func TestStructuredPatchPublishDoesNotClobberRacedTokenAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	changes, err := planStructuredPatch(root, operations, nil)
+	changes, err := planStructuredPatch(root, root.Name(), operations, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +480,7 @@ func TestStructuredPatchPlanningRejectsProtectedAliasHandle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if changes, err := planStructuredPatch(root, operations, nil); err == nil || len(changes) != 0 {
+	if changes, err := planStructuredPatch(root, root.Name(), operations, nil); err == nil || len(changes) != 0 {
 		t.Fatalf("structured plan accepted protected alias: changes=%#v err=%v", changes, err)
 	}
 }

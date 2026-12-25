@@ -19,6 +19,18 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	// Before the permissions are checked, so that they belong to what stays in place.
+	job, err := newWindowsCommandJob(plan)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	defer job.close()
 	switch config.SandboxLevel {
 	case WindowsSandboxLevelRestrictedToken:
 		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
@@ -79,13 +91,11 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 	// WSL service: Bash/Service/CreateInstance/E_ACCESSDENIED). Like Schannel,
 	// this has no in-token fix; preflight blocking and output hints live in
 	// internal/tools/shell_runtime.go.
-	//
-	// KNOWN LIMITATION: PowerShell does not start under this token. Windows
-	// PowerShell 5.1 stops with "Starting the CLR failed with HRESULT 80070005",
-	// like other .NET Framework programs, and PowerShell 7 cannot load
-	// BCrypt.dll. Both start with Everyone in the restricted list, and
-	// createWindowsRestrictedTokenFromBase says why it is not there.
-	// internal/tools/shell_runtime.go falls back to cmd.exe.
+	guardWindowsSharedFolders(config)
+	if err := releaseWindowsSharedFolders(config); err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
 	tokenSIDs := windowsRuntimeTokenSIDs(capabilitySIDs, offlineSID, config.PermissionProfile.Network.Mode)
 	// WRITE_RESTRICTED keeps reads unrestricted so sandboxed commands can load
 	// Users-granted executables. It is only used when DenyRead is empty (#612:
@@ -99,7 +109,7 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		return 1
 	}
 	defer token.Close()
-	exitCode, err := runWindowsCommandAsUser(token, config)
+	exitCode, err := runWindowsCommandAsUser(token, config, job)
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
