@@ -1354,6 +1354,11 @@ func decodeToolArguments(arguments string, v any) error {
 
 func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCall, permissionMode PermissionMode, options Options) (ToolResult, error) {
 	tool, toolFound := registry.Get(call.Name)
+	if binder, ok := tool.(tools.CallBinder); ok {
+		tool = binder.BindCall()
+		registry = registry.Clone()
+		registry.Register(tool)
+	}
 	args := map[string]any{}
 	if call.Freeform {
 		if !toolFound || !tools.IsBuiltInApplyPatch(tool) {
@@ -1641,10 +1646,10 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 	}
 	args = shellExecutionArgsForApproval(call.Name, args, decisionAction, options)
 
-	// Task tool: wire progress callback so the TUI sees live tool-call events
-	// from the specialist child process.
+	// Task and orchestrate: wire progress callback so the TUI sees live tool-call
+	// events from the specialist child processes.
 	var progressCallback func(streamjson.Event)
-	if call.Name == "Task" && options.OnToolProgress != nil {
+	if (call.Name == "Task" || call.Name == "orchestrate") && options.OnToolProgress != nil {
 		toolCallID := call.ID
 		onProgress := options.OnToolProgress
 		progressCallback = func(event streamjson.Event) {

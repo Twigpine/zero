@@ -135,7 +135,7 @@ func resolveOutputCategory(tool Tool, toolName string, args map[string]any) outp
 		}
 	}
 	switch toolName {
-	case "Task", "swarm_collect":
+	case "Task", "orchestrate", "swarm_collect":
 		return outputCategoryWorker
 	case "apply_patch":
 		return outputCategoryDiff

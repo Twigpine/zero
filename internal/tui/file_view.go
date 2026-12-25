@@ -30,6 +30,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/Twigpine/zero/internal/specialist"
 )
 
 // fileViewMaxLines caps the full-file mode so a giant generated file can't
@@ -1489,7 +1491,7 @@ func (m model) fileViewChangedLines() map[string]bool {
 func toolResultMayMutateUnknownScope(name string) bool {
 	switch name {
 	case "bash", "exec_command", "terminal_session", "write_stdin",
-		"swarm_collect", "swarm_status", "Task", "TaskOutput":
+		"swarm_collect", "swarm_status", "Task", "TaskOutput", specialist.OrchestrateToolName:
 		return true
 	}
 	return false

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/execprofile"
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/localcontrol"
@@ -1036,6 +1037,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			}
 		},
 		Registry:           registry,
+		OrchestrateTool:    specialistRuntime.orchestrate,
 		AwaitToolReadiness: awaitToolReadiness,
 		SessionStore:       sessionStore,
 		PeerService:        peerService,
@@ -1280,6 +1282,9 @@ type agentToolRuntime struct {
 	// lifecycleHooks is shared with the specialist executor so the hooks
 	// dispatcher (built later in startup) can be attached before any specialist runs.
 	lifecycleHooks *specialist.LifecycleHooks
+	// orchestrate runs plans on the same executor. It is not in the registry:
+	// only a run under a profile with Orchestrate set gets it.
+	orchestrate tools.Tool
 }
 
 func (r *agentToolRuntime) trustSkip() trustSkip {
@@ -1368,6 +1373,7 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 		unavailable:    unavailable,
 		specialistSkip: skip,
 		lifecycleHooks: lifecycleHooks,
+		orchestrate:    specialist.NewOrchestrateTool(executor),
 	}, nil
 }
 
@@ -1420,6 +1426,11 @@ func shouldRegisterExecSpecialistTools(options execOptions, resolved agent.Permi
 	// Task and swarm tools for a run that had resolved to auto or ask.
 	// Medium is the one autonomy that registers without becoming full-auto.
 	if resolved == agent.PermissionModeFullAuto {
+		return true
+	}
+	// Choosing a profile that orchestrates asks for sub-agents. The permission
+	// gate still applies to each call.
+	if profile, ok := execprofile.Lookup(options.execProfile); ok && profile.Orchestrate {
 		return true
 	}
 	return strings.EqualFold(strings.TrimSpace(options.autonomy), "medium")
@@ -1758,8 +1769,9 @@ Flags:
                                     ask, full-auto). Outranks --auto; prefer --plan / --auto for
                                     interactive use. Used by specialist/swarm child processes.
       --max-turns <number>           Override the maximum agent loop turns
-      --exec-profile <name>          Apply an execution profile (balanced, fast, thorough): loop
-                                    posture only (turn budget, effort, self-correction, escalation);
+      --exec-profile <name>          Apply an execution profile (balanced, fast, thorough,
+                                    zeromaxing): loop posture (turn budget, effort, self-correction,
+                                    escalation); zeromaxing also offers the orchestrate tool;
                                     composes with --mode (which picks the model) and explicit flags win
       --auto <low|medium|high>       Set exec autonomy; high is full-auto (prompt-gated tools run
                                     without approval)

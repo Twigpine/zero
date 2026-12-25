@@ -53,7 +53,9 @@ type Options struct {
 	// before the run calls a hook or a tool that can change files. The context is
 	// the run's, so cancelling the run stops them.
 	PrepareRunCompletionWarning func(context.Context) func() string
-	Registry                    *tools.Registry
+	// OrchestrateTool is added to a run while the session's profile orchestrates.
+	OrchestrateTool tools.Tool
+	Registry        *tools.Registry
 	// AwaitToolReadiness gives prompt-critical integration startup a bounded
 	// chance to publish its tools before this turn snapshots the registry. The
 	// wait runs inside the asynchronous agent command, so the TUI stays usable.
