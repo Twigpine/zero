@@ -52,6 +52,46 @@ func TestChatGPTCatalogRequiresLiveDiscovery(t *testing.T) {
 	}
 }
 
+func TestChatGPTContextWindowRequiresListedModel(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		live         string
+		wantWindow   int
+		wantMetadata bool
+	}{
+		{name: "unauthorized"},
+		{name: "not listed", live: `{"models":[{"slug":"gpt-other"}]}`},
+		{name: "live window", live: `{"models":[{"slug":"gpt-coder","context_window":32768}]}`, wantWindow: 32768},
+		{name: "listed without window", live: `{"models":[{"slug":"gpt-coder"}]}`, wantWindow: 123456, wantMetadata: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var live, metadata atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api.json" {
+					metadata.Store(true)
+					_, _ = w.Write([]byte(`{"openai":{"models":{"gpt-coder":{"tool_call":true,"limit":{"context":123456}}}}}`))
+					return
+				}
+				live.Store(true)
+				if tt.live == "" {
+					http.Error(w, "expired", http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(tt.live))
+			}))
+			defer server.Close()
+			provider, profile := chatGPTTestProfile(server.URL)
+			profile.Model = "gpt-coder"
+			got := DiscoverContextWindow(t.Context(), provider, profile, Options{
+				HTTPClient: server.Client(), ModelsDevURL: server.URL + "/api.json",
+			})
+			if !live.Load() || got != tt.wantWindow || metadata.Load() != tt.wantMetadata {
+				t.Fatalf("live=%t window=%d metadata=%t, want live=true window=%d metadata=%t", live.Load(), got, metadata.Load(), tt.wantWindow, tt.wantMetadata)
+			}
+		})
+	}
+}
+
 func TestChatGPTCatalogProbesLiveBeforeOptionalMetadata(t *testing.T) {
 	var liveSeen atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

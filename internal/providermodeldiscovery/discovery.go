@@ -24,6 +24,7 @@ const (
 	anthropicVersion = "2023-06-01"
 	// GPT-6.1 Terra's documented Codex client floor: https://learn.chatgpt.com/docs/models.
 	chatGPTModelsProtocolVersion = "0.159.0"
+	chatGPTMetadataTimeout       = time.Second
 )
 
 type Model struct {
@@ -89,7 +90,7 @@ func discoverCatalog(ctx context.Context, provider providercatalog.Descriptor, p
 		}
 		// Enrichment is optional and must not consume the caller's entire discovery
 		// budget, leaving a working subscription looking unavailable.
-		metadataCtx, cancel := context.WithTimeout(ctx, time.Second)
+		metadataCtx, cancel := context.WithTimeout(ctx, chatGPTMetadataTimeout)
 		defer cancel()
 		catalogModels, _ := fetchCatalogModels(metadataCtx, provider, options)
 		models := mergeLiveModels(provider, liveModels, catalogModels)
@@ -170,35 +171,52 @@ const contextWindowProbeTimeout = 3 * time.Second
 // when neither the provider nor the remote catalog knows it. The provider is
 // asked first: it is what serves the model and its list is small. The catalog is
 // several megabytes, which a headless run waits for when none is on disk.
+// For ChatGPT, the catalog can only fill in a window for a model the account lists.
 func DiscoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options) int {
 	return discoverContextWindow(ctx, provider, profile, options, contextWindowProbeTimeout)
 }
 
 func discoverContextWindow(ctx context.Context, provider providercatalog.Descriptor, profile config.ProviderProfile, options Options, probeTimeout time.Duration) int {
+	var listed bool
 	if canProbeProvider(provider, profile, options) {
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
 		if models, err := Discover(probeCtx, profile, options); err == nil {
-			if window := contextWindowOf(provider, models, profile.Model); window > 0 {
+			var window int
+			window, listed = contextWindowOf(provider, models, profile.Model)
+			if window > 0 {
 				return window
 			}
 		}
+	}
+	if providercatalog.NormalizeID(provider.ID) == "chatgpt" {
+		if !listed {
+			return 0
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, chatGPTMetadataTimeout)
+		defer cancel()
 	}
 	models, err := fetchCatalogModels(ctx, provider, options)
 	if err != nil {
 		return 0
 	}
-	return contextWindowOf(provider, models, profile.Model)
+	window, _ := contextWindowOf(provider, models, profile.Model)
+	return window
 }
 
-func contextWindowOf(provider providercatalog.Descriptor, models []Model, id string) int {
+// A provider can list a model without reporting its window.
+func contextWindowOf(provider providercatalog.Descriptor, models []Model, id string) (window int, listed bool) {
 	id = strings.TrimSpace(id)
 	for _, model := range models {
-		if strings.EqualFold(strings.TrimSpace(model.ID), id) && model.ContextWindow > 0 {
-			return withInputLimit(provider, model).PromptLimit()
+		if strings.EqualFold(strings.TrimSpace(model.ID), id) {
+			listed = true
+			if model.ContextWindow > 0 {
+				return withInputLimit(provider, model).PromptLimit(), true
+			}
 		}
 	}
-	return 0
+	return 0, listed
 }
 
 func publicLiveCatalogProvider(provider providercatalog.Descriptor, profile config.ProviderProfile) bool {
