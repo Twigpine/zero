@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Twigpine/zero/internal/plugins"
 	"github.com/Twigpine/zero/internal/skills"
 )
 
@@ -238,6 +239,39 @@ func TestRunPluginAddListRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(pluginsDir, "zero.demo")); err == nil {
 		t.Fatalf("plugin dir should be gone after remove")
+	}
+}
+
+func TestRunPluginAddSaysWhenThePluginStaysDisabled(t *testing.T) {
+	pluginsDir := t.TempDir()
+	src := writeSourcePluginDir(t, filepath.Join(t.TempDir(), "src"), map[string]any{
+		"schemaVersion": float64(1),
+		"id":            "zero.demo",
+		"name":          "Zero Demo",
+		"version":       "0.1.0",
+	})
+	deps := appDeps{pluginsDir: func() string { return pluginsDir }}
+	run := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if exit := runWithDeps(args, &stdout, &stderr, deps); exit != 0 {
+			t.Fatalf("%v exit = %d, stderr = %s", args, exit, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	if out := run("plugin", "add", src); strings.Contains(out, "disabled") {
+		t.Fatalf("a first install must not be reported as disabled:\n%s", out)
+	}
+	roots := plugins.LoadOptions{Roots: []plugins.Root{{Source: plugins.SourceUser, Path: pluginsDir}}}
+	if _, err := plugins.SetEnabledByID(roots, "zero.demo", false); err != nil {
+		t.Fatal(err)
+	}
+	if out := run("plugin", "add", src); !strings.Contains(out, "state: disabled") || !strings.Contains(out, "zero plugins enable zero.demo") {
+		t.Fatalf("add must say the plugin stays disabled and how to enable it:\n%s", out)
+	}
+	if out := run("plugin", "add", src, "--json"); !strings.Contains(out, `"enabled": false`) {
+		t.Fatalf("json output must report the disabled state:\n%s", out)
 	}
 }
 
