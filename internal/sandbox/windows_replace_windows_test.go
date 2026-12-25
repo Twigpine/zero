@@ -68,6 +68,9 @@ func TestSandboxedCommandCannotReplaceProtectedFilesWithFullControl(t *testing.T
 		"full control for everyone": func(t *testing.T, root string, _ *WindowsSandboxCommandConfig) {
 			setDACLWith(t, root, "D:(A;OICI;FA;;;WD)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
 		},
+		"the user deletes only through the folder": func(t *testing.T, root string, _ *WindowsSandboxCommandConfig) {
+			setDACL(t, filepath.Dir(root), "D:(A;OICI;0x1e01ff;;;"+testUserSID(t)+")(A;OICI;FA;;;SY)")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := fullControlProject(t)
@@ -277,36 +280,96 @@ func TestCommandsWriteToAGitFolderThatWasMovedIn(t *testing.T) {
 
 // The user is the one who has full control, so nothing may change for their own programs.
 func TestTheUserStillReplacesAndDeletesProtectedFiles(t *testing.T) {
-	root := fullControlProject(t)
-	writeFiles(t, root, ".zero/sub/deep/a.json")
-	if code, output := runSandboxed(t, projectCommand(root, t.TempDir(), "echo x> file.txt")); code != 0 {
-		t.Fatalf("exit code %d: %s", code, output)
+	names := []string{".git/config", ".git/hooks/pre-commit", ".git/hooks/own/script", ".zero/config.json", ".zero/sub/deep/a.json"}
+	throughFolder := "(A;OICI;0x1e01ff;;;" + testUserSID(t) + ")"
+	for name, prepare := range map[string]func(t *testing.T, root string){
+		"full control": func(*testing.T, string) {},
+		// Without the right to delete the files themselves.
+		"only through the folder": func(t *testing.T, root string) {
+			setDACL(t, filepath.Dir(root), "D:"+throughFolder)
+		},
+		"files with a list of their own": func(t *testing.T, root string) {
+			for _, name := range []string{".git/config", ".git/hooks/pre-commit", ".zero/config.json"} {
+				setDACL(t, filepath.Join(root, name), "D:(A;;0x1e01ff;;;"+testUserSID(t)+")")
+			}
+		},
+		"folders with a list of their own": func(t *testing.T, root string) {
+			// The one can be deleted and what is in it cannot, the other the other way round.
+			setDACL(t, filepath.Join(root, ".zero", "sub", "deep"), "D:"+throughFolder+"(A;;SD;;;"+testUserSID(t)+")")
+			setDACL(t, filepath.Join(root, ".git", "hooks", "own"), "D:"+throughFolder+"(A;OICIIO;SD;;;"+testUserSID(t)+")")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := fullControlProject(t)
+			writeFiles(t, root, names...)
+			prepare(t, root)
+			if code, output := runSandboxed(t, projectCommand(root, t.TempDir(), "echo x> file.txt")); code != 0 {
+				t.Fatalf("exit code %d: %s", code, output)
+			}
+			for _, name := range names {
+				path := filepath.Join(root, name)
+				if name != ".git/hooks/own/script" {
+					text, err := windows.UTF16PtrFromString(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					all, err := windows.CreateFile(text, windows.GENERIC_ALL, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+					if err != nil {
+						t.Errorf("open %s with all rights: %v", name, err)
+					}
+					windows.CloseHandle(all)
+				}
+				// The second time it is a file that was made after the command.
+				for range 2 {
+					if err := os.WriteFile(path+".lock", []byte("new"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					waitFor(t, "replace "+name, func() bool { return os.Rename(path+".lock", path) == nil })
+				}
+				if err := os.Remove(path); err != nil {
+					t.Error(err)
+				}
+			}
+			if git, err := exec.LookPath("git"); err == nil {
+				command := exec.Command(git, "-C", root, "init", "-q")
+				command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+				if output, err := command.CombinedOutput(); err != nil {
+					t.Errorf("git init: %v\n%s", err, output)
+				}
+			}
+			waitFor(t, "delete the project", func() bool { return os.RemoveAll(root) == nil })
+		})
 	}
-	for _, name := range []string{".git/config", ".git/hooks/pre-commit", ".zero/sub/deep/a.json"} {
-		path := filepath.Join(root, name)
-		text, err := windows.UTF16PtrFromString(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		all, err := windows.CreateFile(text, windows.GENERIC_ALL, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
-		if err != nil {
-			t.Fatalf("open %s with all rights: %v", name, err)
-		}
-		windows.CloseHandle(all)
-		if err := os.WriteFile(path+".lock", []byte("new"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, "replace "+name, func() bool { return os.Rename(path+".lock", path) == nil })
-		if err := os.Remove(path); err != nil {
-			t.Error(err)
-		}
+}
+
+// .git can hold very many files, and the entry for the user is only on the folder itself.
+func TestTheEntryOnGitLeavesWhatIsInItAlone(t *testing.T) {
+	for name, who := range map[string]string{"user": testUserSID(t), "group": "S-1-1-0"} {
+		t.Run(name, func(t *testing.T) {
+			parent := sharesFolder(t)
+			setDACL(t, parent, "D:(A;OICI;FA;;;"+who+")(A;OICI;FA;;;SY)")
+			root := makeFolder(t, parent, "project")
+			writeFiles(t, root, ".git/config", ".git/index")
+			plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := applyMissingWindowsACLs(plan); err != nil {
+				t.Fatal(err)
+			}
+			// Any write that is passed on would give this file its inherited list again.
+			index := filepath.Join(root, ".git", "index")
+			setOnlyThisWindowsDescriptor(t, index, mustDescriptor(t, "D:AI(A;;FA;;;OW)"))
+			before := testWindowsDescriptor(t, index).String()
+			if err := protectWindowsPaths(plan); err != nil {
+				t.Fatal(err)
+			}
+			if list := testWindowsDescriptor(t, filepath.Join(root, ".git")).String(); !strings.Contains(list, "(D;;DT;;;"+testUserSID(t)+")") {
+				t.Errorf("the entry is missing on .git: %s", list)
+			}
+			if after := testWindowsDescriptor(t, index).String(); after != before {
+				t.Errorf("a file in .git changed from %s to %s", before, after)
+			}
+		})
 	}
-	if git, err := exec.LookPath("git"); err == nil {
-		command := exec.Command(git, "-C", root, "init", "-q")
-		command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Errorf("git init: %v\n%s", err, output)
-		}
-	}
-	waitFor(t, "delete the project", func() bool { return os.RemoveAll(root) == nil })
 }
