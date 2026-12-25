@@ -71,9 +71,10 @@ func TestProtectedFoldersAskUnderEveryName(t *testing.T) {
 		t.Run(state.name, func(t *testing.T) {
 			root := protectedMetadataWorkspace(t, state.folders...)
 			engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy()})
-			// docs always exists, so DOCS tells whether this file system ignores case.
+			// Windows and macOS ask on every volume. Elsewhere it depends on the file
+			// system: docs always exists, so DOCS tells whether it ignores case.
 			_, err := os.Stat(filepath.Join(root, "DOCS"))
-			ignoresCase := err == nil
+			ignoresCase := windows || runtime.GOOS == "darwin" || err == nil
 			for _, tc := range []struct {
 				path string
 				want bool
@@ -208,7 +209,7 @@ func TestApplyPatchAsksForEveryTargetTheToolReads(t *testing.T) {
 		"copy":                           change + "copy from old.json\ncopy to TARGET\n",
 		"quoted name":                    "--- /dev/null\n+++ \"b/TARGET\"\n@@ -0,0 +1 @@\n+{}\n",
 		"name with a space":              "--- /dev/null\n+++ b/my docs/../TARGET\n@@ -0,0 +1 @@\n+{}\n",
-		"empty file":                     "diff --git a/old.json b/old.json TARGET\nnew file mode 100644\n",
+		"empty file":                     "diff --git a/my old docs/../TARGET b/my old docs/../TARGET\nnew file mode 100644\n",
 		"byte order mark":                "\ufeffdiff --git a/TARGET b/TARGET\nnew file mode 100644\n" + change,
 		"tab after the name":             "--- /dev/null\n+++ b/TARGET\t2020-01-01\n@@ -0,0 +1 @@\n+{}\n",
 		"plain --- and +++":              "--- a/TARGET\n+++ b/TARGET\n@@ -1 +1 @@\n-a\n+b\n",

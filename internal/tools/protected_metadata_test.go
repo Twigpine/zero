@@ -84,13 +84,16 @@ func TestFileToolsAskBeforeTheyWriteToAProtectedFolder(t *testing.T) {
 		})
 	}
 	for name, patch := range map[string]string{
-		"rename":            "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-before\n+after\nrename from docs/a.txt\nrename to .zero/new.json\n",
-		"name with a space": "--- /dev/null\n+++ b/my docs/../.zero/new.json\n@@ -0,0 +1 @@\n+{}\n",
-		"quoted name":       "--- /dev/null\n+++ \"b/.zero/new.json\"\n@@ -0,0 +1 @@\n+{}\n",
+		"rename":                        "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-before\n+after\nrename from docs/a.txt\nrename to .zero/new.json\n",
+		"name with a space":             "--- /dev/null\n+++ b/my docs/../.zero/new.json\n@@ -0,0 +1 @@\n+{}\n",
+		"quoted name":                   "--- /dev/null\n+++ \"b/.zero/new.json\"\n@@ -0,0 +1 @@\n+{}\n",
+		"empty file":                    "diff --git a/.zero/new.json b/.zero/new.json\nnew file mode 100644\n",
+		"empty file, name with a space": "diff --git a/my docs/../.zero/new.json b/my docs/../.zero/new.json\nnew file mode 100644\n",
 	} {
 		add(name, "apply_patch", true, func(string) map[string]any { return map[string]any{"patch": patch} })
 	}
 	for name, patch := range map[string]string{
+		"empty file, unclear names":        "diff --git a/old.json b/old.json .zero/new.json\nnew file mode 100644\n",
 		"rename to a name like a header":   "rename from docs/a.txt\nrename to copy to .zero/new.json\n",
 		"rename from a name like a header": "rename from copy from .zero/hooks.json\nrename to docs/new.json\n",
 		"backslash in a name":              "*** Begin Patch\n*** Add File: a\\b/../.zero/new.json\n+{}\n*** End Patch\n",
