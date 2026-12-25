@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/windows"
 )
 
 func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writer) int {
@@ -21,7 +23,18 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 	}
 	switch config.SandboxLevel {
 	case WindowsSandboxLevelRestrictedToken:
-		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
+		setupConfig := WindowsSandboxSetupConfigFromCommand(config)
+		if err := ValidateWindowsSandboxSetupMarker(setupConfig); err != nil {
+			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+			return 1
+		}
+		// The marker and the stamp are about intent and about the pathname. Whether
+		// the objects still carry the grant is a third question, and it is the one
+		// that decides whether this child can write its temp and cache directories.
+		// The unelevated tier below answers it by reading the descriptors and
+		// re-applying; this tier cannot repeat an elevated provisioning, so it
+		// refuses and names the action.
+		if err := ValidateWindowsSandboxLaunchGrants(setupConfig); err != nil {
 			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 			return 1
 		}
@@ -152,7 +165,25 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 	if err != nil {
 		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
 	}
-	return applied, plan, marker.contains(applied), nil
+	if !marker.contains(applied) {
+		return applied, plan, false, nil
+	}
+	// The marker says this plan was applied; the runtime root has to agree. See
+	// windowsACLPlanStillApplied: it can be removed and recreated between commands
+	// under the same pathname, which leaves the plan hash identical and the
+	// capability grant gone.
+	//
+	// Only the runtime root is repaired. A command can put a link in place of a
+	// folder it may write to, or of one above it, and then this grant is missing
+	// as well: applying the plan again would open the folder behind the link. The
+	// runtime root is opened without following links.
+	runtimePlan := WindowsACLPlan{}
+	for _, entry := range plan.Entries {
+		if _, _, owned := windowsSandboxRuntimeOwnedTail(entry.Path); owned {
+			runtimePlan.Entries = append(runtimePlan.Entries, entry)
+		}
+	}
+	return applied, runtimePlan, windowsACLPlanStillApplied(runtimePlan), nil
 }
 
 // lockWindowsUnelevatedSetup waits until no other process is setting up under
@@ -163,8 +194,13 @@ func lockWindowsUnelevatedSetup(sandboxHome string) (runtimeLeaseHandle, error) 
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return runtimeLeaseHandle{}, fmt.Errorf("create windows unelevated setup lock dir: %w", err)
 	}
-	lock, err := acquireExclusiveRuntimeLease(path)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		return runtimeLeaseHandle{}, fmt.Errorf("lock windows unelevated setup: %w", err)
+	}
+	lock := runtimeLeaseHandle{file: file}
+	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lock.overlapped); err != nil {
+		_ = file.Close()
 		return runtimeLeaseHandle{}, fmt.Errorf("lock windows unelevated setup: %w", err)
 	}
 	return lock, nil

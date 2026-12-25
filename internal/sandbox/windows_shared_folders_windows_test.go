@@ -25,9 +25,8 @@ import (
 var realSharedFolderRoots = windowsSharedFolderRoots
 
 // No test may look at or change the shared folders of the machine it runs on.
-func TestMain(m *testing.M) {
+func init() {
 	windowsSharedFolderRoots = func() []windowsSharedFolderRoot { return nil }
-	os.Exit(m.Run())
 }
 
 func lookForSharedFoldersIn(t *testing.T, roots ...windowsSharedFolderRoot) {
