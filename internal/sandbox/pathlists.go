@@ -16,7 +16,7 @@ import (
 
 // resolvePolicyPath home-expands, makes absolute, and symlink-resolves a single
 // policy path entry. ok is false for a blank entry or one that does not exist
-// (EvalSymlinks requires existence) so a bogus entry is dropped — a non-existent
+// (resolveLinks requires existence) so a bogus entry is dropped — a non-existent
 // deny protects nothing and a non-existent allow grants nothing.
 func resolvePolicyPath(entry string) (string, bool) {
 	trimmed := strings.TrimSpace(entry)
@@ -34,7 +34,7 @@ func resolvePolicyPath(entry string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
+	resolved, err := resolveLinks(absolute)
 	if err != nil {
 		return "", false
 	}
@@ -188,7 +188,7 @@ func (rx *ReadExclusions) DirExcluded(path string) bool {
 	// symlink would fail to match a nested AllowRead root and be wrongly skipped,
 	// dropping a re-included subtree. Best-effort: keep abs if it can't resolve
 	// (e.g. a non-existent path), matching the deny check's tolerant behavior.
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+	if resolved, err := resolveLinks(abs); err == nil {
 		abs = resolved
 	}
 	return !hasNestedAllowReadResolved(rx.allowRoots, abs)
