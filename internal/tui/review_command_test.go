@@ -61,3 +61,13 @@ func TestOwnReviewCommandWins(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyOwnReviewCommandDoesNotStartTheBuiltin(t *testing.T) {
+	root := t.TempDir()
+	writeUserCommand(t, root, "review.md", "$ARGUMENTS")
+	m := newModel(context.Background(), Options{Cwd: root})
+	next := submitInput(t, m, "/review")
+	if transcriptContains(next.transcript, "uncommitted changes") || !transcriptContains(next.transcript, "unknown command: /review") {
+		t.Errorf("%#v", next.transcript)
+	}
+}

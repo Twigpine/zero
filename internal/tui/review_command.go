@@ -25,10 +25,10 @@ func (m model) hasOwnReviewCommand() bool {
 }
 
 // handleReviewCommand runs the review that comes with Zero. The caller has tried
-// custom commands and skills before.
+// custom commands and skills before; one that has nothing to send ends up here too.
 func (m model) handleReviewCommand(raw string) (model, tea.Cmd, bool) {
 	name, args := splitUserCommand(raw)
-	if name != reviewCommandName {
+	if name != reviewCommandName || m.hasOwnReviewCommand() {
 		return m, nil, false
 	}
 	return m.launchOrDeferExpandedPrompt(raw, reviewPrompt(args))
