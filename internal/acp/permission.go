@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/Twigpine/zero/internal/agent"
 )
@@ -148,6 +149,11 @@ func permissionToolCall(req agent.PermissionRequest) ToolCallUpdate {
 		Kind:       toolKindFor(req.ToolName),
 		Status:     ToolStatusPending,
 		RawInput:   rawInputBytes(args),
+	}
+	if len(req.Opens) > 0 {
+		// The raw input has the path as the model wrote it, which may be a link, and
+		// approving a file opens its folder. In code spans, as clients render markdown.
+		upd.Content = []ToolCallContent{ToolContent(TextBlock("Approval opens:\n\n- `" + strings.Join(req.Opens, "`\n- `") + "`"))}
 	}
 	attachBrowserToolDetails(&upd, req.ToolName)
 	return upd

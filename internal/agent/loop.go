@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/execution"
@@ -1497,11 +1501,26 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 	}
 
 	if toolFound && options.OnPermissionRequest != nil && shouldRequestPermission(tool, args, permissionGranted, preflightDecision) {
+		// Settled before the prompt: what changes on disk while it is open must not
+		// change what the user approves.
+		inline := prepareInlinePermissions(args, options.Cwd)
 		requestEvent, ok := buildPermissionEvent(call, tool, args, permissionGranted, permissionMode, options, preflightDecision)
 		if !ok {
 			requestEvent = fallbackPermissionEvent(call, tool, args, permissionMode, options)
 		}
+		if inline.requested && inline.err == nil {
+			requestEvent.Scope = inline.scope
+		}
+		filesystem := prepareFilesystemPermission(requestEvent)
+		if filesystem.leadsTo != "" {
+			requestEvent.Reason = strings.TrimSpace(requestEvent.Reason + " This path leads to " + filesystem.leadsTo + ".")
+		}
 		request := permissionRequestFromEvent(requestEvent, args, options)
+		for _, settled := range []preparedPermission{inline, filesystem} {
+			if settled.requested && settled.err == nil {
+				request.Opens = appendNew(request.Opens, openedPlaces(settled.prepared.Opened())...)
+			}
+		}
 		decision, err := requestPermission(ctx, request, options)
 		if err != nil {
 			decision = PermissionDecision{Action: PermissionDecisionDeny, Reason: err.Error()}
@@ -1520,14 +1539,14 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 				return deniedPermissionResult(call, reason, requestEvent), nil
 			}
 			permissionCleanups = append(permissionCleanups, cleanup)
-			cleanup, err = grantInlineAdditionalPermissions(args, sandbox.PermissionGrantScopeTurn, options)
+			cleanup, err = inline.grant(sandbox.PermissionGrantScopeTurn, options)
 			if err != nil {
 				reason := "failed to grant additional permissions: " + err.Error()
 				emitDeniedPermission(options, call, requestEvent, reason)
 				return deniedPermissionResult(call, reason, requestEvent), nil
 			}
 			permissionCleanups = append(permissionCleanups, cleanup)
-			cleanup, err = grantFilesystemForSandboxPrompt(requestEvent, sandbox.PermissionGrantScopeTurn, options)
+			cleanup, err = filesystem.grant(sandbox.PermissionGrantScopeTurn, options)
 			if err != nil {
 				reason := "failed to grant filesystem permission: " + err.Error()
 				emitDeniedPermission(options, call, requestEvent, reason)
@@ -1538,7 +1557,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 			permissionGranted = true
 			requestEvent.DecisionAction = decision.Action
 			if shellCommandAdditionalPermissionsRequested(args) {
-				cleanup, err := grantInlineAdditionalPermissions(args, sandbox.PermissionGrantScopeSession, options)
+				cleanup, err := inline.grant(sandbox.PermissionGrantScopeSession, options)
 				if err != nil {
 					reason := "failed to grant session additional permissions: " + err.Error()
 					emitDeniedPermission(options, call, requestEvent, reason)
@@ -1554,7 +1573,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 				}
 				permissionCleanups = append(permissionCleanups, cleanup)
 			} else if filesystemSandboxPrompt(requestEvent) {
-				cleanup, err := grantFilesystemForSandboxPrompt(requestEvent, sandbox.PermissionGrantScopeSession, options)
+				cleanup, err := filesystem.grant(sandbox.PermissionGrantScopeSession, options)
 				if err != nil {
 					reason := "failed to grant session filesystem permission: " + err.Error()
 					emitDeniedPermission(options, call, requestEvent, reason)
@@ -2618,6 +2637,8 @@ func executeRequestPermissions(ctx context.Context, call ToolCall, args map[stri
 		}, nil
 	}
 
+	prepared := sandbox.PrepareGrantRoots(grantProfile)
+
 	request := requestPermissionsPrompt(call, parsed, grantProfile, permissionMode, options)
 	if options.OnPermissionRequest == nil {
 		response := sandbox.RequestPermissionsResponse{
@@ -2673,7 +2694,7 @@ func executeRequestPermissions(ctx context.Context, call ToolCall, args map[stri
 				Output:     "Error: request_permissions cannot grant permissions because the sandbox engine is not configured.",
 			}, nil
 		}
-		cleanup, err := options.Sandbox.GrantRequestPermissions(response.Permissions, response.Scope)
+		cleanup, err := options.Sandbox.GrantPrepared(prepared, response.Scope)
 		if err != nil {
 			return ToolResult{
 				ToolCallID: call.ID,
@@ -3115,7 +3136,12 @@ func fallbackPermissionEvent(call ToolCall, tool tools.Tool, args map[string]any
 }
 
 func permissionRequestFromEvent(event PermissionEvent, args map[string]any, options Options) PermissionRequest {
+	var opens []string
+	if networkSandboxPrompt(event) && options.Sandbox != nil {
+		opens = openedPlaces(networkPermission())
+	}
 	return PermissionRequest{
+		Opens:              opens,
 		ToolCallID:         event.ToolCallID,
 		ToolName:           event.ToolName,
 		Action:             event.Action,
@@ -3331,25 +3357,79 @@ func inlineAdditionalPermissionsProfile(args map[string]any, basePath string) (s
 	return grantProfile, true, nil
 }
 
-func grantInlineAdditionalPermissions(args map[string]any, scope sandbox.PermissionGrantScope, options Options) (func(), error) {
-	profile, ok, err := inlineAdditionalPermissionsProfile(args, options.Cwd)
-	if err != nil || !ok {
-		return nil, err
+// preparedPermission is a permission settled before the user is asked for it.
+type preparedPermission struct {
+	requested bool
+	scope     string // what the prompt shows, for inline permissions
+	leadsTo   string // where the path in a sandbox prompt leads, if elsewhere
+	prepared  sandbox.PreparedGrant
+	err       error
+}
+
+func prepareInlinePermissions(args map[string]any, cwd string) preparedPermission {
+	profile, requested, err := inlineAdditionalPermissionsProfile(args, cwd)
+	permission := preparedPermission{requested: requested, err: err}
+	if requested && err == nil {
+		permission.prepared = sandbox.PrepareGrantRoots(profile)
+		permission.scope = requestPermissionsScope(profile)
+	}
+	return permission
+}
+
+func (permission preparedPermission) grant(scope sandbox.PermissionGrantScope, options Options) (func(), error) {
+	if permission.err != nil || !permission.requested {
+		return nil, permission.err
 	}
 	if options.Sandbox == nil {
 		return nil, errors.New("sandbox engine is not configured")
 	}
-	return options.Sandbox.GrantRequestPermissions(profile, scope)
+	return options.Sandbox.GrantPrepared(permission.prepared, scope)
 }
 
 func grantNetworkForSandboxPrompt(event PermissionEvent, scope sandbox.PermissionGrantScope, options Options) (func(), error) {
 	if !networkSandboxPrompt(event) || options.Sandbox == nil {
 		return nil, nil
 	}
+	return options.Sandbox.GrantRequestPermissions(networkPermission(), scope)
+}
+
+func networkPermission() sandbox.RequestPermissionProfile {
 	enabled := true
-	return options.Sandbox.GrantRequestPermissions(sandbox.RequestPermissionProfile{
-		Network: &sandbox.NetworkPermissions{Enabled: &enabled},
-	}, scope)
+	return sandbox.RequestPermissionProfile{Network: &sandbox.NetworkPermissions{Enabled: &enabled}}
+}
+
+// openedPlaces lists what profile opens, one entry each. The model chooses the
+// paths, so one that could disguise itself in a prompt is quoted.
+func openedPlaces(profile sandbox.RequestPermissionProfile) []string {
+	places := []string{}
+	if profile.Network != nil && profile.Network.Enabled != nil && *profile.Network.Enabled {
+		places = append(places, "network all outbound access")
+	}
+	if profile.FileSystem != nil {
+		for _, path := range profile.FileSystem.Read {
+			places = append(places, "read "+plainPath(path))
+		}
+		for _, path := range profile.FileSystem.Write {
+			places = append(places, "write "+plainPath(path))
+		}
+	}
+	return places
+}
+
+func plainPath(path string) string {
+	if strings.ContainsFunc(path, func(r rune) bool { return !unicode.IsPrint(r) || r == '`' || r == '"' || r == utf8.RuneError }) {
+		return strings.ReplaceAll(strconv.Quote(path), "`", `\x60`)
+	}
+	return path
+}
+
+func appendNew(list []string, items ...string) []string {
+	for _, item := range items {
+		if !slices.Contains(list, item) {
+			list = append(list, item)
+		}
+	}
+	return list
 }
 
 func filesystemSandboxPrompt(event PermissionEvent) bool {
@@ -3359,23 +3439,31 @@ func filesystemSandboxPrompt(event PermissionEvent) bool {
 		strings.TrimSpace(event.Block.Path) != ""
 }
 
-func grantFilesystemForSandboxPrompt(event PermissionEvent, scope sandbox.PermissionGrantScope, options Options) (func(), error) {
-	if !filesystemSandboxPrompt(event) || options.Sandbox == nil {
-		return nil, nil
+// prepareFilesystemPermission settles the path that a sandbox prompt names.
+func prepareFilesystemPermission(event PermissionEvent) preparedPermission {
+	if !filesystemSandboxPrompt(event) {
+		return preparedPermission{}
 	}
-	path := event.Block.Path
 	fs := sandbox.FileSystemPermissions{}
 	switch sandbox.SideEffect(event.SideEffect) {
 	case sandbox.SideEffectRead:
-		fs.Read = []string{path}
+		fs.Read = []string{event.Block.Path}
 	case sandbox.SideEffectWrite, sandbox.SideEffectOutOfWorkspace:
-		fs.Write = []string{path}
+		fs.Write = []string{event.Block.Path}
 	default:
-		return nil, nil
+		return preparedPermission{}
 	}
-	return options.Sandbox.GrantRequestPermissions(sandbox.RequestPermissionProfile{
-		FileSystem: &fs,
-	}, scope)
+	prepared, err := sandbox.PrepareGrant(sandbox.RequestPermissionProfile{FileSystem: &fs})
+	permission := preparedPermission{requested: true, prepared: prepared, err: err}
+	if err == nil {
+		settled := prepared.Profile().FileSystem
+		for _, path := range append(append([]string{}, settled.Read...), settled.Write...) {
+			if path != filepath.Clean(event.Block.Path) {
+				permission.leadsTo = path
+			}
+		}
+	}
+	return permission
 }
 
 func permissionSupportsPersistentDecision(toolName string) bool {

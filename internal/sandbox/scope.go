@@ -90,6 +90,12 @@ func (s *Scope) Add(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	s.addRoot(root)
+	return root, nil
+}
+
+// addRoot is Add for a root that is already normalized.
+func (s *Scope) addRoot(root string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// COVERED BY WHAT. extraRoots holds temporary write roots alongside
@@ -103,21 +109,20 @@ func (s *Scope) Add(path string) (string, error) {
 	// path can be covered twice and the temporary cover must not decide the
 	// answer when a permanent one is also present.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, nil
+		return
 	}
 	for _, existing := range s.extraRoots {
 		// The same root, held temporarily: promote it in place. Its holders'
 		// releases become no-ops, which is what permanence means here.
 		if existing == root && s.temporaryWriteLocked(existing) {
 			delete(s.tempWrites, root)
-			return root, nil
+			return
 		}
 	}
 	// Either uncovered, or covered only by a BROADER temporary root that is
 	// going to be released. Recording the narrower root in its own right is what
 	// survives that release.
 	s.extraRoots = append(s.extraRoots, root)
-	return root, nil
 }
 
 // temporaryWriteLocked reports whether root is held by a temporary write grant
@@ -181,6 +186,12 @@ func (s *Scope) AddRead(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	s.addReadRoot(root)
+	return root, nil
+}
+
+// addReadRoot is AddRead for a root that is already normalized.
+func (s *Scope) addReadRoot(root string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Same rule as Add: coverage that is going to be released is not coverage a
@@ -188,19 +199,18 @@ func (s *Scope) AddRead(path string) (string, error) {
 	// sits on. A permanent read covered only by a temporary WRITE root died with
 	// that root just as surely.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, nil
+		return
 	}
 	if s.permanentReadRootCoversLocked(root) {
-		return root, nil
+		return
 	}
 	for _, existing := range s.readRoots {
 		if existing == root && s.temporaryReadLocked(existing) {
 			delete(s.tempReads, root)
-			return root, nil
+			return
 		}
 	}
 	s.readRoots = append(s.readRoots, root)
-	return root, nil
 }
 
 func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {

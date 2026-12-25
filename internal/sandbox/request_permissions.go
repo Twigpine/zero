@@ -248,12 +248,32 @@ func normalizePermissionPath(path string, basePath string) (string, error) {
 	return filepath.Clean(absolute), nil
 }
 
+// GrantRequestPermissions prepares profile and grants it at once. Where the user is
+// asked in between, prepare the grant before the question.
 func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, scope PermissionGrantScope) (func(), error) {
+	grant, err := PrepareGrant(profile)
+	if err != nil {
+		return nil, err
+	}
+	return engine.GrantPrepared(grant, scope)
+}
+
+// GrantPrepared grants what PrepareGrant settled. If one of its paths leads
+// elsewhere by now, or a directory is gone, nothing is granted.
+func (engine *Engine) GrantPrepared(grant PreparedGrant, scope PermissionGrantScope) (func(), error) {
 	if engine == nil {
 		return nil, errors.New("sandbox engine is not configured")
 	}
-	if scope == "" {
-		scope = PermissionGrantScopeTurn
+	if err := grant.check(); err != nil {
+		return nil, err
+	}
+	switch scope {
+	case PermissionGrantScopeSession:
+		engine.grantSessionPermissions(grant)
+		return func() {}, nil
+	case PermissionGrantScopeTurn, "":
+	default:
+		return nil, fmt.Errorf("unsupported permission grant scope %q", scope)
 	}
 	var cleanups []func()
 	cleanup := func() {
@@ -261,54 +281,32 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 			cleanups[i]()
 		}
 	}
-	if engine.scope != nil && profile.FileSystem != nil {
-		for _, path := range profile.FileSystem.Read {
-			root := permissionRoot(path)
-			var undo func()
-			var err error
-			if scope == PermissionGrantScopeSession {
-				_, err = engine.scope.AddRead(root)
-			} else {
-				_, undo, err = engine.scope.AddTemporaryRead(root)
+	if engine.scope != nil {
+		for _, kind := range []struct {
+			name  string
+			roots []string
+			open  func(string) (string, func(), error)
+		}{
+			{"read", grant.read, engine.scope.AddTemporaryRead},
+			{"write", grant.write, engine.scope.AddTemporaryWrite},
+		} {
+			for _, root := range kind.roots {
+				opened, undo, err := kind.open(root)
 				if undo != nil {
 					cleanups = append(cleanups, undo)
 				}
-			}
-			if err != nil {
-				cleanup()
-				return nil, fmt.Errorf("grant read permission %s: %w", path, err)
-			}
-		}
-		for _, path := range profile.FileSystem.Write {
-			root := permissionRoot(path)
-			var undo func()
-			var err error
-			if scope == PermissionGrantScopeSession {
-				_, err = engine.scope.Add(root)
-			} else {
-				_, undo, err = engine.scope.AddTemporaryWrite(root)
-				if undo != nil {
-					cleanups = append(cleanups, undo)
+				if err == nil && opened != root {
+					err = errLeadsElsewhere
+				}
+				if err != nil {
+					cleanup()
+					return nil, fmt.Errorf("grant %s permission %s: %w", kind.name, root, err)
 				}
 			}
-			if err != nil {
-				cleanup()
-				return nil, fmt.Errorf("grant write permission %s: %w", path, err)
-			}
 		}
 	}
-	switch scope {
-	case PermissionGrantScopeSession:
-		engine.sessionProfiles.add(profile)
-		return func() {}, nil
-	case PermissionGrantScopeTurn:
-		remove := engine.turnProfiles.add(profile)
-		cleanups = append(cleanups, remove)
-		return cleanup, nil
-	default:
-		cleanup()
-		return nil, fmt.Errorf("unsupported permission grant scope %q", scope)
-	}
+	cleanups = append(cleanups, engine.turnProfiles.add(grant.profile))
+	return cleanup, nil
 }
 
 // CoversRequestPermissions reports whether the engine's current effective

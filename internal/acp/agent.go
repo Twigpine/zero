@@ -67,7 +67,8 @@ type Deps struct {
 // Workspace is the per-turn execution environment passed to the agent. ACP does
 // not retain it across turns because MCP connections belong to the registry that
 // advertised their tools; keeping a stale registry after a cancelled turn would
-// leak its server process and its permission state into the next turn.
+// leak its server process and its permission state into the next turn. What the
+// user allowed for the session is kept apart, in acpSession.grants.
 type Workspace struct {
 	Registry       *tools.Registry
 	Sandbox        *sandbox.Engine
@@ -139,6 +140,10 @@ type acpSession struct {
 	// files remembers what the tools read and wrote, so that a later turn does not
 	// overwrite a file that was changed in the editor in between.
 	files *tools.FileTracker
+
+	// grants holds what the user allowed "for this session". Each turn builds its own
+	// sandbox engine, which would otherwise forget it when the turn ends.
+	grants *sandbox.SessionGrants
 }
 
 // windowModel names what a context window belongs to. The same model ID can have
@@ -543,7 +548,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		}
 	}()
 	registry := workspace.Registry
-	sandboxEngine := workspace.Sandbox
+	sandboxEngine := workspace.Sandbox.WithSessionGrants(sess.grants)
 	note := &notifier{conn: a.conn, sessionID: sess.id}
 	for _, notice := range workspace.Notices {
 		if text := strings.TrimSpace(redaction.RedactString(notice, redaction.Options{})); text != "" {
@@ -1434,7 +1439,7 @@ func (a *Agent) registerSession(id, cwd string, history []turnRecord, model stri
 	if existing := a.sessions[id]; existing != nil {
 		return existing, true
 	}
-	sess := &acpSession{id: id, cwd: cwd, mode: mode, model: model, models: models, restrictModels: restrictModels, history: history, readOnly: readOnly, files: tools.NewFileTracker()}
+	sess := &acpSession{id: id, cwd: cwd, mode: mode, model: model, models: models, restrictModels: restrictModels, history: history, readOnly: readOnly, files: tools.NewFileTracker(), grants: sandbox.NewSessionGrants()}
 	a.sessions[id] = sess
 	return sess, false
 }

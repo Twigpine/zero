@@ -793,7 +793,8 @@ func TestACPRunTurnWiresSandboxAndScopedRegistry(t *testing.T) {
 	if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{SessionID: newRes.SessionID, Prompt: []ContentBlock{TextBlock("hi")}}, &PromptResult{}); err != nil {
 		t.Fatalf("session/prompt: %v", err)
 	}
-	if captured.Sandbox != engine {
+	// The turn gets its own view of the engine, with the approvals of the session.
+	if captured.Sandbox == nil || captured.Sandbox.Scope() != engine.Scope() {
 		t.Fatal("sandbox engine was not wired into agent.Options (shell tools would run unconfined)")
 	}
 	if captured.Registry != reg {
