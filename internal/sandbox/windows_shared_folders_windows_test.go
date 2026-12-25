@@ -1296,6 +1296,11 @@ func TestTokenHasEveryoneOnlyWithTheSharedFolderIdentity(t *testing.T) {
 		}
 		got := restrictedSIDs(t, token)
 		_ = token.Close()
+		for _, sid := range got {
+			if parsed, err := windows.StringToSid(sid); err != nil || !windowsMayBeInCommandToken(parsed) {
+				t.Errorf("%s of the token is not known to windowsMayBeInCommandToken", sid)
+			}
+		}
 		// The fourth one is the logon session.
 		rest := slices.DeleteFunc(slices.Clone(got), func(sid string) bool { return strings.HasPrefix(sid, "S-1-5-5-") })
 		if want := []string{capability, guard.everyone.String(), guard.deny.String()}; len(got) != 4 || !slices.Equal(rest, want) {

@@ -74,8 +74,13 @@ func applyMissingWindowsACLs(plan WindowsACLPlan) error {
 // a command runs the holder keeps these folders in place too.
 func applyWindowsACLsForCommand(plan WindowsACLPlan) error {
 	err := applyMissingWindowsACLs(plan)
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) && applyMissingWindowsACLs(WindowsACLPlan{Entries: windowsACLEntriesWithoutDelete(plan.Entries)}) == nil {
-		return nil
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return err
+	}
+	without := applyMissingWindowsACLs(WindowsACLPlan{Entries: windowsACLEntriesWithoutDelete(plan.Entries)})
+	// A link has a remedy of its own, another setup would not help.
+	if link := (windowsACLLinkError{}); without == nil || errors.As(without, &link) {
+		return without
 	}
 	return err
 }
@@ -745,9 +750,9 @@ func windowsHasExplicitDenyWriteForSID(oldDACL *windows.ACL, wantSID *windows.SI
 
 // windowsDenyWriteCounts reports whether an entry of dacl itself refuses writes to sid
 // for the target and for everything in it. Windows reads a list from the top, so no entry
-// that allows writing may stand before it. An entry can also be only for what is inside,
-// for one level, or for one type of object. Windows tools do not write such a list, but a
-// command can make a folder with one.
+// that allows a command to write may stand before it. An entry can also be only for what
+// is inside, for one level, or for one type of object. Windows tools do not write such a
+// list, but a command can make a folder with one.
 func windowsDenyWriteCounts(dacl *windows.ACL, sid *windows.SID) bool {
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
@@ -758,6 +763,9 @@ func windowsDenyWriteCounts(dacl *windows.ACL, sid *windows.SID) bool {
 			continue
 		}
 		if ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
+			if allowed, ok := windowsAceSID(ace); ok && !windowsMayBeInCommandToken(allowed) {
+				continue
+			}
 			return false
 		}
 		if ace.Header.AceFlags&(windows.INHERITED_ACE|windows.INHERIT_ONLY_ACE|windows.NO_PROPAGATE_INHERIT_ACE) != 0 {

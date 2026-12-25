@@ -75,6 +75,31 @@ func TestPathsMadeAfterTheSetupAreProtected(t *testing.T) {
 	}
 }
 
+func testLogonSID(t *testing.T) string {
+	t.Helper()
+	sid, err := copyWindowsLogonSID(windows.GetCurrentProcessToken())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sidFromBytes(sid).String()
+}
+
+// dropDeleteEntry leaves a folder as the setup of an account does that deletes through the
+// folder above. The user cannot add the entry.
+func dropDeleteEntry(t *testing.T, config WindowsSandboxCommandConfig, folder string) {
+	t.Helper()
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, entry := testWindowsDescriptor(t, folder).String(), "(D;;SDWDWO;;;"+plan.Entries[0].Capability+")"
+	if !strings.Contains(list, entry) {
+		t.Fatalf("no entry %s in %s", entry, list)
+	}
+	setOnlyThisWindowsDescriptor(t, folder, mustDescriptor(t, strings.Replace(list, entry, "", 1)))
+	limitToModify(t, folder)
+}
+
 // limitToModify takes the right to change the list of a path away from the user, who
 // otherwise always has it as the owner.
 func limitToModify(t *testing.T, path string) {
@@ -126,19 +151,8 @@ func TestCommandsRunAfterTheSetupOfAnotherAccount(t *testing.T) {
 			if !mayWrite(t, config, root) {
 				t.Fatal("a command cannot write to the project")
 			}
-			plan, err := BuildWindowsACLPlan(config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, folder := range []string{root, filepath.Join(root, ".git")} {
-				list := testWindowsDescriptor(t, folder).String()
-				entry := "(D;;SDWDWO;;;" + plan.Entries[0].Capability + ")"
-				if !strings.Contains(list, entry) {
-					t.Fatalf("no entry %s in %s", entry, list)
-				}
-				setOnlyThisWindowsDescriptor(t, folder, mustDescriptor(t, strings.Replace(list, entry, "", 1)))
-				limitToModify(t, folder)
-			}
+			dropDeleteEntry(t, config, root)
+			dropDeleteEntry(t, config, filepath.Join(root, ".git"))
 			config.Command = []string{"cmd.exe", "/d", "/c", "echo x> new.txt"}
 			if code, output := runSandboxed(t, config); code != 0 {
 				t.Fatalf("exit code %d: %s", code, output)
@@ -167,6 +181,9 @@ func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
 		"only for one level":                 {"(D;OICINP;0xf0156;;;ID)" + everyone, false},
 		"only for one type of object":        {"(OD;OICI;0xf0156;;bf967aba-0de6-11d0-a285-00aa003049e2;ID)" + everyone, false},
 		"after one that allows only reading": {"(A;OICI;FRFX;;;WD)(D;OICI;0xf0156;;;ID)" + everyone, true},
+		"after one for the logon":            {"(A;OICI;FA;;;LOGON)(D;OICI;0xf0156;;;ID)" + everyone, false},
+		// Zero runs with these, the command does not.
+		"after those of the user and groups": {"(A;OICI;FA;;;USER)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;OW)(D;OICI;0xf0156;;;ID)" + everyone, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := makeFolder(t, modifyOnlyFolder(t), "project")
@@ -177,7 +194,8 @@ func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			list := mustDescriptor(t, "D:P"+strings.ReplaceAll(test.list, "ID)", plan.Entries[0].Capability+")"))
+			names := strings.NewReplacer("ID)", plan.Entries[0].Capability+")", "USER)", testUserSID(t)+")", "LOGON)", testLogonSID(t)+")")
+			list := mustDescriptor(t, "D:P"+names.Replace(test.list))
 			setOnlyThisWindowsDescriptor(t, hooks, list)
 			setOnlyThisWindowsDescriptor(t, gitConfig, list)
 			refused := func(path string) {
@@ -208,12 +226,20 @@ func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
 }
 
 func TestALinkInPlaceOfAProtectedPathIsExplained(t *testing.T) {
-	root := makeFolder(t, modifyOnlyFolder(t), "project")
-	config := projectCommand(root, t.TempDir(), "echo x> file.txt")
-	makeLink(t, filepath.Join(root, ".agents"), makeFolder(t, root, "target"))
-	code, output := runSandboxed(t, config)
-	if code == 0 || !strings.Contains(output, "remove the link") || strings.Contains(output, "zero sandbox setup") {
-		t.Errorf("exit code %d: %s", code, output)
+	for _, setup := range []string{"none", "of another account"} {
+		t.Run(setup, func(t *testing.T) {
+			root := makeFolder(t, modifyOnlyFolder(t), "project")
+			config := projectCommand(root, t.TempDir(), "echo x> file.txt")
+			if setup != "none" {
+				setUpAsAdministrator(t, &config)
+				dropDeleteEntry(t, config, root)
+			}
+			makeLink(t, filepath.Join(root, ".agents"), makeFolder(t, root, "target"))
+			code, output := runSandboxed(t, config)
+			if code == 0 || !strings.Contains(output, "remove the link") || strings.Contains(output, "zero sandbox setup") {
+				t.Errorf("exit code %d: %s", code, output)
+			}
+		})
 	}
 }
 
