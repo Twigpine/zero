@@ -534,6 +534,38 @@ func (m model) modelListDiscoveryCmd() (model, tea.Cmd) {
 	}
 }
 
+type modelDiscoveryStatus struct {
+	hasModels bool
+	failure   string
+}
+
+func (s modelDiscoveryStatus) source() string {
+	switch {
+	case !s.hasModels:
+		return "fallback suggestions (unverified)"
+	case s.failure != "":
+		return "previously discovered models"
+	default:
+		return "live provider discovery"
+	}
+}
+
+// The picker and /model list must agree when a failed refresh leaves cached models.
+func (m model) discoveryStatusForProfile(profile config.ProviderProfile, descriptor providercatalog.Descriptor) modelDiscoveryStatus {
+	key := providerEndpointKey(profile, descriptor)
+	status := modelDiscoveryStatus{
+		hasModels: len(m.modelPickerLiveByProvider[key]) > 0,
+		failure:   m.modelPickerErrorsByProvider[key],
+	}
+	if descriptor.ID != "chatgpt" || strings.TrimSpace(profile.Name) == "" {
+		if status.failure == "" {
+			status.failure = m.modelPickerErrorsByProvider[descriptor.ID]
+		}
+		status.hasModels = status.hasModels || len(m.modelPickerLiveByProvider[descriptor.ID]) > 0
+	}
+	return status
+}
+
 // The caller supplies only profiles that its refresh action can refresh.
 func (m model) modelPickerDiscoveryNotices(profiles []config.ProviderProfile, refreshAction string) []string {
 	var notices []string
@@ -545,25 +577,12 @@ func (m model) modelPickerDiscoveryNotices(profiles []config.ProviderProfile, re
 		if !ok {
 			continue
 		}
-		key := providerEndpointKey(profile, descriptor)
-		failure := m.modelPickerErrorsByProvider[key]
-		catalogFallback := descriptor.ID != "chatgpt" || strings.TrimSpace(profile.Name) == ""
-		if failure == "" && catalogFallback {
-			failure = m.modelPickerErrorsByProvider[descriptor.ID]
-		}
-		discovered := m.modelPickerLiveByProvider[key]
-		if len(discovered) == 0 && catalogFallback {
-			discovered = m.modelPickerLiveByProvider[descriptor.ID]
-		}
+		status := m.discoveryStatusForProfile(profile, descriptor)
 		label := firstProviderDisplayValue(profile.Name, descriptor.Name)
-		if failure != "" {
-			source := "fallback suggestions (unverified)"
-			if len(discovered) > 0 {
-				source = "previously discovered models"
-			}
-			notices = append(notices, fmt.Sprintf("%s: %s; refresh failed: %s. %s to retry.", label, source, failure, refreshAction))
-		} else if descriptor.ID == "chatgpt" && len(discovered) == 0 {
-			notices = append(notices, label+": fallback suggestions (unverified). "+refreshAction+" to refresh.")
+		if status.failure != "" {
+			notices = append(notices, fmt.Sprintf("%s: %s; refresh failed: %s. %s to retry.", label, status.source(), status.failure, refreshAction))
+		} else if descriptor.ID == "chatgpt" && !status.hasModels {
+			notices = append(notices, label+": "+status.source()+". "+refreshAction+" to refresh.")
 		}
 	}
 	return notices

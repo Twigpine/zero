@@ -85,6 +85,26 @@ func TestSubscriptionPickerReportsDiscoveryFailureAndRecovery(t *testing.T) {
 	}
 }
 
+func TestSubscriptionModelListSourceAfterFailedRefresh(t *testing.T) {
+	m := subscriptionTestModel(t)
+	msg := modelPickerModelsDiscoveredMsg{providerID: "chatgpt", endpointKey: m.providerName}
+	msg.models = []providermodeldiscovery.Model{{ID: "gpt-cached"}}
+	m = m.applyModelPickerModelsDiscovered(msg)
+	m = m.applyModelPickerModelsDiscovered(modelPickerModelsDiscoveredMsg{
+		providerID: "chatgpt", endpointKey: m.providerName, err: errors.New("login expired"),
+	})
+	text := m.modelListText()
+	for _, want := range []string{"model source: previously discovered models", "gpt-cached", "refresh failed: login expired"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q after failed refresh:\n%s", want, text)
+		}
+	}
+	m = m.applyModelPickerModelsDiscovered(msg)
+	if text := m.modelListText(); !strings.Contains(text, "model source: live provider discovery") || strings.Contains(text, "login expired") {
+		t.Fatalf("successful retry did not restore the live source:\n%s", text)
+	}
+}
+
 func TestSubscriptionFallbackSuggestionsAreUnverified(t *testing.T) {
 	m := subscriptionTestModel(t)
 	m.picker = m.newModelPicker()

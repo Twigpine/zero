@@ -27,10 +27,8 @@ func (m model) modelListText() string {
 	modelLines := []string{}
 	source := "global model registry"
 	if config.HasProviderProfile(m.providerProfile) {
-		source = "fallback suggestions (unverified)"
-		if _, ok := m.discoveredModelsForActiveRoute(); ok {
-			source = "live provider discovery"
-		}
+		descriptor, _ := m.activeProviderDescriptor()
+		source = m.discoveryStatusForProfile(m.providerProfile, descriptor).source()
 		// Keep the configured model visible even if it is no longer advertised;
 		// an explicit saved selection is never migrated by catalog refresh.
 		modelLines = append(modelLines, fmt.Sprintf("* %s (%s) - current selection", m.modelName, m.providerName))
