@@ -33,7 +33,7 @@ func SchemaFromMCP(input map[string]any) tools.Schema {
 
 	schema.Required = append(schema.Required, stringSlice(input["required"])...)
 
-	reader := schemaReader{root: input, sizes: map[string]int{}, found: map[string][]string{}}
+	reader := schemaReader{root: input, sizes: map[string]int{}, found: map[string][]string{}, empty: map[string]bool{}}
 	parameters := map[string]map[string]any{}
 	costs := map[string]int{}
 	properties, _ := input["properties"].(map[string]any)
@@ -72,6 +72,7 @@ type schemaReader struct {
 	root  map[string]any
 	sizes map[string]int      // bytes of the targets seen so far, by reference
 	found map[string][]string // types of the targets seen so far, by reference
+	empty map[string]bool     // whether the targets seen so far allow no value but null, by reference
 	depth int
 	left  int // bytes that references may still add, negative once it was too much
 }
@@ -174,8 +175,12 @@ func (reader *schemaReader) property(declared map[string]any, path []string) too
 		property.Maximum = &max
 	}
 	items, ok := input["items"].(map[string]any)
-	if entries := tupleEntries(input); !plain && !ok && len(entries) > 0 {
-		// Only one schema can be shown for all of them.
+	if entries := tupleEntries(input); !plain && len(entries) > 0 {
+		// Only one schema can be shown for all of them. A schema beside them is for
+		// the entries that follow.
+		if ok {
+			entries = append(slices.Clip(entries), items)
+		}
 		items, ok = map[string]any{"anyOf": entries}, true
 	}
 	if ok {
@@ -330,9 +335,20 @@ func (reader *schemaReader) mayFollow(ref string, target map[string]any, path []
 }
 
 // target returns what a schema refers to, or the schema when it is no reference.
+// A target that is a reference itself is followed too. What a schema says beside a
+// reference wins over the target.
 func (reader *schemaReader) target(schema map[string]any) map[string]any {
-	if ref := stringValue(schema["$ref"]); ref != "" {
-		schema, _ = lookupRef(reader.root, ref)
+	// References that only lead to each other have no end.
+	for range maxRefDepth {
+		ref := stringValue(schema["$ref"])
+		if ref == "" {
+			break
+		}
+		target, ok := lookupRef(reader.root, ref)
+		if !ok {
+			return nil
+		}
+		schema = mergeSchema(target, schema, "$ref")
 	}
 	return schema
 }
@@ -432,7 +448,11 @@ func mergeSchema(target, outer map[string]any, key string) map[string]any {
 // list only to restrict them. A list whose entries only say which fields are
 // required is a restriction too.
 func (reader *schemaReader) choices(input map[string]any) (string, []map[string]any) {
-	if firstString(input["type"], "object") != "object" || input["properties"] != nil {
+	shown := firstString(input["type"], "object")
+	if types := realTypes(input["type"]); len(types) > 0 {
+		shown = types[0]
+	}
+	if shown != "object" || input["properties"] != nil {
 		return "", nil
 	}
 	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
@@ -444,9 +464,9 @@ func (reader *schemaReader) choices(input map[string]any) (string, []map[string]
 		for _, raw := range list {
 			choice, ok := raw.(map[string]any)
 			switch {
-			case raw == true || ok && !saysForm(choice) && !allowsNoValue(choice):
+			case raw == true || ok && !saysForm(choice) && !reader.allowsNoValue(choice):
 				open = append(open, choice)
-			case ok && !allowsNoValue(reader.target(choice)):
+			case ok && !reader.allowsNoValue(choice):
 				choices = append(choices, choice)
 			}
 		}
@@ -457,8 +477,29 @@ func (reader *schemaReader) choices(input map[string]any) (string, []map[string]
 	return "", nil
 }
 
-// allowsNoValue reports whether a schema allows no value but null.
-func allowsNoValue(schema map[string]any) bool {
+// allowsNoValue reports whether a schema allows no value but null. That can also
+// follow from what it refers to or can choose from.
+func (reader *schemaReader) allowsNoValue(schema map[string]any) bool {
+	if ref := stringValue(schema["$ref"]); ref != "" {
+		empty, known := reader.empty[ref]
+		if !known {
+			// A schema that leads back to itself counts as one that allows more.
+			reader.empty[ref] = false
+			target, _ := lookupRef(reader.root, ref)
+			empty = reader.allowsNoValue(target)
+			reader.empty[ref] = empty
+		}
+		return empty
+	}
+	for _, key := range []string{"anyOf", "oneOf"} {
+		list, _ := schema[key].([]any)
+		if len(list) > 0 && !slices.ContainsFunc(list, func(raw any) bool {
+			choice, ok := raw.(map[string]any)
+			return raw != false && (!ok || !reader.allowsNoValue(choice))
+		}) {
+			return true
+		}
+	}
 	if not, ok := schema["not"].(map[string]any); ok && len(not) == 0 || schema["not"] == true {
 		return true
 	}
