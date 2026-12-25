@@ -418,7 +418,7 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 		provider := requestPermissionsOnlyProvider("", "done")
 		provider.turns[0][0].ToolName = "list_directory"
 		provider.turns[0][1].ArgumentsFragment = `{"path":` + quoteJSONString(path) + `}`
-		reason, opens := "", ""
+		reason, opens := "", []string(nil)
 		if _, err := Run(context.Background(), "go", provider, Options{
 			Registry: registry, PermissionMode: PermissionModeAsk, Cwd: workspace, Sandbox: engine,
 			OnPermissionRequest: func(_ context.Context, request PermissionRequest) (PermissionDecision, error) {
@@ -431,8 +431,44 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 		if reason == "" || strings.Contains(reason, "leads to "+elsewhere) != named {
 			t.Errorf("%s: reason = %q", path, reason)
 		}
-		if (opens == "read "+elsewhere) != named || (opens == "") == named {
+		if len(opens) != 1 || opens[0] != "read "+elsewhere {
 			t.Errorf("%s: opens = %q", path, opens)
+		}
+	}
+}
+
+func TestPromptSaysThatAFileOpensItsFolder(t *testing.T) {
+	folder := tempDirOutsideDefaultTemp(t)
+	fs := &sandbox.FileSystemPermissions{Write: []string{filepath.Join(folder, "a.txt")}}
+	prepared, err := sandbox.PrepareGrant(sandbox.RequestPermissionProfile{FileSystem: fs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := openedPlaces(prepared.Opened()); len(got) != 1 || got[0] != "write "+folder {
+		t.Fatalf("opens = %q, want the folder %s", got, folder)
+	}
+}
+
+func TestNetworkPromptSaysThatItOpensTheNetwork(t *testing.T) {
+	event := PermissionEvent{ToolName: "exec_command", Reason: sandbox.ReasonNetworkBlocked, Risk: sandbox.Risk{Categories: []string{"network"}}}
+	engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: t.TempDir(), Policy: sandbox.DefaultPolicy()})
+	request := permissionRequestFromEvent(event, nil, Options{Sandbox: engine})
+	if len(request.Opens) != 1 || request.Opens[0] != "network all outbound access" {
+		t.Fatalf("opens = %q", request.Opens)
+	}
+}
+
+func TestPlainPathQuotesWhatCouldDisguiseIt(t *testing.T) {
+	for path, want := range map[string]string{
+		"/a b/c, d":           "/a b/c, d",
+		`C:\Users\a`:          `C:\Users\a`,
+		"/a\nread /b":         `"/a\nread /b"`,
+		"/a\u202eb":           `"/a\u202eb"`,
+		"/a`b":                `"/a\x60b"`,
+		"/\u0ba4\u0bae\u0bbf": "/\u0ba4\u0bae\u0bbf",
+	} {
+		if got := plainPath(path); got != want {
+			t.Errorf("plainPath(%q) = %s, want %s", path, got, want)
 		}
 	}
 }

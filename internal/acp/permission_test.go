@@ -90,13 +90,13 @@ func TestPermissionToolCallNamesWhatAnApprovalOpens(t *testing.T) {
 	if call := permissionToolCall(request); len(call.Content) != 0 {
 		t.Fatalf("content without resolved paths = %+v", call.Content)
 	}
-	request.Opens = "write /real/a"
+	request.Opens = []string{"write /real", "network all outbound access"}
 	data, err := json.Marshal(permissionToolCall(request))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"text":"Approval covers: write /real/a"`) {
-		t.Fatalf("tool call does not name the real path: %s", data)
+	if !strings.Contains(string(data), "\"text\":\"Approval opens:\\n\\n- `write /real`\\n- `network all outbound access`\"") {
+		t.Fatalf("tool call does not name what is opened: %s", data)
 	}
 }
 

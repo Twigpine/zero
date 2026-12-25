@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/execution"
@@ -1513,14 +1516,11 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 			requestEvent.Reason = strings.TrimSpace(requestEvent.Reason + " This path leads to " + filesystem.leadsTo + ".")
 		}
 		request := permissionRequestFromEvent(requestEvent, args, options)
-		opens := []string{}
-		if inline.scope != "" {
-			opens = append(opens, inline.scope)
+		for _, settled := range []preparedPermission{inline, filesystem} {
+			if settled.requested && settled.err == nil {
+				request.Opens = appendNew(request.Opens, openedPlaces(settled.prepared.Opened())...)
+			}
 		}
-		if filesystem.leadsTo != "" {
-			opens = append(opens, requestPermissionsScope(filesystem.prepared.Profile()))
-		}
-		request.Opens = strings.Join(opens, ", ")
 		decision, err := requestPermission(ctx, request, options)
 		if err != nil {
 			decision = PermissionDecision{Action: PermissionDecisionDeny, Reason: err.Error()}
@@ -3136,7 +3136,12 @@ func fallbackPermissionEvent(call ToolCall, tool tools.Tool, args map[string]any
 }
 
 func permissionRequestFromEvent(event PermissionEvent, args map[string]any, options Options) PermissionRequest {
+	var opens []string
+	if networkSandboxPrompt(event) && options.Sandbox != nil {
+		opens = openedPlaces(networkPermission())
+	}
 	return PermissionRequest{
+		Opens:              opens,
 		ToolCallID:         event.ToolCallID,
 		ToolName:           event.ToolName,
 		Action:             event.Action,
@@ -3385,10 +3390,46 @@ func grantNetworkForSandboxPrompt(event PermissionEvent, scope sandbox.Permissio
 	if !networkSandboxPrompt(event) || options.Sandbox == nil {
 		return nil, nil
 	}
+	return options.Sandbox.GrantRequestPermissions(networkPermission(), scope)
+}
+
+func networkPermission() sandbox.RequestPermissionProfile {
 	enabled := true
-	return options.Sandbox.GrantRequestPermissions(sandbox.RequestPermissionProfile{
-		Network: &sandbox.NetworkPermissions{Enabled: &enabled},
-	}, scope)
+	return sandbox.RequestPermissionProfile{Network: &sandbox.NetworkPermissions{Enabled: &enabled}}
+}
+
+// openedPlaces lists what profile opens, one entry each. The model chooses the
+// paths, so one that could disguise itself in a prompt is quoted.
+func openedPlaces(profile sandbox.RequestPermissionProfile) []string {
+	places := []string{}
+	if profile.Network != nil && profile.Network.Enabled != nil && *profile.Network.Enabled {
+		places = append(places, "network all outbound access")
+	}
+	if profile.FileSystem != nil {
+		for _, path := range profile.FileSystem.Read {
+			places = append(places, "read "+plainPath(path))
+		}
+		for _, path := range profile.FileSystem.Write {
+			places = append(places, "write "+plainPath(path))
+		}
+	}
+	return places
+}
+
+func plainPath(path string) string {
+	if strings.ContainsFunc(path, func(r rune) bool { return !unicode.IsPrint(r) || r == '`' || r == '"' || r == utf8.RuneError }) {
+		return strings.ReplaceAll(strconv.Quote(path), "`", `\x60`)
+	}
+	return path
+}
+
+func appendNew(list []string, items ...string) []string {
+	for _, item := range items {
+		if !slices.Contains(list, item) {
+			list = append(list, item)
+		}
+	}
+	return list
 }
 
 func filesystemSandboxPrompt(event PermissionEvent) bool {

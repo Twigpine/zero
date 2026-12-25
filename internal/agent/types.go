@@ -216,9 +216,9 @@ type PermissionRequest struct {
 	SideEffect     string           `json:"sideEffect"`
 	Reason         string           `json:"reason,omitempty"`
 	Scope          string           `json:"scope,omitempty"`
-	// Opens names the real places an approval opens, when the call's own
-	// arguments may not show them, for example because a path is a link.
-	Opens              string                     `json:"opens,omitempty"`
+	// Opens lists what an approval opens: the real folders, which the call's own
+	// arguments may not show, and network access.
+	Opens              []string                   `json:"opens,omitempty"`
 	Risk               sandbox.Risk               `json:"risk"`
 	Args               map[string]any             `json:"args,omitempty"`
 	Block              *sandbox.Block             `json:"block,omitempty"`

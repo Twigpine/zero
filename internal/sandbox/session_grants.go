@@ -165,6 +165,17 @@ func (grant PreparedGrant) Profile() RequestPermissionProfile {
 	return grant.profile
 }
 
+// Opened is Profile with the directories that are opened in place of the paths.
+func (grant PreparedGrant) Opened() RequestPermissionProfile {
+	profile := grant.profile
+	if profile.FileSystem != nil {
+		fs := *profile.FileSystem
+		fs.Read, fs.Write = grant.read, grant.write
+		profile.FileSystem = &fs
+	}
+	return profile
+}
+
 func (grant PreparedGrant) check() error {
 	if fs := grant.profile.FileSystem; fs != nil {
 		for _, path := range append(append([]string{}, fs.Read...), fs.Write...) {
