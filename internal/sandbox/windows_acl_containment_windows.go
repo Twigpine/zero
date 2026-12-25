@@ -119,6 +119,22 @@ func (err windowsACLContainmentError) Error() string {
 		err.Target, err.Actual, err.Anchor)
 }
 
+// windowsACLLinkError reports a target that is a link itself.
+type windowsACLLinkError struct{ Target string }
+
+func (err windowsACLLinkError) Error() string {
+	return fmt.Sprintf("refusing to apply ACL to reparse-point target %s: possible path swap during elevated setup", err.Target)
+}
+
+// explainWindowsACLError adds what the user can do about err. A link where a protected
+// path should be stays in the way of every setup, so running it again does not help.
+func explainWindowsACLError(err error, otherwise string) error {
+	if errors.As(err, &windowsACLLinkError{}) || errors.As(err, &windowsACLContainmentError{}) {
+		return fmt.Errorf("%w. Zero cannot protect a path behind a link: remove the link or put a real folder there", err)
+	}
+	return fmt.Errorf("%w%s", err, otherwise)
+}
+
 // verifyWindowsACLHandleUnderAnchor refuses a handle whose object does not live
 // where the plan said it would.
 //
