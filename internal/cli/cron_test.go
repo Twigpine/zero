@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +130,25 @@ func TestCronAddRejectsMissingFolder(t *testing.T) {
 	var out, errb bytes.Buffer
 	missing := filepath.Join(t.TempDir(), "gone")
 	if code := runCronWith(store, time.Now, []string{"add", "0 9 * * *", "--prompt", "p", "--cwd", missing}, &out, &errb); code != exitUsage {
+		t.Fatalf("add exit=%d, want %d", code, exitUsage)
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("job was stored: %+v", jobs)
+	}
+}
+
+func TestCronAddRejectsFolderThatExecWouldTrim(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows drops a trailing space from folder names")
+	}
+	dir := filepath.Join(t.TempDir(), "repo ")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	store := testCronStore(t)
+	var out, errb bytes.Buffer
+	if code := runCronWith(store, time.Now, []string{"add", "0 9 * * *", "--prompt", "p"}, &out, &errb); code != exitUsage {
 		t.Fatalf("add exit=%d, want %d", code, exitUsage)
 	}
 	if jobs, _ := store.List(); len(jobs) != 0 {

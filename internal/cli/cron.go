@@ -142,6 +142,11 @@ func cronAdd(store *cron.Store, now func() time.Time, args []string, stdout io.W
 		fmt.Fprintln(stderr, err.Error())
 		return exitUsage
 	}
+	if cwd != strings.TrimSpace(cwd) {
+		// exec trims --cwd, so the job would run in a different folder.
+		fmt.Fprintf(stderr, "A cron job cannot run in a folder whose name ends in a space: %q\n", cwd)
+		return exitUsage
+	}
 	if prompt == "" {
 		home, _ := os.UserHomeDir()
 		prompt, err = cron.ResolveLoopPrompt(cwd, home)
