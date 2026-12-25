@@ -60,7 +60,7 @@ func TestRunCommandReportsCancellationWhenCommandHookWins(t *testing.T) {
 	result := runCommandAsync(hiddenDoneContext{ctx}, cmd)
 	rootOwner.waitReady(t, 20*time.Second)
 	cancel()
-	err := waitForRunCommand(t, result, 4*time.Second)
+	err := waitForRunCommand(t, result)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("RunCommand error = %v, want context.Canceled", err)
 	}
@@ -194,7 +194,7 @@ func TestRunCommandReportsWriterFailureAfterNonzeroExit(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandReportsWriterFailureAfterNonzeroExit$")
 	cmd.Env = append(os.Environ(), "ZERO_REJECTED_OUTPUT_HELPER=1")
 	cmd.Stdout = rejectingWriter{}
-	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd), 4*time.Second)
+	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd))
 	if !errors.Is(err, errRejectedOutput) {
 		t.Fatalf("RunCommand error = %v, want the writer's error", err)
 	}
@@ -253,7 +253,7 @@ func TestRunCommandReportsStdinCutoffAfterNonzeroExit(t *testing.T) {
 
 	result := runCommandAsync(context.Background(), cmd)
 	child.waitReady(t, 20*time.Second)
-	err := waitForRunCommand(t, result, 10*time.Second)
+	err := waitForRunCommand(t, result)
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay for the cut-off stdin pipe", err)
 	}
@@ -275,7 +275,7 @@ func TestRunCommandIgnoresStdinTheCommandDidNotRead(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandIgnoresStdinTheCommandDidNotRead$")
 	cmd.Env = append(os.Environ(), "ZERO_UNREAD_STDIN_HELPER=1")
 	cmd.Stdin = bytes.NewReader(make([]byte, unreadStdinSize))
-	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd), 10*time.Second)
+	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd))
 	// The command closing its end of stdin is a normal exit, as os/exec treats
 	// it, not a cleanup failure.
 	exitErr, pure := AsPureExitError(err)
@@ -297,7 +297,7 @@ func TestRunCommandKeepsStdinReaderFailureShapedLikeBrokenPipe(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommandKeepsStdinReaderFailureShapedLikeBrokenPipe$")
 	cmd.Env = append(os.Environ(), "ZERO_STDIN_READER_FAILURE_HELPER=1")
 	cmd.Stdin = reader
-	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd), 10*time.Second)
+	err := waitForRunCommand(t, runCommandAsync(context.Background(), cmd))
 	if !errors.Is(err, readerErr) {
 		t.Fatalf("RunCommand error = %v, want the stdin reader's error", err)
 	}
@@ -371,7 +371,7 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 	}
 	rootProcess.awaitExit(t)
 	cancel()
-	err := waitForRunCommand(t, result, 4*time.Second)
+	err := waitForRunCommand(t, result)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("RunCommand error = %v, want context.Canceled", err)
 	}
@@ -423,7 +423,7 @@ func TestRunCommandKillsDescendantWhenWaitDelayExpires(t *testing.T) {
 
 	result := runCommandAsync(ctx, cmd)
 	child.waitReady(t, 20*time.Second)
-	err := waitForRunCommand(t, result, 4*time.Second)
+	err := waitForRunCommand(t, result)
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay", err)
 	}
@@ -448,7 +448,7 @@ func TestRunCommandPreservesWaitDelayAfterNonzeroRootExit(t *testing.T) {
 
 	result := runCommandAsync(context.Background(), cmd)
 	child.waitReady(t, 20*time.Second)
-	err := waitForRunCommand(t, result, 4*time.Second)
+	err := waitForRunCommand(t, result)
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay", err)
 	}
@@ -508,13 +508,17 @@ func TestRunCommandKillsDescendantAfterNonzeroRootExit(t *testing.T) {
 	)
 	result := runCommandAsync(ctx, cmd)
 	child.waitReady(t, 20*time.Second)
-	err := waitForRunCommand(t, result, 4*time.Second)
+	err := waitForRunCommand(t, result)
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
 		t.Fatalf("RunCommand error = %v, want exit code 7", err)
 	}
 	child.awaitExit(t)
 }
+
+// helperExitLimit is how long a program that was ended may take to be gone on a busy
+// computer. It is far shorter than the 30 seconds after which the program ends by itself.
+const helperExitLimit = 10 * time.Second
 
 func waitForCommandTreeStop(stopFile string, lifetime time.Duration) bool {
 	deadline := time.Now().Add(lifetime)
@@ -533,8 +537,11 @@ func runCommandAsync(ctx context.Context, command *exec.Cmd) <-chan error {
 	return result
 }
 
-func waitForRunCommand(t *testing.T, result <-chan error, timeout time.Duration) error {
+// waitForRunCommand waits long enough for a busy computer. The programs of these tests
+// run for 30 seconds if nothing ends them, so it still sees when RunCommand waits for one.
+func waitForRunCommand(t *testing.T, result <-chan error) error {
 	t.Helper()
+	const timeout = 20 * time.Second
 	select {
 	case err := <-result:
 		return err

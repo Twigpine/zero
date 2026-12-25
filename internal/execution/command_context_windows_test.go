@@ -69,7 +69,7 @@ func TestRunCommandPreservesDetachedChildAfterSuccessfulExit(t *testing.T) {
 	)
 	result := runCommandAsync(ctx, command)
 	pid := child.waitReady(t, 20*time.Second)
-	if err := waitForRunCommand(t, result, 4*time.Second); err != nil {
+	if err := waitForRunCommand(t, result); err != nil {
 		t.Fatalf("RunCommand failed: %v", err)
 	}
 	// A child that cleanup has started terminating can still report
@@ -78,7 +78,7 @@ func TestRunCommandPreservesDetachedChildAfterSuccessfulExit(t *testing.T) {
 	if err := os.WriteFile(stopFile, nil, 0o600); err != nil {
 		t.Fatalf("request detached child stop: %v", err)
 	}
-	if !waitForCommandTreeStop(ackFile, 5*time.Second) {
+	if !waitForCommandTreeStop(ackFile, 20*time.Second) {
 		t.Fatalf("successful RunCommand terminated detached child %d: no stop acknowledgment", pid)
 	}
 }

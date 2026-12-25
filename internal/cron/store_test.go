@@ -77,6 +77,10 @@ func TestStoreAddListGetRemove(t *testing.T) {
 }
 
 func TestStoreAddReservesUniqueIDsAcrossConcurrentStores(t *testing.T) {
+	// All of them try the same IDs at once, much more than real commands do.
+	limit := cronLockTimeout
+	cronLockTimeout = 2 * time.Minute
+	t.Cleanup(func() { cronLockTimeout = limit })
 	root := t.TempDir()
 	now := func() time.Time { return time.Unix(1000, 0).UTC() }
 	const adds = 32

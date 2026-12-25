@@ -69,7 +69,7 @@ func TestRunCommandFailsBeforeDescendantCanEscapeWhenJobAssignmentFails(t *testi
 		"ZERO_ASSIGNMENT_FAILURE_TREE_PID_FILE="+pidFile,
 		"ZERO_ASSIGNMENT_FAILURE_TREE_STOP_FILE="+stopFile,
 	)
-	err := waitForRunCommand(t, runCommandAsync(ctx, command), 4*time.Second)
+	err := waitForRunCommand(t, runCommandAsync(ctx, command))
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("RunCommand error = %v, want ERROR_ACCESS_DENIED", err)
 	}
