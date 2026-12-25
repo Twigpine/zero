@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/providercatalog"
@@ -924,8 +925,38 @@ func writeRootCarveoutDenyRules(fs FileSystemPolicy) []string {
 			}
 			out = append(out, `(deny file-write* (regex #"`+sandboxProfileRegex(regex)+`"))`)
 		}
+		out = append(out, seatbeltGitDirRules(root.GitDir, fs)...)
 	}
 	return out
+}
+
+// seatbeltGitDirRules protects a git directory. A rule is about a path, also one that
+// does not exist, so the folders above it must not be renamed.
+func seatbeltGitDirRules(gitDir string, fs FileSystemPolicy) []string {
+	git := protectGitDir(gitDir, fs, maxLinkedTrees)
+	var out []string
+	for _, folder := range git.Folders {
+		out = append(out, `(deny file-write-unlink (literal "`+sandboxProfileString(folder)+`"))`)
+	}
+	for _, path := range append(git.Settings, git.Absent...) {
+		regex := "^" + regexpQuoteMeta(filepath.Dir(path)) + "/" + seatbeltAnyCase(filepath.Base(path)) + "(/.*)?$"
+		out = append(out, `(deny file-write* (regex #"`+sandboxProfileRegex(regex)+`"))`)
+	}
+	return out
+}
+
+// seatbeltAnyCase matches a name in upper and lower case. On most Macs both are the same
+// file, but a rule is compared with the name as the command writes it.
+func seatbeltAnyCase(name string) string {
+	var out strings.Builder
+	for _, char := range name {
+		if lower, upper := unicode.ToLower(char), unicode.ToUpper(char); lower != upper {
+			out.WriteString("[" + string(lower) + string(upper) + "]")
+		} else {
+			out.WriteString(regexpQuoteMeta(string(char)))
+		}
+	}
+	return out.String()
 }
 
 func denyWriteRulesFromPaths(paths []string) []string {

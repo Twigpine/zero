@@ -24,7 +24,14 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
-	job, err := newWindowsCommandJob(plan, func() error { return ensureWindowsSetup(config) })
+	makeMissingGitPaths(config.PermissionProfile.FileSystem, windowsMaxLinkedTrees)
+	gitEntries, absent, err := windowsGitEntries(config)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	plan.Entries = append(plan.Entries, gitEntries...)
+	job, err := newWindowsCommandJob(plan, absent, func() error { return ensureWindowsSetup(config) })
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
@@ -93,7 +100,12 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		return 1
 	}
 	defer token.Close()
+	appeared := job.watch()
 	exitCode, err := runWindowsCommandAsUser(token, config, job)
+	if message := appeared(); message != "" {
+		fmt.Fprintln(stderr, message)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
@@ -159,6 +171,9 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 	if err != nil {
 		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
 	}
+	if plan, err = addWindowsGitEntries(config, plan); err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
+	}
 	marker, err := loadWindowsUnelevatedSetupMarker(config.SandboxHome)
 	if err != nil {
 		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
@@ -177,6 +192,9 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 func ensureWindowsProtectedPaths(config WindowsSandboxCommandConfig) error {
 	plan, err := BuildWindowsACLPlan(config)
 	if err != nil {
+		return err
+	}
+	if plan, err = addWindowsGitEntries(config, plan); err != nil {
 		return err
 	}
 	protected := windowsProtectedPathEntries(plan)
