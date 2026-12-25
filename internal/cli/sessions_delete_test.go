@@ -74,3 +74,11 @@ func TestSessionsDeleteNeedsOneSessionAndItsOwnFlags(t *testing.T) {
 		t.Fatal("a refused command removed a session")
 	}
 }
+
+func TestSessionsDeleteRedactsItsErrors(t *testing.T) {
+	_, _, deps := pruneCLIFixture(t)
+	code, stdout, stderr := runPruneCLI(t, deps, "delete", "api_key=example-value")
+	if code != exitUsage || stdout != "" || !strings.Contains(stderr, "invalid zero session id") || strings.Contains(stderr, "example-value") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}

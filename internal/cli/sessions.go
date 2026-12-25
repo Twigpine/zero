@@ -458,7 +458,9 @@ func writeSessionCommandError(stderr io.Writer, err error) int {
 	if message != err.Error() {
 		message = "Zero session" + message
 	}
-	if strings.Contains(message, "not found") || strings.Contains(message, "invalid zero session id") {
+	usage := strings.Contains(message, "not found") || strings.Contains(message, "invalid zero session id")
+	message = redact(message)
+	if usage {
 		return writeExecUsageError(stderr, message)
 	}
 	return writeAppError(stderr, message, exitCrash)
