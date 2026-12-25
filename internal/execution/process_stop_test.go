@@ -36,7 +36,7 @@ func TestStopReachesDescendantsWhoseParentExited(t *testing.T) {
 		if err := os.WriteFile(orphanedFile, nil, 0o600); err != nil {
 			os.Exit(5)
 		}
-		waitForCommandTreeStop(stopFile, 30*time.Second)
+		waitForCommandTreeStop(stopFile, helperLifetime)
 		os.Exit(0)
 	case "middle":
 		server := self("server")
@@ -49,7 +49,7 @@ func TestStopReachesDescendantsWhoseParentExited(t *testing.T) {
 		}
 		os.Exit(0)
 	case "server":
-		waitForCommandTreeStop(stopFile, 30*time.Second)
+		waitForCommandTreeStop(stopFile, helperLifetime)
 		os.Exit(0)
 	}
 

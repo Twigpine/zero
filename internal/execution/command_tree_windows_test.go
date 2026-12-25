@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -37,7 +36,7 @@ func TestRunCommandFailsBeforeDescendantCanEscapeWhenJobAssignmentFails(t *testi
 		}
 		return
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_ASSIGNMENT_FAILURE_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_ASSIGNMENT_FAILURE_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 

@@ -38,7 +38,7 @@ func TestRunCommandPreservesRedirectedChildAfterSuccessfulExit(t *testing.T) {
 		}
 		return
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_UNIX_COMMAND_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_UNIX_COMMAND_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 

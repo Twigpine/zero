@@ -40,7 +40,7 @@ func TestRunCommandReportsCancellationWhenCommandHookWins(t *testing.T) {
 		if err := os.WriteFile(os.Getenv("ZERO_HOOK_CANCEL_PID_FILE"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
 			os.Exit(2)
 		}
-		waitForCommandTreeStop(os.Getenv("ZERO_HOOK_CANCEL_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_HOOK_CANCEL_STOP_FILE"), helperLifetime)
 		return
 	}
 
@@ -235,7 +235,7 @@ func TestRunCommandReportsStdinCutoffAfterNonzeroExit(t *testing.T) {
 		}
 		os.Exit(7)
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_STDIN_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_STDIN_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 
@@ -333,10 +333,10 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 		}
 		// Stay alive until the test holds its own reference to this process,
 		// so it can observe the exit without relying on RunCommand reaping it.
-		waitForCommandTreeStop(os.Getenv("ZERO_COMMAND_TREE_ROOT_EXIT_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_COMMAND_TREE_ROOT_EXIT_FILE"), helperLifetime)
 		return
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_COMMAND_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_COMMAND_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 
@@ -401,7 +401,7 @@ func TestRunCommandKillsDescendantWhenWaitDelayExpires(t *testing.T) {
 		}
 		return
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_WAIT_DELAY_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_WAIT_DELAY_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 
@@ -491,7 +491,7 @@ func TestRunCommandKillsDescendantAfterNonzeroRootExit(t *testing.T) {
 		}
 		os.Exit(7)
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_NONZERO_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_NONZERO_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 
@@ -516,9 +516,13 @@ func TestRunCommandKillsDescendantAfterNonzeroRootExit(t *testing.T) {
 	child.awaitExit(t)
 }
 
-// helperExitLimit is how long a program that was ended may take to be gone on a busy
-// computer. It is far shorter than the 30 seconds after which the program ends by itself.
-const helperExitLimit = 10 * time.Second
+const (
+	// helperLifetime is after how long a program of these tests ends by itself. It is
+	// longer than all waits of a test together, so a program that is gone was ended.
+	helperLifetime = 2 * time.Minute
+	// helperExitLimit is how long an ended program may take to be gone on a busy computer.
+	helperExitLimit = 10 * time.Second
+)
 
 func waitForCommandTreeStop(stopFile string, lifetime time.Duration) bool {
 	deadline := time.Now().Add(lifetime)
@@ -537,8 +541,8 @@ func runCommandAsync(ctx context.Context, command *exec.Cmd) <-chan error {
 	return result
 }
 
-// waitForRunCommand waits long enough for a busy computer. The programs of these tests
-// run for 30 seconds if nothing ends them, so it still sees when RunCommand waits for one.
+// waitForRunCommand waits long enough for a busy computer, but not until a program of the
+// test ends by itself.
 func waitForRunCommand(t *testing.T, result <-chan error) error {
 	t.Helper()
 	const timeout = 20 * time.Second

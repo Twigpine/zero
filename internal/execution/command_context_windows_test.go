@@ -47,7 +47,7 @@ func TestRunCommandPreservesDetachedChildAfterSuccessfulExit(t *testing.T) {
 		}
 		return
 	case "child":
-		if waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE"), 30*time.Second) {
+		if waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_STOP_FILE"), helperLifetime) {
 			_ = os.WriteFile(os.Getenv("ZERO_SUCCESSFUL_COMMAND_TREE_ACK_FILE"), nil, 0o600)
 		}
 		return
