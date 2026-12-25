@@ -3,6 +3,8 @@ package tools
 import (
 	"slices"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 func TestPatchHeaderPathsHandlesQuotedAndSpacedNames(t *testing.T) {
@@ -13,7 +15,7 @@ func TestPatchHeaderPathsHandlesQuotedAndSpacedNames(t *testing.T) {
 	patch := "--- \"a/dir/file name.go\"\t2024-01-01 00:00:00\n" +
 		"+++ \"b/dir/file name.go\"\n" +
 		"@@ -1 +1 @@\n-old\n+new\n"
-	got := patchHeaderPaths(patch)
+	got := sandbox.PatchHeaderPaths(patch)
 	if !slices.Contains(got, "dir/file name.go") {
 		t.Fatalf("quoted spaced path not extracted: %v", got)
 	}
@@ -21,7 +23,7 @@ func TestPatchHeaderPathsHandlesQuotedAndSpacedNames(t *testing.T) {
 
 func TestPatchHeaderPathsUnspacedStillWorks(t *testing.T) {
 	patch := "--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n"
-	got := patchHeaderPaths(patch)
+	got := sandbox.PatchHeaderPaths(patch)
 	if !slices.Contains(got, "x.go") {
 		t.Fatalf("plain path not extracted: %v", got)
 	}
