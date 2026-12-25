@@ -152,34 +152,59 @@ func TestCommandsRunAfterTheSetupOfAnotherAccount(t *testing.T) {
 	}
 }
 
-// Windows goes through a list from the top. An entry that refuses writes does nothing
-// below one that allows them to everyone.
-func TestTheEntryOfAProtectedPathGoesFirst(t *testing.T) {
-	root := makeFolder(t, modifyOnlyFolder(t), "project")
-	hooks := makeFolder(t, root, ".git/hooks")
-	config := projectCommand(root, t.TempDir(), "")
-	plan, err := BuildWindowsACLPlan(config)
-	if err != nil {
-		t.Fatal(err)
+// Windows goes through a list from the top, and an entry can be for a part of what is
+// there. A command can make a folder whose list has the entry of Zero in a place or a
+// form in which it refuses nothing.
+func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
+	const everyone = "(A;OICI;FA;;;WD)"
+	for name, test := range map[string]struct {
+		list string
+		keep bool
+	}{
+		"after one that allows":              {everyone + "(D;OICI;0xf0156;;;ID)", false},
+		"after one that allows, twice":       {"(D;OICIIO;0xf0156;;;ID)" + everyone + "(D;OICI;0xf0156;;;ID)", false},
+		"only for what is inside":            {"(D;OICIIO;0xf0156;;;ID)" + everyone, false},
+		"only for one level":                 {"(D;OICINP;0xf0156;;;ID)" + everyone, false},
+		"only for one type of object":        {"(OD;OICI;0xf0156;;bf967aba-0de6-11d0-a285-00aa003049e2;ID)" + everyone, false},
+		"after one that allows only reading": {"(A;OICI;FRFX;;;WD)(D;OICI;0xf0156;;;ID)" + everyone, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := makeFolder(t, modifyOnlyFolder(t), "project")
+			hooks, gitConfig := makeFolder(t, root, ".git/hooks"), filepath.Join(root, ".git", "config")
+			writeFiles(t, root, ".git/config")
+			config := projectCommand(root, t.TempDir(), "")
+			plan, err := BuildWindowsACLPlan(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			list := mustDescriptor(t, "D:P"+strings.ReplaceAll(test.list, "ID)", plan.Entries[0].Capability+")"))
+			setOnlyThisWindowsDescriptor(t, hooks, list)
+			setOnlyThisWindowsDescriptor(t, gitConfig, list)
+			refused := func(path string) {
+				t.Helper()
+				ran := filepath.Join(root, "ran")
+				config.Command = []string{"cmd.exe", "/d", "/c", "echo x> ran & echo x> " + path}
+				if _, output := runSandboxed(t, config); os.Remove(ran) != nil {
+					t.Fatalf("the command did not run: %s", output)
+				}
+				if got, err := os.ReadFile(filepath.Join(root, path)); err == nil && string(got) != "content" {
+					t.Errorf("a command wrote to %s", path)
+				}
+			}
+			before := testWindowsDescriptor(t, hooks).String()
+			refused(".git\\hooks\\new")
+			refused(".git\\config")
+			after := testWindowsDescriptor(t, hooks).String()
+			if test.keep && after != before {
+				t.Errorf("the list changed from %s to %s", before, after)
+			}
+			makeFolder(t, hooks, "a/b")
+			refused(".git\\hooks\\a\\b\\new")
+			if again := testWindowsDescriptor(t, hooks).String(); again != after {
+				t.Errorf("the next command changed the list from %s to %s", after, again)
+			}
+		})
 	}
-	setOnlyThisWindowsDescriptor(t, hooks, mustDescriptor(t, "D:P(A;OICI;FA;;;WD)(D;OICI;0xd0156;;;"+plan.Entries[0].Capability+")"))
-	if mayWrite(t, config, hooks) {
-		t.Errorf("a command wrote to .git/hooks with the list %s", testWindowsDescriptor(t, hooks))
-	}
-	unchanged := func() {
-		t.Helper()
-		list := testWindowsDescriptor(t, hooks).String()
-		if mayWrite(t, config, hooks) {
-			t.Errorf("a command wrote to .git/hooks with the list %s", list)
-		}
-		if again := testWindowsDescriptor(t, hooks).String(); again != list {
-			t.Errorf("the next command changed the list from %s to %s", list, again)
-		}
-	}
-	unchanged()
-	// What allows only reading may come first.
-	setOnlyThisWindowsDescriptor(t, hooks, mustDescriptor(t, "D:P(A;OICI;FRFX;;;WD)(D;OICI;0xf0156;;;"+plan.Entries[0].Capability+")(A;OICI;FA;;;WD)"))
-	unchanged()
 }
 
 func TestALinkInPlaceOfAProtectedPathIsExplained(t *testing.T) {
