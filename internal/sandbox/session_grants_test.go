@@ -133,3 +133,55 @@ func TestSessionGrantsDropAPathThatALinkRedirected(t *testing.T) {
 		t.Error("a dropped approval came back")
 	}
 }
+
+func TestSessionGrantThatFailsHalfwayLeavesNothing(t *testing.T) {
+	workspace, first, parent := resolvedTempDir(t), resolvedTempDir(t), resolvedTempDir(t)
+	for _, profile := range []RequestPermissionProfile{
+		fileProfile([]string{first, filepath.Join(parent, "gone", "file")}, nil),
+		fileProfile(nil, []string{first, filepath.Join(parent, "gone", "file")}),
+		fileProfile([]string{first}, []string{filepath.Join(parent, "gone", "file")}),
+	} {
+		grants := NewSessionGrants()
+		engine := turnEngine(workspace).WithSessionGrants(grants)
+		if _, err := engine.GrantRequestPermissions(profile, PermissionGrantScopeSession); err == nil {
+			t.Fatal("a folder that is gone was granted")
+		}
+		for name, engine := range map[string]*Engine{"same turn": engine, "next turn": turnEngine(workspace).WithSessionGrants(grants)} {
+			if engine.CoversRequestPermissions(fileProfile([]string{first}, nil)) || len(engine.Scope().ReadRoots()) != 1 {
+				t.Errorf("%s: a part of the failed approval stayed", name)
+			}
+		}
+	}
+}
+
+// The user approved the place the link led to. Neither the Scope nor the policy may
+// look at the link again.
+func TestSessionGrantThroughALinkKeepsThePlaceItLedTo(t *testing.T) {
+	workspace, parent, approved, elsewhere := resolvedTempDir(t), resolvedTempDir(t), resolvedTempDir(t), resolvedTempDir(t)
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(approved, link); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	grants := NewSessionGrants()
+	first := turnEngine(workspace).WithSessionGrants(grants)
+	if _, err := first.GrantRequestPermissions(fileProfile(nil, []string{link}), PermissionGrantScopeSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, engine := range map[string]*Engine{"same turn": first, "next turn": turnEngine(workspace).WithSessionGrants(grants)} {
+		if !engine.CoversRequestPermissions(fileProfile(nil, []string{approved})) {
+			t.Errorf("%s: the approved folder is missing", name)
+		}
+		if engine.CoversRequestPermissions(fileProfile(nil, []string{elsewhere})) {
+			t.Errorf("%s: the approval followed the link", name)
+		}
+	}
+	if _, err := approvedRoots([]string{link}); err == nil {
+		t.Error("a path that leads elsewhere was taken as resolved")
+	}
+}

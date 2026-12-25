@@ -255,6 +255,12 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 	if scope == "" {
 		scope = PermissionGrantScopeTurn
 	}
+	if scope == PermissionGrantScopeSession {
+		if err := engine.grantSessionPermissions(profile); err != nil {
+			return nil, err
+		}
+		return func() {}, nil
+	}
 	var cleanups []func()
 	cleanup := func() {
 		for i := len(cleanups) - 1; i >= 0; i-- {
@@ -264,18 +270,9 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 	if engine.scope != nil && profile.FileSystem != nil {
 		for _, path := range profile.FileSystem.Read {
 			root := permissionRoot(path)
-			var undo func()
-			var err error
-			if scope == PermissionGrantScopeSession {
-				var added string
-				if added, err = engine.scope.AddRead(root); err == nil {
-					engine.sessionRoots.addRead(added)
-				}
-			} else {
-				_, undo, err = engine.scope.AddTemporaryRead(root)
-				if undo != nil {
-					cleanups = append(cleanups, undo)
-				}
+			_, undo, err := engine.scope.AddTemporaryRead(root)
+			if undo != nil {
+				cleanups = append(cleanups, undo)
 			}
 			if err != nil {
 				cleanup()
@@ -284,18 +281,9 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 		}
 		for _, path := range profile.FileSystem.Write {
 			root := permissionRoot(path)
-			var undo func()
-			var err error
-			if scope == PermissionGrantScopeSession {
-				var added string
-				if added, err = engine.scope.Add(root); err == nil {
-					engine.sessionRoots.addWrite(added)
-				}
-			} else {
-				_, undo, err = engine.scope.AddTemporaryWrite(root)
-				if undo != nil {
-					cleanups = append(cleanups, undo)
-				}
+			_, undo, err := engine.scope.AddTemporaryWrite(root)
+			if undo != nil {
+				cleanups = append(cleanups, undo)
 			}
 			if err != nil {
 				cleanup()
@@ -304,9 +292,6 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 		}
 	}
 	switch scope {
-	case PermissionGrantScopeSession:
-		engine.sessionProfiles.add(withResolvedPaths(profile))
-		return func() {}, nil
 	case PermissionGrantScopeTurn:
 		remove := engine.turnProfiles.add(profile)
 		cleanups = append(cleanups, remove)

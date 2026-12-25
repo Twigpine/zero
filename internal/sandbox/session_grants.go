@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -54,26 +55,19 @@ type sessionRootSet struct {
 	write []string
 }
 
-func (set *sessionRootSet) addRead(root string) {
+func (set *sessionRootSet) add(read []string, write []string) {
 	if set == nil {
 		return
 	}
 	set.mu.Lock()
 	defer set.mu.Unlock()
-	set.read = dedupeStrings(append(set.read, root))
-}
-
-func (set *sessionRootSet) addWrite(root string) {
-	if set == nil {
-		return
-	}
-	set.mu.Lock()
-	defer set.mu.Unlock()
-	set.write = dedupeStrings(append(set.write, root))
+	set.read = dedupeStrings(append(set.read, read...))
+	set.write = dedupeStrings(append(set.write, write...))
 }
 
 // restore adds the remembered directories to scope, without those that a link has
-// redirected. One that is gone for now is skipped by the Scope.
+// redirected. One that is gone for now is skipped. The Scope gets the path that was
+// checked and does not resolve it again.
 func (set *sessionRootSet) restore(scope *Scope) {
 	if set == nil {
 		return
@@ -86,11 +80,62 @@ func (set *sessionRootSet) restore(scope *Scope) {
 		return
 	}
 	for _, root := range set.read {
-		_, _ = scope.AddRead(root)
+		if resolved, err := normalizeScopeRoot(root); err == nil && resolved == root {
+			scope.addReadRoot(root)
+		}
 	}
 	for _, root := range set.write {
-		_, _ = scope.Add(root)
+		if resolved, err := normalizeScopeRoot(root); err == nil && resolved == root {
+			scope.addRoot(root)
+		}
 	}
+}
+
+// grantSessionPermissions records profile for the session, all of it or nothing.
+// Every path is resolved once, and the Scope, the remembered roots and the policy
+// get that same place.
+func (engine *Engine) grantSessionPermissions(profile RequestPermissionProfile) error {
+	profile, err := withResolvedPaths(profile)
+	if err != nil {
+		return err
+	}
+	if engine.scope != nil && profile.FileSystem != nil {
+		read, err := approvedRoots(profile.FileSystem.Read)
+		if err != nil {
+			return fmt.Errorf("grant read permission %w", err)
+		}
+		write, err := approvedRoots(profile.FileSystem.Write)
+		if err != nil {
+			return fmt.Errorf("grant write permission %w", err)
+		}
+		for _, root := range read {
+			engine.scope.addReadRoot(root)
+		}
+		for _, root := range write {
+			engine.scope.addRoot(root)
+		}
+		engine.sessionRoots.add(read, write)
+	}
+	engine.sessionProfiles.add(profile)
+	return nil
+}
+
+// approvedRoots returns the directories to open for paths that are already
+// resolved. A directory that leads elsewhere by now is an error.
+func approvedRoots(paths []string) ([]string, error) {
+	roots := make([]string, 0, len(paths))
+	for _, path := range paths {
+		root := permissionRoot(path)
+		resolved, err := normalizeScopeRoot(root)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if resolved != root {
+			return nil, fmt.Errorf("%s: it now leads to another place", path)
+		}
+		roots = append(roots, root)
+	}
+	return roots, nil
 }
 
 // dropMovedPaths removes the read and write paths that a link has redirected since
@@ -115,24 +160,24 @@ func (set *permissionProfileGrantSet) dropMovedPaths() {
 
 // withResolvedPaths names the approved read and write paths by the place they lead
 // to now, so that a later look can tell whether they still lead there.
-func withResolvedPaths(profile RequestPermissionProfile) RequestPermissionProfile {
+func withResolvedPaths(profile RequestPermissionProfile) (RequestPermissionProfile, error) {
 	if profile.FileSystem == nil {
-		return profile
+		return profile, nil
 	}
 	fs := *profile.FileSystem
-	resolve := func(paths []string) []string {
-		out := make([]string, 0, len(paths))
-		for _, path := range paths {
-			if resolved, ok := resolveApprovedPath(path); ok {
-				out = append(out, resolved)
+	for _, list := range []*[]string{&fs.Read, &fs.Write} {
+		resolved := make([]string, 0, len(*list))
+		for _, path := range *list {
+			place, ok := resolveApprovedPath(path)
+			if !ok {
+				return RequestPermissionProfile{}, fmt.Errorf("cannot tell where %s leads", path)
 			}
+			resolved = append(resolved, place)
 		}
-		return out
+		*list = resolved
 	}
-	fs.Read = resolve(fs.Read)
-	fs.Write = resolve(fs.Write)
 	profile.FileSystem = &fs
-	return profile
+	return profile, nil
 }
 
 func unmovedPaths(paths []string) []string {
