@@ -24,28 +24,12 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
-	// Before the permissions are checked, so that they belong to what stays in place.
-	job, err := newWindowsCommandJob(plan)
+	job, err := newWindowsCommandJob(plan, func() error { return ensureWindowsSetup(config) })
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
 	defer job.close()
-	switch config.SandboxLevel {
-	case WindowsSandboxLevelRestrictedToken:
-		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-	case WindowsSandboxLevelUnelevated:
-		if err := ensureWindowsUnelevatedSetup(config); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-	default:
-		fmt.Fprintf(stderr, "%s: unsupported Windows sandbox level %q\n", WindowsSandboxCommandRunnerName, config.SandboxLevel)
-		return 1
-	}
 	if err := ValidateWindowsNetworkPolicy(config.PermissionProfile.Network); err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
@@ -117,6 +101,21 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 	return exitCode
 }
 
+// ensureWindowsSetup makes sure that the permissions for the command are there.
+func ensureWindowsSetup(config WindowsSandboxCommandConfig) error {
+	switch config.SandboxLevel {
+	case WindowsSandboxLevelRestrictedToken:
+		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
+			return err
+		}
+		return ensureWindowsProtectedPaths(config)
+	case WindowsSandboxLevelUnelevated:
+		return ensureWindowsUnelevatedSetup(config)
+	default:
+		return fmt.Errorf("unsupported Windows sandbox level %q", config.SandboxLevel)
+	}
+}
+
 // ensureWindowsUnelevatedSetup applies the workspace ACL plan from the current
 // (non-elevated) process so the write-restricted token has somewhere its
 // capability SIDs are granted. DACL edits on user-owned workspace and temp
@@ -147,14 +146,14 @@ func ensureWindowsUnelevatedSetup(config WindowsSandboxCommandConfig) error {
 		return err
 	}
 	if err := applyMissingWindowsACLs(plan); err != nil {
-		return fmt.Errorf("apply unelevated workspace ACLs: %w — the workspace may be on a filesystem the current user does not own; "+
-			"run `zero sandbox setup` from an elevated (Administrator) terminal, or re-run with `--sandbox forbid` to skip OS sandboxing", err)
+		return fmt.Errorf("apply unelevated workspace ACLs: %w", explainWindowsACLError(err, " — the workspace may be on a filesystem the current user does not own; "+
+			"run `zero sandbox setup` from an elevated (Administrator) terminal, or re-run with `--sandbox forbid` to skip OS sandboxing"))
 	}
 	return recordWindowsUnelevatedAppliedPlan(config.SandboxHome, applied)
 }
 
-// windowsUnelevatedSetupState returns the plan config needs and whether the
-// marker says it is already applied.
+// windowsUnelevatedSetupState returns what still has to be applied for config and
+// whether that is nothing. The marker says whether the plan was applied before.
 func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUnelevatedAppliedPlan, WindowsACLPlan, bool, error) {
 	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
 	if err != nil {
@@ -164,7 +163,34 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 	if err != nil {
 		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
 	}
-	return applied, plan, marker.contains(applied), nil
+	if !marker.contains(applied) {
+		return applied, plan, false, nil
+	}
+	protected := windowsProtectedPathEntries(plan)
+	return applied, protected, windowsACLsApplied(protected), nil
+}
+
+// ensureWindowsProtectedPaths does for a setup made as administrator what
+// ensureWindowsUnelevatedSetup does with every command: it protects what was not there
+// at setup.
+func ensureWindowsProtectedPaths(config WindowsSandboxCommandConfig) error {
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		return err
+	}
+	protected := windowsProtectedPathEntries(plan)
+	if windowsACLsApplied(protected) {
+		return nil
+	}
+	lock, err := lockWindowsUnelevatedSetup(config.SandboxHome)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	if err := applyMissingWindowsACLs(protected); err != nil {
+		return fmt.Errorf("protect paths in the workspace: %w", explainWindowsACLError(err, "; run `zero sandbox setup` again from an elevated (Administrator) terminal"))
+	}
+	return nil
 }
 
 // lockWindowsUnelevatedSetup waits until no other process is setting up under
