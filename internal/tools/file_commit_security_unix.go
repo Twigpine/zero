@@ -53,9 +53,7 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 	fd := int(file.Fd())
 	names, err := listExtendedAttributes(fd)
 	if err != nil {
-		// macOS does not list the attributes of a file its caller may write but
-		// not read. Such a file can still be overwritten, as it could before.
-		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EACCES) {
+		if errors.Is(err, unix.ENOTSUP) { // this file system has none
 			return security, nil
 		}
 		return nil, fmt.Errorf("listing extended attributes: %w", err)
