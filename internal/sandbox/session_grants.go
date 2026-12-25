@@ -94,54 +94,72 @@ func (set *sessionRootSet) restore(scope *Scope) {
 	}
 }
 
-// grantSessionPermissions records profile for the session, all of it or nothing.
-// Every path is resolved once, and the Scope, the remembered roots and the policy
-// get that same place. With roots the paths were resolved before the user was asked.
-func (engine *Engine) grantSessionPermissions(profile RequestPermissionProfile, roots bool) error {
-	if !roots {
-		resolved, err := withResolvedPaths(profile)
-		if err != nil {
-			return err
-		}
-		profile = resolved
-	}
-	if engine.scope != nil && profile.FileSystem != nil {
-		read, err := approvedRoots(profile.FileSystem.Read, roots)
-		if err != nil {
-			return fmt.Errorf("grant read permission %w", err)
-		}
-		write, err := approvedRoots(profile.FileSystem.Write, roots)
-		if err != nil {
-			return fmt.Errorf("grant write permission %w", err)
-		}
-		for _, root := range read {
+// grantSessionPermissions records a checked grant. The Scope, the remembered roots
+// and the policy get the same places.
+func (engine *Engine) grantSessionPermissions(grant PreparedGrant) {
+	if engine.scope != nil {
+		for _, root := range grant.read {
 			engine.scope.addReadRoot(root)
 		}
-		for _, root := range write {
+		for _, root := range grant.write {
 			engine.scope.addRoot(root)
 		}
-		engine.sessionRoots.add(read, write)
+		engine.sessionRoots.add(grant.read, grant.write)
 	}
-	engine.sessionProfiles.add(profile)
-	return nil
+	engine.sessionProfiles.add(grant.profile)
 }
 
-// approvedRoots returns the directories to open for paths that are already
-// resolved. A directory that leads elsewhere by now is an error.
-func approvedRoots(paths []string, areRoots bool) ([]string, error) {
-	roots := make([]string, 0, len(paths))
-	for _, path := range paths {
-		root := grantRoot(path, areRoots)
+// PreparedGrant is a permission profile whose paths, and the directories to open for
+// them, are settled. Made before the user is asked, it still means the same places
+// when they answer.
+type PreparedGrant struct {
+	profile     RequestPermissionProfile
+	read, write []string
+}
+
+// PrepareGrant resolves the paths of profile once. The directory to open is the path
+// itself when it is a directory, else the one it is in.
+func PrepareGrant(profile RequestPermissionProfile) (PreparedGrant, error) {
+	resolved, err := withResolvedPaths(profile)
+	if err != nil {
+		return PreparedGrant{}, err
+	}
+	grant := PreparedGrant{profile: resolved}
+	if profile.FileSystem == nil {
+		return grant, nil
+	}
+	if grant.read, err = grantPermissionRoots(profile.FileSystem.Read); err != nil {
+		return PreparedGrant{}, fmt.Errorf("grant read permission: %w", err)
+	}
+	if grant.write, err = grantPermissionRoots(profile.FileSystem.Write); err != nil {
+		return PreparedGrant{}, fmt.Errorf("grant write permission: %w", err)
+	}
+	return grant, nil
+}
+
+// Profile returns the permissions with their settled paths, for the question.
+func (grant PreparedGrant) Profile() RequestPermissionProfile {
+	return grant.profile
+}
+
+func (grant PreparedGrant) check() error {
+	if fs := grant.profile.FileSystem; fs != nil {
+		for _, path := range append(append([]string{}, fs.Read...), fs.Write...) {
+			if resolved, ok := resolveApprovedPath(path); !ok || resolved != path {
+				return fmt.Errorf("%s: %w", path, errLeadsElsewhere)
+			}
+		}
+	}
+	for _, root := range append(append([]string{}, grant.read...), grant.write...) {
 		resolved, err := normalizeScopeRoot(root)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return fmt.Errorf("%s: %w", root, err)
 		}
 		if resolved != root {
-			return nil, fmt.Errorf("%s: %w", path, errLeadsElsewhere)
+			return fmt.Errorf("%s: %w", root, errLeadsElsewhere)
 		}
-		roots = append(roots, root)
 	}
-	return roots, nil
+	return nil
 }
 
 // dropMovedPaths removes the read and write paths that a link has redirected since

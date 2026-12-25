@@ -149,13 +149,12 @@ func TestInlineAdditionalPermissionsGrantAllowsNetworkCommand(t *testing.T) {
 			"network": map[string]any{"enabled": true},
 		},
 	}
-	profile, ok, err := inlineAdditionalPermissionsProfile(args, workspace)
-	cleanup, err := grantInlineAdditionalPermissions(profile, ok, err, sandbox.PermissionGrantScopeTurn, Options{
+	cleanup, err := prepareInlinePermissions(args, workspace).grant(sandbox.PermissionGrantScopeTurn, Options{
 		Sandbox: engine,
 		Cwd:     workspace,
 	})
 	if err != nil {
-		t.Fatalf("grantInlineAdditionalPermissions: %v", err)
+		t.Fatalf("grant: %v", err)
 	}
 	defer cleanup()
 
@@ -349,5 +348,57 @@ func TestApprovedFolderThatChangedDuringThePromptOpensNothing(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The same for a file: once it is a link, the folder it leads to stays closed.
+func TestApprovedFileThatBecameALinkDuringThePromptOpensNothing(t *testing.T) {
+	for _, action := range []PermissionDecisionAction{PermissionDecisionAllow, PermissionDecisionAllowForSession} {
+		t.Run(string(action), func(t *testing.T) {
+			workspace, parent, elsewhere := t.TempDir(), tempDirOutsideDefaultTemp(t), tempDirOutsideDefaultTemp(t)
+			file, target := filepath.Join(parent, "notes.txt"), filepath.Join(elsewhere, "target.txt")
+			for _, path := range []string{file, target} {
+				if err := os.WriteFile(path, []byte("before"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: sandbox.DefaultPolicy()})
+			registry := tools.NewRegistry()
+			registry.Register(tools.NewScopedWriteFileTool(workspace, engine.Scope()))
+			provider := requestPermissionsOnlyProvider("", "done")
+			provider.turns[0][0].ToolName = "write_file"
+			provider.turns[0][1].ArgumentsFragment = `{"path":` + quoteJSONString(file) + `,"content":"after","overwrite":true}`
+
+			_, err := Run(context.Background(), "go", provider, Options{
+				Registry:       registry,
+				PermissionMode: PermissionModeAsk,
+				Cwd:            workspace,
+				Sandbox:        engine,
+				OnPermissionRequest: func(context.Context, PermissionRequest) (PermissionDecision, error) {
+					if err := os.Remove(file); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, file); err != nil {
+						t.Skipf("symlinks are not available: %v", err)
+					}
+					return PermissionDecision{Action: action}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages := provider.requests[1].Messages
+			if answer := messages[len(messages)-1].Content; !strings.Contains(strings.ToLower(answer), "failed to grant") {
+				t.Errorf("tool result = %q, want a failed grant", answer)
+			}
+			for _, root := range append(engine.Scope().Roots(), engine.Scope().ReadRoots()...) {
+				if root == elsewhere {
+					t.Errorf("%s was opened", root)
+				}
+			}
+			if content, err := os.ReadFile(target); err != nil || string(content) != "before" {
+				t.Errorf("target = %q, %v", content, err)
+			}
+		})
 	}
 }

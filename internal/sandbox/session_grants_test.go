@@ -181,8 +181,50 @@ func TestSessionGrantThroughALinkKeepsThePlaceItLedTo(t *testing.T) {
 			t.Errorf("%s: the approval followed the link", name)
 		}
 	}
-	if _, err := approvedRoots([]string{link}, false); err == nil {
-		t.Error("a path that leads elsewhere was taken as resolved")
+}
+
+// The answer comes after the question, and what was asked about may have changed.
+func TestPreparedGrantFailsWhenItsPathChanged(t *testing.T) {
+	for _, scope := range []PermissionGrantScope{PermissionGrantScopeTurn, PermissionGrantScopeSession} {
+		for _, name := range []string{"folder", "folder/file", "folder/new"} {
+			for _, change := range []string{"removed", "link"} {
+				t.Run(string(scope)+"/"+name+"/"+change, func(t *testing.T) {
+					workspace, parent, elsewhere := resolvedTempDir(t), resolvedTempDir(t), resolvedTempDir(t)
+					folder := filepath.Join(parent, "folder")
+					if err := os.Mkdir(folder, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					for _, file := range []string{filepath.Join(folder, "file"), filepath.Join(elsewhere, "file")} {
+						if err := os.WriteFile(file, nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					path := filepath.Join(parent, filepath.FromSlash(name))
+					grant, err := PrepareGrant(fileProfile([]string{path}, []string{path}))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.RemoveAll(folder); err != nil {
+						t.Fatal(err)
+					}
+					if change == "link" {
+						if err := os.Symlink(elsewhere, folder); err != nil {
+							t.Skipf("symlinks are not available: %v", err)
+						}
+					}
+					engine := turnEngine(workspace)
+					if _, err := engine.GrantPrepared(grant, scope); err == nil {
+						t.Fatal("the changed path was granted")
+					}
+					if roots := append(engine.Scope().Roots(), engine.Scope().ReadRoots()...); len(roots) != 2 {
+						t.Errorf("scope has %v", roots)
+					}
+					if policy := engine.effectivePolicy(engine.policy); len(policy.AllowRead)+len(policy.AllowWrite) != 0 {
+						t.Errorf("policy allows %v %v", policy.AllowRead, policy.AllowWrite)
+					}
+				})
+			}
+		}
 	}
 }
 
