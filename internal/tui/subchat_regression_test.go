@@ -297,11 +297,14 @@ func TestDetailedTranscriptEndsAtTheSameLine(t *testing.T) {
 	if got := lastMessage(detailed); got != want {
 		t.Errorf("the detailed view ends at %s, want %s", got, want)
 	}
-	if got := messagesOnScreen(t, sendToModel(detailed, testKeyCtrl('o'))); got != mainBefore {
-		t.Errorf("after the detailed view the main chat shows %s, want %s", got, mainBefore)
+	for name, key := range map[string]tea.KeyMsg{"Ctrl+O": testKeyCtrl('o'), "Esc": testKey(tea.KeyEsc)} {
+		if got := messagesOnScreen(t, sendToModel(detailed, key)); got != mainBefore {
+			t.Errorf("after %s in the detailed view the main chat shows %s, want %s", name, got, mainBefore)
+		}
 	}
 
 	session := openSubchat(t, m)
+	sessionBefore := messagesOnScreen(t, session)
 	for i := 60; i < 75; i++ {
 		session.transcript = appendRow(session.transcript, rowUser, fmt.Sprintf("main-%03d", i))
 	}
@@ -309,7 +312,15 @@ func TestDetailedTranscriptEndsAtTheSameLine(t *testing.T) {
 	if got := lastMessage(session); got != want {
 		t.Errorf("over an open session the detailed view ends at %s, want %s", got, want)
 	}
-	session = sendToModel(session, testKeyCtrl('o'), testKey(tea.KeyEsc))
+	if scrolled := sendToModel(session, testKey(tea.KeyUp)); !scrolled.subchat.active || !scrolled.transcriptDetailed {
+		t.Error("the up arrow in the detailed view closed the session behind it")
+	}
+	for name, key := range map[string]tea.KeyMsg{"Ctrl+O": testKeyCtrl('o'), "Esc": testKey(tea.KeyEsc)} {
+		if got := messagesOnScreen(t, sendToModel(session, key)); got != sessionBefore {
+			t.Errorf("after %s in the detailed view the session shows %s, want %s", name, got, sessionBefore)
+		}
+	}
+	session = sendToModel(session, testKey(tea.KeyEsc), testKey(tea.KeyEsc))
 	if got := messagesOnScreen(t, session); got != mainBefore {
 		t.Errorf("after closing the session the main chat shows %s, want %s", got, mainBefore)
 	}
