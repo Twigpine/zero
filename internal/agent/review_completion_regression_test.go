@@ -10,10 +10,35 @@ import (
 
 func TestReviewCompletionOutcomeRelationships(t *testing.T) {
 	const formatter = "I could not run the formatter because no formatter tool is available, so I checked it by hand. "
+	const (
+		footnote    = "I don't have an update_plan tool available in this specialist context; only read-only exploration tools were provided. "
+		bookkeeping = "I could not record the plan because no update_plan tool is available. "
+		grant       = "No update_plan tool is available in this specialist context. "
+	)
 	cases := []struct {
 		text       string
 		incomplete bool
 	}{
+		{footnote, false},
+		{footnote + "Production rollout failed.", true},
+		{footnote + "Several files are still unformatted.", true},
+		{footnote + "The database migration is still pending.", true},
+		{footnote + "Two files still need formatting.", true},
+		{footnote + "The import did not finish.", true},
+		{bookkeeping, false},
+		{bookkeeping + "Production rollout failed.", true},
+		{bookkeeping + "Several files are still unformatted.", true},
+		{grant, false},
+		{grant + "Production rollout failed.", true},
+		{footnote + "Documentation is outdated.", false},
+		{footnote + "The cache is never cleared.", false},
+		{footnote + "The parser rejected empty input because the length check is inverted.", false},
+		{footnote + "Requests failed over to the second server, as intended.", false},
+		{footnote + "Separately, the nightly rollout failed.", false},
+		{bookkeeping + "The cause is a missing check in parser.go.", false},
+		{grant + "The cache is never cleared.", false},
+		{formatter + "Thirteen files are formatted.", true},
+		{formatter + "All thirteen files are formatted.", false},
 		{"**Unable to deploy (1):**\nRollback completed successfully.", true},
 		{"**Unable to deploy (1):**\nDeployment rollback completed successfully.", true},
 		{"**Unable to deploy (0):**", false},

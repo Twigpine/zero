@@ -396,9 +396,21 @@ var partialSubjectWords = wordSet(`
 	only just merely some any few fewer several many most half part partial partially partly certain
 	almost nearly hardly barely except
 	first second third fourth fifth sixth seventh eighth ninth tenth last next
-	quarter thirds quarters fifths percent`)
+	quarter thirds quarters fifths percent
+	couple handful bunch lots plenty dozens hundreds thousands millions
+	majority minority bulk portion fraction`)
 
-var cardinalWords = wordSet(`one two three four five six seven eight nine ten eleven twelve`)
+// cardinalWords are all the words English builds its numbers from.
+var cardinalWords = wordSet(`
+	one two three four five six seven eight nine ten eleven twelve
+	thirteen fourteen fifteen sixteen seventeen eighteen nineteen
+	twenty thirty forty fifty sixty seventy eighty ninety
+	dozen hundred thousand million billion`)
+
+func isCardinal(word string) bool {
+	_, err := strconv.ParseUint(word, 10, 64)
+	return err == nil || cardinalWords[word]
+}
 
 func wordSet(words string) map[string]bool {
 	set := map[string]bool{}
@@ -419,14 +431,18 @@ func successSubjectIsWhole(statement string) bool {
 	for index, word := range words {
 		// A leading "but" joins the statement to the clause before it. Inside the
 		// subject it takes something away: "all but one file".
-		if partialSubjectWords[word] || (word == "but" && index > 0) {
+		if partialSubjectWords[word] || (word == "but" && index > 0) ||
+			(word == "number" && index+1 < len(words) && words[index+1] == "of") {
 			return false
 		}
-		_, err := strconv.ParseUint(word, 10, 64)
-		if err != nil && !cardinalWords[word] {
+		if !isCardinal(word) {
 			continue
 		}
+		// A number of several words is one number: "all one hundred and five files".
 		before := index - 1
+		for before >= 0 && (isCardinal(words[before]) || (words[before] == "and" && before > 0 && isCardinal(words[before-1]))) {
+			before--
+		}
 		for before >= 0 && (words[before] == "of" || words[before] == "the") {
 			before--
 		}
@@ -1868,8 +1884,22 @@ func hasReportedFailureConsequence(sentence, blockedContext string, stemEnd int)
 		return false
 	}
 	next := strings.TrimSpace(blockedContext[len(sentence):])
-	return containsFailureConsequence(next)
+	return containsFailureConsequence(next) || failedWorkReportPattern.MatchString(next)
 }
+
+// failedWorkReportPattern matches a sentence that is nothing but a verdict on work:
+// "Production rollout failed.", "Several files are still unformatted." It decides
+// whether the sentence after a note about the granted tools takes that note's
+// exemption away. fallbackContradictedByNextSentence is too wide for that: after a
+// substitute the next sentence reports on the substitute, but after a tool note it is
+// usually the answer itself, and "the cache is never cleared" is a finding there.
+var failedWorkReportPattern = regexp.MustCompile(`^(?:[[:alnum:]_'-]+\s+){1,6}(?:` +
+	`(?:(?:has|have)\s+)?(?:failed|crashed|errored|aborted|timed\s+out)` +
+	`|(?:was|were)\s+(?:aborted|cancelled|canceled|interrupted|not\s+successful)` +
+	`|(?:did\s+not|didn't)\s+(?:finish|complete|succeed)` +
+	`|(?:(?:is|are)\s+still|remains?(?:\s+still)?)\s+(?:incomplete|outstanding|pending|blocked|broken|undone|un(?:applied|built|changed|checked|converted|deployed|edited|finished|fixed|formatted|migrated|patched|published|released|resolved|reviewed|tested|validated|verified|written))` +
+	`|still\s+needs?\s+(?:to\s+be\s+)?[[:alpha:]]+` +
+	`)[.!]?$`)
 
 var explicitFailureConsequencePattern = regexp.MustCompile(`\b(?:it|that|this|the\s+[[:alnum:]_-]+)\s+(?:failed|did\s+not\s+work|didn't\s+work)\b`)
 
@@ -2076,6 +2106,15 @@ func newInabilityClaim(sentence, blockedContext, stem string, stemAt int) inabil
 	}
 }
 
+// nextSentence is the sentence after the claim, or "" when there is none or it turns
+// to another subject.
+func (claim inabilityClaim) nextSentence() string {
+	if len(claim.blockedContext) <= len(claim.sentence) {
+		return ""
+	}
+	return strings.TrimSpace(claim.blockedContext[len(claim.sentence):])
+}
+
 var boundedNegativeObservationTails = []string{
 	"reproduce",
 }
@@ -2128,11 +2167,10 @@ func (claim inabilityClaim) exempt() bool {
 		containsUnambiguousFailureState(claim.blockedContext) {
 		return false
 	}
-	if capabilityOnlyToolFootnote(claim.sentence, claim.stemAt, claim.stemLen) {
-		return !hasUnexemptedSubjectElidedInability(claim.sentence, claim.stemAt+claim.stemLen)
-	}
-	if harmlessToolLimitation(claim.sentence, claim.stemAt, claim.stemLen) {
-		return !hasUnexemptedSubjectElidedInability(claim.sentence, claim.stemAt+claim.stemLen)
+	if capabilityOnlyToolFootnote(claim.sentence, claim.stemAt, claim.stemLen) ||
+		harmlessToolLimitation(claim.sentence, claim.stemAt, claim.stemLen) {
+		return !hasUnexemptedSubjectElidedInability(claim.sentence, claim.stemAt+claim.stemLen) &&
+			!failedWorkReportPattern.MatchString(claim.nextSentence())
 	}
 	// THE FALLBACK IS PROVED IN THE SENTENCE THAT MAKES IT, not in the merged
 	// lookahead. blockedContext appends the following sentence so a consequence
@@ -2164,10 +2202,7 @@ func (claim inabilityClaim) exempt() bool {
 // substitute is proved in its own sentence and can still be taken back by the
 // one after it, which is the only direction that was ever load-bearing.
 func fallbackContradictedByNextSentence(claim inabilityClaim) bool {
-	if len(claim.blockedContext) <= len(claim.sentence) {
-		return false
-	}
-	next := strings.TrimSpace(claim.blockedContext[len(claim.sentence):])
+	next := claim.nextSentence()
 	if next == "" {
 		return false
 	}
