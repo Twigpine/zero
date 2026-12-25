@@ -124,6 +124,12 @@ func (job *windowsCommandJob) hold(plan WindowsACLPlan) error {
 // windowsPathToHold returns the path to keep open for a protected one. Git replaces its
 // config file when it changes a setting. That has to work while a command runs, so only
 // the folder of that file is kept in place.
+//
+// Any other protected file is kept open itself. While a command runs nobody can delete,
+// rename or replace it, also not an editor that saves by renaming a new file over it.
+// Writing to it works. Windows cannot tell the user's programs from the command there.
+// In practice that is the .git file of a linked working tree, which git rarely changes,
+// and a file in DenyWrite, which no setting fills today.
 func windowsPathToHold(path string) string {
 	if dir := filepath.Dir(path); strings.EqualFold(filepath.Base(path), "config") && strings.EqualFold(filepath.Base(dir), ".git") {
 		return dir

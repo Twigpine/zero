@@ -135,6 +135,32 @@ func TestHeldPathsStayUsable(t *testing.T) {
 	}
 }
 
+// A protected file that is not .git/config is kept in place itself. That is on purpose: it
+// can be changed while a command runs, but not replaced.
+func TestAHeldFileCanBeChangedButNotReplaced(t *testing.T) {
+	root := fullControlProject(t)
+	file, saved := filepath.Join(root, "settings.json"), filepath.Join(root, "settings.json.new")
+	writeFiles(t, root, "settings.json", "settings.json.new")
+	config := projectCommand(root, t.TempDir(), "")
+	config.PermissionProfile.FileSystem.DenyWrite = []string{file}
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := newWindowsCommandJob(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("changed"), 0o600); err != nil {
+		t.Error(err)
+	}
+	if os.Rename(saved, file) == nil || os.Remove(file) == nil {
+		t.Error("the file was replaced or deleted while a command runs")
+	}
+	job.close()
+	waitFor(t, "replace the file after the command", func() bool { return os.Rename(saved, file) == nil })
+}
+
 // startRunner starts the runner in a process of its own.
 func startRunner(t *testing.T, config WindowsSandboxCommandConfig) *exec.Cmd {
 	t.Helper()
