@@ -3245,8 +3245,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.specialists.addTokens(msg.toolCallID, msg.tokens)
 			return m, nil
 		}
-		// Every other progress message is one specialist tool call; bump the card's tool-call counter so it stops showing a
-		// permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
+		// Every other progress message is one specialist tool call; bump the card's
+		// tool-call counter so it stops showing a permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)

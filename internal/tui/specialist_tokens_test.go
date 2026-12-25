@@ -43,9 +43,19 @@ func TestSpecialistCardShowsTheTokensOfTheChild(t *testing.T) {
 	var messages []tea.Msg
 	m.runtimeMessageSink = func(msg tea.Msg) { messages = append(messages, msg) }
 	execCmd(m.runAgentWithOptions(1, context.Background(), "go", nil, tuiAgentRunOptions{}))
+	running := false
 	for _, msg := range messages {
 		updated, _ := m.Update(msg)
 		m = updated.(model)
+		if progress, ok := msg.(specialistProgressMsg); ok && progress.tokens == 640 {
+			running = true
+			if rows := plainRender(t, strings.Join(m.sidebarAgentLines(40), "\n")); !strings.Contains(rows, "worker · 1,840 tokens") {
+				t.Errorf("running specialist in the run details:\n%s", rows)
+			}
+		}
+	}
+	if !running {
+		t.Error("no usage arrived while the specialist was running")
 	}
 	m.transcript = append(m.transcript, transcriptRow{kind: rowUser, text: "go"}) // not the home screen
 	view := plainRender(t, m.transcriptView())
@@ -83,14 +93,15 @@ func TestStoredSpecialistCardShowsTheTokensOfItsRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]int{}
+	cards, got := 0, map[string]int{}
 	for _, row := range transcriptRowsFromSessionEvents(events) {
 		if row.specialistInfo != nil {
+			cards++
 			got[row.specialistInfo.description] = row.specialistInfo.tokenCount
 		}
 	}
-	if len(got) != 3 || got["run-1"] != 1840 || got["run-2"] != 700 || got["run-3"] != 0 {
-		t.Errorf("tokens = %v", got)
+	if cards != 3 || got["run-1"] != 1840 || got["run-2"] != 700 || got["run-3"] != 0 {
+		t.Errorf("%d cards, tokens = %v", cards, got)
 	}
 }
 
