@@ -246,3 +246,35 @@ func TestSessionApprovalOfAFileOpensItsFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestFolderRemovedBeforeItIsPreparedDoesNotOpenItsParent(t *testing.T) {
+	for _, access := range []string{"read", "write"} {
+		t.Run(access, func(t *testing.T) {
+			folder := filepath.Join(resolvedTempDir(t), "client")
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			request := fileProfile([]string{folder}, nil)
+			if access == "write" {
+				request = fileProfile(nil, []string{folder})
+			}
+			settled, err := RequestPermissionGrantProfile(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(folder); err != nil {
+				t.Fatal(err)
+			}
+			engine := turnEngine(resolvedTempDir(t))
+			grant := PrepareGrantRoots(settled)
+			if _, err := engine.GrantPrepared(grant, PermissionGrantScopeSession); err == nil {
+				t.Error("the removed folder was granted")
+			}
+			for _, root := range append(append([]string{}, grant.read...), grant.write...) {
+				if root != folder {
+					t.Errorf("prepared to open %s, want only %s", root, folder)
+				}
+			}
+		})
+	}
+}
