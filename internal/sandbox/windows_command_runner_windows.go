@@ -165,11 +165,25 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 	if err != nil {
 		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
 	}
-	// The marker says this plan was applied; the object has to agree. See
-	// windowsACLPlanStillApplied: a deterministic runtime root can be removed and
-	// recreated between commands under the same pathname, which leaves the plan
-	// hash identical and the capability grant gone.
-	return applied, plan, marker.contains(applied) && windowsACLPlanStillApplied(plan), nil
+	if !marker.contains(applied) {
+		return applied, plan, false, nil
+	}
+	// The marker says this plan was applied; the runtime root has to agree. See
+	// windowsACLPlanStillApplied: it can be removed and recreated between commands
+	// under the same pathname, which leaves the plan hash identical and the
+	// capability grant gone.
+	//
+	// Only the runtime root is repaired. A command can put a link in place of a
+	// folder it may write to, or of one above it, and then this grant is missing
+	// as well: applying the plan again would open the folder behind the link. The
+	// runtime root is opened without following links.
+	runtimePlan := WindowsACLPlan{}
+	for _, entry := range plan.Entries {
+		if _, _, owned := windowsSandboxRuntimeOwnedTail(entry.Path); owned {
+			runtimePlan.Entries = append(runtimePlan.Entries, entry)
+		}
+	}
+	return applied, runtimePlan, windowsACLPlanStillApplied(runtimePlan), nil
 }
 
 // lockWindowsUnelevatedSetup waits until no other process is setting up under
