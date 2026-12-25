@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1508,6 +1509,9 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 			requestEvent.Scope = inline.scope
 		}
 		filesystem := prepareFilesystemPermission(requestEvent)
+		if filesystem.leadsTo != "" {
+			requestEvent.Reason = strings.TrimSpace(requestEvent.Reason + " This path leads to " + filesystem.leadsTo + ".")
+		}
 		request := permissionRequestFromEvent(requestEvent, args, options)
 		decision, err := requestPermission(ctx, request, options)
 		if err != nil {
@@ -2625,16 +2629,7 @@ func executeRequestPermissions(ctx context.Context, call ToolCall, args map[stri
 		}, nil
 	}
 
-	prepared, err := sandbox.PrepareGrant(grantProfile)
-	if err != nil {
-		return ToolResult{
-			ToolCallID: call.ID,
-			Name:       call.Name,
-			Status:     tools.StatusError,
-			Output:     "Error: Invalid permissions for request_permissions: " + err.Error(),
-		}, nil
-	}
-	grantProfile = prepared.Profile()
+	prepared := sandbox.PrepareGrantRoots(grantProfile)
 
 	request := requestPermissionsPrompt(call, parsed, grantProfile, permissionMode, options)
 	if options.OnPermissionRequest == nil {
@@ -3352,7 +3347,8 @@ func inlineAdditionalPermissionsProfile(args map[string]any, basePath string) (s
 // preparedPermission is a permission settled before the user is asked for it.
 type preparedPermission struct {
 	requested bool
-	scope     string // what the prompt shows
+	scope     string // what the prompt shows, for inline permissions
+	leadsTo   string // where the path in a sandbox prompt leads, if elsewhere
 	prepared  sandbox.PreparedGrant
 	err       error
 }
@@ -3361,8 +3357,8 @@ func prepareInlinePermissions(args map[string]any, cwd string) preparedPermissio
 	profile, requested, err := inlineAdditionalPermissionsProfile(args, cwd)
 	permission := preparedPermission{requested: requested, err: err}
 	if requested && err == nil {
-		permission.prepared, permission.err = sandbox.PrepareGrant(profile)
-		permission.scope = requestPermissionsScope(permission.prepared.Profile())
+		permission.prepared = sandbox.PrepareGrantRoots(profile)
+		permission.scope = requestPermissionsScope(profile)
 	}
 	return permission
 }
@@ -3409,7 +3405,16 @@ func prepareFilesystemPermission(event PermissionEvent) preparedPermission {
 		return preparedPermission{}
 	}
 	prepared, err := sandbox.PrepareGrant(sandbox.RequestPermissionProfile{FileSystem: &fs})
-	return preparedPermission{requested: true, prepared: prepared, err: err}
+	permission := preparedPermission{requested: true, prepared: prepared, err: err}
+	if err == nil {
+		settled := prepared.Profile().FileSystem
+		for _, path := range append(append([]string{}, settled.Read...), settled.Write...) {
+			if path != filepath.Clean(event.Block.Path) {
+				permission.leadsTo = path
+			}
+		}
+	}
+	return permission
 }
 
 func permissionSupportsPersistentDecision(toolName string) bool {

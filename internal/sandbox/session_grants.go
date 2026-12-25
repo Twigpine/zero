@@ -117,24 +117,47 @@ type PreparedGrant struct {
 	read, write []string
 }
 
-// PrepareGrant resolves the paths of profile once. The directory to open is the path
-// itself when it is a directory, else the one it is in.
+// PrepareGrant resolves the paths of profile once. The directory to open is the
+// resolved path itself when it is a directory, else the one it is in.
 func PrepareGrant(profile RequestPermissionProfile) (PreparedGrant, error) {
 	resolved, err := withResolvedPaths(profile)
 	if err != nil {
 		return PreparedGrant{}, err
 	}
 	grant := PreparedGrant{profile: resolved}
-	if profile.FileSystem == nil {
-		return grant, nil
-	}
-	if grant.read, err = grantPermissionRoots(profile.FileSystem.Read); err != nil {
-		return PreparedGrant{}, fmt.Errorf("grant read permission: %w", err)
-	}
-	if grant.write, err = grantPermissionRoots(profile.FileSystem.Write); err != nil {
-		return PreparedGrant{}, fmt.Errorf("grant write permission: %w", err)
+	if fs := resolved.FileSystem; fs != nil {
+		if grant.read, err = rootsOfResolved(fs.Read); err != nil {
+			return PreparedGrant{}, fmt.Errorf("grant read permission %w", err)
+		}
+		if grant.write, err = rootsOfResolved(fs.Write); err != nil {
+			return PreparedGrant{}, fmt.Errorf("grant write permission %w", err)
+		}
 	}
 	return grant, nil
+}
+
+func rootsOfResolved(paths []string) ([]string, error) {
+	roots := make([]string, 0, len(paths))
+	for _, path := range paths {
+		root := permissionRoot(path)
+		if normalized, err := normalizeScopeRoot(root); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		} else if normalized != root {
+			return nil, fmt.Errorf("%s: %w", path, errLeadsElsewhere)
+		}
+		roots = append(roots, root)
+	}
+	return dedupeStrings(roots), nil
+}
+
+// PrepareGrantRoots is PrepareGrant for a profile from RequestPermissionGrantProfile.
+// Its paths already are the directories to open, so none is looked up again.
+func PrepareGrantRoots(profile RequestPermissionProfile) PreparedGrant {
+	grant := PreparedGrant{profile: profile}
+	if fs := profile.FileSystem; fs != nil {
+		grant.read, grant.write = fs.Read, fs.Write
+	}
+	return grant
 }
 
 // Profile returns the permissions with their settled paths, for the question.

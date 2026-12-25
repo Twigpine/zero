@@ -402,3 +402,34 @@ func TestApprovedFileThatBecameALinkDuringThePromptOpensNothing(t *testing.T) {
 		})
 	}
 }
+
+// A path that is a link opens the place it leads to, so the question names it.
+func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
+	parent, elsewhere := tempDirOutsideDefaultTemp(t), tempDirOutsideDefaultTemp(t)
+	link := filepath.Join(parent, "link")
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	for path, named := range map[string]bool{link: true, elsewhere: false} {
+		workspace := t.TempDir()
+		engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: sandbox.DefaultPolicy()})
+		registry := tools.NewRegistry()
+		registry.Register(tools.NewScopedListDirectoryTool(workspace, engine.Scope()))
+		provider := requestPermissionsOnlyProvider("", "done")
+		provider.turns[0][0].ToolName = "list_directory"
+		provider.turns[0][1].ArgumentsFragment = `{"path":` + quoteJSONString(path) + `}`
+		reason := ""
+		if _, err := Run(context.Background(), "go", provider, Options{
+			Registry: registry, PermissionMode: PermissionModeAsk, Cwd: workspace, Sandbox: engine,
+			OnPermissionRequest: func(_ context.Context, request PermissionRequest) (PermissionDecision, error) {
+				reason = request.Reason
+				return PermissionDecision{Action: PermissionDecisionDeny}, nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if reason == "" || strings.Contains(reason, "leads to "+elsewhere) != named {
+			t.Errorf("%s: reason = %q", path, reason)
+		}
+	}
+}
