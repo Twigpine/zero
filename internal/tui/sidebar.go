@@ -385,7 +385,16 @@ func (m model) sidebarAgentRows(width int) ([]string, []sidebarAgentHit) {
 			icon = zeroTheme.faint.Render(glyph)
 			nameStyle = zeroTheme.faint
 		}
-		lines = append(lines, " "+icon+" "+nameStyle.Render(truncateStep(name, room)))
+		nameRoom, tokens := room, ""
+		if a.status == specialistRunning && a.tokenCount > 0 {
+			tokens = " · " + formatTokenCount(a.tokenCount) + " tokens"
+			if left := room - lipgloss.Width(tokens); left >= 4 {
+				nameRoom = left
+			} else {
+				tokens = ""
+			}
+		}
+		lines = append(lines, " "+icon+" "+nameStyle.Render(truncateStep(name, nameRoom))+zeroTheme.faint.Render(tokens))
 		if a.status != specialistRunning {
 			continue
 		}

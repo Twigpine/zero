@@ -189,17 +189,6 @@ func renderSelectableList(options selectableListOptions) string {
 	return strings.Join(lines, "\n")
 }
 
-// addTokens adds tokens to the running total for the specialist with
-// childSessionID. Unknown specialists are ignored.
-func (t *specialistTracker) addTokens(childSessionID string, tokens int) {
-	for index := range t.specialists {
-		if t.specialists[index].childSessionID == childSessionID {
-			t.specialists[index].tokenCount += tokens
-			return
-		}
-	}
-}
-
 // hasRunning reports whether any tracked specialist is still running.
 func (t *specialistTracker) hasRunning() bool {
 	for index := range t.specialists {

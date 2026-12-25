@@ -858,13 +858,15 @@ type swarmSessionsMsg struct {
 	sessions map[string]string
 }
 
-// specialistProgressMsg carries a live tool-call progress update from the
-// specialist child process, sent via OnToolProgress → runtimeMessageSink.
+// specialistProgressMsg carries a live progress update from the specialist child
+// process, sent via OnToolProgress → runtimeMessageSink: a tool call, or the
+// tokens of one model request.
 type specialistProgressMsg struct {
 	runID      int
 	toolCallID string
 	toolName   string
 	detail     string
+	tokens     int
 }
 
 type mcpCommandOrigin int
@@ -3239,9 +3241,12 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.runID != m.activeRunID {
 			return m, nil
 		}
-		// Each progress message is one specialist tool call (OnToolProgress fires only
-		// for EventToolCall); bump the card's tool-call counter so it stops showing a
-		// permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
+		if msg.tokens > 0 {
+			m.specialists.addTokens(msg.toolCallID, msg.tokens)
+			return m, nil
+		}
+		// Every other progress message is one specialist tool call; bump the card's
+		// tool-call counter so it stops showing a permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
@@ -6497,13 +6502,21 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 
 		options.OnToolProgress = func(toolCallID string, event streamjson.Event) {
-			if event.Type == streamjson.EventToolCall && m.runtimeMessageSink != nil {
+			if m.runtimeMessageSink == nil {
+				return
+			}
+			switch event.Type {
+			case streamjson.EventToolCall:
 				m.runtimeMessageSink(specialistProgressMsg{
 					runID:      runID,
 					toolCallID: toolCallID,
 					toolName:   event.Name,
 					detail:     toolCallSummary(event),
 				})
+			case streamjson.EventUsage:
+				if event.TotalTokens != nil && *event.TotalTokens > 0 {
+					m.runtimeMessageSink(specialistProgressMsg{runID: runID, toolCallID: toolCallID, tokens: *event.TotalTokens})
+				}
 			}
 		}
 

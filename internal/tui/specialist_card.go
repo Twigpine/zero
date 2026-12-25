@@ -99,6 +99,17 @@ func (t *specialistTracker) incrementToolCount(childSessionID string) {
 	}
 }
 
+// addTokens adds tokens to the running total for the specialist with
+// childSessionID. Unknown specialists are ignored.
+func (t *specialistTracker) addTokens(childSessionID string, tokens int) {
+	for index := range t.specialists {
+		if t.specialists[index].childSessionID == childSessionID {
+			t.specialists[index].tokenCount += tokens
+			return
+		}
+	}
+}
+
 // setCurrentTool updates the live tool-call progress for the specialist with
 // childSessionID. Used by specialistProgressMsg to show ↳ toolName detail.
 func (t *specialistTracker) setCurrentTool(childSessionID, toolName, detail string) {
@@ -471,7 +482,10 @@ func renderSpecialistSummary(specialists []specialistInfo, spinnerView string) s
 			summary += "s"
 		}
 	}
-	summary += " · " + formatTokenCount(totalTokens) + " tokens"
+	// Like the cards: a child that has not reported usage has no "0 tokens".
+	if totalTokens > 0 {
+		summary += " · " + formatTokenCount(totalTokens) + " tokens"
+	}
 	// summary is "  " + spinnerView + " N specialists ...". The spinner sits
 	// at byte offset 2 (after the 2-space indent), so the muted tail must skip
 	// both the indent and the spinner's bytes to avoid splitting a multi-byte
