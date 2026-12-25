@@ -408,7 +408,7 @@ func applyPatchPaths(patch string) []string {
 	if IsStructuredPatch(patch) {
 		return structuredPatchHeaderPaths(patch)
 	}
-	return patchHeaderPaths(patch)
+	return PatchHeaderPaths(patch)
 }
 
 // structuredPatchHeaderPaths is intentionally a small, conservative scanner for
@@ -437,7 +437,10 @@ func structuredPatchHeaderPaths(patch string) []string {
 	return paths
 }
 
-func patchHeaderPaths(patch string) []string {
+// PatchHeaderPaths returns every path the headers of a unified diff name. Lines of a
+// hunk are skipped by the counts in its "@@" line, so a removed line like "-- x" is not
+// taken for a header.
+func PatchHeaderPaths(patch string) []string {
 	var paths []string
 	oldRemaining, newRemaining := 0, 0
 	inHunk := false
@@ -573,6 +576,9 @@ func unquoteGitPath(s string) string {
 	return s
 }
 
+// parsePatchHunkCounts reads the old and new line counts of a "@@ -a,b +c,d @@" line.
+// Only what is between the two "@@" counts. The text after it can hold "+1,999999", and
+// with that as the count the headers of later files would pass for lines of this one.
 func parsePatchHunkCounts(line string) (int, int) {
 	_, rest, ok := strings.Cut(line, "@@")
 	if !ok {

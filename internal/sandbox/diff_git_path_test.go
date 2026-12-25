@@ -37,7 +37,7 @@ func TestDiffGitLineWithSpacesNamesOnlyRealPaths(t *testing.T) {
 		"diff --git a/old.txt b/new.txt":   {"old.txt", "new.txt"},
 		"diff --git a/my old b/my new":     {"my", "old"}, // unreadable: every word is checked as before
 	} {
-		if got := patchHeaderPaths(line + "\n"); !slices.Equal(got, want) {
+		if got := PatchHeaderPaths(line + "\n"); !slices.Equal(got, want) {
 			t.Errorf("%s: %q, want %q", line, got, want)
 		}
 	}
