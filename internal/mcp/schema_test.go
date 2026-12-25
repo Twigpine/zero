@@ -152,6 +152,7 @@ func TestSchemaFromMCPShowsTheRealParameters(t *testing.T) {
 			"state":{"anyOf":[{"$ref":"#/$defs/State"},{"type":"null"}],"default":null},
 			"labels":{"items":{"$ref":"#/$defs/Label"},"type":"array"}},"required":["query"],"type":"object"},
 		"Pair":{"anyOf":[{"type":"string"},{"type":"number"}]},
+		"Pairs":{"anyOf":[{"$ref":"#/$defs/Pair","anyOf":[{"type":"number"}]},{"$ref":"#/$defs/Pair"}]},
 		"Lists":{"properties":{"a":{"type":"array"}},"type":"object"},
 		"Order":{"enum":["asc","desc"],"type":"string"},
 		"Mixed":{"type":["integer","string"],"enum":["auto"]},
@@ -235,6 +236,10 @@ func TestSchemaFromMCPShowsTheRealParameters(t *testing.T) {
 		{"alternative without a value", `{"anyOf":[{"not":true},{"const":null},{"anyOf":[{"not":{}},{"type":"number"}]},{"type":"null"}]}`, `{"type":"number"}`},
 		{"reference to a reference to null", `{"anyOf":[{"$ref":"#/$defs/Nothing"},{"type":"integer"}]}`, `{"type":"integer"}`},
 		{"nested choice of null", `{"anyOf":[{"oneOf":[{"$ref":"#/$defs/Nothing"},{"type":"null"},false]},{"type":"integer"}]}`, `{"type":"integer"}`},
+		{"wrapped null", `{"anyOf":[{"allOf":[{"type":"null"}]},{"allOf":[{"type":"string"},false]},{"type":"integer"}]}`, `{"type":"integer"}`},
+		{"wrapped reference to null", `{"anyOf":[{"allOf":[{"title":"Nothing"},{"$ref":"#/$defs/Nothing"}]},{"type":"integer"}]}`, `{"type":"integer"}`},
+		{"wrapped choice with null", `{"anyOf":[{"allOf":[{"anyOf":[{"type":"null"},{"type":"string"}]}]},{"type":"integer"}]}`,
+			`{"type":"string","description":"(also accepts integer)"}`},
 		{"reference to itself", `{"anyOf":[{"$ref":"#/$defs/Loop"},{"type":"integer"}]}`, `{"type":"string","description":"(also accepts integer)"}`},
 		{"null before the type of a choice", `{"type":["null","object"],"anyOf":[{"properties":{"id":{"type":"integer"}}}]}`,
 			`{"type":"object","properties":{"id":{"type":"integer"}}}`},
@@ -254,6 +259,15 @@ func TestSchemaFromMCPShowsTheRealParameters(t *testing.T) {
 			`{"type":"string","description":"(also accepts object Label, object User)"}`},
 		{"list of a choice", `{"anyOf":[{"type":"string"},{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/Label"},{"type":"integer"}]}}]}`,
 			`{"type":"string","description":"(also accepts array of object or integer)"}`},
+		{"restricted reference before the whole one", `{"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/Pair","anyOf":[{"type":"number"}]},{"$ref":"#/$defs/Pair"}]}`,
+			`{"type":"boolean","description":"(also accepts number Pair, string or number Pair)"}`},
+		{"restricted reference after the whole one", `{"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/Pair"},{"$ref":"#/$defs/Pair","anyOf":[{"type":"number"}]}]}`,
+			`{"type":"boolean","description":"(also accepts string or number Pair, number Pair)"}`},
+		{"restricted reference inside another one", `{"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/Pairs"}]}`,
+			`{"type":"boolean","description":"(also accepts number or string Pairs)"}`},
+		{"reference restricted to null", `{"anyOf":[{"type":"boolean"},{"$ref":"#/$defs/Pair","enum":[null]}]}`, `{"type":"boolean"}`},
+		{"reference restricted to null before the whole one", `{"anyOf":[{"$ref":"#/$defs/Order","enum":[null]},{"$ref":"#/$defs/Order"},{"type":"integer"}]}`,
+			`{"type":"string","description":"(also accepts integer)","enum":["asc","desc"]}`},
 
 		// Some providers refuse a schema whose keywords do not fit its type.
 		{"allowed values of another type", `{"$ref":"#/$defs/Mixed"}`, `{"type":"integer","description":"(also accepts string)"}`},
@@ -328,6 +342,13 @@ func TestSchemaFromMCPShowsOnlyTheTypeOfAnOversizedReference(t *testing.T) {
 	if want := `{"p":{"type":"array","items":{"type":"object"}}}`; shown != want {
 		t.Fatalf("the model is shown %.200s, want %s", shown, want)
 	}
+
+	// What stands beside the reference still counts.
+	shown = parametersOf(t, `{"properties":{"p":{"$ref":"#/$defs/Either","anyOf":[{"type":"integer"}]}},"$defs":{"Either":{"anyOf":[{"type":"string","description":"`+
+		strings.Repeat("x", 40_000)+`"},{"type":"integer"}]}}}`)
+	if want := `{"p":{"type":"integer"}}`; shown != want {
+		t.Fatalf("the model is shown %.200s, want %s", shown, want)
+	}
 }
 
 func TestSchemaFromMCPEndsForASchemaThatRefersToItself(t *testing.T) {
@@ -352,9 +373,16 @@ func TestSchemaFromMCPEndsForASchemaThatRefersToItself(t *testing.T) {
 		"alternatives that refer to each other": {`{"properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/A"},{"$ref":"#/$defs/B"}]}},
 			"$defs":{"A":{"anyOf":[{"$ref":"#/$defs/B"},{"type":"boolean"}]},"B":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"integer"}]}}}`,
 			`{"p":{"type":"string","description":"(also accepts integer or boolean A, boolean or integer B)"}}`},
+		"null that leads back to itself": {`{"properties":{"p":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"integer"}]},"q":{"anyOf":[{"$ref":"#/$defs/B"},{"type":"integer"}]}},
+			"$defs":{"A":{"type":"null","anyOf":[{"$ref":"#/$defs/B"}]},"B":{"anyOf":[{"$ref":"#/$defs/A"}]}}}`,
+			`{"p":{"type":"integer"},"q":{"type":"integer"}}`},
 	} {
-		if shown := parametersOf(t, test.schema); shown != test.want {
-			t.Errorf("%s: the model is shown\n %s\nwant\n %s", name, shown, test.want)
+		// Parameters are read in the order of a map, which must not show.
+		for range 20 {
+			if shown := parametersOf(t, test.schema); shown != test.want {
+				t.Errorf("%s: the model is shown\n %s\nwant\n %s", name, shown, test.want)
+				break
+			}
 		}
 	}
 }

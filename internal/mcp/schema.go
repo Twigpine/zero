@@ -71,7 +71,7 @@ func SchemaFromMCP(input map[string]any) tools.Schema {
 type schemaReader struct {
 	root  map[string]any
 	sizes map[string]int      // bytes of the targets seen so far, by reference
-	found map[string][]string // types of the targets seen so far, by reference
+	found map[string][]string // types of the references seen so far, by refKey
 	empty map[string]bool     // whether the targets seen so far allow no value but null, by reference
 	depth int
 	left  int // bytes that references may still add, negative once it was too much
@@ -250,7 +250,7 @@ func (reader *schemaReader) resolve(input map[string]any, path []string) (map[st
 			if reader.mayFollow(ref, target, path) {
 				path = append(path, ref)
 			} else {
-				target = map[string]any{"type": reader.types(map[string]any{"$ref": ref}, map[string]bool{})}
+				target = map[string]any{"type": reader.types(input, map[string]bool{})}
 			}
 			input = mergeSchema(target, input, "$ref")
 			continue
@@ -361,7 +361,8 @@ func (reader *schemaReader) types(schema map[string]any, seen map[string]bool) [
 	if len(types) > 0 {
 		return types
 	}
-	if ref := stringValue(schema["$ref"]); ref != "" {
+	if stringValue(schema["$ref"]) != "" {
+		ref := refKey(schema)
 		if seen[ref] {
 			return nil
 		}
@@ -387,6 +388,22 @@ func (reader *schemaReader) types(schema map[string]any, seen map[string]bool) [
 		}
 	}
 	return types
+}
+
+// refKey names a reference in what is remembered about types. What stands beside
+// it can restrict the types of the target, so that is a part of the name.
+func refKey(schema map[string]any) string {
+	ref := stringValue(schema["$ref"])
+	beside := maps.Clone(schema)
+	delete(beside, "$ref")
+	if !saysForm(beside) {
+		return ref
+	}
+	data, err := json.Marshal(beside)
+	if err != nil {
+		return ref
+	}
+	return ref + " " + string(data)
 }
 
 // lookupRef finds the target of a reference such as "#/$defs/Name" in root.
@@ -464,9 +481,9 @@ func (reader *schemaReader) choices(input map[string]any) (string, []map[string]
 		for _, raw := range list {
 			choice, ok := raw.(map[string]any)
 			switch {
-			case raw == true || ok && !saysForm(choice) && !reader.allowsNoValue(choice):
+			case raw == true || ok && !saysForm(choice) && !reader.allowsNoValue(choice, map[string]bool{}):
 				open = append(open, choice)
-			case ok && !reader.allowsNoValue(choice):
+			case ok && !reader.allowsNoValue(choice, map[string]bool{}):
 				choices = append(choices, choice)
 			}
 		}
@@ -478,27 +495,47 @@ func (reader *schemaReader) choices(input map[string]any) (string, []map[string]
 }
 
 // allowsNoValue reports whether a schema allows no value but null. That can also
-// follow from what it refers to or can choose from.
-func (reader *schemaReader) allowsNoValue(schema map[string]any) bool {
+// follow from what it refers to or can choose from. A value has to fit both a
+// reference and what stands beside it. seen holds the answers for the references
+// followed on the way.
+func (reader *schemaReader) allowsNoValue(schema map[string]any, seen map[string]bool) bool {
 	if ref := stringValue(schema["$ref"]); ref != "" {
-		empty, known := reader.empty[ref]
+		// Only the first answer is remembered, as in types.
+		first := len(seen) == 0
+		empty, known := seen[ref]
+		if first {
+			empty, known = reader.empty[ref]
+		}
 		if !known {
 			// A schema that leads back to itself counts as one that allows more.
-			reader.empty[ref] = false
+			seen[ref] = false
 			target, _ := lookupRef(reader.root, ref)
-			empty = reader.allowsNoValue(target)
+			empty = reader.allowsNoValue(target, seen)
+			seen[ref] = empty
+		}
+		if first {
 			reader.empty[ref] = empty
 		}
-		return empty
+		if empty {
+			return true
+		}
 	}
 	for _, key := range []string{"anyOf", "oneOf"} {
 		list, _ := schema[key].([]any)
 		if len(list) > 0 && !slices.ContainsFunc(list, func(raw any) bool {
 			choice, ok := raw.(map[string]any)
-			return raw != false && (!ok || !reader.allowsNoValue(choice))
+			return raw != false && (!ok || !reader.allowsNoValue(choice, seen))
 		}) {
 			return true
 		}
+	}
+	// A value has to fit every entry of allOf, so one that allows none is enough.
+	all, _ := schema["allOf"].([]any)
+	if slices.ContainsFunc(all, func(raw any) bool {
+		part, ok := raw.(map[string]any)
+		return raw == false || ok && reader.allowsNoValue(part, seen)
+	}) {
+		return true
 	}
 	if not, ok := schema["not"].(map[string]any); ok && len(not) == 0 || schema["not"] == true {
 		return true
