@@ -823,8 +823,6 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		_, _ = fmt.Fprintln(stderr, "[zero] "+notice)
 	}
 	sandboxBackend := deps.selectSandboxBackend(sandbox.BackendOptions{})
-	// The interactive TUI is not worktree-reassigned.
-	trustRoot := workspaceRoot
 	sandboxEngine := sandbox.NewEngine(sandbox.EngineOptions{
 		WorkspaceRoot:    workspaceRoot,
 		Policy:           applyConfiguredSandboxPolicy(sandbox.DefaultPolicy(), resolved.Sandbox),
@@ -832,9 +830,11 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		Backend:          sandboxBackend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
-		MissingSettings:  suspendTrust(workspaceRoot, trustRoot),
+		MissingSettings:  suspendTrust,
 	})
 	executionRunner.SetPreparer(sandboxEngine)
+	// The interactive TUI is not worktree-reassigned.
+	trustRoot := workspaceRoot
 	specialistRuntime, err := registerSpecialistTools(registry, workspaceRoot, trustRoot, resolved.Swarm.MaxTeamSize)
 	if err != nil {
 		return writeAppError(stderr, "failed to initialize specialist tools: "+err.Error(), 1)

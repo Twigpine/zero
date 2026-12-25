@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -61,31 +62,30 @@ func resolveTrust(workspaceRoot, trustRoot string) (excludeProject bool, trustCh
 	return !trusted, false
 }
 
-// suspendTrust returns what the sandbox does before a command that could make the missing
-// .zero in one of the roots. The settings in there would have the trust that the user
-// gave to the project before.
-func suspendTrust(workspaceRoot, trustRoot string) func(roots []string) error {
-	return func(roots []string) error {
-		for _, root := range roots {
-			err := workspacetrust.Suspend(root, root)
-			if err == nil && !otherFolder(root, workspaceRoot) {
-				err = workspacetrust.Suspend(trustRoot, root)
-			}
-			if err != nil {
-				return fmt.Errorf("end the trust in %s, which has no .zero: %w", root, err)
-			}
+// suspendTrust is called before a command that could make the missing .zero in the roots.
+// The settings in there would have the trust that the user gave to the project before.
+func suspendTrust(roots []string) error {
+	for _, root := range roots {
+		if err := workspacetrust.Suspend(root); err != nil {
+			return fmt.Errorf("end the trust in %s, which has no .zero: %w", root, err)
 		}
-		return nil
 	}
+	return nil
 }
 
 // prepareWorktree prepares a linked working tree. A new one can be in the same place as an
-// earlier one in which the trust has ended.
+// earlier one in which the trust has ended. It gets the trust back before it is there, so
+// that a command in it, which can start at any time, ends the trust again.
 func prepareWorktree(ctx context.Context, options worktrees.Options) (worktrees.Result, error) {
-	result, err := worktrees.Prepare(ctx, options)
-	if err == nil && !result.Reused {
+	var undo func() error
+	options.BeforeCreate = func(path string) {
 		// If this fails, the tree stays without trust and the notice says so.
-		_ = workspacetrust.Renew(result.Path)
+		undo, _ = workspacetrust.Renew(path)
+	}
+	result, err := worktrees.Prepare(ctx, options)
+	if err != nil && undo != nil {
+		// The earlier tree can be back in its place.
+		err = errors.Join(err, undo())
 	}
 	return result, err
 }

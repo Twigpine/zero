@@ -109,7 +109,7 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 	if err != nil {
 		return nil, err
 	}
-	engine, err := buildExecSandboxEngine(workspaceRoot, workspaceRoot, resolved, deps, scope)
+	engine, err := buildExecSandboxEngine(workspaceRoot, resolved, deps, scope)
 	if err != nil {
 		return nil, err
 	}

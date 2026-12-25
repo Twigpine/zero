@@ -333,8 +333,12 @@ func TestSuspend(t *testing.T) {
 		}
 	}
 
+	must(os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: repository\n"), 0o644))
+	must(os.Mkdir(filepath.Join(repository, ".git"), 0o755))
+
 	// Nothing to end. Nothing is written then, and no command waits for the lock.
-	must(Suspend(other, other))
+	must(Suspend(other))
+	must(Suspend(repository))
 	path, err := storeFilePath()
 	must(err)
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
@@ -344,14 +348,14 @@ func TestSuspend(t *testing.T) {
 	// A linked working tree has the trust of its repository, which keeps it.
 	must(Trust(repository))
 	wantTrust(t, repository, tree, true)
-	must(Suspend(repository, tree))
+	must(Suspend(tree))
 	wantTrust(t, repository, tree, false)
 	wantTrust(t, repository, repository, true)
 
 	// It stays so when the tree is away while the trust in another folder ends.
 	must(Trust(other))
 	must(os.Rename(tree, tree+"-away"))
-	must(Suspend(other, other))
+	must(Suspend(other))
 	must(os.Rename(tree+"-away", tree))
 	wantTrust(t, repository, tree, false)
 
@@ -360,15 +364,27 @@ func TestSuspend(t *testing.T) {
 	must(err)
 	must(Trust(repository))
 	wantTrust(t, repository, tree, false)
-	// Zero has made the tree again.
-	must(Renew(tree))
+	// Zero makes the tree again, but cannot do it the first time.
+	must(os.Rename(tree, tree+"-away"))
+	undo, err := Renew(tree)
+	must(err)
+	must(undo())
+	must(os.Rename(tree+"-away", tree))
+	wantTrust(t, repository, tree, false)
+	must(os.Rename(tree, tree+"-away"))
+	_, err = Renew(tree)
+	must(err)
+	must(os.Rename(tree+"-away", tree))
 	wantTrust(t, repository, tree, true)
-	must(Suspend(repository, tree))
+	if undo, err := Renew(tree); undo != nil || err != nil {
+		t.Errorf("Renew has something to undo for a tree that is not suspended: %v", err)
+	}
+	must(Suspend(tree))
 	must(Trust(tree))
 	wantTrust(t, tree, tree, true)
 	wantTrust(t, repository, tree, true)
 
-	must(Suspend(repository, repository))
+	must(Suspend(repository))
 	wantTrust(t, repository, repository, false)
 	if list, err := List(); err != nil || len(list) != 1 {
 		t.Errorf("List() = %q, %v, want only the tree", list, err)
@@ -376,8 +392,26 @@ func TestSuspend(t *testing.T) {
 
 	must(os.Remove(path))
 	must(os.Mkdir(path, 0o700))
-	if err := Suspend(tree, tree); err == nil {
+	if err := Suspend(tree); err == nil {
 		t.Error("Suspend reports no error for a store that cannot be read")
+	}
+}
+
+// The user can trust the repository after a command has made settings in one of its trees.
+func TestSuspendCountsForALaterTrust(t *testing.T) {
+	for name, prepare := range map[string]func(tree string) error{
+		"linked tree": func(tree string) error { return os.WriteFile(filepath.Join(tree, ".git"), nil, 0o644) },
+		"not there":   os.Remove,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setUserConfigRoot(t)
+			repository, tree := t.TempDir(), t.TempDir()
+			if err := errors.Join(prepare(tree), Suspend(tree), Trust(repository)); err != nil {
+				t.Fatal(err)
+			}
+			wantTrust(t, repository, tree, false)
+			wantTrust(t, repository, repository, true)
+		})
 	}
 }
 
@@ -393,7 +427,7 @@ func TestDamagedStoreIsSetAside(t *testing.T) {
 			}
 			root := t.TempDir()
 			for _, change := range []func() error{
-				func() error { return Suspend(root, root) },
+				func() error { return Suspend(root) },
 				func() error { return Trust(root) },
 			} {
 				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -445,7 +479,7 @@ func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
 		}
 		wantTrust(t, link, link, true)
 		wantTrust(t, folder, folder, true)
-		if err := Suspend(used, used); err != nil {
+		if err := Suspend(used); err != nil {
 			t.Fatal(err)
 		}
 		wantTrust(t, link, link, false)
@@ -453,6 +487,15 @@ func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
 	}
 	if err := Trust(link); err != nil {
 		t.Fatal(err)
+	}
+	// Zero can name the folder of its linked working trees by the link.
+	for _, names := range [][2]string{{folder, link}, {link, folder}} {
+		if err := Suspend(filepath.Join(names[0], "tree")); err != nil {
+			t.Fatal(err)
+		}
+		if undo, err := Renew(filepath.Join(names[1], "tree")); err != nil || undo == nil {
+			t.Errorf("the linked working tree was not renewed: %v", err)
+		}
 	}
 	lead(other)
 	wantTrust(t, link, link, false)
@@ -491,7 +534,7 @@ func TestSuspendInManySessionsAtOnce(t *testing.T) {
 					return
 				default:
 				}
-				if err := Suspend(other, other); err != nil {
+				if err := Suspend(other); err != nil {
 					t.Error("in another project: ", err)
 					return
 				}
@@ -501,9 +544,9 @@ func TestSuspendInManySessionsAtOnce(t *testing.T) {
 	errs := make(chan error, len(roots))
 	for _, root := range roots {
 		go func() {
-			err := Suspend(root, root)
+			err := Suspend(root)
 			for range 4 {
-				err = errors.Join(err, Trust(root), Suspend(root, root))
+				err = errors.Join(err, Trust(root), Suspend(root))
 			}
 			errs <- err
 		}()

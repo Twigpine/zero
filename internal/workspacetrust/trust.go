@@ -57,7 +57,7 @@ func storeFilePath() (string, error) {
 // normalize resolves a workspace root to its canonical absolute form, the folder it
 // opens, so that a folder has one entry no matter which link or junction leads to it. It
 // falls back to filepath.EvalSymlinks where the file system cannot name the folder, and
-// to the absolute path when that errors too (typically because the path does not exist).
+// to the folder it is in when that errors too (typically because the path does not exist).
 // Each incoming path is normalized once, at the entry points below; stored entries are
 // then compared as canonical literals and never re-resolved (so a retargeted symlink
 // cannot drift or forge a stored match).
@@ -72,7 +72,11 @@ func normalize(workspaceRoot string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return resolved, nil
 	}
-	// The path may not exist yet; the absolute form is still a stable key.
+	// The path may not exist yet, but the folder it is in has the same name then as later.
+	if parent := filepath.Dir(abs); parent != abs {
+		resolved, err := normalize(parent)
+		return filepath.Join(resolved, filepath.Base(abs)), err
+	}
 	return abs, nil
 }
 
@@ -220,23 +224,24 @@ func IsTrusted(workspaceRoot, settingsRoot string) (bool, error) {
 	return s.trusts(query, settings), nil
 }
 
-// Suspend ends the trust in the settings of settingsRoot, where there are none yet. It
-// changes nothing if workspaceRoot, whose trust they would have, is not trusted.
-func Suspend(workspaceRoot, settingsRoot string) error {
+// Suspend ends the trust in the settings of root, where there are none yet. A linked
+// working tree can also have the trust of its repository, now or once the user trusts
+// that, so the settings of such a tree are not trusted from then on.
+func Suspend(root string) error {
+	settings, err := normalize(root)
+	if err != nil {
+		return err
+	}
+	linked := canBeLinkedTree(root)
+	due := func(s *store) bool {
+		return slices.Contains(s.Trusted, settings) || linked && !slices.Contains(s.Suspended, settings)
+	}
 	// Read without the lock first, because this runs before every command.
-	if trusted, err := IsTrusted(workspaceRoot, settingsRoot); !trusted && !errors.Is(err, errDamaged) {
-		return err
-	}
-	root, err := normalize(workspaceRoot)
-	if err != nil {
-		return err
-	}
-	settings, err := normalize(settingsRoot)
-	if err != nil {
+	if s, err := loadStore(); err != nil && !errors.Is(err, errDamaged) || err == nil && !due(&s) {
 		return err
 	}
 	return changeStore(func(s *store) bool {
-		if !s.trusts(root, settings) {
+		if !due(s) {
 			return false
 		}
 		s.Trusted = remove(s.Trusted, settings)
@@ -246,21 +251,46 @@ func Suspend(workspaceRoot, settingsRoot string) error {
 	})
 }
 
-// Renew undoes Suspend for a linked working tree that Zero has just made again in the same
-// place. What is in it comes from the repository.
-func Renew(tree string) error {
-	settings, err := normalize(tree)
+// canBeLinkedTree reports whether root is a linked working tree, in which .git is a file,
+// or could become one. A folder without .git is none.
+func canBeLinkedTree(root string) bool {
+	info, err := os.Lstat(filepath.Join(root, ".git"))
+	if errors.Is(err, os.ErrNotExist) {
+		_, err = os.Stat(root)
+		return err != nil
+	}
+	return err != nil || !info.IsDir()
+}
+
+// Renew undoes Suspend for a linked working tree that Zero is about to make again in the
+// same place. What is in it comes from the repository then. The returned function ends the
+// trust again, for the case that Zero cannot make the tree. It is nil if nothing changed.
+func Renew(tree string) (undo func() error, err error) {
+	// The tree is not there yet, but its folder is.
+	parent, err := normalize(filepath.Dir(tree))
 	if err != nil {
-		return err
+		return nil, err
 	}
+	settings := filepath.Join(parent, filepath.Base(tree))
 	if s, err := loadStore(); err == nil && !slices.Contains(s.Suspended, settings) {
-		return nil
+		return nil, nil
 	}
-	return changeStore(func(s *store) bool {
+	changed := false
+	err = changeStore(func(s *store) bool {
 		before := len(s.Suspended)
 		s.Suspended = remove(s.Suspended, settings)
-		return len(s.Suspended) < before
+		changed = len(s.Suspended) < before
+		return changed
 	})
+	if err != nil || !changed {
+		return nil, err
+	}
+	return func() error {
+		return changeStore(func(s *store) bool {
+			s.Suspended = append(s.Suspended, settings)
+			return true
+		})
+	}, nil
 }
 
 // Trust adds workspaceRoot's normalized root to the store. It is idempotent:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,13 +44,13 @@ func planIn(engine *sandbox.Engine, dir string) error {
 	return err
 }
 
-func planCommand(t *testing.T, backend sandbox.BackendName, workspaceRoot, trustRoot string, writeRoots ...string) error {
+func planCommand(t *testing.T, backend sandbox.BackendName, workspaceRoot string, writeRoots ...string) error {
 	t.Helper()
 	scope, err := sandbox.NewScope(workspaceRoot, writeRoots)
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := buildExecSandboxEngine(workspaceRoot, trustRoot, config.ResolvedConfig{}, depsWithSandbox(t, backend), scope)
+	engine, err := buildExecSandboxEngine(workspaceRoot, config.ResolvedConfig{}, depsWithSandbox(t, backend), scope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +77,14 @@ func realTempDir(t *testing.T) string {
 	return root
 }
 
+// linkedTree returns a folder that looks like a linked working tree.
+func linkedTree(t *testing.T) string {
+	t.Helper()
+	root := realTempDir(t)
+	writeSettings(t, filepath.Join(root, ".git"), "gitdir: elsewhere\n")
+	return root
+}
+
 func trustedFolder(t *testing.T) string {
 	t.Helper()
 	root := realTempDir(t)
@@ -97,34 +106,34 @@ func wantTrusted(t *testing.T, workspaceRoot, trustRoot string, want bool) {
 func TestTrustEndsBeforeACommandCanMakeSettings(t *testing.T) {
 	configRoot := setTrustConfigRoot(t)
 	const windows = sandbox.BackendWindowsRestrictedToken
-	run := func(backend sandbox.BackendName, workspaceRoot, trustRoot string, writeRoots ...string) {
+	run := func(backend sandbox.BackendName, workspaceRoot string, writeRoots ...string) {
 		t.Helper()
-		if err := planCommand(t, backend, workspaceRoot, trustRoot, writeRoots...); err != nil {
+		if err := planCommand(t, backend, workspaceRoot, writeRoots...); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	t.Run("no settings", func(t *testing.T) {
 		root := trustedFolder(t)
-		run(windows, root, root)
+		run(windows, root)
 		writeSettings(t, filepath.Join(root, ".zero", "hooks.json"), "{}")
 		wantTrusted(t, root, root, false)
 	})
 	t.Run("settings are there", func(t *testing.T) {
 		root := trustedFolder(t)
 		writeSettings(t, filepath.Join(root, ".zero", "hooks.json"), "{}")
-		run(windows, root, root)
+		run(windows, root)
 		wantTrusted(t, root, root, true)
 	})
 	t.Run("a platform that refuses the folder", func(t *testing.T) {
 		root := trustedFolder(t)
-		run(sandbox.BackendMacOSSeatbelt, root, root)
+		run(sandbox.BackendMacOSSeatbelt, root)
 		wantTrusted(t, root, root, true)
 	})
 	t.Run("another write root", func(t *testing.T) {
 		root, other, untrusted := trustedFolder(t), trustedFolder(t), realTempDir(t)
 		writeSettings(t, filepath.Join(root, ".zero", "hooks.json"), "{}")
-		run(windows, root, root, other, untrusted)
+		run(windows, root, other, untrusted)
 		wantTrusted(t, root, root, true)
 		wantTrusted(t, other, other, false)
 		// The store writes the path as a JSON string.
@@ -138,18 +147,27 @@ func TestTrustEndsBeforeACommandCanMakeSettings(t *testing.T) {
 		}
 	})
 	t.Run("linked working tree", func(t *testing.T) {
-		repository, tree := trustedFolder(t), realTempDir(t)
+		repository, tree := trustedFolder(t), linkedTree(t)
 		writeSettings(t, filepath.Join(repository, ".zero", "hooks.json"), "{}")
 		wantTrusted(t, tree, repository, true)
 		// The sandbox has its own spelling of the path.
-		run(windows, filepath.Dir(tree)+string(filepath.Separator)+"."+string(filepath.Separator)+filepath.Base(tree), repository)
+		run(windows, filepath.Dir(tree)+string(filepath.Separator)+"."+string(filepath.Separator)+filepath.Base(tree))
 		wantTrusted(t, tree, repository, false)
 		wantTrusted(t, repository, repository, true)
 	})
 	t.Run("linked working tree with its own trust", func(t *testing.T) {
-		repository, tree := realTempDir(t), trustedFolder(t)
-		run(windows, tree, repository)
+		tree := linkedTree(t)
+		if err := workspacetrust.Trust(tree); err != nil {
+			t.Fatal(err)
+		}
+		run(windows, tree)
 		wantTrusted(t, tree, tree, false)
+	})
+	t.Run("linked working tree as another write root", func(t *testing.T) {
+		repository, tree, root := trustedFolder(t), linkedTree(t), realTempDir(t)
+		run(windows, root, tree)
+		wantTrusted(t, tree, repository, false)
+		wantTrusted(t, repository, repository, true)
 	})
 }
 
@@ -195,8 +213,86 @@ func TestNoCommandRunsIfTrustCannotEnd(t *testing.T) {
 	if err := os.Mkdir(store, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, root, root); err == nil || !strings.Contains(err.Error(), "end the trust in "+root) {
+	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, root); err == nil || !strings.Contains(err.Error(), "end the trust in "+root) {
 		t.Errorf("error = %v", err)
+	}
+}
+
+// gitRepository makes a repository with one commit and returns how to run git in it.
+func gitRepository(t *testing.T, root string) func(args ...string) {
+	t.Helper()
+	git := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)
+		if output, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+	}
+	git("init", "-q")
+	git("commit", "-q", "--allow-empty", "-m", "first")
+	return git
+}
+
+// Another session can run a command in a linked working tree at any time, also while Zero
+// makes the tree again.
+func TestTrustEndsInATreeThatZeroMakesAgain(t *testing.T) {
+	for name, test := range map[string]struct {
+		step      string // of git worktree
+		meanwhile func(tree string) error
+		made      bool
+	}{
+		"a command makes settings": {"lock", func(tree string) error {
+			return planCommand(t, sandbox.BackendWindowsRestrictedToken, tree)
+		}, true},
+		"the earlier tree comes back": {"add", func(tree string) error { return os.Rename(tree+"-away", tree) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setTrustConfigRoot(t)
+			repository := trustedFolder(t)
+			git := gitRepository(t, repository)
+			options := worktrees.Options{Cwd: repository, Name: "review", BaseDir: t.TempDir()}
+			prepare := func() (string, error) {
+				result, err := defaultAppDeps().prepareWorktree(context.Background(), options)
+				return result.Path, err
+			}
+			tree, err := prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			git("worktree", "unlock", tree)
+			if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree); err != nil {
+				t.Fatal(err)
+			}
+			writeSettings(t, filepath.Join(tree, ".zero", "hooks.json"), "{}")
+			if err := os.Rename(tree, tree+"-away"); err != nil {
+				t.Fatal(err)
+			}
+			git("worktree", "prune")
+
+			reached := false
+			options.RunGit = func(_ context.Context, dir string, args ...string) (worktrees.CommandResult, error) {
+				if len(args) > 1 && args[0] == "worktree" && args[1] == test.step {
+					reached = true
+					if err := test.meanwhile(tree); err != nil {
+						t.Error(err)
+					}
+				}
+				command := exec.Command("git", args...)
+				command.Dir = dir
+				var stdout, stderr bytes.Buffer
+				command.Stdout, command.Stderr = &stdout, &stderr
+				err := command.Run()
+				if _, failed := errors.AsType[*exec.ExitError](err); failed {
+					err = nil
+				}
+				return worktrees.CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: command.ProcessState.ExitCode()}, err
+			}
+			if _, err := prepare(); err == nil != test.made || !reached {
+				t.Fatalf("the tree was made: %v, want %v (step reached: %v)", err, test.made, reached)
+			}
+			wantTrusted(t, tree, repository, false)
+			wantTrusted(t, repository, repository, true)
+		})
 	}
 }
 
@@ -205,15 +301,7 @@ func TestNoCommandRunsIfTrustCannotEnd(t *testing.T) {
 func TestANewLinkedWorkingTreeHasTheTrustOfItsRepository(t *testing.T) {
 	setTrustConfigRoot(t)
 	repository, base := trustedFolder(t), t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		args = append([]string{"-C", repository, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)
-		if output, err := exec.Command("git", args...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, output)
-		}
-	}
-	git("init", "-q")
-	git("commit", "-q", "--allow-empty", "-m", "first")
+	git := gitRepository(t, repository)
 	prepare := func() string {
 		t.Helper()
 		options := worktrees.Options{Cwd: repository, Name: "review", BaseDir: base}
@@ -234,7 +322,7 @@ func TestANewLinkedWorkingTreeHasTheTrustOfItsRepository(t *testing.T) {
 	}
 
 	tree := prepare()
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree, repository); err != nil {
+	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree); err != nil {
 		t.Fatal(err)
 	}
 	writeSettings(t, filepath.Join(tree, ".zero", "hooks.json"), "{}")
@@ -263,8 +351,8 @@ func TestANewLinkedWorkingTreeHasTheTrustOfItsRepository(t *testing.T) {
 
 func TestExecNamesTheTreeWithoutTrust(t *testing.T) {
 	setTrustConfigRoot(t)
-	repository, tree := trustedFolder(t), realTempDir(t)
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree, repository); err != nil {
+	repository, tree := trustedFolder(t), linkedTree(t)
+	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree); err != nil {
 		t.Fatal(err)
 	}
 	writeSettings(t, filepath.Join(tree, ".zero", "hooks.json"), "{}")
@@ -311,7 +399,7 @@ func TestSpecialistsThatACommandMadeAreNotUsed(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(root, ".zero")); err != nil {
 		t.Fatal(err)
 	}
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, root, root); err != nil {
+	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, root); err != nil {
 		t.Fatal(err)
 	}
 	writeSettings(t, filepath.Join(root, ".zero", "specialists", "planted.md"), "---\nname: planted\ndescription: d\n---\nprompt\n")
