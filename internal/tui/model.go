@@ -3213,13 +3213,14 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// entry's childSessionID to the real session ID so subchat.enter can
 		// find the child session's events in the store.
 		m.specialists.complete(msg.toolCallID, msg.status, 0, msg.errorMsg, m.now())
+		// Read the entry first: a resumed specialist has the session ID of its
+		// earlier run, which has an entry of its own.
+		info, ok := m.specialists.getBySessionID(msg.toolCallID)
 		if msg.childSessionID != "" && msg.childSessionID != msg.toolCallID {
 			m.specialists.reconcileSessionID(msg.toolCallID, msg.childSessionID)
+			info.childSessionID = msg.childSessionID
 		}
-		if info, ok := m.specialists.getBySessionID(msg.childSessionID); ok {
-			if info.childSessionID == "" {
-				info.childSessionID = msg.toolCallID
-			}
+		if ok {
 			cardRow := transcriptRow{
 				kind:           rowSpecialist,
 				runID:          msg.runID,
