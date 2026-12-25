@@ -20,6 +20,10 @@ const (
 	maxContextMessageBytes = 16_000
 	// minContextMessageBytes is the least room worth giving to a cut message.
 	minContextMessageBytes = 1_000
+	// minContextTokens is the room that the headings and one line need. With less,
+	// contextLeftOut stands for the whole conversation.
+	minContextTokens = 200
+	contextLeftOut   = "[The earlier conversation is left out here, because it does not fit beside this request.]"
 )
 
 // promptContextLines renders the events a continued session starts from. Every

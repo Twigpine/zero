@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -65,7 +66,7 @@ func isImageRejectionError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "400") {
+	if !strings.Contains(msg, "400") || errhint.IsNotAStream(msg) {
 		return false
 	}
 	for _, keyword := range []string{"image", "vision", "multimodal", "unsupported content type", "does not support"} {
@@ -1120,7 +1121,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 	// mid-run, not a natural completion (a finished run returns via the no-tool-call
 	// success path before this). Under the headless completion gate that is INCOMPLETE,
 	// not success, so a run that loops to the turn limit isn't reported as done.
-	//
+	result.StopReason = StopReasonMaxTurns
+
 	// The final-answer call is one more model request, so diagnostics from the
 	// LAST turn's edits get a drain too — with the finalization budget, since
 	// there is no later turn to defer to — otherwise an error introduced by

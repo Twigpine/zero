@@ -258,6 +258,25 @@ func TestRedactStringConditionalGates(t *testing.T) {
 			wantHit: false,
 		},
 		{
+			name:    "json number under a sensitive key",
+			in:      `{"password" : 123456, "api_key":-1234567.5e+3,"credentials":{"pin":1}}`,
+			leaked:  []string{"123456", "1234567", ".5e+3"},
+			keep:    []string{`"credentials":{"pin":1}`},
+			wantHit: true,
+		},
+		{
+			name:    "json sensitive key with escapes",
+			in:      `{"pass\u0077ord":"hunter2secret","\u0061piKey": 123456}`,
+			leaked:  []string{"hunter2secret", "123456"},
+			wantHit: true,
+		},
+		{
+			name:    "json numbers that are no secret",
+			in:      `{"password_min_length":12,"secret_version":20251,"id":12345678,"max_tokens":1000000,"input_tokens":1234567,"password":true}`,
+			keep:    []string{`12,`, `20251`, `12345678`, `1000000`, `1234567`, `true`},
+			wantHit: false,
+		},
+		{
 			name:    "assign sensitive",
 			in:      "AWS_SECRET_ACCESS_KEY=supersecretvalue",
 			leaked:  []string{"supersecretvalue"},

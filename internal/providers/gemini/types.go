@@ -114,7 +114,7 @@ type usageMetadata struct {
 }
 
 type apiError struct {
-	Code    int             `json:"code"`
+	Code    any             `json:"code"` // an HTTP status, but other vendors send a name
 	Message string          `json:"message"`
 	Status  string          `json:"status"`
 	Details json.RawMessage `json:"details"`

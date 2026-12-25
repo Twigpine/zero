@@ -48,6 +48,42 @@ const windowsPowerShellUTF8Prefix = "try { [Console]::OutputEncoding = [System.T
 
 const windowsPowerShellFailurePrefix = "$ErrorActionPreference = 'Stop'\n"
 
+// windowsPowerShellRedirectPrefix and windowsPowerShellRedirectSuffix are around a
+// command that redirects the error stream in Windows PowerShell 5.1. There, each
+// redirected line of a native program is an error, and $ErrorActionPreference =
+// 'Stop' ends the script at the first one. In this block only errors of cmdlets and
+// exceptions do. Functions of modules do not see the block or the default
+// parameters, they still use the 'Stop' of windowsPowerShellFailurePrefix.
+const (
+	windowsPowerShellRedirectPrefix = "$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'\n& {\n$ErrorActionPreference = 'Continue'\ntrap { break }\n"
+	windowsPowerShellRedirectSuffix = "\n}"
+)
+
+// powerShellErrorRedirect matches 2> and *> at the start of a word. PowerShell
+// takes the 2 in <h2> and in file2>out.txt for text.
+var powerShellErrorRedirect = regexp.MustCompile(`(^|\W)[2*]>`)
+
+// powerShellNeedsStop matches commands that do not get the block. It would win over
+// the preference and the trap of a command or of a script file, and it breaks when
+// the table of default parameters is changed. An exit code or a preference that is
+// set in the block does not count outside of it, or in a module. $? is false after a
+// program that succeeded but wrote to the redirected stderr: the step behind it
+// would be skipped with exit code 0.
+//
+// A variable that is set in the block belongs to the block. $script:failed in a
+// function is another one then, and Format-List, the action of an event and a new
+// module only see the variables outside of the block.
+//
+// Quoted text counts too, because a quoted path is called and "$?" is read. A
+// match in plain text only means that the command runs without the block.
+var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|\$\{?(\w+:)?\w+Preference\b|PSDefaultParameterValues|LASTEXITCODE\}?\s*([-+*/%]?=|\+\+|--)|(\+\+|--)\s*\$\{?(\w+:)?LASTEXITCODE|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*(LASTEXITCODE|Preference)|\btrap\s*[{\[]|\$\{?\?|\.ps1\b|(\$\{?|\bvariable:\\?)(script|global):|\s-Scope[\s:]+['"]?(script|global|\$)|FormatEnumerationLimit|\$ErrorView\b|\b(Register-\w+Event|New-Module)\b`)
+
+// powerShellNoStop matches what powerShellNeedsStop may skip. The script in
+// "powershell -File build.ps1" runs in a process of its own, where the block does not
+// reach it. A default encoding leaves the ErrorAction entry alone, and
+// $ProgressPreference only changes what is displayed.
+var powerShellNoStop = regexp.MustCompile(`(?i)(^|\s)-File\s+('[^']*'|"([^"$]|\$[^"(])*"|[^\s'"{}();,|&<>]+)|\$(global:)?ProgressPreference\b|\$(global:)?PSDefaultParameterValues\[\s*['"][\w*-]+:Encoding['"]\s*\]`)
+
 const windowsPowerShellExitSuffix = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
 
 // The shells of this host. On Windows, finding one searches the PATH and starts
@@ -173,6 +209,9 @@ func windowsPowerShellCandidates(getenv func(string) string) []string {
 func (shell shellRuntime) arguments(command string) []string {
 	switch shell.Kind {
 	case shellKindPowerShell:
+		if shell.redirectsPowerShellErrors(command) {
+			command = windowsPowerShellRedirectPrefix + command + windowsPowerShellRedirectSuffix
+		}
 		script := windowsPowerShellUTF8Prefix + windowsPowerShellFailurePrefix + command + windowsPowerShellExitSuffix
 		return []string{"-NoLogo", "-NoProfile", "-Command", script}
 	case shellKindCmd:
@@ -180,6 +219,13 @@ func (shell shellRuntime) arguments(command string) []string {
 	default:
 		return []string{"-c", command}
 	}
+}
+
+// redirectsPowerShellErrors tells whether command has to run in the block of
+// windowsPowerShellRedirectPrefix.
+func (shell shellRuntime) redirectsPowerShellErrors(command string) bool {
+	return shell.isWindowsPowerShell() && powerShellErrorRedirect.MatchString(command) &&
+		!powerShellNeedsStop.MatchString(powerShellNoStop.ReplaceAllString(command, " "))
 }
 
 // HostShellCommand returns the shell executable and argv for a command that
@@ -209,7 +255,7 @@ func shellGuidanceForRuntime(shell shellRuntime) string {
 		return guidance + legacyPowerShellChainGuidance(shell)
 	}
 	if shell.GOOS == "windows" {
-		return "Uses " + shell.Syntax + " syntax on Windows because " + shell.powerShellProblem() + "; prefer cwd/workdir over cd when changing directories. To include | & > < or other metacharacters in an argument value, wrap the value in double quotes (e.g. --jq \".a | b\"); single quotes do not protect metacharacters in cmd.exe. MSYS/Cygwin coreutils on PATH (Git for Windows usr\\bin) are not sandbox-compatible; prefer native Zero file tools."
+		return "Uses " + shell.Syntax + " syntax on Windows because " + shell.powerShellProblem() + "; prefer cwd/workdir over cd when changing directories. To include | & > < or other metacharacters in an argument value, wrap the value in double quotes (e.g. --jq \".a | b\"); single quotes do not protect metacharacters in cmd.exe. A command can have only one line: join commands with && or &, and put text of several lines in a file (git commit -F message.txt). MSYS/Cygwin coreutils on PATH (Git for Windows usr\\bin) are not sandbox-compatible; prefer native Zero file tools."
 	}
 	guidance := "Uses " + shell.Syntax + " syntax."
 	if shell.GOOS == "darwin" {
@@ -307,7 +353,7 @@ func legacyPowerShellChainGuidance(shell shellRuntime) string {
 	if !shell.isWindowsPowerShell() {
 		return ""
 	}
-	return " This host uses Windows PowerShell 5.1, which does not support && or ||. Use separate statements when execution is unconditional, or if ($?) { ... } and if (-not $?) { ... } for conditional chaining."
+	return " This host uses Windows PowerShell 5.1, which does not support && or ||. Use separate statements when execution is unconditional, or if ($?) { ... } and if (-not $?) { ... } for conditional chaining. Stderr is already captured, so 2>&1 is not needed. After a native program with redirected stderr, test $LASTEXITCODE -eq 0, not $?."
 }
 
 func (shell shellRuntime) isWindowsPowerShell() bool {
@@ -433,6 +479,14 @@ func detectShellCommandIssueForRuntime(command string, shell shellRuntime) *shel
 		return nil
 	}
 	trimmed := strings.TrimSpace(command)
+	// This comes before the MSYS check, whose issue is ignored outside the sandbox.
+	if shell.Kind == shellKindCmd && strings.ContainsAny(trimmed, "\r\n") {
+		return &shellIssue{
+			Kind:       "windows_shell_syntax",
+			Message:    "Command has several lines, but Windows cmd.exe runs only one. Nothing was run.",
+			Suggestion: "Join commands with && or &. Put text of several lines in a file, for example git commit -F message.txt.",
+		}
+	}
 	// Blank out double-quoted spans before matching, so a `cd /foo`-shaped
 	// string that only appears inside a quoted argument value (e.g. a `gh`
 	// or `git commit` message) is not mistaken for an actual command cmd.exe

@@ -204,7 +204,17 @@ func FormatExecPrompt(prompt string, prepared PreparedExec) string {
 	if prepared.Mode == ModeNew || len(prepared.ContextEvents) == 0 {
 		return prompt
 	}
-	lines := promptContextLines(prepared.ContextEvents, prepared.ContextWindow)
+	window := prepared.ContextWindow
+	if window > 0 {
+		window -= len(prompt) / 4 // the request needs its own room
+		switch {
+		case window < len(contextLeftOut)/4:
+			return prompt
+		case window < minContextTokens:
+			return contextLeftOut + "\n\n" + prompt
+		}
+	}
+	lines := promptContextLines(prepared.ContextEvents, window)
 	label := "Continuing"
 	sessionID := prepared.Session.SessionID
 	if prepared.Mode == ModeFork {

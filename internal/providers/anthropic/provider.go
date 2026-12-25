@@ -321,7 +321,7 @@ func (provider *Provider) stream(ctx context.Context, mapped *messagesRequest, s
 	}
 	if err != nil {
 		state.closeOpen(ctx, events)
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
+		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: providerio.ScanErrorMessage(err, provider.redact)})
 		return nil
 	}
 	if err := ctx.Err(); err != nil {

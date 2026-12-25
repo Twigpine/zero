@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -343,7 +344,11 @@ func connectivityCheck(ctx context.Context, profile config.ProviderProfile, kind
 		}, profile)
 	}
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
-		return check("provider.connectivity", "Provider connectivity", StatusPass, CategoryConnectivity, fmt.Sprintf("Provider endpoint reachable (%d).", response.StatusCode), map[string]any{
+		status, category, message := StatusPass, CategoryConnectivity, fmt.Sprintf("Provider endpoint reachable (%d).", response.StatusCode)
+		if isWebPage(response.Header, string(body)) {
+			status, category, message = StatusWarn, CategoryProvider, "The provider endpoint answered with a web page. Check the base URL."
+		}
+		return check("provider.connectivity", "Provider connectivity", status, category, message, map[string]any{
 			"statusCode": response.StatusCode,
 			"endpoint":   request.URL.String(),
 		}, profile)
@@ -363,6 +368,14 @@ func connectivityCheck(ctx context.Context, profile config.ProviderProfile, kind
 		"statusCode": response.StatusCode,
 		"endpoint":   request.URL.String(),
 	}, profile)
+}
+
+// isWebPage reports whether a response is HTML. Some servers label their JSON as HTML
+// too, so the header only counts when the body begins with a tag.
+func isWebPage(header http.Header, body string) bool {
+	mediaType, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
+	labeled := mediaType == "text/html" || mediaType == "application/xhtml+xml"
+	return providerio.IsWebPage(body) || labeled && strings.HasPrefix(strings.TrimLeft(body, "\ufeff \t\r\n"), "<")
 }
 
 func profileWithOAuthCredential(ctx context.Context, profile config.ProviderProfile, resolver providerio.TokenResolver, forceRefresh bool) (config.ProviderProfile, bool, error) {
