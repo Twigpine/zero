@@ -4,7 +4,10 @@ package tools
 
 import "golang.org/x/sys/unix"
 
-const errNoExtendedAttribute = unix.ENOATTR
+const (
+	errNoExtendedAttribute = unix.ENOATTR
+	lastExtendedAttribute  = "" // the order does not matter here
+)
 
 // carriesExtendedAttribute leaves out the two attributes that macOS keeps for
 // itself. It accepts a value for them and stores its own.

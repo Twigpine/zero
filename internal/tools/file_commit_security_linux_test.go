@@ -4,6 +4,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -87,5 +88,35 @@ func TestLostGroupNarrowsTheACL(t *testing.T) {
 	damaged := &fileSecurity{groupLost: true, attributes: []extendedAttribute{{name: accessACLAttribute, value: []byte{2, 0, 0}}}}
 	if narrowLostGroup(damaged) == nil {
 		t.Error("an ACL that cannot be read was carried as it was")
+	}
+}
+
+// An ACL that leaves the owner no write permission must not stop the other
+// attributes from being set. A patch can replace such a file, because it only
+// needs to read it.
+func TestPatchKeepsAReadOnlyACLAndAttributes(t *testing.T) {
+	const ownerPermissions = 4 + 2
+	acl := aclReadingUser()
+	acl[ownerPermissions] = 4
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setExtendedAttribute(t, path, "user.zero.note", []byte("kept"))
+	setExtendedAttribute(t, path, accessACLAttribute, acl)
+	want, _ := extendedAttributeOf(t, path, accessACLAttribute)
+
+	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{
+		"patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n",
+	})
+	if result.Status != StatusOK {
+		t.Fatalf("patch failed: %s", result.Output)
+	}
+	if got, ok := extendedAttributeOf(t, path, accessACLAttribute); !ok || got != want {
+		t.Errorf("ACL = %x, present %t, want %x", got, ok, want)
+	}
+	if value, ok := extendedAttributeOf(t, path, "user.zero.note"); !ok || value != "kept" {
+		t.Errorf("user.zero.note = %q, present %t", value, ok)
 	}
 }

@@ -14,6 +14,9 @@ import (
 const (
 	errNoExtendedAttribute = unix.ENODATA
 	accessACLAttribute     = "system.posix_acl_access"
+	// lastExtendedAttribute is set after all others. The ACL can take the write
+	// permission away that the owner needs to set them.
+	lastExtendedAttribute = accessACLAttribute
 )
 
 // carriesExtendedAttribute leaves out the attributes that belong to the old

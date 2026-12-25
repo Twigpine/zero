@@ -1019,7 +1019,12 @@ func publishStructuredPatchNoReplaceWith(root *os.Root, source, target string, m
 		return true, nil
 	} else if errors.Is(linkErr, os.ErrExist) {
 		return false, fmt.Errorf("creating %s: %w", target, linkErr)
+	} else if renameErr := fileWriteNoReplaceRename(root, source, target); renameErr == nil {
+		return true, nil
+	} else if errors.Is(renameErr, os.ErrExist) {
+		return false, fmt.Errorf("creating %s: %w", target, renameErr)
 	} else {
+		// Only where neither works is a second file written.
 		committed, copyErr := copyStructuredPatchNoReplace(root, source, target, mode, security, attributes)
 		if copyErr != nil {
 			return committed, fmt.Errorf("creating %s without overwrite: hard link failed: %w; exclusive-copy fallback failed: %w", target, linkErr, copyErr)

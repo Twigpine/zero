@@ -234,7 +234,8 @@ func TestPatchMoveKeepsTheNarrowedModeOfALostGroup(t *testing.T) {
 	}
 }
 
-// Without hard links the moved file is written a second time, and that copy
+// Without hard links and a rename that never replaces, the moved file is written
+// a second time, and that copy
 // needs the metadata of the staged one.
 func TestPatchMoveWithoutHardLinksKeepsExtendedAttributes(t *testing.T) {
 	dir := t.TempDir()
@@ -248,7 +249,9 @@ func TestPatchMoveWithoutHardLinksKeepsExtendedAttributes(t *testing.T) {
 		return publishStructuredPatchNoReplaceWith(root, source, target, mode, security, attributes,
 			func(string, string) error { return errors.New("hard links unsupported") })
 	}
-	t.Cleanup(func() { structuredPatchPublishNoReplace = prior })
+	priorRename := fileWriteNoReplaceRename
+	fileWriteNoReplaceRename = func(*os.Root, string, string) error { return errors.ErrUnsupported }
+	t.Cleanup(func() { structuredPatchPublishNoReplace, fileWriteNoReplaceRename = prior, priorRename })
 
 	const move = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** End Patch\n"
 	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{"patch": move})
@@ -265,6 +268,9 @@ func TestPatchKeepsAModeSetAfterPlanning(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "a.txt")
 	if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	structuredPatchBeforeCommit = func(structuredPatchChange) {

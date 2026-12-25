@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -111,6 +112,13 @@ func applyFileSecurity(staged *os.File, security *fileSecurity) error {
 	if err := dropInheritedACL(fd, security.attributes); err != nil {
 		return err
 	}
+	last := func(attribute extendedAttribute) int {
+		if attribute.name == lastExtendedAttribute {
+			return 1
+		}
+		return 0
+	}
+	slices.SortStableFunc(security.attributes, func(a, b extendedAttribute) int { return last(a) - last(b) })
 	for _, attribute := range security.attributes {
 		// A label the staged file already has needs no permission to change.
 		if current, err := readExtendedAttribute(fd, attribute.name, len(attribute.value)); err == nil && bytes.Equal(current, attribute.value) {
