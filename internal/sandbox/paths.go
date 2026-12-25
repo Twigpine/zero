@@ -57,19 +57,24 @@ func validateWorkspacePath(workspaceRoot string, requestedPath string) *pathBloc
 			}
 			return &pathBlock{Code: BlockOutsideWorkspace, Path: requestedPath, Reason: err.Error()}
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
+		// os.Lstat reports a Windows junction as an irregular file.
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(current)
+		resolved, err := PhysicalPath(current)
 		if err != nil {
 			return &pathBlock{Code: BlockSymlinkTraversal, Path: requestedPath, Reason: err.Error()}
 		}
-		resolvedRelative, err := filepath.Rel(root, resolved)
-		if err != nil || resolvedRelative == ".." || strings.HasPrefix(resolvedRelative, ".."+string(filepath.Separator)) || filepath.IsAbs(resolvedRelative) {
+		realRoot, err := PhysicalPath(root)
+		if err != nil {
+			return &pathBlock{Code: BlockSymlinkTraversal, Path: requestedPath, Reason: err.Error()}
+		}
+		if !pathWithinRoot(realRoot, resolved) {
+			real, _ := existingFolder(target)
 			return &pathBlock{
 				Code:   BlockSymlinkTraversal,
 				Path:   requestedPath,
-				Reason: fmt.Sprintf("%s must not traverse symlink %s", requestedPath, filepath.ToSlash(filepath.Clean(segment))),
+				Reason: fmt.Sprintf("%s must not traverse symlink %s, which leads to %s", requestedPath, filepath.ToSlash(filepath.Clean(segment)), real),
 			}
 		}
 	}

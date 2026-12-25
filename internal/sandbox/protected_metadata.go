@@ -66,7 +66,7 @@ func existingFolder(path string) (string, string) {
 		}
 		path, child = parent, filepath.Base(path)
 	}
-	if resolved, err := physicalPath(path); err == nil {
+	if resolved, err := PhysicalPath(path); err == nil {
 		path = resolved
 	}
 	return path, child
