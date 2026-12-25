@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func runWindowsCommandAsUser(token windows.Token, config WindowsSandboxCommandConfig) (int, error) {
+func runWindowsCommandAsUser(token windows.Token, config WindowsSandboxCommandConfig, job *windowsCommandJob) (int, error) {
 	if len(config.Command) == 0 {
 		return 1, errorsNewWindowsProcess("missing command")
 	}
@@ -47,7 +47,13 @@ func runWindowsCommandAsUser(token windows.Token, config WindowsSandboxCommandCo
 		}
 	}
 
-	var startup windows.StartupInfo
+	attributes, err := job.attributes()
+	if err != nil {
+		return 1, fmt.Errorf("name the job of the command: %w", err)
+	}
+	defer attributes.Delete()
+
+	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
 	startup.Cb = uint32(unsafe.Sizeof(startup))
 	startup.Desktop = desktopPtr
 	startup.Flags = windows.STARTF_USESTDHANDLES
@@ -63,10 +69,10 @@ func runWindowsCommandAsUser(token windows.Token, config WindowsSandboxCommandCo
 		nil,
 		nil,
 		true,
-		windows.CREATE_UNICODE_ENVIRONMENT,
+		windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT,
 		envPtr,
 		cwdPtr,
-		&startup,
+		&startup.StartupInfo,
 		&process,
 	); err != nil {
 		return 1, fmt.Errorf("CreateProcessAsUser: %w", err)
