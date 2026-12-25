@@ -162,13 +162,21 @@ func TestExecutorRecordsStartedChildErrorExitCode(t *testing.T) {
 	requirePayloadInt(t, stopPayload, "exitCode", 7)
 }
 
-// A child can be killed after its run_end. The stored stop then says what the
-// Task result says: it failed, without the exit code that the child reported.
-func TestExecutorRecordsKilledChildAsFailed(t *testing.T) {
+// The stored stop says what the Task result says, also when the child reported a
+// success after an error, or was killed after its run_end. The exit code it
+// reported does not count when it was killed.
+func TestExecutorStoresFailedTaskAsFailed(t *testing.T) {
 	for _, reported := range []struct {
 		status   string
 		exitCode int
-	}{{"success", 0}, {"error", 3}} {
+		errorMsg string
+		signal   string
+		want     int
+	}{
+		{status: "success", signal: "signal: killed", want: -1},
+		{status: "error", exitCode: 3, signal: "signal: killed", want: -1},
+		{status: "success", errorMsg: "model failed", want: 0},
+	} {
 		store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir()})
 		parent, err := store.Create(sessions.CreateInput{SessionID: "parent_session"})
 		if err != nil {
@@ -186,10 +194,12 @@ func TestExecutorRecordsKilledChildAsFailed(t *testing.T) {
 				}}}, nil
 			},
 			RunChild: func(context.Context, string, []string, func(streamjson.Event)) (ChildRunResult, error) {
-				return ChildRunResult{Started: true, ExitCode: -1, Signal: "signal: killed", Events: []streamjson.Event{
-					{Type: streamjson.EventRunStart, RunID: "run_1", SessionID: "child_task"},
-					{Type: streamjson.EventRunEnd, RunID: "run_1", Status: reported.status, ExitCode: &reported.exitCode},
-				}}, nil
+				events := []streamjson.Event{{Type: streamjson.EventRunStart, RunID: "run_1", SessionID: "child_task"}}
+				if reported.errorMsg != "" {
+					events = append(events, streamjson.Event{Type: streamjson.EventError, RunID: "run_1", Message: reported.errorMsg})
+				}
+				events = append(events, streamjson.Event{Type: streamjson.EventRunEnd, RunID: "run_1", Status: reported.status, ExitCode: &reported.exitCode})
+				return ChildRunResult{Started: true, ExitCode: reported.want, Signal: reported.signal, Events: events}, nil
 			},
 		}
 		result, err := executor.Run(context.Background(), TaskParameters{Name: "worker", Prompt: "inspect auth"}, TaskRunOptions{ParentSessionID: parent.SessionID})
@@ -205,7 +215,7 @@ func TestExecutorRecordsKilledChildAsFailed(t *testing.T) {
 			t.Fatalf("stop events = %#v", events)
 		}
 		requirePayloadString(t, eventPayload(t, stops[0]), "status", "error")
-		requirePayloadInt(t, eventPayload(t, stops[0]), "exitCode", -1)
+		requirePayloadInt(t, eventPayload(t, stops[0]), "exitCode", reported.want)
 	}
 }
 
