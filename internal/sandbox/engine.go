@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -512,6 +513,10 @@ func workspaceWriteAutoAllowed(policy Policy, request Request, scope *Scope) boo
 	if len(paths) == 0 || requestPathsTouchProtectedMetadata(scope, request.WorkspaceRoot, paths) {
 		return false
 	}
+	untrimmed := requestPathsAs(request, untrimmedArg)
+	if !slices.Equal(untrimmed, paths) && requestPathsTouchProtectedMetadata(scope, request.WorkspaceRoot, untrimmed) {
+		return false
+	}
 	switch request.ToolName {
 	case "write_file", "edit_file", "apply_patch":
 		return true
@@ -569,54 +574,6 @@ func requestPathsTouchProtectedMetadata(scope *Scope, workspaceRoot string, path
 	}
 	for _, path := range paths {
 		if pathTouchesProtectedMetadata(scope, workspaceRoot, path) {
-			return true
-		}
-	}
-	return false
-}
-
-func pathTouchesProtectedMetadata(scope *Scope, workspaceRoot string, path string) bool {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return false
-	}
-	if !filepath.IsAbs(path) {
-		return relativePathTouchesProtectedMetadata(path)
-	}
-	roots := []string{}
-	if scope != nil {
-		roots = scope.Roots()
-	} else if workspaceRoot != "" {
-		roots = []string{workspaceRoot}
-	}
-	for _, root := range roots {
-		root = normalizeWorkspaceRootBestEffort(root)
-		if root == "" {
-			continue
-		}
-		normalized := NormalizePrefixForRoot(filepath.Clean(path), root)
-		relative, err := filepath.Rel(root, normalized)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-			continue
-		}
-		if relativePathTouchesProtectedMetadata(relative) {
-			return true
-		}
-	}
-	return false
-}
-
-func relativePathTouchesProtectedMetadata(path string) bool {
-	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimSpace(path)))
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
-		return false
-	}
-	first := cleaned
-	if index := strings.Index(first, string(filepath.Separator)); index >= 0 {
-		first = first[:index]
-	}
-	for _, protected := range protectedMetadataNames {
-		if first == protected {
 			return true
 		}
 	}

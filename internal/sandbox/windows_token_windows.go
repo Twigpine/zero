@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -88,55 +89,48 @@ func createWindowsRestrictedTokenFromBase(base windows.Token, capabilitySIDs []w
 	if err != nil {
 		return 0, err
 	}
-	entries := make([]windows.SIDAndAttributes, 0, len(capabilitySIDs)+2)
+	entries := make([]windows.SIDAndAttributes, 0, len(capabilitySIDs)+3)
 	for _, sid := range capabilitySIDs {
 		entries = append(entries, windows.SIDAndAttributes{Sid: sid.sid})
 	}
 	entries = append(entries, windows.SIDAndAttributes{Sid: sidFromBytes(logonSID)})
 
-	// The World SID (S-1-1-0, Everyone) is added ONLY to the token that does not
-	// carry WRITE_RESTRICTED, and putting it back unconditionally would reopen a
-	// write-jail bypass.
+	// Everyone (S-1-1-0) has to be in the list. Windows grants writing to the null
+	// device and to its random number devices (\Device\Null, \Device\CNG and
+	// \Device\KsecDD) through this group, and programs open them when they start.
+	// Without it git, Python, cargo, curl, .NET and PowerShell do not start (#1305).
+	// The other groups on these devices are SYSTEM and Administrators, which have
+	// write access nearly everywhere, and two for packaged apps, which
+	// CreateRestrictedToken refuses.
 	//
-	// A restricted SID is a key to every object whose DACL names it. That is why
-	// the runner refuses to add the user SID, Administrators or SYSTEM — "each
-	// has write access nearly everywhere". Everyone is the broadest of the lot:
-	// every principal carries it, so under WRITE_RESTRICTED the second
-	// (restricted-SID) check passes for free on any path whose DACL grants
-	// Everyone write, and confinement falls back to the ordinary user's own
-	// permissions — the exact boundary this token exists to be stricter than. It
-	// needs no privilege, no symlink and no race: an Everyone-writable directory
-	// is enough, and share roots opened with Everyone:F and loose installer ACLs
-	// supply them. It was present from the original sandbox baseline,
-	// uncommented, and under WRITE_RESTRICTED nothing depends on it, because that
-	// flag already exempts reads from the restricted-SID check.
+	// The price is that this token can write to any folder that every account may
+	// write to, also outside the workspace. So it carries one more identity, which
+	// nothing grants anything and which guardWindowsSharedFolders denies writing to
+	// such folders where it finds them. Neither goes into a token without the other.
 	//
-	// Without the flag it IS load-bearing and cannot simply be dropped. The
-	// restricted-SID check then applies to READS too, and default Windows DACLs
-	// grant BUILTIN\Users rather than anything in this list, so a token without
-	// Everyone cannot open cmd.exe — the process dies at launch with
-	// STATUS_ACCESS_DENIED (0xC0000022) before it runs anything. That path is
-	// only taken when the profile configures DenyRead, which is already the
-	// posture that trades capability for read-deny enforcement (#612).
+	// Without WRITE_RESTRICTED the list decides about reads as well, and then
+	// Everyone is also what lets the token open cmd.exe.
 	//
-	// So the bypass survives for DenyRead profiles, deliberately and narrowly,
-	// rather than being traded for a sandbox that cannot start a command. Closing
-	// it there needs a different mechanism (a read-side grant that is not a
-	// universal group), tracked separately.
+	// The logon SID above is this token's own rather than a broad group, and
+	// broadenWindowsRestrictedTokenDefaultDacl depends on it so the process can use
+	// pipes and events it creates for itself.
 	//
-	// The logon SID above stays in both modes: it is this token's own rather than
-	// a broad group, and broadenWindowsRestrictedTokenDefaultDacl depends on it so
-	// the process can use pipes and events it creates for itself.
-	//
-	// Anything added here needs the same scrutiny — Authenticated Users, Users,
-	// INTERACTIVE and BATCH would each produce this bypass on a DACL naming them.
-	if !writeRestricted {
-		worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
-		if err != nil {
-			return 0, fmt.Errorf("create world SID: %w", err)
-		}
-		entries = append(entries, windows.SIDAndAttributes{Sid: worldSID})
+	// Anything added here needs the same scrutiny. Authenticated Users, Users,
+	// INTERACTIVE and BATCH would open far more folders than Everyone does. It also
+	// has to be known to windowsMayBeInCommandToken.
+	worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		return 0, fmt.Errorf("create world SID: %w", err)
 	}
+	user, err := base.GetTokenUser()
+	if err != nil {
+		return 0, fmt.Errorf("read token user: %w", err)
+	}
+	sharedFolderSID, err := windowsSharedFolderSID(user.User.Sid)
+	if err != nil {
+		return 0, err
+	}
+	entries = append(entries, windows.SIDAndAttributes{Sid: worldSID}, windows.SIDAndAttributes{Sid: sharedFolderSID})
 
 	// WRITE_RESTRICTED scopes the restricted-SID check to write-type accesses:
 	// reads use only the normal token identity, so the sandboxed process can
@@ -187,6 +181,19 @@ func createWindowsRestrictedTokenFromBase(base windows.Token, capabilitySIDs []w
 	}
 	runtime.KeepAlive(logonSID)
 	return restricted, nil
+}
+
+// windowsMayBeInCommandToken reports whether sid can be one of the identities above. Only
+// what they are allowed lets a command write: Windows checks every write a second time with
+// this list alone, and there the user and the groups of the user do not count.
+func windowsMayBeInCommandToken(sid *windows.SID) bool {
+	text := sid.String()
+	if strings.HasPrefix(text, "S-1-5-21-") {
+		// Those that Zero makes look like accounts, but Windows knows no account for them.
+		_, _, _, err := sid.LookupAccount("")
+		return err != nil
+	}
+	return text == "S-1-1-0" || strings.HasPrefix(text, "S-1-5-5-")
 }
 
 // broadenWindowsRestrictedTokenDefaultDacl adds the token's own logon SID to
