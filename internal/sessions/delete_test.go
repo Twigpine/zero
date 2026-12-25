@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -210,4 +211,67 @@ func TestDeleteWithoutASessionFolder(t *testing.T) {
 	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the folder was made: %v", err)
 	}
+}
+
+// The session's folder is swapped for a link once it is locked, or once it was
+// decided to remove it. Another session and a folder outside the store are both
+// what such a link may lead to.
+func TestDeleteDoesNotFollowALinkThatAppearsMeanwhile(t *testing.T) {
+	for _, target := range []string{"inside", "outside"} {
+		for _, when := range []string{"locked", "decided"} {
+			t.Run(target+" "+when, func(t *testing.T) {
+				root, elsewhere := t.TempDir(), t.TempDir()
+				createFinishedSession(t, root, "named", pruneNow, "")
+				victimRoot := root
+				if target == "outside" {
+					victimRoot = elsewhere
+				}
+				createFinishedSession(t, victimRoot, "victim", pruneNow, "")
+				victim := filepath.Join(victimRoot, "victim")
+				before := fileNames(t, victim)
+				moved := filepath.Join(elsewhere, "moved")
+				swap := func() {
+					if err := os.Rename(filepath.Join(root, "named"), moved); err != nil {
+						t.Skipf("cannot move a session folder that is in use: %v", err)
+					}
+					if err := os.Symlink(victim, filepath.Join(root, "named")); err != nil {
+						t.Skipf("cannot make a link: %v", err)
+					}
+				}
+				store := pruneStore(root)
+				var removed bool
+				if when == "locked" {
+					pruneRemoveSeam = func(string) { swap() }
+					t.Cleanup(func() { pruneRemoveSeam = nil })
+					removed, _, _ = store.removeSession("named", nil, false, nil)
+				} else {
+					planned := map[string]Metadata{"victim": {}}
+					removed, _, _ = store.removeSession("named", planned, false, func(Metadata) string {
+						swap()
+						return ""
+					})
+				}
+				if after := fileNames(t, victim); !slices.Equal(before, after) {
+					t.Fatalf("the folder behind the link had %v and has %v", before, after)
+				}
+				// Once decided, what goes is the session that was looked at.
+				if want := when == "decided"; removed != want {
+					t.Errorf("removed = %v, want %v", removed, want)
+				}
+			})
+		}
+	}
+}
+
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }

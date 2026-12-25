@@ -310,11 +310,27 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 		pruneRemoveSeam(sessionID)
 	}
 
-	session, err := store.readMetadata(sessionID)
+	// From here on the session is reached through this handle and not by its path,
+	// so nothing outside it is removed if a link takes its place meanwhile.
+	storeDir, dir, err := store.openSessionDir(sessionID)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return false, "", errSessionDisappeared
 		}
+		return false, "", fmt.Errorf("open the session directory: %w", err)
+	}
+	defer storeDir.Close()
+	defer dir.Close()
+
+	data, err := dir.ReadFile(filepath.Base(store.metadataPath(sessionID)))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, "", errSessionDisappeared
+		}
+		return false, "", err
+	}
+	session, err := decodeMetadata(sessionID, data)
+	if err != nil {
 		return false, "", err
 	}
 	if keep != nil {
@@ -339,11 +355,10 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	}
 
 	// THE METADATA FIRST. From here the session no longer exists to List or Get.
-	if err := os.Remove(store.metadataPath(sessionID)); err != nil {
+	if err := dir.Remove(filepath.Base(store.metadataPath(sessionID))); err != nil {
 		return false, "", fmt.Errorf("remove the session metadata: %w", err)
 	}
-	dir := store.sessionPath(sessionID)
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return true, "", fmt.Errorf("list what is left of the session: %w", err)
 	}
@@ -353,7 +368,7 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 		if entry.Name() == filepath.Base(store.lockPath(sessionID)) {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+		if err := dir.RemoveAll(entry.Name()); err != nil {
 			return true, "", fmt.Errorf("remove %s: %w", entry.Name(), err)
 		}
 	}
@@ -361,7 +376,7 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	released = true
 	// A writer that takes session.lock in the gap only keeps an empty directory
 	// alive, and its own write then fails: the metadata is already gone.
-	if err := os.Remove(store.lockPath(sessionID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := dir.Remove(filepath.Base(store.lockPath(sessionID))); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return true, "", fmt.Errorf("remove the session lock: %w", err)
 	}
 	// Let go of the lease before the directory. lease.lock went with the rest, but
@@ -369,11 +384,51 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	// POSIX delete semantics: older builds, or FAT and exFAT volumes), this handle
 	// would keep the directory from being empty.
 	letLeaseGo()
+	_ = dir.Close()
 	if pruneRemoveDirSeam != nil {
 		pruneRemoveDirSeam(sessionID, leaseHeld)
 	}
-	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := storeDir.Remove(sessionID); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return true, "", fmt.Errorf("remove the session directory: %w", err)
 	}
 	return true, "", nil
+}
+
+// openSessionDir opens the store and a session's directory in it. A link in the
+// place of the directory counts as not found, as it does for List.
+func (store *Store) openSessionDir(sessionID string) (storeDir, dir *os.Root, err error) {
+	storeDir, err = os.OpenRoot(store.RootDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	dir, err = openRealDir(storeDir, sessionID)
+	if err != nil {
+		_ = storeDir.Close()
+		return nil, nil, err
+	}
+	return storeDir, dir, nil
+}
+
+func openRealDir(parent *os.Root, name string) (*os.Root, error) {
+	named, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !named.IsDir() {
+		return nil, fs.ErrNotExist
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	// OpenRoot follows a link that stays inside parent, here to another session.
+	opened, err := dir.Stat(".")
+	if err == nil && !os.SameFile(named, opened) {
+		err = fs.ErrNotExist
+	}
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+	return dir, nil
 }
