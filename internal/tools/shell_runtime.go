@@ -70,9 +70,13 @@ var powerShellErrorRedirect = regexp.MustCompile(`(^|\W)[2*]>`)
 // program that succeeded but wrote to the redirected stderr: the step behind it
 // would be skipped with exit code 0.
 //
+// A variable that is set in the block belongs to the block. $script:failed in a
+// function is another one then, and Format-List, the action of an event and a new
+// module only see the variables outside of the block.
+//
 // Quoted text counts too, because a quoted path is called and "$?" is read. A
 // match in plain text only means that the command runs without the block.
-var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|\$\{?(\w+:)?\w+Preference\b|PSDefaultParameterValues|LASTEXITCODE\}?\s*([-+*/%]?=|\+\+|--)|(\+\+|--)\s*\$\{?(\w+:)?LASTEXITCODE|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*(LASTEXITCODE|Preference)|\btrap\s*[{\[]|\$\{?\?|\.ps1\b`)
+var powerShellNeedsStop = regexp.MustCompile(`(?i)ErrorActionPreference|\$\{?(\w+:)?\w+Preference\b|PSDefaultParameterValues|LASTEXITCODE\}?\s*([-+*/%]?=|\+\+|--)|(\+\+|--)\s*\$\{?(\w+:)?LASTEXITCODE|\b(\w+-Variable\b|sv\b|variable:)[^;\n]*(LASTEXITCODE|Preference)|\btrap\s*[{\[]|\$\{?\?|\.ps1\b|(\$\{?|\bvariable:\\?)(script|global):|\s-Scope[\s:]+['"]?(script|global|\$)|FormatEnumerationLimit|\$ErrorView\b|\b(Register-\w+Event|New-Module)\b`)
 
 // powerShellNoStop matches what powerShellNeedsStop may skip. The script in
 // "powershell -File build.ps1" runs in a process of its own, where the block does not
