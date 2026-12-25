@@ -13,7 +13,11 @@ import (
 func TestCommandsWorkInAWorkspaceThatIsAJunction(t *testing.T) {
 	for _, level := range []WindowsSandboxLevel{WindowsSandboxLevelUnelevated, WindowsSandboxLevelRestrictedToken} {
 		t.Run(string(level), func(t *testing.T) {
-			parent := t.TempDir()
+			// The scope uses the long name of a folder, and the temporary folder can have a short one.
+			parent, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			project, other, link := makeFolder(t, parent, "project"), makeFolder(t, parent, "other"), filepath.Join(parent, "link")
 			writeFiles(t, project, ".git/config", ".git/hooks/pre-commit")
 			linkFolder(t, project, link)
