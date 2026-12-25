@@ -137,10 +137,11 @@ func TestSandboxedCommandCannotMoveAFolderWithFullControl(t *testing.T) {
 	root := makeFolder(t, modifyOnlyFolder(t), "project")
 	writeFiles(t, root, ".git/config")
 	setDACLWith(t, filepath.Join(root, ".git"), "D:(A;OICI;FA;;;"+testUserSID(t)+")", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
-	if code, output := runSandboxed(t, projectCommand(root, t.TempDir(), "echo x> new.txt && del new.txt")); code != 0 {
+	home := t.TempDir()
+	if code, output := runSandboxed(t, projectCommand(root, home, "echo x> new.txt && del new.txt")); code != 0 {
 		t.Fatalf("exit code %d: %s", code, output)
 	}
-	runSandboxed(t, projectCommand(root, t.TempDir(), "ren .git moved"))
+	runSandboxed(t, projectCommand(root, home, "ren .git moved"))
 	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
 		t.Fatal(err)
 	}
