@@ -12,7 +12,7 @@
 // (dir 0o700, file 0o600).
 //
 // Trust is given to the settings that the user knows. Where a sandboxed command can make
-// .zero because there is none, Suspend ends the trust before the command runs.
+// .zero because there is none, EndWithoutSettings ends the trust before the command runs.
 package workspacetrust
 
 import (
@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/fsutil"
@@ -31,18 +32,10 @@ import (
 // store is the on-disk JSON shape: {"trusted": ["<abs path>", ...]}.
 type store struct {
 	Trusted []string `json:"trusted"`
-	// Suspended are the roots whose settings are not trusted until the user trusts them
-	// again, not even if they are used with the trust of another root.
-	Suspended []string `json:"suspended,omitempty"`
 }
 
 // errDamaged is returned for a store that is not valid JSON.
 var errDamaged = errors.New("the trust store is damaged")
-
-// trusts reports whether settings may be used with the trust in root.
-func (s store) trusts(root, settings string) bool {
-	return slices.Contains(s.Trusted, root) && !slices.Contains(s.Suspended, settings)
-}
 
 // storeFilePath returns <UserConfigDir>/zero/trust.json, reusing the config
 // package's XDG resolution rather than re-implementing it.
@@ -122,8 +115,7 @@ func saveStore(s store) error {
 	// Dedupe and sort so the on-disk form is stable. Entries are treated as
 	// already-canonical literals, never re-resolved.
 	slices.Sort(s.Trusted)
-	slices.Sort(s.Suspended)
-	s.Trusted, s.Suspended = slices.Compact(s.Trusted), slices.Compact(s.Suspended)
+	s.Trusted = slices.Compact(s.Trusted)
 	if s.Trusted == nil {
 		s.Trusted = []string{}
 	}
@@ -194,21 +186,15 @@ func remove(list []string, entry string) []string {
 	return slices.DeleteFunc(list, func(other string) bool { return other == entry })
 }
 
-// IsTrusted reports whether the settings in settingsRoot may be used with the trust in
-// workspaceRoot. The two differ in a linked working tree, which has the trust of the
-// repository it was made from. It is an EXACT membership check of the normalized roots:
-// no ancestor or subtree walk, so a nested repo under a trusted root is not trusted. An
-// empty root returns (false, nil). A missing store returns (false, nil). A store that
-// exists but cannot be read returns (false, non-nil) so callers fail closed.
-func IsTrusted(workspaceRoot, settingsRoot string) (bool, error) {
-	if workspaceRoot == "" || settingsRoot == "" {
+// IsTrusted reports whether workspaceRoot is trusted. It is an EXACT membership check of the
+// normalized root: no ancestor or subtree walk, so a nested repo under a trusted root is not
+// trusted. An empty root returns (false, nil). A missing store returns (false, nil). A store
+// that exists but cannot be read returns (false, non-nil) so callers fail closed.
+func IsTrusted(workspaceRoot string) (bool, error) {
+	if workspaceRoot == "" {
 		return false, nil
 	}
 	query, err := normalize(workspaceRoot)
-	if err != nil {
-		return false, err
-	}
-	settings, err := normalize(settingsRoot)
 	if err != nil {
 		return false, err
 	}
@@ -221,76 +207,60 @@ func IsTrusted(workspaceRoot, settingsRoot string) (bool, error) {
 	// check, so a trusted path later replaced by a symlink to attacker content
 	// would re-resolve to the new target and match (a false positive). Only the
 	// incoming query is normalized.
-	return s.trusts(query, settings), nil
+	return slices.Contains(s.Trusted, query), nil
 }
 
-// Suspend ends the trust in the settings of root, where there are none yet. A linked
-// working tree can also have the trust of its repository, now or once the user trusts
-// that, so the settings of such a tree are not trusted from then on.
-func Suspend(root string) error {
-	settings, err := normalize(root)
-	if err != nil {
-		return err
-	}
-	linked := canBeLinkedTree(root)
-	due := func(s *store) bool {
-		return slices.Contains(s.Trusted, settings) || linked && !slices.Contains(s.Suspended, settings)
-	}
+// EndWithoutSettings ends the trust in every project in roots, the roots themselves
+// included, in which there is no .zero. It is called before a command that could make it.
+func EndWithoutSettings(roots []string) error {
 	// Read without the lock first, because this runs before every command.
-	if s, err := loadStore(); err != nil && !errors.Is(err, errDamaged) || err == nil && !due(&s) {
-		return err
+	s, err := loadStore()
+	var ended []string
+	if err == nil {
+		ended, err = withoutSettings(s.Trusted, roots)
 	}
-	return changeStore(func(s *store) bool {
-		if !due(s) {
-			return false
-		}
-		s.Trusted = remove(s.Trusted, settings)
-		// Roots that are gone stay in the list. A command can move a tree away and back.
-		s.Suspended = append(s.Suspended, settings)
-		return true
-	})
-}
-
-// canBeLinkedTree reports whether root is a linked working tree, in which .git is a file,
-// or could become one. A folder without .git is none.
-func canBeLinkedTree(root string) bool {
-	info, err := os.Lstat(filepath.Join(root, ".git"))
-	if errors.Is(err, os.ErrNotExist) {
-		_, err = os.Stat(root)
-		return err != nil
-	}
-	return err != nil || !info.IsDir()
-}
-
-// Renew undoes Suspend for a linked working tree that Zero is about to make again in the
-// same place. What is in it comes from the repository then. The returned function ends the
-// trust again, for the case that Zero cannot make the tree. It is nil if nothing changed.
-func Renew(tree string) (undo func() error, err error) {
-	// The tree is not there yet, but its folder is.
-	parent, err := normalize(filepath.Dir(tree))
-	if err != nil {
-		return nil, err
-	}
-	settings := filepath.Join(parent, filepath.Base(tree))
-	if s, err := loadStore(); err == nil && !slices.Contains(s.Suspended, settings) {
-		return nil, nil
-	}
-	changed := false
-	err = changeStore(func(s *store) bool {
-		before := len(s.Suspended)
-		s.Suspended = remove(s.Suspended, settings)
-		changed = len(s.Suspended) < before
-		return changed
-	})
-	if err != nil || !changed {
-		return nil, err
-	}
-	return func() error {
-		return changeStore(func(s *store) bool {
-			s.Suspended = append(s.Suspended, settings)
+	if err == nil && len(ended) > 0 || errors.Is(err, errDamaged) {
+		err = changeStore(func(s *store) bool {
+			s.Trusted = slices.DeleteFunc(s.Trusted, func(entry string) bool { return slices.Contains(ended, entry) })
 			return true
 		})
-	}, nil
+	}
+	if err != nil {
+		return fmt.Errorf("end the trust in projects without .zero: %w", err)
+	}
+	return nil
+}
+
+// withoutSettings returns the projects in roots in which there is no .zero.
+func withoutSettings(projects, roots []string) ([]string, error) {
+	if len(projects) == 0 {
+		return nil, nil
+	}
+	resolved := make([]string, len(roots))
+	for i, root := range roots {
+		var err error
+		if resolved[i], err = normalize(root); err != nil {
+			return nil, err
+		}
+	}
+	var out []string
+	for _, project := range projects {
+		if !slices.ContainsFunc(resolved, func(root string) bool { return isIn(project, root) }) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(project, ".zero")); errors.Is(err, os.ErrNotExist) {
+			out = append(out, project)
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// isIn reports whether path is root or something in it. Both are normalized.
+func isIn(path, root string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
 // Trust adds workspaceRoot's normalized root to the store. It is idempotent:
@@ -302,7 +272,6 @@ func Trust(workspaceRoot string) error {
 	}
 	return changeStore(func(s *store) bool {
 		s.Trusted = append(s.Trusted, norm)
-		s.Suspended = remove(s.Suspended, norm)
 		return true
 	})
 }

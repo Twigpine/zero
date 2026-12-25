@@ -215,7 +215,7 @@ func resolveOAuthServer(deps appDeps, serverName string) (mcp.Server, trustSkip,
 	if err != nil {
 		return mcp.Server{}, trustSkip{}, fmt.Errorf("failed to resolve workspace: %w", err)
 	}
-	excludeProject, trustCheckErrored := resolveTrust(cwd, cwd)
+	excludeProject, trustCheckErrored := resolveTrust(cwd)
 	skip := trustSkip{
 		excludedProjectConfig: excludeProject && projectMCPConfigExists(cwd),
 		trustCheckErrored:     trustCheckErrored,

@@ -41,6 +41,7 @@ import (
 	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/update"
 	"github.com/Twigpine/zero/internal/verify"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 	"github.com/Twigpine/zero/internal/worktrees"
 	"github.com/Twigpine/zero/internal/zerogit"
 	"github.com/Twigpine/zero/internal/zeroruntime"
@@ -143,16 +144,13 @@ func defaultAppDeps() appDeps {
 		exportActiveProvider: config.SetActiveProviderEnv,
 		getenv:               os.Getenv,
 		resolveConfig: func(workspaceRoot string, overrides config.Overrides) (config.ResolvedConfig, error) {
-			options, err := config.DefaultResolveOptions(workspaceRoot)
+			project := settingsRoot(workspaceRoot, overrides.WorktreeSource)
+			options, err := config.DefaultResolveOptions(project)
 			if err != nil {
 				return config.ResolvedConfig{}, err
 			}
 			if options.ProjectConfigPath != "" {
-				trustRoot := workspaceRoot
-				if overrides.WorktreeSource != "" {
-					trustRoot = overrides.WorktreeSource
-				}
-				excludeProject, _ := resolveTrust(workspaceRoot, trustRoot)
+				excludeProject, _ := resolveTrust(project)
 				options.TrustProjectProviders = !excludeProject
 			}
 			options.Overrides = overrides
@@ -212,7 +210,7 @@ func defaultAppDeps() appDeps {
 		registerMCPTools: func(ctx context.Context, registry *tools.Registry, cfg config.MCPConfig, options mcp.RegisterOptions) (mcpToolRuntime, error) {
 			return mcp.RegisterTools(ctx, registry, cfg, options)
 		},
-		prepareWorktree:  prepareWorktree,
+		prepareWorktree:  worktrees.Prepare,
 		releaseWorktree:  worktrees.Release,
 		detectVerifyPlan: verify.DetectPlan,
 		runVerify:        verify.Run,
@@ -830,7 +828,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		Backend:          sandboxBackend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
-		MissingSettings:  suspendTrust,
+		MissingSettings:  workspacetrust.EndWithoutSettings,
 	})
 	executionRunner.SetPreparer(sandboxEngine)
 	// The interactive TUI is not worktree-reassigned.
@@ -844,7 +842,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// untrusted workspace must not spawn its ./.zero/config.json stdio MCP servers.
 	// Keep the store-read error so the notice below can distinguish a fail-closed
 	// store error from a clean untrusted verdict.
-	mcpExcludeProject, mcpTrustErrored := resolveTrust(workspaceRoot, trustRoot)
+	mcpExcludeProject, mcpTrustErrored := resolveTrust(workspaceRoot)
 	mcpSkip := trustSkip{
 		excludedProjectConfig: mcpExcludeProject && projectMCPConfigExists(workspaceRoot),
 		trustCheckErrored:     mcpTrustErrored,
@@ -1066,7 +1064,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			exitCode := runMCPWithContext(ctx, args, &stdout, &stderr, deps)
 			nextConfig := lastKnownMCPConfig
 			// A command can have ended the trust since the start of the session.
-			excludeProject, _ := resolveTrust(workspaceRoot, trustRoot)
+			excludeProject, _ := resolveTrust(workspaceRoot)
 			if refreshed, err := deps.resolveMCPConfig(workspaceRoot, excludeProject); err == nil {
 				lastKnownMCPConfig = refreshed
 				nextConfig = refreshed
@@ -1326,13 +1324,13 @@ func (r *agentToolRuntime) attachLifecycleHooks(dispatcher *hooks.Dispatcher) {
 }
 
 func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot string, maxTeamSize int) (*agentToolRuntime, error) {
-	paths, err := specialist.DefaultPaths(workspaceRoot)
+	paths, err := specialist.DefaultPaths(settingsRoot(workspaceRoot, trustRoot))
 	if err != nil {
 		return nil, err
 	}
 	// Use the same trust decision for the prompt, Task permission checks and
 	// execution. Keep the directory available for explicit profile creation.
-	excludeProject, storeErr := resolveTrust(workspaceRoot, trustRoot)
+	excludeProject, storeErr := resolveTrust(trustRoot)
 	load := specialist.LoadOptions{Paths: paths, IncludeProject: !excludeProject}
 	var skip trustSkip
 	if excludeProject && paths.ProjectDir != "" {
@@ -1345,9 +1343,13 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 	executor := specialist.Executor{LoadOptions: load, LifecycleHooks: lifecycleHooks}
 	executor.Load = func(options specialist.LoadOptions) (specialist.LoadResult, error) {
 		// A command can have ended the trust since the start of the session.
-		excludeProject, _ := resolveTrust(workspaceRoot, trustRoot)
-		options.IncludeProject = options.IncludeProject && !excludeProject
+		excludeProject, _ := resolveTrust(trustRoot)
+		options.Paths, options.IncludeProject = paths, options.IncludeProject && !excludeProject
 		return specialist.Load(options)
+	}
+	// A new profile is part of the work, so it goes into the workspace.
+	if executor.LoadOptions.Paths, err = specialist.DefaultPaths(workspaceRoot); err != nil {
+		return nil, err
 	}
 	if trustRoot != workspaceRoot {
 		executor.TrustRoot = trustRoot

@@ -3,22 +3,22 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/hooks"
+	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/specialist"
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/workspacetrust"
-	"github.com/Twigpine/zero/internal/worktrees"
 )
 
 // depsWithSandbox returns dependencies that have the sandbox of a platform.
@@ -77,14 +77,6 @@ func realTempDir(t *testing.T) string {
 	return root
 }
 
-// linkedTree returns a folder that looks like a linked working tree.
-func linkedTree(t *testing.T) string {
-	t.Helper()
-	root := realTempDir(t)
-	writeSettings(t, filepath.Join(root, ".git"), "gitdir: elsewhere\n")
-	return root
-}
-
 func trustedFolder(t *testing.T) string {
 	t.Helper()
 	root := realTempDir(t)
@@ -94,9 +86,9 @@ func trustedFolder(t *testing.T) string {
 	return root
 }
 
-func wantTrusted(t *testing.T, workspaceRoot, trustRoot string, want bool) {
+func wantTrusted(t *testing.T, root string, want bool) {
 	t.Helper()
-	if exclude, failed := resolveTrust(workspaceRoot, trustRoot); exclude == want || failed {
+	if exclude, failed := resolveTrust(root); exclude == want || failed {
 		t.Errorf("the settings are trusted: %v, want %v (store error: %v)", !exclude, want, failed)
 	}
 }
@@ -104,7 +96,7 @@ func wantTrusted(t *testing.T, workspaceRoot, trustRoot string, want bool) {
 // On Windows a command can make .zero where there is none. What it puts in there may not
 // have the trust that was given to the project before.
 func TestTrustEndsBeforeACommandCanMakeSettings(t *testing.T) {
-	configRoot := setTrustConfigRoot(t)
+	setTrustConfigRoot(t)
 	const windows = sandbox.BackendWindowsRestrictedToken
 	run := func(backend sandbox.BackendName, workspaceRoot string, writeRoots ...string) {
 		t.Helper()
@@ -117,57 +109,34 @@ func TestTrustEndsBeforeACommandCanMakeSettings(t *testing.T) {
 		root := trustedFolder(t)
 		run(windows, root)
 		writeSettings(t, filepath.Join(root, ".zero", "hooks.json"), "{}")
-		wantTrusted(t, root, root, false)
+		wantTrusted(t, root, false)
 	})
 	t.Run("settings are there", func(t *testing.T) {
 		root := trustedFolder(t)
 		writeSettings(t, filepath.Join(root, ".zero", "hooks.json"), "{}")
 		run(windows, root)
-		wantTrusted(t, root, root, true)
+		wantTrusted(t, root, true)
 	})
 	t.Run("a platform that refuses the folder", func(t *testing.T) {
 		root := trustedFolder(t)
 		run(sandbox.BackendMacOSSeatbelt, root)
-		wantTrusted(t, root, root, true)
+		wantTrusted(t, root, true)
 	})
 	t.Run("another write root", func(t *testing.T) {
-		root, other, untrusted := trustedFolder(t), trustedFolder(t), realTempDir(t)
+		root, other := trustedFolder(t), trustedFolder(t)
 		writeSettings(t, filepath.Join(root, ".zero", "hooks.json"), "{}")
-		run(windows, root, other, untrusted)
-		wantTrusted(t, root, root, true)
-		wantTrusted(t, other, other, false)
-		// The store writes the path as a JSON string.
-		name, err := json.Marshal(untrusted)
-		if err != nil {
+		run(windows, root, other)
+		wantTrusted(t, root, true)
+		wantTrusted(t, other, false)
+	})
+	t.Run("a project in a write root", func(t *testing.T) {
+		root, other := realTempDir(t), realTempDir(t)
+		project := filepath.Join(other, "project")
+		if err := errors.Join(os.Mkdir(project, 0o755), workspacetrust.Trust(project)); err != nil {
 			t.Fatal(err)
 		}
-		stored, err := os.ReadFile(filepath.Join(configRoot, "zero", "trust.json"))
-		if err != nil || bytes.Contains(stored, name) {
-			t.Errorf("a folder that was not trusted is in the store: %s, %v", stored, err)
-		}
-	})
-	t.Run("linked working tree", func(t *testing.T) {
-		repository, tree := trustedFolder(t), linkedTree(t)
-		writeSettings(t, filepath.Join(repository, ".zero", "hooks.json"), "{}")
-		wantTrusted(t, tree, repository, true)
-		// The sandbox has its own spelling of the path.
-		run(windows, filepath.Dir(tree)+string(filepath.Separator)+"."+string(filepath.Separator)+filepath.Base(tree))
-		wantTrusted(t, tree, repository, false)
-		wantTrusted(t, repository, repository, true)
-	})
-	t.Run("linked working tree with its own trust", func(t *testing.T) {
-		tree := linkedTree(t)
-		if err := workspacetrust.Trust(tree); err != nil {
-			t.Fatal(err)
-		}
-		run(windows, tree)
-		wantTrusted(t, tree, tree, false)
-	})
-	t.Run("linked working tree as another write root", func(t *testing.T) {
-		repository, tree, root := trustedFolder(t), linkedTree(t), realTempDir(t)
-		run(windows, root, tree)
-		wantTrusted(t, tree, repository, false)
-		wantTrusted(t, repository, repository, true)
+		run(windows, root, other)
+		wantTrusted(t, project, false)
 	})
 }
 
@@ -200,7 +169,7 @@ func TestTrustEndsInAnInteractiveSessionToo(t *testing.T) {
 	if code := runWithDeps(nil, &stdout, &stderr, deps); code != 0 {
 		t.Fatalf("exit code %d: %s", code, stderr.String())
 	}
-	wantTrusted(t, root, root, false)
+	wantTrusted(t, root, false)
 }
 
 func TestNoCommandRunsIfTrustCannotEnd(t *testing.T) {
@@ -213,153 +182,176 @@ func TestNoCommandRunsIfTrustCannotEnd(t *testing.T) {
 	if err := os.Mkdir(store, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, root); err == nil || !strings.Contains(err.Error(), "end the trust in "+root) {
+	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, root); err == nil || !strings.Contains(err.Error(), "end the trust in projects without .zero") {
 		t.Errorf("error = %v", err)
 	}
 }
 
-// gitRepository makes a repository with one commit and returns how to run git in it.
-func gitRepository(t *testing.T, root string) func(args ...string) {
-	t.Helper()
-	git := func(args ...string) {
-		t.Helper()
-		args = append([]string{"-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, args...)
-		if output, err := exec.Command("git", args...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, output)
-		}
-	}
-	git("init", "-q")
-	git("commit", "-q", "--allow-empty", "-m", "first")
-	return git
-}
-
-// Another session can run a command in a linked working tree at any time, also while Zero
-// makes the tree again.
-func TestTrustEndsInATreeThatZeroMakesAgain(t *testing.T) {
-	for name, test := range map[string]struct {
-		step      string // of git worktree
-		meanwhile func(tree string) error
-		made      bool
-	}{
-		"a command makes settings": {"lock", func(tree string) error {
-			return planCommand(t, sandbox.BackendWindowsRestrictedToken, tree)
-		}, true},
-		"the earlier tree comes back": {"add", func(tree string) error { return os.Rename(tree+"-away", tree) }, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			setTrustConfigRoot(t)
-			repository := trustedFolder(t)
-			git := gitRepository(t, repository)
-			options := worktrees.Options{Cwd: repository, Name: "review", BaseDir: t.TempDir()}
-			prepare := func() (string, error) {
-				result, err := defaultAppDeps().prepareWorktree(context.Background(), options)
-				return result.Path, err
-			}
-			tree, err := prepare()
-			if err != nil {
-				t.Fatal(err)
-			}
-			git("worktree", "unlock", tree)
-			if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree); err != nil {
-				t.Fatal(err)
-			}
-			writeSettings(t, filepath.Join(tree, ".zero", "hooks.json"), "{}")
-			if err := os.Rename(tree, tree+"-away"); err != nil {
-				t.Fatal(err)
-			}
-			git("worktree", "prune")
-
-			reached := false
-			options.RunGit = func(_ context.Context, dir string, args ...string) (worktrees.CommandResult, error) {
-				if len(args) > 1 && args[0] == "worktree" && args[1] == test.step {
-					reached = true
-					if err := test.meanwhile(tree); err != nil {
-						t.Error(err)
-					}
-				}
-				command := exec.Command("git", args...)
-				command.Dir = dir
-				var stdout, stderr bytes.Buffer
-				command.Stdout, command.Stderr = &stdout, &stderr
-				err := command.Run()
-				if _, failed := errors.AsType[*exec.ExitError](err); failed {
-					err = nil
-				}
-				return worktrees.CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: command.ProcessState.ExitCode()}, err
-			}
-			if _, err := prepare(); err == nil != test.made || !reached {
-				t.Fatalf("the tree was made: %v, want %v (step reached: %v)", err, test.made, reached)
-			}
-			wantTrusted(t, tree, repository, false)
-			wantTrusted(t, repository, repository, true)
-		})
-	}
-}
-
-// The trust in a linked working tree ends for what a command made there, not for a new
-// tree that Zero makes in the same place later.
-func TestANewLinkedWorkingTreeHasTheTrustOfItsRepository(t *testing.T) {
+// A linked working tree has the trust of the folder that Zero was started in, and that is
+// also where the settings come from. What a command puts into the tree is not used, no
+// matter when it does that or whether it is there already when the tree is made.
+func TestALinkedWorkingTreeUsesTheSettingsOfItsRepository(t *testing.T) {
 	setTrustConfigRoot(t)
-	repository, base := trustedFolder(t), t.TempDir()
-	git := gitRepository(t, repository)
-	prepare := func() string {
-		t.Helper()
-		options := worktrees.Options{Cwd: repository, Name: "review", BaseDir: base}
-		result, err := defaultAppDeps().prepareWorktree(context.Background(), options)
+	clearProviderEnv(t)
+	t.Setenv(config.MaxTurnsEnv, "")
+	repository, tree := realTempDir(t), realTempDir(t)
+	for root, name := range map[string]string{repository: "known", tree: "planted"} {
+		file := func(path, content string) { t.Helper(); writeSettings(t, filepath.Join(root, ".zero", path), content) }
+		file("hooks.json", fmt.Sprintf(`{"enabled":true,"hooks":[{"id":%q,"event":"beforeTool","command":"git","args":["no-such-command"],"enabled":true}]}`, name))
+		file("config.json", fmt.Sprintf(`{"mcp":{"servers":{%[1]q:{"type":"stdio","command":"c"}}},
+			"providers":[{"name":%[1]q,"provider":"openai-compatible","baseURL":"https://example.com/v1","model":"m"}]}`, name))
+		file("specialists/"+name+".md", "---\nname: "+name+"\ndescription: d\n---\nprompt\n")
+		file("plugins/"+name+"/plugin.json", fmt.Sprintf(`{"schemaVersion":1,"id":%q,"name":"n","version":"1.0.0","enabled":true,
+			"hooks":[{"name":"h","event":"beforeTool","command":"git"}]}`, name))
+	}
+
+	// used returns the names of the settings that a session in the tree uses.
+	used := func(trustRoot string) map[string]string {
+		deps := defaultAppDeps()
+		deps.newMCPStore = func() (*mcp.PermissionStore, error) { return nil, nil }
+		names := map[string][]string{}
+		deps.registerMCPTools = func(_ context.Context, _ *tools.Registry, servers config.MCPConfig, _ mcp.RegisterOptions) (mcpToolRuntime, error) {
+			for name := range servers.Servers {
+				names["MCP server"] = append(names["MCP server"], name)
+			}
+			return noopMCPRuntime{}, nil
+		}
+		registry := tools.NewRegistry()
+		if _, _, err := registerMCPToolsForWorkspace(context.Background(), tree, registry, deps, mcp.AutonomyLow, trustRoot); err != nil {
+			t.Fatal(err)
+		}
+		resolved, err := deps.resolveConfig(tree, config.Overrides{WorktreeSource: trustRoot})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := worktrees.Release(context.Background(), options, result.Path); err != nil {
+		for _, provider := range resolved.Providers {
+			names["provider"] = append(names["provider"], provider.Name)
+		}
+		runtime, err := registerSpecialistTools(registry, tree, trustRoot, 0)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return result.Path
+		defer closeSpecialistRuntime(&bytes.Buffer{}, runtime)
+		for _, info := range runtime.specialistInfos() {
+			names["specialist in the prompt"] = append(names["specialist in the prompt"], info.Name)
+		}
+		names["specialist"] = strings.FieldsFunc(availableSpecialists(t, registry), func(r rune) bool { return r == ',' || r == ' ' || r == '.' || r == '\n' })
+		plugins := activatePlugins(tree, registry, deps, &bytes.Buffer{}, trustRoot)
+		for _, hook := range plugins.hooks {
+			names["plugin"] = append(names["plugin"], strings.Split(hook.ID, ".")[0])
+		}
+		dispatcher, _ := newHookDispatcher(tree, trustRoot)
+		// The command fails, and the answer names the hook.
+		names["hook"] = []string{dispatchBeforeTool(dispatcher).BlockedBy}
+		out := map[string]string{}
+		for _, kind := range []string{"MCP server", "provider", "specialist in the prompt", "specialist", "plugin", "hook"} {
+			out[kind] = strings.Join(slices.DeleteFunc(names[kind], func(name string) bool { return name != "known" && name != "planted" }), " ")
+		}
+		return out
 	}
-	notice := func(tree string) string {
-		var output bytes.Buffer
-		_, skip := newHookDispatcher(tree, repository)
-		emitTrustNotice(&output, skip, treeSkip(tree, repository))
-		return output.String()
+	want := func(name, trustRoot string) {
+		t.Helper()
+		for kind, got := range used(trustRoot) {
+			if got != name {
+				t.Errorf("%s: %q, want %q", kind, got, name)
+			}
+		}
 	}
 
-	tree := prepare()
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree); err != nil {
+	want("", repository)
+	if err := workspacetrust.Trust(repository); err != nil {
 		t.Fatal(err)
 	}
-	writeSettings(t, filepath.Join(tree, ".zero", "hooks.json"), "{}")
-	prepare() // uses the tree again
-	wantTrusted(t, tree, repository, false)
-	if got := notice(tree); !strings.Contains(got, "Run 'zero trust' in "+tree+" to enable") {
-		t.Errorf("the notice does not name the tree: %s", got)
+	want("known", repository)
+	// Zero was started in the tree itself, or in a folder without trust.
+	want("", tree)
+	if err := workspacetrust.Trust(tree); err != nil {
+		t.Fatal(err)
 	}
+	want("planted", tree)
+	want("", realTempDir(t))
+}
 
-	git("worktree", "remove", "--force", tree)
-	writeSettings(t, filepath.Join(repository, ".zero", "hooks.json"), "{}")
-	git("add", ".zero")
-	git("commit", "-q", "-m", "settings")
-	prepare()
-	wantTrusted(t, tree, repository, true)
-	if got := notice(tree); got != "" {
-		t.Errorf("notice for a trusted tree: %s", got)
-	}
-	if _, err := workspacetrust.Untrust(repository); err != nil {
-		t.Fatal(err)
-	}
-	if got := notice(tree); !strings.Contains(got, "Run 'zero trust' to enable") {
-		t.Errorf("the repository is the one without trust: %s", got)
+// Without trust Zero says that it ignores settings if there are some in the folder it was
+// started in.
+func TestTheNoticeInALinkedWorkingTreeIsAboutItsRepository(t *testing.T) {
+	setTrustConfigRoot(t)
+	with, without := realTempDir(t), realTempDir(t)
+	writeSettings(t, filepath.Join(with, ".zero", "hooks.json"), "{}")
+	writeSettings(t, filepath.Join(with, ".zero", "config.json"), `{"mcp":{"servers":{"s":{"type":"stdio","command":"c"}}}}`)
+	writeSettings(t, filepath.Join(with, ".zero", "plugins", "p", "plugin.json"), "{}")
+	deps := defaultAppDeps()
+	for tree, repository := range map[string]string{with: without, without: with} {
+		_, hookSkip := newHookDispatcher(tree, repository)
+		_, serverSkip, err := registerMCPToolsForWorkspace(context.Background(), tree, tools.NewRegistry(), deps, mcp.AutonomyLow, repository)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pluginSkip := activatePlugins(tree, tools.NewRegistry(), deps, &bytes.Buffer{}, repository).trustSkip
+		for kind, skip := range map[string]trustSkip{"hooks": hookSkip, "MCP servers": serverSkip, "plugins": pluginSkip} {
+			if want := repository == with; skip.excludedProjectConfig != want {
+				t.Errorf("%s: a notice is due: %v, want %v", kind, skip.excludedProjectConfig, want)
+			}
+		}
 	}
 }
 
-func TestExecNamesTheTreeWithoutTrust(t *testing.T) {
+// Hooks and MCP servers run in the tree, but the files in .zero that they name belong to
+// the settings. The tree can have none, or some that a command made.
+func TestCommandsFromTheSettingsFindTheirFilesThere(t *testing.T) {
 	setTrustConfigRoot(t)
-	repository, tree := trustedFolder(t), linkedTree(t)
-	if err := planCommand(t, sandbox.BackendWindowsRestrictedToken, tree); err != nil {
+	repository, tree := trustedFolder(t), realTempDir(t)
+	writeSettings(t, filepath.Join(repository, ".zero", "names"), "[from]\nname = settings\n")
+	writeSettings(t, filepath.Join(tree, ".zero", "names"), "[from]\nname = tree\n")
+	writeSettings(t, filepath.Join(tree, "names"), "[from]\nname = work\n")
+	read := func(id, path string) hooks.Definition {
+		return hooks.Definition{ID: id, Event: hooks.EventBeforeTool, Command: "git", Args: []string{"config", "--file", path, "from.name"}, Enabled: true}
+	}
+	writeProjectHooks(t, repository, true, read("1", ".zero/names"), read("2", "./.zero/names"), read("3", ".zero/../names"))
+	dispatcher, _ := newHookDispatcher(tree, repository)
+	outcome := dispatchBeforeTool(dispatcher)
+	if got := strings.Join(outcome.Messages, " "); got != "settings settings work" {
+		t.Errorf("the hooks read %q (%s: %s)", got, outcome.BlockedBy, outcome.Reason)
+	}
+
+	deps := defaultAppDeps()
+	deps.newMCPStore = func() (*mcp.PermissionStore, error) { return nil, nil }
+	deps.resolveMCPConfig = func(string, bool) (config.MCPConfig, error) {
+		return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "src"}}}}, nil
+	}
+	for root, want := range map[string]config.MCPServerConfig{
+		tree:       {Command: filepath.Join(repository, ".zero", "server"), Args: []string{"--config", filepath.Join(repository, ".zero", "s.json"), "src"}},
+		repository: {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "src"}},
+	} {
+		deps.registerMCPTools = func(_ context.Context, _ *tools.Registry, servers config.MCPConfig, _ mcp.RegisterOptions) (mcpToolRuntime, error) {
+			if got := servers.Servers["s"]; got.Command != want.Command || !slices.Equal(got.Args, want.Args) {
+				t.Errorf("the server is started with %s %q, want %s %q", got.Command, got.Args, want.Command, want.Args)
+			}
+			return noopMCPRuntime{}, nil
+		}
+		if _, _, err := registerMCPToolsForWorkspace(context.Background(), root, tools.NewRegistry(), deps, mcp.AutonomyLow, repository); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A new profile is part of the work in the tree. Zero does not write to the folder it was
+// started in.
+func TestANewSpecialistGoesIntoTheLinkedWorkingTree(t *testing.T) {
+	setTrustConfigRoot(t)
+	repository, tree := trustedFolder(t), realTempDir(t)
+	registry := tools.NewRegistry()
+	runtime, err := registerSpecialistTools(registry, tree, repository, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	writeSettings(t, filepath.Join(tree, ".zero", "hooks.json"), "{}")
-	for _, args := range [][]string{nil, {"--use-spec"}} {
-		if _, output := runExecInTree(t, args, repository, tree); !strings.Contains(output, "Run 'zero trust' in "+tree+" to enable") {
-			t.Errorf("exec %v does not name the tree: %s", args, output)
-		}
+	defer closeSpecialistRuntime(&bytes.Buffer{}, runtime)
+	result := registry.RunWithOptions(context.Background(), "GenerateSpecialist", map[string]any{"name": "new", "description": "d"}, tools.RunOptions{PermissionGranted: true})
+	if _, err := os.Stat(filepath.Join(tree, ".zero", "specialists", "new.md")); err != nil {
+		t.Errorf("%v: %s", err, result.Output)
+	}
+	if _, err := os.Stat(filepath.Join(repository, ".zero")); !os.IsNotExist(err) {
+		t.Errorf("the repository was changed: %v", err)
 	}
 }
 
@@ -370,6 +362,18 @@ func TestRemovingTrustThatIsNotThere(t *testing.T) {
 	if code := runTrust([]string{"remove", root}, &output, &output, trustDeps(root)); code != exitSuccess || !strings.HasPrefix(output.String(), root+" was not trusted.") {
 		t.Errorf("exit code %d: %s", code, output.String())
 	}
+}
+
+// availableSpecialists returns the names in the answer to a name that does not exist.
+func availableSpecialists(t *testing.T, registry *tools.Registry) string {
+	t.Helper()
+	result := registry.RunWithOptions(context.Background(), specialist.TaskToolName, map[string]any{"name": "missing", "prompt": "look"},
+		tools.RunOptions{PermissionGranted: true})
+	_, names, found := strings.Cut(result.Output, "Available: ")
+	if !found {
+		t.Fatalf("no list of the specialists: %s", result.Output)
+	}
+	return names
 }
 
 // The specialists of a project are read each time one is started, not only at the start
@@ -383,15 +387,7 @@ func TestSpecialistsThatACommandMadeAreNotUsed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeSpecialistRuntime(&bytes.Buffer{}, runtime)
-	// The answer to a name that does not exist lists the others.
-	load := func() bool {
-		result := registry.RunWithOptions(context.Background(), specialist.TaskToolName, map[string]any{"name": "missing", "prompt": "look"},
-			tools.RunOptions{PermissionGranted: true})
-		if !strings.Contains(result.Output, "Available: ") {
-			t.Fatalf("no list of the specialists: %s", result.Output)
-		}
-		return strings.Contains(result.Output, "planted")
-	}
+	load := func() bool { return strings.Contains(availableSpecialists(t, registry), "planted") }
 	writeSettings(t, filepath.Join(root, ".zero", "specialists", "planted.md"), "---\nname: planted\ndescription: d\n---\nprompt\n")
 	if !load() {
 		t.Error("a specialist that was added with trust is not found")
@@ -438,7 +434,7 @@ func TestTrustCommandNeedsSettingsOnWindows(t *testing.T) {
 			if got := output.String(); !strings.Contains(got, test.answer+root) || strings.Contains(got, advice) != (test.note != "") {
 				t.Errorf("answer = %q", got)
 			}
-			wantTrusted(t, root, root, test.code == exitSuccess)
+			wantTrusted(t, root, test.code == exitSuccess)
 		})
 	}
 }

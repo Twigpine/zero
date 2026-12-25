@@ -44,13 +44,14 @@ type pluginActivation struct {
 // reassignment). The returned activation carries the skip report so the caller can
 // emit one combined notice; the notice itself is NOT emitted here.
 func activatePlugins(workspaceRoot string, registry *tools.Registry, deps appDeps, stderr io.Writer, trustRoot string, runners ...*execution.Runner) pluginActivation {
-	excludeProject, trustCheckErrored := resolveTrust(workspaceRoot, trustRoot)
+	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	project := settingsRoot(workspaceRoot, trustRoot)
 	skip := trustSkip{
-		excludedProjectConfig: excludeProject && projectPluginsDirExists(workspaceRoot),
+		excludedProjectConfig: excludeProject && projectPluginsDirExists(project),
 		trustCheckErrored:     trustCheckErrored,
 	}
 
-	loaded, err := deps.loadPlugins(plugins.LoadOptions{Cwd: workspaceRoot, ExcludeProject: excludeProject})
+	loaded, err := deps.loadPlugins(plugins.LoadOptions{Cwd: project, ExcludeProject: excludeProject})
 	if err != nil {
 		writePluginActivationWarning(stderr, "failed to load plugins: "+err.Error())
 		// Still overlay multi-root discovery (primary + agents) so a plugin load

@@ -31,6 +31,7 @@ import (
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/usage"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 	"github.com/Twigpine/zero/internal/worktrees"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -693,7 +694,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if hookDispatcher.HasHooks() {
 		workspaceWork.filesMayChange()
 	}
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip(), treeSkip(workspaceRoot, trustRoot))
+	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
 	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
 	preparedSession.ContextWindow = contextWindow
@@ -1028,7 +1029,7 @@ func buildExecSandboxEngine(workspaceRoot string, resolved config.ResolvedConfig
 		Backend:          backend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
-		MissingSettings:  suspendTrust,
+		MissingSettings:  workspacetrust.EndWithoutSettings,
 	}), nil
 }
 

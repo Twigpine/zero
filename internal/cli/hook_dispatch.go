@@ -1,17 +1,16 @@
 package cli
 
 import (
-	"context"
-	"errors"
+	"cmp"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/workspacetrust"
-	"github.com/Twigpine/zero/internal/worktrees"
 )
 
 // trustSkip reports whether a runtime chokepoint dropped the project layer because
@@ -27,21 +26,10 @@ type trustSkip struct {
 	// read error rather than a clean untrusted verdict, so the caller can name
 	// the error in its notice.
 	trustCheckErrored bool
-	// folder is where the user has to run zero trust, if that is not the current one.
-	folder string
-}
-
-// treeSkip names a linked working tree for the notice if the tree is not trusted although
-// its repository is.
-func treeSkip(workspaceRoot, trustRoot string) trustSkip {
-	if trusted, err := workspacetrust.IsTrusted(trustRoot, trustRoot); err == nil && trusted && otherFolder(workspaceRoot, trustRoot) {
-		return trustSkip{folder: workspaceRoot}
-	}
-	return trustSkip{}
 }
 
 // resolveTrust computes the fail-closed trust verdict for a chokepoint. It treats
-// any error OR an empty root as untrusted, so a forgotten or future call site
+// any error OR an empty trustRoot as untrusted, so a forgotten or future call site
 // cannot fail open. It returns whether the project layer should be excluded and
 // whether the decision was driven by a store-read error.
 //
@@ -51,51 +39,38 @@ func treeSkip(workspaceRoot, trustRoot string) trustSkip {
 // Do NOT hoist it to the callers behind an excludeProject bool whose zero value
 // includes the project layer, that reintroduces a fail-open default. The extra
 // store read per session is negligible.
-func resolveTrust(workspaceRoot, trustRoot string) (excludeProject bool, trustCheckErrored bool) {
+func resolveTrust(trustRoot string) (excludeProject bool, trustCheckErrored bool) {
 	if trustRoot == "" {
 		return true, false
 	}
-	trusted, err := workspacetrust.IsTrusted(trustRoot, workspaceRoot)
+	trusted, err := workspacetrust.IsTrusted(trustRoot)
 	if err != nil {
 		return true, true
 	}
 	return !trusted, false
 }
 
-// suspendTrust is called before a command that could make the missing .zero in the roots.
-// The settings in there would have the trust that the user gave to the project before.
-func suspendTrust(roots []string) error {
-	for _, root := range roots {
-		if err := workspacetrust.Suspend(root); err != nil {
-			return fmt.Errorf("end the trust in %s, which has no .zero: %w", root, err)
+// settingsRoot returns the folder whose .zero a session uses. It is the one that Zero was
+// started in, because that is the one the user has trusted. The .zero in a linked working
+// tree is from a commit, and commands in the tree or in another session can have changed it.
+func settingsRoot(workspaceRoot, trustRoot string) string {
+	return cmp.Or(trustRoot, workspaceRoot)
+}
+
+// commandFromSettings returns a command from the settings in project as it has to run in
+// workspaceRoot. What it names in .zero belongs to the settings as well. In a linked working
+// tree that can be missing, or be something else.
+func commandFromSettings(project, workspaceRoot, command string, args []string) (string, []string) {
+	if project == workspaceRoot {
+		return command, args
+	}
+	words := append([]string{command}, args...)
+	for i, word := range words {
+		if path := filepath.Clean(word); strings.HasPrefix(path, ".zero"+string(filepath.Separator)) {
+			words[i] = filepath.Join(project, path)
 		}
 	}
-	return nil
-}
-
-// prepareWorktree prepares a linked working tree. A new one can be in the same place as an
-// earlier one in which the trust has ended. It gets the trust back before it is there, so
-// that a command in it, which can start at any time, ends the trust again.
-func prepareWorktree(ctx context.Context, options worktrees.Options) (worktrees.Result, error) {
-	var undo func() error
-	options.BeforeCreate = func(path string) {
-		// If this fails, the tree stays without trust and the notice says so.
-		undo, _ = workspacetrust.Renew(path)
-	}
-	result, err := worktrees.Prepare(ctx, options)
-	if err != nil && undo != nil {
-		// The earlier tree can be back in its place.
-		err = errors.Join(err, undo())
-	}
-	return result, err
-}
-
-// otherFolder reports whether two paths, which can be spelled differently, are known to
-// be different folders.
-func otherFolder(a, b string) bool {
-	infoA, errA := os.Stat(a)
-	infoB, errB := os.Stat(b)
-	return errA == nil && errB == nil && !os.SameFile(infoA, infoB)
+	return words[0], words[1:]
 }
 
 // newHookDispatcher builds the per-session hooks dispatcher for a workspace,
@@ -124,13 +99,14 @@ func newHookDispatcher(workspaceRoot string, trustRoot string, runners ...*execu
 // returned trustSkip lets the caller emit one combined notice; the notice itself
 // is NOT emitted here.
 func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, trustRoot string, runners ...*execution.Runner) (*hooks.Dispatcher, trustSkip) {
-	excludeProject, trustCheckErrored := resolveTrust(workspaceRoot, trustRoot)
+	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	project := settingsRoot(workspaceRoot, trustRoot)
 	skip := trustSkip{
-		excludedProjectConfig: excludeProject && projectHooksFileExists(workspaceRoot),
+		excludedProjectConfig: excludeProject && projectHooksFileExists(project),
 		trustCheckErrored:     trustCheckErrored,
 	}
 
-	loaded, err := hooks.LoadConfig(hooks.LoadOptions{Cwd: workspaceRoot, ExcludeProject: excludeProject})
+	loaded, err := hooks.LoadConfig(hooks.LoadOptions{Cwd: project, ExcludeProject: excludeProject})
 	if err != nil {
 		return nil, skip
 	}
@@ -139,6 +115,10 @@ func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, 
 		audit = store
 	}
 	config := loaded.Config
+	for i := range config.Hooks {
+		hook := &config.Hooks[i]
+		hook.Command, hook.Args = commandFromSettings(project, workspaceRoot, hook.Command, hook.Args)
+	}
 	if len(extra) > 0 {
 		// Plugin hooks only run when hooks are enabled overall; an explicit
 		// `enabled:false` in hooks.json still disables the whole hook surface.
@@ -192,11 +172,7 @@ func emitTrustNotice(stderr io.Writer, skips ...trustSkip) {
 	}
 	excluded := false
 	storeErrored := false
-	where := ""
 	for _, skip := range skips {
-		if skip.folder != "" {
-			where = " in " + skip.folder
-		}
 		excluded = excluded || skip.excludedProjectConfig
 		storeErrored = storeErrored || skip.trustCheckErrored
 	}
@@ -207,5 +183,5 @@ func emitTrustNotice(stderr io.Writer, skips ...trustSkip) {
 		_, _ = fmt.Fprintln(stderr, "zero: the workspace-trust store could not be read; ignoring project hooks/plugins/MCP servers/specialists (fail-closed). Run 'zero trust' to enable.")
 		return
 	}
-	_, _ = fmt.Fprintf(stderr, "zero: ignoring project hooks/plugins/MCP servers/specialists in an untrusted workspace. Run 'zero trust'%s to enable.\n", where)
+	_, _ = fmt.Fprintln(stderr, "zero: ignoring project hooks/plugins/MCP servers/specialists in an untrusted workspace. Run 'zero trust' to enable.")
 }

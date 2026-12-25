@@ -42,14 +42,19 @@ func registerMCPToolsForWorkspace(ctx context.Context, workspaceRoot string, reg
 }
 
 func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot string, registry *tools.Registry, deps appDeps, autonomy mcp.PermissionAutonomy, trustRoot string, options mcp.RegisterOptions) (mcpToolRuntime, trustSkip, error) {
-	excludeProject, trustCheckErrored := resolveTrust(workspaceRoot, trustRoot)
+	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	project := settingsRoot(workspaceRoot, trustRoot)
 	skip := trustSkip{
-		excludedProjectConfig: excludeProject && projectMCPConfigExists(workspaceRoot),
+		excludedProjectConfig: excludeProject && projectMCPConfigExists(project),
 		trustCheckErrored:     trustCheckErrored,
 	}
-	cfg, err := deps.resolveMCPConfig(workspaceRoot, excludeProject)
+	cfg, err := deps.resolveMCPConfig(project, excludeProject)
 	if err != nil {
 		return nil, skip, err
+	}
+	for name, server := range cfg.Servers {
+		server.Command, server.Args = commandFromSettings(project, workspaceRoot, server.Command, server.Args)
+		cfg.Servers[name] = server
 	}
 	if len(cfg.Servers) == 0 {
 		return noopMCPRuntime{}, skip, nil

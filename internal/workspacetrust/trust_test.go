@@ -6,8 +6,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // setUserConfigRoot redirects config.UserConfigDir() (via os.UserConfigDir) to a
@@ -33,7 +35,7 @@ func TestIsTrustedFreshStore(t *testing.T) {
 	setUserConfigRoot(t)
 	dir := t.TempDir()
 
-	trusted, err := IsTrusted(dir, dir)
+	trusted, err := IsTrusted(dir)
 	if err != nil {
 		t.Fatalf("IsTrusted() error = %v, want nil", err)
 	}
@@ -58,7 +60,7 @@ func TestTrustThenIsTrusted(t *testing.T) {
 		t.Fatalf("Trust() error = %v", err)
 	}
 
-	trusted, err := IsTrusted(dir, dir)
+	trusted, err := IsTrusted(dir)
 	if err != nil {
 		t.Fatalf("IsTrusted() error = %v", err)
 	}
@@ -87,7 +89,7 @@ func TestIsTrustedExactMatchNoInheritance(t *testing.T) {
 	other := t.TempDir()
 
 	for _, path := range []string{vendorEvil, src, other} {
-		trusted, err := IsTrusted(path, path)
+		trusted, err := IsTrusted(path)
 		if err != nil {
 			t.Fatalf("IsTrusted(%q) error = %v", path, err)
 		}
@@ -128,7 +130,7 @@ func TestUntrust(t *testing.T) {
 		t.Fatalf("Untrust() = %v, %v, want true", removed, err)
 	}
 
-	trusted, err := IsTrusted(dir, dir)
+	trusted, err := IsTrusted(dir)
 	if err != nil {
 		t.Fatalf("IsTrusted() error = %v", err)
 	}
@@ -166,7 +168,7 @@ func TestNormalizationTrailingDot(t *testing.T) {
 
 	// Query with a non-canonical trailing "/." that resolves to the same target.
 	query := filepath.Join(dir, ".")
-	trusted, err := IsTrusted(query, query)
+	trusted, err := IsTrusted(query)
 	if err != nil {
 		t.Fatalf("IsTrusted(%q) error = %v", query, err)
 	}
@@ -188,7 +190,7 @@ func TestNormalizationSymlinkAlias(t *testing.T) {
 		t.Skipf("os.Symlink unsupported on this platform: %v", err)
 	}
 
-	trusted, err := IsTrusted(link, link)
+	trusted, err := IsTrusted(link)
 	if err != nil {
 		t.Fatalf("IsTrusted(%q) error = %v", link, err)
 	}
@@ -200,12 +202,12 @@ func TestNormalizationSymlinkAlias(t *testing.T) {
 func TestIsTrustedEmptyRoot(t *testing.T) {
 	setUserConfigRoot(t)
 
-	trusted, err := IsTrusted("", "")
+	trusted, err := IsTrusted("")
 	if err != nil {
-		t.Fatalf("IsTrusted(\"\", \"\") error = %v, want nil", err)
+		t.Fatalf("IsTrusted(\"\") error = %v, want nil", err)
 	}
 	if trusted {
-		t.Fatalf("IsTrusted(\"\", \"\") = true, want false")
+		t.Fatalf("IsTrusted(\"\") = true, want false")
 	}
 }
 
@@ -222,7 +224,7 @@ func TestIsTrustedFailClosedOnReadError(t *testing.T) {
 		t.Fatalf("mkdir store path as directory: %v", err)
 	}
 
-	trusted, err := IsTrusted(dir, dir)
+	trusted, err := IsTrusted(dir)
 	if err == nil {
 		t.Fatalf("IsTrusted() error = nil, want non-nil for an unreadable store")
 	}
@@ -289,7 +291,7 @@ func TestIsTrustedSymlinkRetargetNotTrusted(t *testing.T) {
 	if err := Trust(real); err != nil {
 		t.Fatalf("Trust(real): %v", err)
 	}
-	if ok, err := IsTrusted(real, real); err != nil || !ok {
+	if ok, err := IsTrusted(real); err != nil || !ok {
 		t.Fatalf("real dir should be trusted before retarget: ok=%v err=%v", ok, err)
 	}
 
@@ -301,7 +303,7 @@ func TestIsTrustedSymlinkRetargetNotTrusted(t *testing.T) {
 		t.Skipf("symlink unsupported on this platform: %v", err)
 	}
 
-	ok, err := IsTrusted(real, real)
+	ok, err := IsTrusted(real)
 	if err != nil {
 		t.Fatalf("IsTrusted after retarget: %v", err)
 	}
@@ -310,108 +312,88 @@ func TestIsTrustedSymlinkRetargetNotTrusted(t *testing.T) {
 	}
 }
 
-func wantTrust(t *testing.T, workspaceRoot, settingsRoot string, want bool) {
+func wantTrust(t *testing.T, workspaceRoot string, want bool) {
 	t.Helper()
-	if got, err := IsTrusted(workspaceRoot, settingsRoot); err != nil || got != want {
-		t.Errorf("IsTrusted(%q, %q) = %v, %v, want %v", filepath.Base(workspaceRoot), filepath.Base(settingsRoot), got, err, want)
+	if got, err := IsTrusted(workspaceRoot); err != nil || got != want {
+		t.Errorf("IsTrusted(%q) = %v, %v, want %v", filepath.Base(workspaceRoot), got, err, want)
 	}
 }
 
-func TestSuspend(t *testing.T) {
+// end is what happens before a command that can write in the roots.
+func end(t *testing.T, roots ...string) {
+	t.Helper()
+	if err := EndWithoutSettings(roots); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEndWithoutSettings(t *testing.T) {
 	setUserConfigRoot(t)
 	parent := t.TempDir()
-	repository, tree, other := filepath.Join(parent, "repository"), filepath.Join(parent, "tree"), filepath.Join(parent, "other")
-	for _, dir := range []string{repository, tree, other} {
-		if err := os.Mkdir(dir, 0o755); err != nil {
+	in := func(names ...string) string { return filepath.Join(append([]string{parent}, names...)...) }
+	for _, dir := range []string{in("work", "nested"), in("work", "kept", ".zero"), in("work", "gone"), in("work", "..name"), in("work-2")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	must(os.WriteFile(filepath.Join(tree, ".git"), []byte("gitdir: repository\n"), 0o644))
-	must(os.Mkdir(filepath.Join(repository, ".git"), 0o755))
 
 	// Nothing to end. Nothing is written then, and no command waits for the lock.
-	must(Suspend(other))
-	must(Suspend(repository))
-	path, err := storeFilePath()
-	must(err)
-	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+	end(t, in("work"))
+	if _, err := os.Stat(filepath.Dir(storePath(t))); !os.IsNotExist(err) {
 		t.Errorf("the folder of the store was made: %v", err)
 	}
 
-	// A linked working tree has the trust of its repository, which keeps it.
-	must(Trust(repository))
-	wantTrust(t, repository, tree, true)
-	must(Suspend(tree))
-	wantTrust(t, repository, tree, false)
-	wantTrust(t, repository, repository, true)
-
-	// It stays so when the tree is away while the trust in another folder ends.
-	must(Trust(other))
-	must(os.Rename(tree, tree+"-away"))
-	must(Suspend(other))
-	must(os.Rename(tree+"-away", tree))
-	wantTrust(t, repository, tree, false)
-
-	// It ends for good, also after a new trust in the repository.
-	_, err = Untrust(repository)
-	must(err)
-	must(Trust(repository))
-	wantTrust(t, repository, tree, false)
-	// Zero makes the tree again, but cannot do it the first time.
-	must(os.Rename(tree, tree+"-away"))
-	undo, err := Renew(tree)
-	must(err)
-	must(undo())
-	must(os.Rename(tree+"-away", tree))
-	wantTrust(t, repository, tree, false)
-	must(os.Rename(tree, tree+"-away"))
-	_, err = Renew(tree)
-	must(err)
-	must(os.Rename(tree+"-away", tree))
-	wantTrust(t, repository, tree, true)
-	if undo, err := Renew(tree); undo != nil || err != nil {
-		t.Errorf("Renew has something to undo for a tree that is not suspended: %v", err)
+	trusted := map[string]bool{
+		in("work"):           false,
+		in("work", "nested"): false,
+		in("work", "..name"): false,
+		in("work", "gone"):   false, // a command can make it again
+		in("work", "kept"):   true,
+		in("work-2"):         true,
+		parent:               true, // the command cannot write there
 	}
-	must(Suspend(tree))
-	must(Trust(tree))
-	wantTrust(t, tree, tree, true)
-	wantTrust(t, repository, tree, true)
-
-	must(Suspend(repository))
-	wantTrust(t, repository, repository, false)
-	if list, err := List(); err != nil || len(list) != 1 {
-		t.Errorf("List() = %q, %v, want only the tree", list, err)
+	for root := range trusted {
+		if err := Trust(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(in("work", "gone")); err != nil {
+		t.Fatal(err)
+	}
+	// The sandbox has its own spelling of the path.
+	end(t, in("other"), parent+string(filepath.Separator)+"."+string(filepath.Separator)+"work")
+	for root, want := range trusted {
+		wantTrust(t, root, want)
 	}
 
-	must(os.Remove(path))
-	must(os.Mkdir(path, 0o700))
-	if err := Suspend(tree); err == nil {
-		t.Error("Suspend reports no error for a store that cannot be read")
+	// The user looks at the new settings and trusts them.
+	if err := errors.Join(os.Mkdir(in("work", ".zero"), 0o755), Trust(in("work"))); err != nil {
+		t.Fatal(err)
 	}
+	end(t, in("work"))
+	wantTrust(t, in("work"), true)
 }
 
-// The user can trust the repository after a command has made settings in one of its trees.
-func TestSuspendCountsForALaterTrust(t *testing.T) {
-	for name, prepare := range map[string]func(tree string) error{
-		"linked tree": func(tree string) error { return os.WriteFile(filepath.Join(tree, ".git"), nil, 0o644) },
-		"not there":   os.Remove,
-	} {
-		t.Run(name, func(t *testing.T) {
-			setUserConfigRoot(t)
-			repository, tree := t.TempDir(), t.TempDir()
-			if err := errors.Join(prepare(tree), Suspend(tree), Trust(repository)); err != nil {
-				t.Fatal(err)
-			}
-			wantTrust(t, repository, tree, false)
-			wantTrust(t, repository, repository, true)
-		})
+// The command does not run if Zero cannot tell whether the trust ended.
+func TestEndWithoutSettingsReportsErrors(t *testing.T) {
+	setUserConfigRoot(t)
+	root := t.TempDir()
+	stored, err := normalize(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No system takes such a name.
+	if err := saveStore(store{Trusted: []string{filepath.Join(stored, "a\x00b")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EndWithoutSettings([]string{root}); err == nil {
+		t.Error("no error for a folder that cannot be looked at")
+	}
+	if err := errors.Join(os.Remove(storePath(t)), os.Mkdir(storePath(t), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if err := EndWithoutSettings([]string{root}); err == nil || !strings.Contains(err.Error(), "end the trust in projects without .zero") {
+		t.Errorf("error for a store that cannot be read = %v", err)
 	}
 }
 
@@ -427,7 +409,7 @@ func TestDamagedStoreIsSetAside(t *testing.T) {
 			}
 			root := t.TempDir()
 			for _, change := range []func() error{
-				func() error { return Suspend(root) },
+				func() error { return EndWithoutSettings([]string{root}) },
 				func() error { return Trust(root) },
 			} {
 				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -436,7 +418,7 @@ func TestDamagedStoreIsSetAside(t *testing.T) {
 				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if trusted, err := IsTrusted(root, root); err == nil || trusted {
+				if trusted, err := IsTrusted(root); err == nil || trusted {
 					t.Errorf("IsTrusted() = %v, %v, want an error", trusted, err)
 				}
 				if err := change(); err != nil {
@@ -445,11 +427,11 @@ func TestDamagedStoreIsSetAside(t *testing.T) {
 				if got, err := os.ReadFile(path + ".damaged"); err != nil || string(got) != content {
 					t.Errorf("the damaged store is now %q, %v", got, err)
 				}
-				if s, err := loadStore(); err != nil || len(s.Suspended) != 0 {
-					t.Errorf("store = %+v, %v", s, err)
+				if _, err := loadStore(); err != nil {
+					t.Error(err)
 				}
 			}
-			wantTrust(t, root, root, true)
+			wantTrust(t, root, true)
 		})
 	}
 }
@@ -477,34 +459,31 @@ func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
 		if err := Trust(link); err != nil {
 			t.Fatal(err)
 		}
-		wantTrust(t, link, link, true)
-		wantTrust(t, folder, folder, true)
-		if err := Suspend(used); err != nil {
-			t.Fatal(err)
-		}
-		wantTrust(t, link, link, false)
-		wantTrust(t, folder, folder, false)
+		wantTrust(t, link, true)
+		wantTrust(t, folder, true)
+		end(t, used)
+		wantTrust(t, link, false)
+		wantTrust(t, folder, false)
+	}
+	// The user can still remove a project whose folder is gone.
+	gone := filepath.Join(link, "gone")
+	if err := errors.Join(os.Mkdir(gone, 0o755), Trust(gone), os.Remove(gone)); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Untrust(gone); err != nil || !removed {
+		t.Error("removed a project that is gone: ", removed, err)
 	}
 	if err := Trust(link); err != nil {
 		t.Fatal(err)
 	}
-	// Zero can name the folder of its linked working trees by the link.
-	for _, names := range [][2]string{{folder, link}, {link, folder}} {
-		if err := Suspend(filepath.Join(names[0], "tree")); err != nil {
-			t.Fatal(err)
-		}
-		if undo, err := Renew(filepath.Join(names[1], "tree")); err != nil || undo == nil {
-			t.Errorf("the linked working tree was not renewed: %v", err)
-		}
-	}
 	lead(other)
-	wantTrust(t, link, link, false)
+	wantTrust(t, link, false)
 
 	// An entry of an older version does not count, and can be removed.
 	if err := saveStore(store{Trusted: []string{link}}); err != nil {
 		t.Fatal(err)
 	}
-	wantTrust(t, link, link, false)
+	wantTrust(t, link, false)
 	if removed, err := Untrust(link); err != nil || !removed {
 		t.Fatal(removed, err)
 	}
@@ -514,7 +493,7 @@ func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
 }
 
 // Each session changes the store by itself, and none may undo what another one did.
-func TestSuspendInManySessionsAtOnce(t *testing.T) {
+func TestTrustEndsInManySessionsAtOnce(t *testing.T) {
 	setUserConfigRoot(t)
 	roots := make([]string, 8)
 	for i := range roots {
@@ -523,7 +502,8 @@ func TestSuspendInManySessionsAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Every command in another project reads the store meanwhile.
+	// Every command in another project reads the store meanwhile. Windows cannot replace a
+	// file that is open, so there has to be some time between the commands.
 	other, done := t.TempDir(), make(chan struct{})
 	var readers sync.WaitGroup
 	for range 3 {
@@ -534,19 +514,20 @@ func TestSuspendInManySessionsAtOnce(t *testing.T) {
 					return
 				default:
 				}
-				if err := Suspend(other); err != nil {
+				if err := EndWithoutSettings([]string{other}); err != nil {
 					t.Error("in another project: ", err)
 					return
 				}
+				time.Sleep(time.Millisecond)
 			}
 		})
 	}
 	errs := make(chan error, len(roots))
 	for _, root := range roots {
 		go func() {
-			err := Suspend(root)
+			err := EndWithoutSettings([]string{root})
 			for range 4 {
-				err = errors.Join(err, Trust(root), Suspend(root))
+				err = errors.Join(err, Trust(root), EndWithoutSettings([]string{root}))
 			}
 			errs <- err
 		}()
@@ -559,6 +540,6 @@ func TestSuspendInManySessionsAtOnce(t *testing.T) {
 	close(done)
 	readers.Wait()
 	for _, root := range roots {
-		wantTrust(t, root, root, false)
+		wantTrust(t, root, false)
 	}
 }

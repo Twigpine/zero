@@ -117,7 +117,7 @@ func runExecSpecDraft(run execSpecDraftRun) int {
 	// repo trusted. Emit at most one notice when project hooks or the project MCP
 	// layer (registered earlier in runExec, carried in run.mcpSkip) were dropped.
 	hookDispatcher, hookSkip := newHookDispatcher(run.workspaceRoot, run.trustRoot, execution.NewRunner(run.sandboxEngine))
-	emitTrustNotice(run.stderr, hookSkip, run.mcpSkip, treeSkip(run.workspaceRoot, run.trustRoot))
+	emitTrustNotice(run.stderr, hookSkip, run.mcpSkip)
 	result, err := agent.Run(runCtx, run.prompt, run.provider, agent.Options{
 		MaxTurns:      run.resolved.MaxTurns,
 		ContextWindow: resolveAgentContextWindow(runCtx, run.modelRegistry, run.resolved.Provider),

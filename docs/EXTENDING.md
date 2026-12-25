@@ -400,6 +400,8 @@ Review `.zero/config.json` before running `zero trust` in the workspace. Only a 
 
 Trust is for the settings you have seen. On Windows a sandboxed command can make `.zero` in a project that has none, so there you can only trust a project that has one. The trust ends when Zero runs a command while `.zero` is missing, for example on another branch. Run `zero trust` again when it is back.
 
+A session with `--worktree` uses `.zero` from the folder you started Zero in, not the copy in the new working tree. Hooks and MCP servers still run in the new working tree, but a command or an argument that is a path into `.zero` is taken from the folder you started Zero in.
+
 The sandbox `additionalWriteRoots` key is **ignored in project config** by design — a checked-out repo cannot widen its own sandbox. Set it in the user config or pass `--add-dir` per-invocation.
 
 ## 8. End-to-end example

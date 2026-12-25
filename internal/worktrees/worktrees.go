@@ -41,9 +41,6 @@ type Options struct {
 	// the path to an external owner) leave it zero for a persistent lock
 	// that only an explicit release clears.
 	LeasePID int
-	// BeforeCreate, if set, is called with the path of a new worktree before git makes it.
-	// It is not called for a worktree that is reused.
-	BeforeCreate func(path string)
 }
 
 type Result struct {
@@ -190,9 +187,6 @@ func Prepare(ctx context.Context, options Options) (Result, error) {
 	}
 	if err := os.MkdirAll(repoDir, 0o700); err != nil {
 		return Result{}, fmt.Errorf("create worktree directory: %w", err)
-	}
-	if options.BeforeCreate != nil {
-		options.BeforeCreate(target)
 	}
 	commandResult, err := runGit(ctx, repoRoot, "worktree", "add", "--detach", target, "HEAD")
 	if err != nil {
