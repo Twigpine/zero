@@ -122,12 +122,13 @@ func BuildReport(events []sessions.Event, meta []sessions.Metadata, registry *mo
 			buckets[date] = bucket
 		}
 
-		bucket.Requests++
+		requests := usageRequests(event)
+		bucket.Requests += requests
 		bucket.InputTokens += payload.PromptTokens
 		bucket.OutputTokens += payload.CompletionTokens
 		bucket.TotalTokens += payload.TotalTokens
 
-		report.Total.Requests++
+		report.Total.Requests += requests
 		report.Total.InputTokens += payload.PromptTokens
 		report.Total.OutputTokens += payload.CompletionTokens
 		report.Total.TotalTokens += payload.TotalTokens

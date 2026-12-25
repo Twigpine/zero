@@ -115,7 +115,7 @@ func runUsage(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) i
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
 	since := usageSinceCutoff(options, deps)
-	events := filterEventsSince(set.events, since)
+	events := filterEventsSince(usage.DropCountedRollups(set.events), since)
 
 	// The net-LOC column is best-effort garnish on a token report: outside a
 	// git repository (or on any git failure) it degrades to zero instead of
