@@ -1,11 +1,14 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 )
+
+var errLeadsElsewhere = errors.New("it now leads to another place")
 
 // SessionGrants holds what the user approved "for this session". An engine keeps
 // its own set, which is enough where one engine serves the whole session. A
@@ -31,8 +34,8 @@ func NewSessionGrants() *SessionGrants {
 // grants and shares everything else, its Scope included, with the receiver. The
 // directories approved earlier in the session are added to that Scope. An approved
 // path that a link has since redirected is not what the user approved and is
-// dropped, from the Scope and from the policy alike. Holders of the receiver itself, such as MCP servers and hooks, do not get the approvals of
-// earlier turns.
+// dropped, from the Scope and from the policy alike. Holders of the receiver itself,
+// such as MCP servers and hooks, do not get the approvals of earlier turns.
 func (engine *Engine) WithSessionGrants(grants *SessionGrants) *Engine {
 	if engine == nil || grants == nil {
 		return engine
@@ -93,18 +96,21 @@ func (set *sessionRootSet) restore(scope *Scope) {
 
 // grantSessionPermissions records profile for the session, all of it or nothing.
 // Every path is resolved once, and the Scope, the remembered roots and the policy
-// get that same place.
-func (engine *Engine) grantSessionPermissions(profile RequestPermissionProfile) error {
-	profile, err := withResolvedPaths(profile)
-	if err != nil {
-		return err
+// get that same place. With roots the paths were resolved before the user was asked.
+func (engine *Engine) grantSessionPermissions(profile RequestPermissionProfile, roots bool) error {
+	if !roots {
+		resolved, err := withResolvedPaths(profile)
+		if err != nil {
+			return err
+		}
+		profile = resolved
 	}
 	if engine.scope != nil && profile.FileSystem != nil {
-		read, err := approvedRoots(profile.FileSystem.Read)
+		read, err := approvedRoots(profile.FileSystem.Read, roots)
 		if err != nil {
 			return fmt.Errorf("grant read permission %w", err)
 		}
-		write, err := approvedRoots(profile.FileSystem.Write)
+		write, err := approvedRoots(profile.FileSystem.Write, roots)
 		if err != nil {
 			return fmt.Errorf("grant write permission %w", err)
 		}
@@ -122,16 +128,16 @@ func (engine *Engine) grantSessionPermissions(profile RequestPermissionProfile) 
 
 // approvedRoots returns the directories to open for paths that are already
 // resolved. A directory that leads elsewhere by now is an error.
-func approvedRoots(paths []string) ([]string, error) {
+func approvedRoots(paths []string, areRoots bool) ([]string, error) {
 	roots := make([]string, 0, len(paths))
 	for _, path := range paths {
-		root := permissionRoot(path)
+		root := grantRoot(path, areRoots)
 		resolved, err := normalizeScopeRoot(root)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		if resolved != root {
-			return nil, fmt.Errorf("%s: it now leads to another place", path)
+			return nil, fmt.Errorf("%s: %w", path, errLeadsElsewhere)
 		}
 		roots = append(roots, root)
 	}

@@ -248,7 +248,22 @@ func normalizePermissionPath(path string, basePath string) (string, error) {
 	return filepath.Clean(absolute), nil
 }
 
+// GrantRequestPermissions opens the directory of every path in profile: the path
+// itself when it is a directory, else its parent. Directories that were settled
+// before the user was asked go through GrantPermissionRoots.
 func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, scope PermissionGrantScope) (func(), error) {
+	return engine.grantPermissions(profile, scope, false)
+}
+
+// GrantPermissionRoots grants a profile from RequestPermissionGrantProfile, whose
+// paths are the directories the user was shown. One that was removed or replaced
+// by a link while the prompt was open is an error: opening its parent, or the place
+// the link leads to, is not what was approved.
+func (engine *Engine) GrantPermissionRoots(profile RequestPermissionProfile, scope PermissionGrantScope) (func(), error) {
+	return engine.grantPermissions(profile, scope, true)
+}
+
+func (engine *Engine) grantPermissions(profile RequestPermissionProfile, scope PermissionGrantScope, roots bool) (func(), error) {
 	if engine == nil {
 		return nil, errors.New("sandbox engine is not configured")
 	}
@@ -256,7 +271,7 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 		scope = PermissionGrantScopeTurn
 	}
 	if scope == PermissionGrantScopeSession {
-		if err := engine.grantSessionPermissions(profile); err != nil {
+		if err := engine.grantSessionPermissions(profile, roots); err != nil {
 			return nil, err
 		}
 		return func() {}, nil
@@ -269,10 +284,13 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 	}
 	if engine.scope != nil && profile.FileSystem != nil {
 		for _, path := range profile.FileSystem.Read {
-			root := permissionRoot(path)
-			_, undo, err := engine.scope.AddTemporaryRead(root)
+			root := grantRoot(path, roots)
+			opened, undo, err := engine.scope.AddTemporaryRead(root)
 			if undo != nil {
 				cleanups = append(cleanups, undo)
+			}
+			if err == nil && roots && opened != root {
+				err = errLeadsElsewhere
 			}
 			if err != nil {
 				cleanup()
@@ -280,10 +298,13 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 			}
 		}
 		for _, path := range profile.FileSystem.Write {
-			root := permissionRoot(path)
-			_, undo, err := engine.scope.AddTemporaryWrite(root)
+			root := grantRoot(path, roots)
+			opened, undo, err := engine.scope.AddTemporaryWrite(root)
 			if undo != nil {
 				cleanups = append(cleanups, undo)
+			}
+			if err == nil && roots && opened != root {
+				err = errLeadsElsewhere
 			}
 			if err != nil {
 				cleanup()
@@ -332,6 +353,15 @@ func (engine *Engine) CoversRequestPermissions(profile RequestPermissionProfile)
 		}
 	}
 	return true
+}
+
+// grantRoot is the directory to open for path. With roots the path is already that
+// directory and is not looked at again.
+func grantRoot(path string, roots bool) string {
+	if roots {
+		return filepath.Clean(path)
+	}
+	return permissionRoot(path)
 }
 
 func permissionRoot(path string) string {

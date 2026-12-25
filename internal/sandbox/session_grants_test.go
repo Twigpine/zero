@@ -181,7 +181,26 @@ func TestSessionGrantThroughALinkKeepsThePlaceItLedTo(t *testing.T) {
 			t.Errorf("%s: the approval followed the link", name)
 		}
 	}
-	if _, err := approvedRoots([]string{link}); err == nil {
+	if _, err := approvedRoots([]string{link}, false); err == nil {
 		t.Error("a path that leads elsewhere was taken as resolved")
+	}
+}
+
+// Scope roots are directories, so an approved file opens its folder. That holds for
+// the turn it was approved in, and the next turn must not differ.
+func TestSessionApprovalOfAFileOpensItsFolder(t *testing.T) {
+	workspace, folder := resolvedTempDir(t), resolvedTempDir(t)
+	grants := NewSessionGrants()
+	first := turnEngine(workspace).WithSessionGrants(grants)
+	if _, err := first.GrantRequestPermissions(fileProfile(nil, []string{filepath.Join(folder, "a.txt")}), PermissionGrantScopeSession); err != nil {
+		t.Fatal(err)
+	}
+	for name, engine := range map[string]*Engine{"same turn": first, "next turn": turnEngine(workspace).WithSessionGrants(grants)} {
+		if !engine.CoversRequestPermissions(fileProfile(nil, []string{filepath.Join(folder, "b.txt")})) {
+			t.Errorf("%s: a file next to the approved one is not covered", name)
+		}
+		if engine.CoversRequestPermissions(fileProfile(nil, []string{filepath.Join(filepath.Dir(folder), "c.txt")})) {
+			t.Errorf("%s: the folder above was opened", name)
+		}
 	}
 }

@@ -149,7 +149,8 @@ func TestInlineAdditionalPermissionsGrantAllowsNetworkCommand(t *testing.T) {
 			"network": map[string]any{"enabled": true},
 		},
 	}
-	cleanup, err := grantInlineAdditionalPermissions(args, sandbox.PermissionGrantScopeTurn, Options{
+	profile, ok, err := inlineAdditionalPermissionsProfile(args, workspace)
+	cleanup, err := grantInlineAdditionalPermissions(profile, ok, err, sandbox.PermissionGrantScopeTurn, Options{
 		Sandbox: engine,
 		Cwd:     workspace,
 	})
@@ -271,5 +272,82 @@ func requestPermissionsOnlyProvider(arguments string, finalAnswer string) *mockP
 				{Type: zeroruntime.StreamEventDone},
 			},
 		},
+	}
+}
+
+// The user approves a folder outside the workspace. If that folder is gone or is a
+// link by the time they answer, neither its parent nor the link's target is opened.
+func TestApprovedFolderThatChangedDuringThePromptOpensNothing(t *testing.T) {
+	calls := map[string]struct {
+		tool string
+		args func(folder string) string
+	}{
+		"request_permissions": {tools.RequestPermissionsToolName, func(folder string) string {
+			return `{"reason":"needed","permissions":{"file_system":{"write":[` + folder + `]}}}`
+		}},
+		"command permissions": {"bash", func(folder string) string {
+			return `{"command":"true","sandbox_permissions":"with_additional_permissions","additional_permissions":{"file_system":{"write":[` + folder + `]}}}`
+		}},
+		"folder outside the workspace": {"list_directory", func(folder string) string { return `{"path":` + folder + `}` }},
+	}
+	changes := map[string]func(t *testing.T, folder, elsewhere string){
+		"removed": func(*testing.T, string, string) {},
+		"replaced by a link": func(t *testing.T, folder, elsewhere string) {
+			if err := os.Symlink(elsewhere, folder); err != nil {
+				t.Skipf("symlinks are not available: %v", err)
+			}
+		},
+	}
+	for callName, call := range calls {
+		for changeName, change := range changes {
+			for _, action := range []PermissionDecisionAction{PermissionDecisionAllow, PermissionDecisionAllowForSession} {
+				t.Run(callName+"/"+changeName+"/"+string(action), func(t *testing.T) {
+					workspace, parent, elsewhere := t.TempDir(), tempDirOutsideDefaultTemp(t), tempDirOutsideDefaultTemp(t)
+					folder := filepath.Join(parent, "client")
+					if err := os.Mkdir(folder, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: sandbox.DefaultPolicy()})
+					registry := tools.NewRegistry()
+					registry.Register(tools.NewRequestPermissionsTool())
+					registry.Register(tools.NewScopedBashTool(workspace, engine.Scope()))
+					registry.Register(tools.NewScopedListDirectoryTool(workspace, engine.Scope()))
+					provider := requestPermissionsOnlyProvider("", "done")
+					provider.turns[0][0].ToolName = call.tool
+					provider.turns[0][1].ArgumentsFragment = call.args(quoteJSONString(folder))
+					asked := 0
+
+					_, err := Run(context.Background(), "go", provider, Options{
+						Registry:       registry,
+						PermissionMode: PermissionModeAsk,
+						Cwd:            workspace,
+						Sandbox:        engine,
+						OnPermissionRequest: func(context.Context, PermissionRequest) (PermissionDecision, error) {
+							asked++
+							if err := os.Remove(folder); err != nil {
+								t.Fatal(err)
+							}
+							change(t, folder, elsewhere)
+							return PermissionDecision{Action: action}, nil
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if asked != 1 {
+						t.Fatalf("asked %d times, want 1", asked)
+					}
+					messages := provider.requests[1].Messages
+					if answer := messages[len(messages)-1].Content; !strings.Contains(strings.ToLower(answer), "failed to grant") {
+						t.Errorf("tool result = %q, want a failed grant", answer)
+					}
+					for _, root := range append(engine.Scope().Roots(), engine.Scope().ReadRoots()...) {
+						if root == parent || root == elsewhere {
+							t.Errorf("%s was opened", root)
+						}
+					}
+				})
+			}
+		}
 	}
 }
