@@ -240,7 +240,7 @@ func TestApplyKeepsALinkInPlace(t *testing.T) {
 	link := filepath.Join(root, "link")
 	makeLink(t, link, target)
 	list := func() string {
-		handle, _, err := openWindowsACLObject(link, true)
+		handle, _, err := openWindowsACLObject(link, windows.READ_CONTROL, true)
 		if err != nil {
 			t.Fatal(err)
 		}
