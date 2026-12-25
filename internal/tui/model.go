@@ -2002,9 +2002,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dictation.active() && !wasConfirmingCancel {
 				return m.cancelDictation()
 			}
-			// Subchat view exits on Esc (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			// Subchat view exits on Esc (returns to main chat), a detailed view over it first.
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -2027,8 +2027,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.transcriptDetailed {
-				m.transcriptDetailed = false
-				return m, nil
+				return m.toggleDetailedTranscript(), nil
 			}
 			// Esc on an ask-user prompt: from the "type my own" free-text it steps
 			// back to the selector for that question; otherwise it cancels the
@@ -2405,8 +2404,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case keyIs(msg, tea.KeyUp):
 			// ArrowUp exits subchat view (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -4081,9 +4080,11 @@ func (m model) chatViewportHeight() int {
 
 // resetChatScrollToBottom snaps the viewport to the tail for a real submission
 // and, if a full-file reload is pending, records the same intent so completion
-// cannot restore the reader's pre-submission position.
+// cannot restore the reader's pre-submission position. The answer goes to the
+// main chat, so its saved place behind an open child session is reset as well.
 func (m model) resetChatScrollToBottom() model {
 	m.chatScrollOffset = 0
+	m.subchat.parentPlace = scrollPlace{}
 	if m.fileView.loading {
 		m.fileView.preservedScrollOffset = 0
 	}
@@ -4099,22 +4100,23 @@ func (m model) chatScrollMetrics() (int, int) {
 }
 
 func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
+	_, viewport, ok := m.chatTranscriptLayout()
+	return viewport, ok
+}
+
+// chatTranscriptLayout measures the rows of the view on screen.
+func (m model) chatTranscriptLayout() (transcriptBodyLayout, transcriptViewport, bool) {
 	if !m.altScreen || m.height <= 0 {
-		return transcriptViewport{}, false
+		return transcriptBodyLayout{}, transcriptViewport{}, false
 	}
-	width := m.chatColumnWidth()
+	header, items, width := m.transcriptHitTestSource()
+	footer := m.footerView(width)
 	if m.transcriptDetailed {
-		items := m.transcriptBodyItems(width, "", true)
-		body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-		header := detailedTranscriptHeader(width) + "\n" + zeroTheme.line.Render(strings.Repeat("-", width))
-		footer := m.detailedTranscriptFooter(width)
-		frame := m.scrollableTranscriptFrame(header, footer)
-		return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+		footer = m.detailedTranscriptFooter(width)
 	}
-	items := m.transcriptBodyItems(width, "", false)
 	body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-	frame := m.scrollableTranscriptFrame(m.pinnedTitleBar(width), m.footerView(width))
-	return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+	frame := m.scrollableTranscriptFrame(header, footer)
+	return body, transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
 }
 
 // syncChatScroll pins the viewport to what the user is reading. The scroll offset
