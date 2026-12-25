@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // A command that finds another one doing the setup waits for it, and then uses
@@ -51,7 +53,15 @@ func TestEnsureWindowsUnelevatedSetupWaitsForTheRunningOne(t *testing.T) {
 	if err := <-finished; err != nil {
 		t.Fatalf("ensureWindowsUnelevatedSetup: %v", err)
 	}
-	if testWindowsHasSID(t, root, sid) {
+	dacl, _, err := testWindowsDescriptor(t, root).DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted, err := windows.StringToSid(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if windowsHasExplicitGrant(dacl, granted) {
 		t.Fatal("the setup was done again although the marker already had it")
 	}
 }

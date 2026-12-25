@@ -196,10 +196,11 @@ func TestEnsureWindowsUnelevatedSetupAddsTheRightToDelete(t *testing.T) {
 	}
 }
 
-// Where the user has full control deleting works as it is. The entries would only make
+// Where the user has full control deleting works as it is. The right for it would only make
 // the first command after an update rewrite every file in the temp directory. A folder
-// that has no entry yet is written anyway and gets the complete one.
-func TestApplyLeavesAFolderWithFullControlAlone(t *testing.T) {
+// that has no entry yet is written anyway and gets the complete one. The entries that keep
+// a folder in place are for the folder alone, and only its own list is written for them.
+func TestApplyLeavesWhatIsInAFolderWithFullControlAlone(t *testing.T) {
 	parent := sharesFolder(t)
 	setDACL(t, parent, "D:(A;OICI;FA;;;"+testUserSID(t)+")(A;OICI;FA;;;SY)")
 	root := makeFolder(t, parent, "project")
@@ -210,6 +211,10 @@ func TestApplyLeavesAFolderWithFullControlAlone(t *testing.T) {
 	writeFiles(t, root, ".git/index")
 	setDACLWith(t, root, "D:(A;OICI;0x1201bf;;;"+plan.Entries[0].Capability+")", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
 	paths := []string{root, filepath.Join(root, ".git")}
+	// Any write that is passed on would give this file its inherited list again.
+	index := filepath.Join(root, ".git", "index")
+	setOnlyThisWindowsDescriptor(t, index, mustDescriptor(t, "D:AI(A;;FA;;;OW)"))
+	indexBefore := testWindowsDescriptor(t, index).String()
 	fresh := makeFolder(t, parent, "fresh")
 	if err := applyMissingWindowsACLs(WindowsACLPlan{Entries: []WindowsACLEntry{{Action: WindowsACLAllowWrite, Path: fresh, Capability: testWindowsTempSID}}}); err != nil {
 		t.Fatal(err)
@@ -224,10 +229,14 @@ func TestApplyLeavesAFolderWithFullControlAlone(t *testing.T) {
 	if err := applyMissingWindowsACLs(plan); err != nil {
 		t.Fatal(err)
 	}
+	keep := "(D;;SDWDWO;;;" + plan.Entries[0].Capability + ")"
 	for i, path := range paths {
-		if after := testWindowsDescriptor(t, path).String(); after != before[i] {
+		if after := testWindowsDescriptor(t, path).String(); !strings.Contains(after, keep) || strings.Replace(after, keep, "", 1) != before[i] {
 			t.Errorf("%s changed from %s to %s", path, before[i], after)
 		}
+	}
+	if after := testWindowsDescriptor(t, index).String(); after != indexBefore {
+		t.Errorf("a file in .git changed from %s to %s", indexBefore, after)
 	}
 }
 

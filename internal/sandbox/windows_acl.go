@@ -16,6 +16,10 @@ const (
 	// WindowsACLDenyDelete keeps a folder where it is: a command can neither delete nor
 	// rename it. See windowsDenyDeleteEntries.
 	WindowsACLDenyDelete WindowsACLAction = "deny-delete"
+	// WindowsACLDenyDeleteInside takes away the right to delete everything in a folder,
+	// whatever the entries of a file say. It names the user, not a write root. See
+	// windowsDeleteInsideEntries.
+	WindowsACLDenyDeleteInside WindowsACLAction = "deny-delete-inside"
 	// WindowsACLRevokeCapability removes any existing ACE (allow or deny) for
 	// Capability at Path, without itself granting or denying anything (applied
 	// via SetEntriesInAclW's SET_ACCESS mode with a zero mask, not

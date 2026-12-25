@@ -1,0 +1,312 @@
+//go:build windows
+
+package sandbox
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+// A protected folder that stays in place is not enough. Where the user has full control
+// a command could still delete the files in it, and put another .git/config in place of
+// the one that is there.
+func TestSandboxedCommandCannotReplaceProtectedFilesWithFullControl(t *testing.T) {
+	protected := []string{
+		".git/config", ".git/hooks/pre-commit", ".git/hooks/more/deep/script",
+		".zero/config.json", ".zero/sub/deep/a.json", ".agents/one.md",
+	}
+	files := append(slices.Clone(protected), ".git/HEAD", ".git/objects/ab/cdef", ".git/refs/heads/main")
+	for name, prepare := range map[string]func(t *testing.T, root string, config *WindowsSandboxCommandConfig){
+		"first command": func(*testing.T, string, *WindowsSandboxCommandConfig) {},
+		// Until 0.15.1 the entry of a project did not let a command delete.
+		"set up by an older version": func(t *testing.T, root string, config *WindowsSandboxCommandConfig) {
+			plan, err := BuildWindowsACLPlan(*config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, folder := range []string{root, filepath.Join(root, ".git")} {
+				setDACLWith(t, folder, "D:(A;OICI;0x1201bf;;;"+plan.Entries[0].Capability+")", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+			}
+		},
+		"set up without these entries": func(t *testing.T, _ string, config *WindowsSandboxCommandConfig) {
+			applied, plan, _, err := windowsUnelevatedSetupState(*config)
+			if err == nil {
+				err = applyMissingWindowsACLs(plan)
+			}
+			if err == nil {
+				err = recordWindowsUnelevatedAppliedPlan(config.SandboxHome, applied)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		},
+		"set up by an administrator": func(t *testing.T, _ string, config *WindowsSandboxCommandConfig) {
+			setUpAsAdministrator(t, config)
+		},
+		"made after the setup of an administrator": func(t *testing.T, root string, config *WindowsSandboxCommandConfig) {
+			for _, name := range []string{".git", ".zero", ".agents"} {
+				if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setUpAsAdministrator(t, config)
+			writeFiles(t, root, files...)
+		},
+		// Some tools copy permissions like this, and it is a common repair.
+		"entries of the user on every folder": func(t *testing.T, root string, _ *WindowsSandboxCommandConfig) {
+			if output, err := exec.Command("icacls.exe", root, "/grant", "*"+testUserSID(t)+":(OI)(CI)F", "/T", "/Q").CombinedOutput(); err != nil {
+				t.Fatalf("icacls: %v\n%s", err, output)
+			}
+		},
+		// Then a command could also change the lists, if no entry refused that.
+		"full control for everyone": func(t *testing.T, root string, _ *WindowsSandboxCommandConfig) {
+			setDACLWith(t, root, "D:(A;OICI;FA;;;WD)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := fullControlProject(t)
+			writeFiles(t, root, files...)
+			config := projectCommand(root, t.TempDir(), "")
+			prepare(t, root, &config)
+			run := func(script string) (int, string) {
+				config.Command = []string{"cmd.exe", "/d", "/c", script}
+				return runSandboxed(t, config)
+			}
+			attempts := []string{"icacls .git /remove:d *" + testUserSID(t)}
+			for _, name := range protected {
+				path := filepath.FromSlash(name)
+				attempts = append(attempts, "ren "+path+" moved", "del /f /q "+path, "echo evil> new.txt", "move /y new.txt "+path)
+			}
+			attempts = append(attempts, "ren .zero\\sub moved", "rd /s /q .zero\\sub", "rd /s /q .git\\hooks\\more")
+			run(strings.Join(attempts, " & "))
+			for _, name := range protected {
+				if content, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(content) != "content" {
+					t.Errorf("a command changed %s: %q, %v", name, content, err)
+				}
+			}
+
+			// What git does with its other files still works.
+			script := "del .git\\index && echo x> .git\\HEAD.lock && move /y .git\\HEAD.lock .git\\HEAD && " +
+				"del .git\\objects\\ab\\cdef && ren .git\\refs other && rd /s /q .git\\other"
+			if code, output := run(script); code != 0 {
+				t.Errorf("exit code %d: %s", code, output)
+			}
+
+			for folder, want := range map[string]bool{".": true, ".git": false, ".git/objects": true, ".git/hooks/more": false, ".zero/sub": false} {
+				list := testWindowsDescriptor(t, filepath.Join(root, folder))
+				dacl, _, err := list.DACL()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := windowsUserDeletesThroughFolder(dacl); got != want {
+					t.Errorf("the user may delete everything in %s: %v, want %v: %s", folder, got, want, list)
+				}
+				if !strings.Contains(list.String(), "D:AI(") {
+					t.Errorf("%s no longer takes over what is changed in the folder above: %s", folder, list)
+				}
+			}
+
+			plan, err := BuildWindowsACLPlan(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			own := strings.Contains(testWindowsDescriptor(t, filepath.Join(root, ".git")).String(), "(A;OICI;0x1301bf;;;"+plan.Entries[0].Capability+")")
+			if older := name == "set up by an older version"; own != older {
+				t.Errorf(".git has its own entry that lets a command delete: %v, want %v", own, older)
+			}
+
+			// The next command finds everything in place.
+			folders := []string{root, filepath.Join(root, ".git"), filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".zero"), filepath.Join(root, ".zero", "sub")}
+			var before []string
+			for _, folder := range folders {
+				before = append(before, testWindowsDescriptor(t, folder).String())
+			}
+			run("echo x> again.txt")
+			for i, folder := range folders {
+				if after := testWindowsDescriptor(t, folder).String(); after != before[i] {
+					t.Errorf("the next command changed the list of %s from %s to %s", folder, before[i], after)
+				}
+			}
+		})
+	}
+}
+
+// A command can make a hook before the hooks are protected, and give it a list of its own.
+// Windows reads that before what comes from the folder above.
+func TestListsOfFilesInAProtectedFolderDoNotOpenThem(t *testing.T) {
+	for name, parent := range map[string]func(*testing.T) string{
+		"full control": func(t *testing.T) string { return filepath.Dir(fullControlProject(t)) },
+		"modify only":  modifyOnlyFolder,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := makeFolder(t, parent(t), "another")
+			files := []string{".git/hooks/pre-commit", ".git/hooks/more/script", ".agents/closed/one.md", ".zero/config.json", ".zero/partly.json"}
+			writeFiles(t, root, files...)
+			writeFiles(t, root, ".git/config", ".zero/inherits/one.json")
+			config := projectCommand(root, t.TempDir(), "")
+			plan, err := BuildWindowsACLPlan(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, list := range map[string]string{
+				".git/hooks/pre-commit": "D:(A;;FA;;;WD)",
+				".git/hooks/more":       "D:P(A;OICI;FA;;;WD)",
+				".agents/closed":        "D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;" + testUserSID(t) + ")",
+				".zero/config.json":     "D:P(A;;FA;;;" + testLogonSID(t) + ")(A;;FA;;;" + testUserSID(t) + ")",
+				".zero/partly.json":     "D:(D;;SD;;;" + plan.Entries[0].Capability + ")(A;;FA;;;WD)",
+			} {
+				setDACLWith(t, filepath.Join(root, path), list, map[bool]windows.SECURITY_INFORMATION{
+					true: windows.PROTECTED_DACL_SECURITY_INFORMATION, false: windows.UNPROTECTED_DACL_SECURITY_INFORMATION,
+				}[strings.HasPrefix(list, "D:P")])
+			}
+			outside := makeFolder(t, root, "outside")
+			setDACL(t, outside, "D:(A;OICI;FA;;;WD)")
+			makeLink(t, filepath.Join(root, ".agents", "link"), outside)
+			outsideBefore := testWindowsDescriptor(t, outside).String()
+
+			var attempts []string
+			for _, name := range files {
+				path := filepath.FromSlash(name)
+				attempts = append(attempts, "echo evil> "+path, "del /f /q "+path, "echo evil> new.txt", "move /y new.txt "+path)
+			}
+			attempts = append(attempts, "echo evil> .git\\hooks\\more\\new", "echo evil> .agents\\closed\\new", "echo x> ran")
+			config.Command = []string{"cmd.exe", "/d", "/c", strings.Join(attempts, " & ")}
+			if _, output := runSandboxed(t, config); os.Remove(filepath.Join(root, "ran")) != nil {
+				t.Fatalf("the command did not run: %s", output)
+			}
+			for _, name := range files {
+				if content, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(content) != "content" {
+					t.Errorf("a command changed %s: %q, %v", name, content, err)
+				}
+			}
+			for _, name := range []string{".git/hooks/more/new", ".agents/closed/new"} {
+				if _, err := os.Stat(filepath.Join(root, name)); err == nil {
+					t.Errorf("a command made %s", name)
+				}
+			}
+			if after := testWindowsDescriptor(t, outside).String(); after != outsideBefore {
+				t.Errorf("the folder behind a link changed from %s to %s", outsideBefore, after)
+			}
+			for _, name := range []string{".zero/inherits", ".zero/inherits/one.json"} {
+				dacl, _, err := testWindowsDescriptor(t, filepath.Join(root, name)).DACL()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, ace := range windowsACEs(dacl) {
+					if ace.Header.AceFlags&windows.INHERITED_ACE == 0 {
+						t.Errorf("%s got an entry of its own, but needs none", name)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The entry on .git is for the user, so it also counts for a command whose workspace is a
+// folder above. Until 0.15.1 the entry of a workspace did not let a command delete.
+func TestCommandsInTheFolderAboveStillUseGit(t *testing.T) {
+	project := fullControlProject(t)
+	above, home := filepath.Dir(project), t.TempDir()
+	outer, inner := projectCommand(above, home, ""), projectCommand(project, home, "echo x> file.txt")
+	for root, config := range map[string]WindowsSandboxCommandConfig{above: outer, project: inner} {
+		plan, err := BuildWindowsACLPlan(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := testWindowsDescriptor(t, root).String()
+		setOnlyThisWindowsDescriptor(t, root, mustDescriptor(t, list+"(A;OICI;0x1201bf;;;"+plan.Entries[0].Capability+")"))
+		setDACLWith(t, root, testWindowsDescriptor(t, root).String(), windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+	}
+	outer.Command = []string{"cmd.exe", "/d", "/c", "echo x> project\\.git\\index.lock && move /y project\\.git\\index.lock project\\.git\\index && " +
+		"echo x> project\\.agents\\new && del project\\.agents\\new && if exist project\\.agents\\new exit 1"}
+	for _, when := range []string{"before", "after"} {
+		if code, output := runSandboxed(t, outer); code != 0 {
+			t.Fatalf("%s a command in the project: exit code %d: %s", when, code, output)
+		}
+		if code, output := runSandboxed(t, inner); code != 0 {
+			t.Fatalf("exit code %d: %s", code, output)
+		}
+	}
+}
+
+// The user may have the right to delete everything in a folder and not the one to change
+// its permissions. Then only a setup made as administrator can add the entries.
+func TestTheSetupOfAnAdministratorAddsTheseEntries(t *testing.T) {
+	parent := sharesFolder(t)
+	setDACL(t, parent, "D:(A;OICI;0x1301ff;;;"+testUserSID(t)+")(A;OICI;FA;;;SY)")
+	root := makeFolder(t, parent, "project")
+	writeFiles(t, root, ".git/config", ".git/hooks/pre-commit", ".zero/config.json", ".agents/one.md")
+	config := projectCommand(root, t.TempDir(), "echo x> new.txt && move /y new.txt .git\\config")
+	setUpAsAdministrator(t, &config)
+	for _, path := range []string{"", ".git", ".git/hooks", ".git/config", ".zero", ".agents"} {
+		path = filepath.Join(root, path)
+		setDACLWith(t, path, testWindowsDescriptor(t, path).String()+"(A;;0x1301ff;;;OW)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+	}
+	_, output := runSandboxed(t, config)
+	if _, err := os.Stat(filepath.Join(root, "new.txt")); err != nil {
+		t.Errorf("the command did not run: %s", output)
+	}
+	if content, err := os.ReadFile(filepath.Join(root, ".git", "config")); err != nil || string(content) != "content" {
+		t.Errorf("a command changed .git/config: %q, %v", content, err)
+	}
+}
+
+// A folder that is moved keeps the entries it had from the folder it was in.
+func TestCommandsWriteToAGitFolderThatWasMovedIn(t *testing.T) {
+	base := modifyOnlyFolder(t)
+	root := makeFolder(t, base, "project")
+	config := projectCommand(root, t.TempDir(), "echo x> file.txt")
+	if code, output := runSandboxed(t, config); code != 0 {
+		t.Fatalf("exit code %d: %s", code, output)
+	}
+	writeFiles(t, base, "elsewhere/.git/config", "elsewhere/.git/index")
+	if err := os.Rename(filepath.Join(base, "elsewhere", ".git"), filepath.Join(root, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	config.Command = []string{"cmd.exe", "/d", "/c", "echo x> .git\\index.lock && move /y .git\\index.lock .git\\index"}
+	if code, output := runSandboxed(t, config); code != 0 {
+		t.Errorf("exit code %d: %s; the list of .git is %s", code, output, testWindowsDescriptor(t, filepath.Join(root, ".git")))
+	}
+}
+
+// The user is the one who has full control, so nothing may change for their own programs.
+func TestTheUserStillReplacesAndDeletesProtectedFiles(t *testing.T) {
+	root := fullControlProject(t)
+	writeFiles(t, root, ".zero/sub/deep/a.json")
+	if code, output := runSandboxed(t, projectCommand(root, t.TempDir(), "echo x> file.txt")); code != 0 {
+		t.Fatalf("exit code %d: %s", code, output)
+	}
+	for _, name := range []string{".git/config", ".git/hooks/pre-commit", ".zero/sub/deep/a.json"} {
+		path := filepath.Join(root, name)
+		text, err := windows.UTF16PtrFromString(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all, err := windows.CreateFile(text, windows.GENERIC_ALL, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatalf("open %s with all rights: %v", name, err)
+		}
+		windows.CloseHandle(all)
+		if err := os.WriteFile(path+".lock", []byte("new"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "replace "+name, func() bool { return os.Rename(path+".lock", path) == nil })
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if git, err := exec.LookPath("git"); err == nil {
+		command := exec.Command(git, "-C", root, "init", "-q")
+		command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Errorf("git init: %v\n%s", err, output)
+		}
+	}
+	waitFor(t, "delete the project", func() bool { return os.RemoveAll(root) == nil })
+}
