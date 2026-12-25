@@ -1023,7 +1023,7 @@ func TestResumeCommandListsRecentSessions(t *testing.T) {
 		t.Fatalf("Append newer returned error: %v", err)
 	}
 	env := agentsessions.Env{Home: t.TempDir()}
-	m := newModel(context.Background(), Options{SessionStore: store, AgentSessionsEnv: &env})
+	m := newModel(context.Background(), Options{SessionStore: store, Cwd: t.TempDir(), AgentSessionsEnv: &env})
 	m.input.SetValue("/resume")
 
 	updated, cmd := m.Update(testKey(tea.KeyEnter))
@@ -1142,7 +1142,7 @@ func TestResumePickerSelectionHydratesSession(t *testing.T) {
 	}
 
 	env := agentsessions.Env{Home: t.TempDir()}
-	m := newModel(context.Background(), Options{SessionStore: store, AgentSessionsEnv: &env})
+	m := newModel(context.Background(), Options{SessionStore: store, Cwd: t.TempDir(), AgentSessionsEnv: &env})
 	m.input.SetValue("/resume")
 	updated, pickerCmd := m.Update(testKey(tea.KeyEnter))
 	m = updated.(model)
@@ -1201,7 +1201,7 @@ func TestResumePickerHidesEmptyFailedSessions(t *testing.T) {
 	}
 
 	env := agentsessions.Env{Home: t.TempDir()}
-	picker := newModel(context.Background(), Options{SessionStore: store, AgentSessionsEnv: &env}).newSessionPicker()
+	picker := newModel(context.Background(), Options{SessionStore: store, Cwd: t.TempDir(), AgentSessionsEnv: &env}).newSessionPicker()
 	if picker == nil {
 		t.Fatal("expected a picker containing the real session")
 	}
