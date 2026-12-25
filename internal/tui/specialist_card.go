@@ -32,6 +32,7 @@ type specialistInfo struct {
 	name           string
 	description    string
 	childSessionID string
+	background     bool // only read from stored sessions, to tell overlapping runs apart
 	status         specialistStatus
 	startedAt      time.Time
 	completedAt    time.Time

@@ -53,10 +53,11 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		if _, err := store.Create(sessions.CreateInput{SessionID: "parent"}); err != nil {
 			t.Fatal(err)
 		}
+		background := false
 		add := func(sessionID string, after time.Duration, kind sessions.EventType, child, name, description, status string) {
 			t.Helper()
 			now = now.Add(after)
-			payload := map[string]any{"childSessionId": child, "specialist": name, "description": description}
+			payload := map[string]any{"childSessionId": child, "specialist": name, "description": description, "background": background}
 			if status != "" {
 				payload["status"] = status
 			}
@@ -84,8 +85,18 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		add("parent", 10*time.Second, begin, "session-1", "worker", "write the docs", "")
 		add("parent", 7*time.Second, end, "session-1", "worker", "write the docs", "success")
 		add("parent", 3*time.Second, end, "session-1", "worker", "write the tests", "success")
+		// session-4 is resumed while its first run is in the background, and that run ends first.
+		background = true
+		add("parent", 0, begin, "session-4", "worker", "index the code", "")
+		background = false
+		add("parent", time.Minute, begin, "session-4", "worker", "add the links", "")
+		background = true
+		add("parent", 10*time.Second, end, "session-4", "worker", "index the code", "success")
+		background = false
+		add("parent", 5*time.Second, end, "session-4", "worker", "add the links", "success")
 		checkStored("parent", "✓ worker · fix the parser · 2m5s", "✗ explorer · find the callers", "✗ explorer · read the log",
-			"✓ worker · write the tests · 20s", "✓ worker · write the docs · 7s")
+			"✓ worker · write the tests · 20s", "✓ worker · write the docs · 7s",
+			"✓ worker · index the code · 1m10s", "✓ worker · add the links · 15s")
 
 		// A fork gives all copied events the time of the fork.
 		now = now.Add(time.Hour)
@@ -95,7 +106,8 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		add("fork", 0, begin, "session-1", "worker", "check the docs", "")
 		add("fork", 5*time.Second, end, "session-1", "worker", "check the docs", "success")
 		checkStored("fork", "✓ worker · fix the parser", "✗ explorer · find the callers", "✗ explorer · read the log",
-			"✓ worker · write the tests", "✓ worker · write the docs", "✓ worker · check the docs · 5s")
+			"✓ worker · write the tests", "✓ worker · write the docs", "✓ worker · index the code", "✓ worker · add the links",
+			"✓ worker · check the docs · 5s")
 	})
 }
 
