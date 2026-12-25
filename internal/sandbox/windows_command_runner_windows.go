@@ -150,7 +150,7 @@ func ensureWindowsUnelevatedSetup(config WindowsSandboxCommandConfig) error {
 	if err != nil || done {
 		return err
 	}
-	if err := applyMissingWindowsACLs(plan); err != nil {
+	if err := applyWindowsACLsForCommand(plan); err != nil {
 		return fmt.Errorf("apply unelevated workspace ACLs: %w", explainWindowsACLError(err, " — the workspace may be on a filesystem the current user does not own; "+
 			"run `zero sandbox setup` from an elevated (Administrator) terminal, or re-run with `--sandbox forbid` to skip OS sandboxing"))
 	}
@@ -192,7 +192,7 @@ func ensureWindowsProtectedPaths(config WindowsSandboxCommandConfig) error {
 		return err
 	}
 	defer lock.release()
-	if err := applyMissingWindowsACLs(protected); err != nil {
+	if err := applyWindowsACLsForCommand(protected); err != nil {
 		return fmt.Errorf("protect paths in the workspace: %w", explainWindowsACLError(err, "; run `zero sandbox setup` again from an elevated (Administrator) terminal"))
 	}
 	return nil

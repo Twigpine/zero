@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -84,6 +85,12 @@ func makeLink(t *testing.T, link, target string) {
 	if output, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, output)
 	}
+	t.Cleanup(func() {
+		// What kept it in place for a command can still have it open for a moment.
+		for deadline := time.Now().Add(20 * time.Second); errors.Is(os.Remove(link), windows.ERROR_SHARING_VIOLATION) && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
 }
 
 // testGuard returns a guard that knows the workspaces of a sandbox home.

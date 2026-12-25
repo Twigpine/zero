@@ -68,6 +68,18 @@ func applyMissingWindowsACLs(plan WindowsACLPlan) error {
 	return err
 }
 
+// applyWindowsACLsForCommand is applyMissingWindowsACLs for a command. The entries that
+// only keep a folder in place may be missing where the user cannot add them: the setup of
+// another account leaves them out if that account deletes through the folder above. While
+// a command runs the holder keeps these folders in place too.
+func applyWindowsACLsForCommand(plan WindowsACLPlan) error {
+	err := applyMissingWindowsACLs(plan)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) && applyMissingWindowsACLs(WindowsACLPlan{Entries: windowsACLEntriesWithoutDelete(plan.Entries)}) == nil {
+		return nil
+	}
+	return err
+}
+
 // windowsACLsApplied reports whether applyMissingWindowsACLs has nothing to write.
 func windowsACLsApplied(plan WindowsACLPlan) bool {
 	for _, group := range groupWindowsACLPlanByPath(plan) {
@@ -731,8 +743,8 @@ func windowsHasExplicitDenyWriteForSID(oldDACL *windows.ACL, wantSID *windows.SI
 	return false
 }
 
-// windowsAllowsBeforeDenyWrite reports whether an entry that allows something stands
-// before the one of dacl itself that refuses writes to sid. Windows tools do not write
+// windowsAllowsBeforeDenyWrite reports whether an entry that allows writing stands
+// before the one of dacl itself that refuses it to sid. Windows tools do not write
 // such a list, but a command can make a folder with one.
 func windowsAllowsBeforeDenyWrite(dacl *windows.ACL, sid *windows.SID) bool {
 	allows := false
@@ -742,7 +754,7 @@ func windowsAllowsBeforeDenyWrite(dacl *windows.ACL, sid *windows.SID) bool {
 			return false
 		}
 		if ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
-			allows = true
+			allows = allows || ace.Mask&(windows.GENERIC_ALL|windows.GENERIC_WRITE) != 0 || windowsHasWriteDenyBits(ace.Mask)
 		} else if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			continue
 		} else if refused, ok := windowsAceSID(ace); ok && refused.Equals(sid) && windowsHasWriteDenyBits(ace.Mask) {

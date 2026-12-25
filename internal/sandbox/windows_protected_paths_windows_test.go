@@ -75,6 +75,17 @@ func TestPathsMadeAfterTheSetupAreProtected(t *testing.T) {
 	}
 }
 
+// limitToModify takes the right to change the list of a path away from the user, who
+// otherwise always has it as the owner.
+func limitToModify(t *testing.T, path string) {
+	t.Helper()
+	setDACLWith(t, path, testWindowsDescriptor(t, path).String()+"(A;;0x1301bf;;;OW)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
+	if handle, _, err := openWindowsACLTarget(path); err == nil {
+		windows.CloseHandle(handle)
+		t.Fatalf("the list of %s can still be changed", path)
+	}
+}
+
 // A project can belong to somebody else, for example to the administrators when one of
 // their programs made it. The setup of an administrator then does what the user may not,
 // and commands must run with it, also after a protected path is made later.
@@ -83,17 +94,9 @@ func TestCommandsRunWhereTheUserCannotChangePermissions(t *testing.T) {
 	writeFiles(t, root, ".git/config", ".zero/config.json")
 	config := projectCommand(root, t.TempDir(), "")
 	setUpAsAdministrator(t, &config)
-	// Without this entry an owner may always change the list.
-	limit := func(path string) {
-		setDACLWith(t, path, testWindowsDescriptor(t, path).String()+"(A;;0x1301bf;;;OW)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
-		if handle, _, err := openWindowsACLTarget(path); err == nil {
-			windows.CloseHandle(handle)
-			t.Fatalf("the list of %s can still be changed", path)
-		}
-	}
-	limit(root)
-	limit(filepath.Join(root, ".git"))
-	limit(filepath.Join(root, ".git", "config"))
+	limitToModify(t, root)
+	limitToModify(t, filepath.Join(root, ".git"))
+	limitToModify(t, filepath.Join(root, ".git", "config"))
 	if !mayWrite(t, config, root) {
 		t.Fatal("a command cannot write to the project")
 	}
@@ -102,10 +105,50 @@ func TestCommandsRunWhereTheUserCannotChangePermissions(t *testing.T) {
 		t.Error("a command wrote to .git/hooks")
 	}
 	// This one can be protected only by the administrator.
-	limit(makeFolder(t, root, ".agents"))
+	limitToModify(t, makeFolder(t, root, ".agents"))
 	config.Command = []string{"cmd.exe", "/d", "/c", "echo x> new.txt"}
 	if code, output := runSandboxed(t, config); code == 0 || !strings.Contains(output, "zero sandbox setup") {
 		t.Errorf("exit code %d: %s", code, output)
+	}
+}
+
+// The setup leaves out the entries that only keep a folder in place if its account
+// deletes through the folder above. Another account with the same sandbox home still
+// expects them, and may not be able to add them.
+func TestCommandsRunAfterTheSetupOfAnotherAccount(t *testing.T) {
+	for _, level := range []WindowsSandboxLevel{WindowsSandboxLevelUnelevated, WindowsSandboxLevelRestrictedToken} {
+		t.Run(string(level), func(t *testing.T) {
+			root := makeFolder(t, modifyOnlyFolder(t), "project")
+			writeFiles(t, root, ".git/config", ".git/hooks/pre-commit")
+			config := projectCommand(root, t.TempDir(), "")
+			setUpAsAdministrator(t, &config)
+			config.SandboxLevel = level
+			if !mayWrite(t, config, root) {
+				t.Fatal("a command cannot write to the project")
+			}
+			plan, err := BuildWindowsACLPlan(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, folder := range []string{root, filepath.Join(root, ".git")} {
+				list := testWindowsDescriptor(t, folder).String()
+				entry := "(D;;SDWDWO;;;" + plan.Entries[0].Capability + ")"
+				if !strings.Contains(list, entry) {
+					t.Fatalf("no entry %s in %s", entry, list)
+				}
+				setOnlyThisWindowsDescriptor(t, folder, mustDescriptor(t, strings.Replace(list, entry, "", 1)))
+				limitToModify(t, folder)
+			}
+			config.Command = []string{"cmd.exe", "/d", "/c", "echo x> new.txt"}
+			if code, output := runSandboxed(t, config); code != 0 {
+				t.Fatalf("exit code %d: %s", code, output)
+			}
+			config.Command = []string{"cmd.exe", "/d", "/c", "ren .git moved"}
+			runSandboxed(t, config)
+			if _, err := os.Stat(filepath.Join(root, ".git", "config")); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -123,11 +166,20 @@ func TestTheEntryOfAProtectedPathGoesFirst(t *testing.T) {
 	if mayWrite(t, config, hooks) {
 		t.Errorf("a command wrote to .git/hooks with the list %s", testWindowsDescriptor(t, hooks))
 	}
-	list := testWindowsDescriptor(t, hooks).String()
-	mayWrite(t, config, hooks)
-	if again := testWindowsDescriptor(t, hooks).String(); again != list {
-		t.Errorf("the next command changed the list from %s to %s", list, again)
+	unchanged := func() {
+		t.Helper()
+		list := testWindowsDescriptor(t, hooks).String()
+		if mayWrite(t, config, hooks) {
+			t.Errorf("a command wrote to .git/hooks with the list %s", list)
+		}
+		if again := testWindowsDescriptor(t, hooks).String(); again != list {
+			t.Errorf("the next command changed the list from %s to %s", list, again)
+		}
 	}
+	unchanged()
+	// What allows only reading may come first.
+	setOnlyThisWindowsDescriptor(t, hooks, mustDescriptor(t, "D:P(A;OICI;FRFX;;;WD)(D;OICI;0xf0156;;;"+plan.Entries[0].Capability+")(A;OICI;FA;;;WD)"))
+	unchanged()
 }
 
 func TestALinkInPlaceOfAProtectedPathIsExplained(t *testing.T) {
