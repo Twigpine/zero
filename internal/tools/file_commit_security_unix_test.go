@@ -44,6 +44,9 @@ func overwriteWithEachTool(t *testing.T, prepare, check func(t *testing.T, path 
 			if err := os.WriteFile(path, []byte("old\n"), 0o640); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.Chmod(path, 0o640); err != nil { // whatever the umask is
+				t.Fatal(err)
+			}
 			prepare(t, path)
 			if result := testCase.run(dir); result.Status != StatusOK {
 				t.Fatalf("overwrite failed: %s", result.Output)
@@ -172,6 +175,9 @@ func TestPatchMoveKeepsTheGroupAndExtendedAttributes(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	setExtendedAttribute(t, path, "user.zero.note", []byte("kept"))
 	groups, err := os.Getgroups()
 	if err != nil {
@@ -225,5 +231,55 @@ func TestPatchMoveKeepsTheNarrowedModeOfALostGroup(t *testing.T) {
 	}
 	if info, err := os.Stat(filepath.Join(dir, "b.txt")); err != nil || info.Mode().Perm() != 0o644 {
 		t.Errorf("mode = %v, %v, want 0644", info.Mode(), err)
+	}
+}
+
+// Without hard links the moved file is written a second time, and that copy
+// needs the metadata of the staged one.
+func TestPatchMoveWithoutHardLinksKeepsExtendedAttributes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setExtendedAttribute(t, path, "user.zero.note", []byte("kept"))
+	prior := structuredPatchPublishNoReplace
+	structuredPatchPublishNoReplace = func(root *os.Root, source, target string, mode os.FileMode, security *fileSecurity, attributes *uint32) (bool, error) {
+		return publishStructuredPatchNoReplaceWith(root, source, target, mode, security, attributes,
+			func(string, string) error { return errors.New("hard links unsupported") })
+	}
+	t.Cleanup(func() { structuredPatchPublishNoReplace = prior })
+
+	const move = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** End Patch\n"
+	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{"patch": move})
+	if result.Status != StatusOK {
+		t.Fatalf("move failed: %s", result.Output)
+	}
+	if value, ok := extendedAttributeOf(t, filepath.Join(dir, "b.txt"), "user.zero.note"); !ok || value != "kept" {
+		t.Errorf("user.zero.note = %q, present %t", value, ok)
+	}
+}
+
+// The mode can change after the patch was planned. The newer one counts.
+func TestPatchKeepsAModeSetAfterPlanning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	structuredPatchBeforeCommit = func(structuredPatchChange) {
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { structuredPatchBeforeCommit = nil })
+	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{
+		"patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n",
+	})
+	if result.Status != StatusOK {
+		t.Fatalf("patch failed: %s", result.Output)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, %v, want 0600", info.Mode(), err)
 	}
 }
