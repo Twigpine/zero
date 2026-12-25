@@ -299,33 +299,189 @@ func trimmedBoundaryReplacer(content, find string) []string {
 	return candidates
 }
 
+// matchUsesCRLF reports whether new lines at the match need CRLF. The line
+// breaks in the match decide, and those of the whole file when it has none.
+func matchUsesCRLF(content, match string) bool {
+	if !strings.Contains(match, "\n") {
+		match = content
+	}
+	crlf, loneLF := lineEndingCounts([]byte(match))
+	return crlf > loneLF
+}
+
+// fitReplacement prepares the replacement for the place of a span that a
+// tolerant matcher resolved. deletesLines reports whether the line break behind
+// the span has to be deleted as well.
+//
+// adaptReplacementToSpan compares the lines of the span with those of find. Two
+// kinds of spans need a step before that:
+//
+//  1. A span with a blank line at its edge that find does not have there. The
+//     blank line is written back as it is.
+//  2. A span that starts behind the indentation of its line. That indentation is
+//     compared too, but it stays in the file, so the first line of the
+//     replacement must not bring it again.
+func fitReplacement(content, span, find, replacement string) (fitted string, deletesLines bool) {
+	before, after := extraBlankLine(content, span, find)
+	if replacement == "" && before+after != "" {
+		// The span has all the line breaks of find, so they are deleted with it.
+		return adaptReplacementToSpan(span, find, replacement), false
+	}
+	deletesLines = replacement == "" && spanLeavesLineBreak(span, find)
+
+	indent := ""
+	start := strings.Index(content, span)
+	inFront := content[strings.LastIndexByte(content[:start], '\n')+1 : start]
+	if old := firstIndent(find); inFront != "" && old != "" && firstIndent(span) == "" {
+		indent = old
+		// Behind other text, such as the dash of a list item, the indentation of
+		// the line says nothing about the one of old_string.
+		if strings.TrimSpace(inFront) == "" {
+			indent = inFront
+		}
+		// Tabs and spaces have no difference that could be added or removed.
+		if !strings.HasSuffix(indent, old) && !strings.HasSuffix(old, indent) {
+			replacement = moveIndent(replacement, old, indent)
+		}
+	}
+	lines := indent + span[len(before):len(span)-len(after)]
+	replacement = adaptReplacementToSpan(lines, find, replacement)
+	if rest, ok := strings.CutPrefix(replacement, indent); ok {
+		replacement = rest
+	} else {
+		replacement = strings.TrimLeft(replacement, " \t")
+	}
+	return before + replacement + after, deletesLines
+}
+
+// extraBlankLine returns the blank line at the start or at the end of the span
+// that find does not have there, together with its line break. The matchers that
+// compare windows of lines count the empty text behind the last line break of
+// find as a line, so the window takes in one line more.
+func extraBlankLine(content, span, find string) (before, after string) {
+	if !strings.HasSuffix(find, "\n") || strings.Count(span, "\n") != strings.Count(find, "\n") {
+		return "", ""
+	}
+	if strings.Count(leadingBlank(span), "\n") > strings.Count(leadingBlank(find), "\n") {
+		return span[:strings.IndexByte(span, '\n')+1], ""
+	}
+	// Without a line break behind it, the last line is not a line of the file but
+	// the empty text behind the last line break of the span.
+	last := span[strings.LastIndexByte(span, '\n'):]
+	if strings.TrimSpace(last) == "" && strings.Count(content, span+"\n") == strings.Count(content, span) {
+		return "", last
+	}
+	return "", ""
+}
+
+// spanLeavesLineBreak reports whether find ended with a line break that is not
+// part of the span, so that it stays in the file after the replacement.
+func spanLeavesLineBreak(span, find string) bool {
+	return strings.Count(trailingBlank(span), "\n") < strings.Count(trailingBlank(find), "\n")
+}
+
+// droppedLineBreak returns the line break at the end of replacement that
+// fitReplacement leaves out because the one behind the span stays. It has to be
+// added if the last replacement is at the end of the file, where no line follows.
+func droppedLineBreak(span, find, replacement string) string {
+	if !spanLeavesLineBreak(span, find) {
+		return ""
+	}
+	for _, lineBreak := range []string{"\r\n", "\n"} {
+		if strings.HasSuffix(replacement, lineBreak) {
+			return lineBreak
+		}
+	}
+	return ""
+}
+
+// spanWithLineBreak returns the span together with the line break behind it. ok
+// is false unless all occurrences are whole lines with the same line break.
+func spanWithLineBreak(content, span string, occurrences int) (string, bool) {
+	if strings.Count("\n"+content, "\n"+span) != occurrences {
+		return "", false
+	}
+	for _, lineBreak := range []string{"\n", "\r\n"} {
+		if strings.Count(content, span+lineBreak) == occurrences {
+			return span + lineBreak, true
+		}
+	}
+	return "", false
+}
+
 // adaptReplacementToSpan re-shapes the model's replacement to the span a
 // tolerant matcher resolved. When old_string only matched after normalization,
 // new_string was written at old_string's (wrong) shape, so applying it raw
 // would strip the file's indentation or drop a trailing CR:
 //
-//  1. Uniform re-indent: when every span line equals delta + the corresponding
+//  1. Trailing line break: when the span leaves find's last line break in the
+//     file, the replacement must not bring a second one.
+//  2. Uniform re-indent: when every span line equals delta + the corresponding
 //     find line's indentation (the line-trimmed / indentation-flexible shapes),
 //     the same delta is prepended to every non-blank replacement line. Any
-//     line that breaks the uniform-delta relationship disables the shift.
-//  2. Trailing CR: a span from a CRLF file ends mid-line at "\r" (candidates
+//     line that breaks the uniform-delta relationship disables the shift. When
+//     find is the deeper one, the delta is removed instead. A replacement that
+//     starts shallower than find changes the depth on purpose and is kept.
+//  3. Trailing CR: a span from a CRLF file ends mid-line at "\r" (candidates
 //     are built by joining lines split on "\n"); the replacement gets the same
 //     trailing "\r" so the file's CRLF pairs stay intact.
 func adaptReplacementToSpan(span, find, replacement string) string {
-	if delta, ok := uniformIndentDelta(span, find); ok && delta != "" {
-		lines := strings.Split(replacement, "\n")
-		for i, line := range lines {
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			lines[i] = delta + line
+	// uniformIndentDelta skips the line break at the end of its second argument
+	// only.
+	spanLines := strings.TrimSuffix(span, "\n")
+	if spanLeavesLineBreak(span, find) {
+		spanLines = span
+		if lines, ok := strings.CutSuffix(replacement, "\n"); ok {
+			replacement = strings.TrimSuffix(lines, "\r")
 		}
-		replacement = strings.Join(lines, "\n")
+	}
+	if delta, ok := uniformIndentDelta(spanLines, find); ok && delta != "" {
+		replacement = moveIndent(replacement, "", delta)
+	} else if strings.HasPrefix(firstIndent(replacement), firstIndent(find)) {
+		// The arguments trade places here.
+		if excess, ok := uniformIndentDelta(strings.TrimSuffix(find, "\n"), spanLines+"\n"); ok {
+			replacement = moveIndent(replacement, excess, "")
+		}
 	}
 	if strings.HasSuffix(span, "\r") && !strings.HasSuffix(replacement, "\r") {
 		replacement += "\r"
 	}
 	return replacement
+}
+
+// leadingBlank returns the white space in front of the text.
+func leadingBlank(text string) string {
+	return text[:len(text)-len(strings.TrimLeft(text, " \t\r\n"))]
+}
+
+// trailingBlank returns the white space behind the text.
+func trailingBlank(text string) string {
+	return text[len(strings.TrimRight(text, " \t\r\n")):]
+}
+
+// firstIndent returns the indentation of the first line that is not blank.
+func firstIndent(text string) string {
+	blank := leadingBlank(text)
+	return blank[strings.LastIndexByte(blank, '\n')+1:]
+}
+
+// moveIndent replaces from by to at the start of every line. Blank lines do not
+// get to. It returns text unchanged when a line that is not blank does not start
+// with from.
+func moveIndent(text, from, to string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		rest, ok := strings.CutPrefix(line, from)
+		if strings.TrimSpace(line) == "" {
+			lines[i] = rest
+			continue
+		}
+		if !ok {
+			return text
+		}
+		lines[i] = to + rest
+	}
+	return strings.Join(lines, "\n")
 }
 
 // uniformIndentDelta returns the indentation prefix that, prepended to every
