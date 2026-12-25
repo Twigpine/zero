@@ -1175,6 +1175,32 @@ func TestRunChangesCommitAuto(t *testing.T) {
 			t.Fatalf("expected empty commit message error in stderr, got %q", stderr.String())
 		}
 	})
+
+	t.Run("UnresolvedConflict", func(t *testing.T) {
+		conflicted := summary
+		conflicted.Files = []zerogit.FileChange{{Path: "README.md", Status: "conflicted"}}
+		var stdout, stderr bytes.Buffer
+		code := runWithDeps([]string{"changes", "commit", "--auto"}, &stdout, &stderr, appDeps{
+			getwd: func() (string, error) { return cwd, nil },
+			inspectChanges: func(ctx context.Context, options zerogit.InspectOptions) (zerogit.ChangeSummary, error) {
+				return conflicted, nil
+			},
+			resolveConfig: func(workspaceRoot string, overrides config.Overrides) (config.ResolvedConfig, error) {
+				return execResolvedConfig(), nil
+			},
+			newProvider: func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
+				t.Error("the diff must not go to the provider when the commit cannot happen")
+				return mockProv, nil
+			},
+			commitChanges: func(ctx context.Context, options zerogit.CommitOptions) (zerogit.CommitResult, error) {
+				t.Error("commitChanges must not run")
+				return zerogit.CommitResult{}, nil
+			},
+		})
+		if code == exitSuccess || !strings.Contains(stderr.String(), `unresolved merge conflicts in "README.md"`) {
+			t.Fatalf("exit = %d, stderr = %q; want a conflict error", code, stderr.String())
+		}
+	})
 }
 
 func TestEnsureFeatureBranchCreatesBranchOffDefaultWithoutProvider(t *testing.T) {
