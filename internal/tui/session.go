@@ -1006,5 +1006,8 @@ func specialistInfoFromPayload(payload map[string]any) *specialistInfo {
 	if errMsg := payloadString(payload, "error"); errMsg != "" {
 		info.errorMsg = errMsg
 	}
+	if exitCode, ok := payload["exitCode"].(float64); ok {
+		info.exitCode = int(exitCode)
+	}
 	return info
 }

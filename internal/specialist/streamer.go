@@ -2,6 +2,7 @@ package specialist
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/streamjson"
@@ -138,5 +139,9 @@ func BuildFinalResult(events []streamjson.Event, stderrOutput string, processExi
 	if text := strings.TrimSpace(summary.Text); text != "" {
 		fmt.Fprintf(&builder, "\n%s\n", text)
 	}
-	return tools.Result{Status: tools.StatusError, Output: strings.TrimSpace(builder.String())}
+	result := tools.Result{Status: tools.StatusError, Output: strings.TrimSpace(builder.String())}
+	if summary.ExitCode > 0 {
+		result.Meta = map[string]string{"exit_code": strconv.Itoa(summary.ExitCode)}
+	}
+	return result
 }

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -97,6 +98,51 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		checkStored("fork", "✓ worker · fix the parser", "✗ explorer · find the callers", "✗ explorer · read the log",
 			"✓ worker · write the tests", "✓ worker · write the docs", "✓ worker · check the docs · 5s")
 	})
+}
+
+// A failed specialist shows the exit code of its run, and none when there is
+// none.
+func TestFailedSpecialistCardShowsItsExitCode(t *testing.T) {
+	labels := func(m model) []string {
+		t.Helper()
+		got := []string{}
+		for _, line := range strings.Split(plainRender(t, m.transcriptView()), "\n") {
+			if _, label, ok := strings.Cut(line, "│   error"); ok {
+				label, _, _ = strings.Cut("error"+label, " ·")
+				got = append(got, label)
+			}
+		}
+		return got
+	}
+	want := []string{"error (exit code 7)", "error"}
+
+	run := sidebarTestModel()
+	run.activeRunID = 1
+	for _, msg := range []any{
+		specialistStartMsg{runID: 1, name: "worker", description: "fix the parser", childSessionID: "call-1"},
+		specialistCompleteMsg{runID: 1, toolCallID: "call-1", childSessionID: "session-1", status: specialistError, exitCode: 7, errorMsg: "stopped"},
+		specialistStartMsg{runID: 1, name: "explorer", description: "read the log", childSessionID: "call-2"},
+		specialistCompleteMsg{runID: 1, toolCallID: "call-2", status: specialistError, errorMsg: "no such model"},
+	} {
+		updated, _ := run.Update(msg)
+		run = updated.(model)
+	}
+	if got := labels(run); !slices.Equal(got, want) {
+		t.Errorf("run: labels = %q, want %q", got, want)
+	}
+
+	stored := sidebarTestModel()
+	events := []sessions.Event{}
+	for _, payload := range []string{
+		`{"childSessionId":"session-1","specialist":"worker","status":"error","exitCode":7}`,
+		`{"childSessionId":"session-2","specialist":"explorer","status":"error","exitCode":-1}`,
+	} {
+		events = append(events, sessions.Event{Type: sessions.EventSpecialistStop, Payload: json.RawMessage(payload)})
+	}
+	stored.transcript = append(stored.transcript, transcriptRowsFromSessionEvents(events)...)
+	if got := labels(stored); !slices.Equal(got, want) {
+		t.Errorf("stored session: labels = %q, want %q", got, want)
+	}
 }
 
 func TestSpecialistTrackerStartAndComplete(t *testing.T) {

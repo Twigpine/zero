@@ -91,6 +91,9 @@ func TestBuildFinalResultErrorIncludesDiagnostics(t *testing.T) {
 			t.Fatalf("error output missing %q:\n%s", want, result.Output)
 		}
 	}
+	if got := result.Meta["exit_code"]; got != "3" {
+		t.Fatalf("exit_code = %q, want 3", got)
+	}
 }
 
 // A child terminated by a signal (exit code -1) must surface the signal + an
@@ -114,6 +117,9 @@ func TestBuildFinalResultSurfacesKillSignal(t *testing.T) {
 		if !strings.Contains(result.Output, want) {
 			t.Fatalf("kill output missing %q:\n%s", want, result.Output)
 		}
+	}
+	if got, ok := result.Meta["exit_code"]; ok {
+		t.Fatalf("exit_code = %q, want none for a signaled child", got)
 	}
 	if strings.Contains(result.Output, "Subagent failed (exit") {
 		t.Fatalf("signaled child should not show the opaque exit line:\n%s", result.Output)
