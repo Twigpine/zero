@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -65,7 +66,7 @@ func isImageRejectionError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "400") {
+	if !strings.Contains(msg, "400") || errhint.IsNotAStream(msg) {
 		return false
 	}
 	for _, keyword := range []string{"image", "vision", "multimodal", "unsupported content type", "does not support"} {
@@ -110,10 +111,10 @@ func (state *permissionRunState) cleanup() {
 const abortedToolResultNotice = "aborted: run halted by the repeated-failure guard"
 
 // droppedToolCallNotice tells the model a tool call it attempted was malformed
-// (missing a tool name) and dropped before execution, so it re-issues a valid
-// call instead of assuming the call ran. It is surfaced both when a turn yields
-// ONLY a dropped call and when a turn mixes valid calls with a dropped one.
-const droppedToolCallNotice = "Your previous tool call was malformed (it was missing a tool name) and was not executed. " +
+// and dropped before execution, so it re-issues a valid call instead of assuming
+// the call ran. It is surfaced both when a turn yields ONLY a dropped call and
+// when a turn mixes valid calls with a dropped one.
+const droppedToolCallNotice = "Your previous tool call was malformed and was not executed. " +
 	"Re-issue the tool call with a valid tool name and JSON arguments, or reply with your final answer."
 
 // splitWorkAdvice ends every message about an answer that was cut off.
@@ -594,9 +595,9 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// The model intended a tool call but it was malformed and dropped.
 			// Tell it to retry rather than silently treating text as the answer.
 			// This path is handled before the no-output guard so a dropped-call
-			// turn is never counted as a runaway empty turn. A call that lost its name
-			// because the answer was cut off is counted: it would be sent again as it was.
-			if collected.DroppedToolCalls > 0 && !cutOff {
+			// turn is never counted as a runaway empty turn. An answer that did not end
+			// normally is counted: the next one tends to end the same way.
+			if collected.DroppedToolCalls > 0 && collected.FinishReason == "" {
 				messages = append(messages, zeroruntime.Message{
 					Role:    zeroruntime.MessageRoleUser,
 					Content: droppedToolCallNotice,
@@ -606,7 +607,7 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 			// No-output guard: a turn with visible text is a real final answer.
 			// A truly-empty turn (no text, no tool calls, no dropped calls) is
 			// counted toward the runaway cap so we stop before burning maxTurns.
-			// So is text that only announces a call lost when the answer was cut off.
+			// So is text that only announces a call lost in an answer that ended early.
 			counted := collected
 			if collected.DroppedToolCalls > 0 {
 				counted.Text = ""
@@ -632,6 +633,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 				if cutOff {
 					nudge = "Your answer was cut off " + limit + " before it contained a complete tool call, " +
 						"so nothing was run. " + splitWorkAdvice
+				} else if collected.DroppedToolCalls > 0 {
+					nudge = droppedToolCallNotice
 				}
 				messages = append(messages, zeroruntime.Message{
 					Role:    zeroruntime.MessageRoleUser,
@@ -1118,7 +1121,8 @@ func Run(ctx context.Context, prompt string, provider Provider, options Options)
 	// mid-run, not a natural completion (a finished run returns via the no-tool-call
 	// success path before this). Under the headless completion gate that is INCOMPLETE,
 	// not success, so a run that loops to the turn limit isn't reported as done.
-	//
+	result.StopReason = StopReasonMaxTurns
+
 	// The final-answer call is one more model request, so diagnostics from the
 	// LAST turn's edits get a drain too — with the finalization budget, since
 	// there is no later turn to defer to — otherwise an error introduced by

@@ -122,8 +122,8 @@ func ApproxTextTokens(value string) int {
 }
 
 // estimateTokens is a cheap, dependency-free token estimate (see ApproxTextTokens)
-// across message content plus tool call names/arguments and a flat per-image
-// cost. It deliberately uses no real tokenizer; it only needs to be monotonic
+// across message content plus tool call names/arguments, reasoning text and a flat
+// per-image cost. It deliberately uses no real tokenizer; it only needs to be monotonic
 // and roughly proportional so the loop can decide when to compact.
 func estimateTokens(messages []zeroruntime.Message) int {
 	total := 0
@@ -133,6 +133,9 @@ func estimateTokens(messages []zeroruntime.Message) int {
 			total += ApproxTextTokens(call.Name)
 			total += ApproxTextTokens(call.Arguments)
 			total += 4 // small per-call overhead
+		}
+		for _, block := range message.Reasoning {
+			total += ApproxTextTokens(block.Text)
 		}
 		total += len(message.Images) * imageTokenEstimate
 		total += 4 // per-message overhead
@@ -327,6 +330,12 @@ func safeSuffixBoundary(messages []zeroruntime.Message, systemEnd int, boundary 
 	return boundary
 }
 
+// IsContextLimitError reports whether a run ended because the provider refused a
+// prompt as too long.
+func IsContextLimitError(err error) bool {
+	return err != nil && isContextLimitError(err.Error())
+}
+
 // isContextLimitError reports whether a provider error string says that the
 // prompt does not fit the model.
 func isContextLimitError(message string) bool {
@@ -341,7 +350,7 @@ func isContextLimitError(message string) bool {
 // tolerate the prefixed "provider stream error: …" wrapping.
 func isStreamTimeoutError(message string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" {
+	if lowered == "" || errhint.IsNotAStream(lowered) {
 		return false
 	}
 	for _, needle := range []string{"idle timeout after", "no output for", "stream stalled"} {

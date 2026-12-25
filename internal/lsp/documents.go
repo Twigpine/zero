@@ -31,7 +31,7 @@ type session struct {
 	lastPublish map[string]time.Time       // uri -> time of last publish
 	publishSeq  map[string]int64           // uri -> receipt seq of latest publish (see Client.ReceiptSeq)
 	waiters     map[string][]chan struct{} // uri -> goroutines awaiting the next publish
-	fileLocks   map[string]*sync.Mutex     // uri -> per-document sync serializer
+	fileTurns   map[string]chan struct{}   // uri -> holds one value while a sync runs
 }
 
 func newSession(server lspServer) *session {
@@ -46,7 +46,7 @@ func newSession(server lspServer) *session {
 		lastPublish: map[string]time.Time{},
 		publishSeq:  map[string]int64{},
 		waiters:     map[string][]chan struct{}{},
-		fileLocks:   map[string]*sync.Mutex{},
+		fileTurns:   map[string]chan struct{}{},
 	}
 	s.client.SetNotificationHandler(s.handleNotification)
 	return s
@@ -60,6 +60,7 @@ func (s *session) handleNotification(method string, params json.RawMessage, seq 
 	if err := json.Unmarshal(params, &payload); err != nil {
 		return
 	}
+	payload.URI = normalizeURI(payload.URI)
 	s.mu.Lock()
 	// Drop a delayed publish for a superseded version: if we've already synced a
 	// newer document version, an older version's diagnostics are stale and must
@@ -81,15 +82,18 @@ func (s *session) handleNotification(method string, params json.RawMessage, seq 
 }
 
 // sync opens the document on first sight, otherwise sends a full-text change.
-// It holds a per-URI lock across the whole compute+notify so two concurrent
+// It holds a per-URI turn across the whole compute+notify so two concurrent
 // syncs of the same document can't race their didOpen/didChange writes onto the
-// wire out of order, and only commits the new version/open state after the
+// wire out of order. The wait for that turn ends with ctx, because the sync before
+// it may have a longer limit and a server that does not read. sync only commits the new version/open state after the
 // notification succeeds (a failed Notify leaves tracking unchanged).
 func (s *session) sync(ctx context.Context, absPath, languageID, text string) error {
 	uri := PathToURI(absPath)
-	lock := s.fileLock(uri)
-	lock.Lock()
-	defer lock.Unlock()
+	turn := s.fileTurn(uri)
+	if err := s.client.takeTurn(ctx, turn); err != nil {
+		return err
+	}
+	defer func() { <-turn }()
 
 	s.mu.Lock()
 	first := !s.open[uri]
@@ -121,15 +125,15 @@ func (s *session) sync(ctx context.Context, absPath, languageID, text string) er
 	return nil
 }
 
-func (s *session) fileLock(uri string) *sync.Mutex {
+func (s *session) fileTurn(uri string) chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lock, ok := s.fileLocks[uri]
+	turn, ok := s.fileTurns[uri]
 	if !ok {
-		lock = &sync.Mutex{}
-		s.fileLocks[uri] = lock
+		turn = make(chan struct{}, 1)
+		s.fileTurns[uri] = turn
 	}
-	return lock
+	return turn
 }
 
 func (s *session) diagnosticsFor(uri string) []Diagnostic {

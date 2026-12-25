@@ -88,7 +88,7 @@ func Scan(root string, options Options) (Summary, error) {
 		if hasIgnored {
 			return ignored[rel]
 		}
-		return isScanOnlySkipDir(name)
+		return IsScanOnlySkipDir(name)
 	}
 
 	files := []File{}
@@ -206,10 +206,11 @@ func ShouldSkipDir(name string) bool {
 	}
 }
 
-// isScanOnlySkipDir names build and cache directories Scan skips when it cannot ask git
+// IsScanOnlySkipDir names build and cache directories Scan skips when it cannot ask git
 // what is ignored. It is deliberately separate from ShouldSkipDir: a tracked package named
 // "target" or a question about a dependency inside .venv must stay visible to the tools.
-func isScanOnlySkipDir(name string) bool {
+// Path autocomplete lists these directories last.
+func IsScanOnlySkipDir(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "target", "__pycache__", ".venv", "venv", ".pytest_cache", ".terraform", ".mypy_cache", ".ruff_cache":
 		return true

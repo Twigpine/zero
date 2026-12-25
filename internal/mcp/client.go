@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/imageinput"
+	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -35,18 +37,27 @@ type Content struct {
 	// MimeType names what a non-text block holds. Additive and omitempty, so
 	// servers that never send it decode exactly as before. Image blocks with
 	// valid data are forwarded on Result.Images; MimeType is what lets a
-	// remaining dropped block (audio, resource, failed decode) be described
+	// remaining dropped block (audio, blob, failed decode) be described
 	// instead of vanishing (#823).
 	MimeType string `json:"mimeType,omitempty"`
 	// Data is the MCP image block's base64 payload. Additive and omitempty so a
 	// result that never sent it still unmarshals. Decoded only for type
 	// "image"; other types leave it unread.
 	Data string `json:"data,omitempty"`
+	// URI and Name belong to a "resource_link" block, Resource to a "resource"
+	// block. blockText decodes them, so that a value of an unexpected type costs
+	// one block and not the whole result.
+	URI      json.RawMessage `json:"uri,omitempty"`
+	Name     json.RawMessage `json:"name,omitempty"`
+	Resource json.RawMessage `json:"resource,omitempty"`
 }
 
 type CallToolResult struct {
-	Content []Content `json:"content"`
-	IsError bool      `json:"isError,omitempty"`
+	Content           []Content       `json:"content"`
+	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+	IsError           bool            `json:"isError,omitempty"`
+	// note is a text of Zero itself, shown after what the server sent.
+	note string
 }
 
 type ToolClient interface {
@@ -212,11 +223,17 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 		return nil, fmt.Errorf("start MCP server %s: %w", server.Name, err)
 	}
 
+	stray, ok := ctx.Value(strayLineContextKey{}).(*strayLine)
+	if !ok {
+		stray = &strayLine{}
+	}
+	reader := newMessageReader(stdout)
+	reader.stray = stray
 	client := &Client{
 		server:  server,
 		cmd:     cmd,
 		stdin:   stdin,
-		reader:  newMessageReader(stdout),
+		reader:  reader,
 		writer:  newMessageWriter(stdin),
 		nextID:  1,
 		cleanup: cleanup,
@@ -224,6 +241,7 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 	cleanupTransferred = true
 	if err := client.initialize(ctx); err != nil {
 		_ = client.Close()
+		err = stray.explain(err)
 		message := strings.TrimSpace(stderr.String())
 		if message != "" {
 			return nil, fmt.Errorf("initialize MCP server %s: %w: %s", server.Name, err, message)
@@ -743,11 +761,135 @@ func mergeProcessEnv(env map[string]string) []string {
 func TextContent(content []Content) string {
 	parts := make([]string, 0, len(content))
 	for _, item := range content {
-		if item.Type == "text" {
-			parts = append(parts, item.Text)
-		}
+		parts = append(parts, blockText(item)...)
 	}
 	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
+
+// blockText returns the text of one block in one or two parts, or nil for a
+// block that holds none.
+func blockText(item Content) []string {
+	switch item.Type {
+	case "text":
+		return []string{item.Text}
+	case "resource":
+		// Text is nil for a blob, and points to "" for an empty text file.
+		var resource struct {
+			URI  string  `json:"uri"`
+			Text *string `json:"text"`
+		}
+		if json.Unmarshal(item.Resource, &resource) == nil && resource.Text != nil {
+			return []string{"[resource] " + resource.URI, *resource.Text}
+		}
+	case "resource_link":
+		var uri, name string
+		if json.Unmarshal(item.URI, &uri) == nil && uri != "" &&
+			(item.Name == nil || json.Unmarshal(item.Name, &name) == nil) {
+			return []string{"[resource link] " + strings.TrimSpace(name+" "+uri)}
+		}
+	}
+	return nil
+}
+
+// structuredText returns the structured content of a result as JSON text without
+// secrets, or "" when there is none, and whether it removed one.
+func structuredText(raw json.RawMessage) (text string, redacted bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil || value == nil {
+		return "", false
+	}
+	encoded := jsonText(value)
+	text = redactJSONStrings(encoded)
+	return text, text != encoded
+}
+
+var (
+	jsonString = regexp.MustCompile(`"(?:[^"\\\x00-\x1f]|\\.)*"`)
+	jsonColon  = regexp.MustCompile(`^\s*:\s*`)
+	jsonNumber = regexp.MustCompile(`^-?[0-9][0-9.eE+-]*`)
+)
+
+// redactJSONStrings removes secrets from every string and key in JSON text, also
+// from JSON inside a string, and the whole value under a key such as "password".
+// Keys and patterns must be read without escapes: "pass\u0077ord" is the same key,
+// and the n of \n hides the start of a token that follows a line break.
+//
+// A string can hold anything around its JSON, also a single quotation mark, so the
+// quotation mark that ends one string is always tried as the start of the next.
+func redactJSONStrings(text string) string {
+	var clean strings.Builder
+	for {
+		at := jsonString.FindStringIndex(text)
+		if at == nil {
+			clean.WriteString(text)
+			return clean.String()
+		}
+		clean.WriteString(text[:at[0]])
+		quoted, rest := text[at[0]:at[1]], text[at[1]:]
+
+		value := quoted[1 : len(quoted)-1]
+		if json.Unmarshal([]byte(quoted), &value) == nil {
+			if redacted := redaction.RedactString(redactJSONStrings(value), redaction.Options{}); redacted != value {
+				quoted = jsonText(redacted)
+			}
+		}
+
+		// A quotation mark in value can be a part of the key or stand before it.
+		key := value[strings.LastIndexByte(value, '"')+1:]
+		if colon := jsonColon.FindString(rest); colon != "" &&
+			(redaction.IsSensitiveKey(value, redaction.Options{}) || redaction.IsSensitiveKey(key, redaction.Options{})) {
+			if length := secretLength(rest[len(colon):]); length > 0 {
+				clean.WriteString(quoted + colon + jsonText(redaction.RedactedSecret))
+				text = rest[len(colon)+length:]
+				continue
+			}
+		}
+		clean.WriteString(quoted[:len(quoted)-1])
+		text = text[at[1]-1:]
+	}
+}
+
+// secretLength returns the length of the string, number, array or object at the
+// start of text, up to the end of text for one that is cut off. It returns 0 for
+// anything else, because true, false and null hold no secret.
+func secretLength(text string) int {
+	if number := jsonNumber.FindString(text); number != "" {
+		return len(number)
+	}
+	if text == "" || !strings.ContainsRune("\"[{", rune(text[0])) {
+		return 0
+	}
+	depth, quoted := 0, false
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '[' || c == '{':
+			depth++
+		case c == ']' || c == '}':
+			depth--
+		}
+		if depth == 0 && !quoted {
+			return i + 1
+		}
+	}
+	return len(text)
+}
+
+// jsonText returns value as JSON text, with & instead of \u0026.
+func jsonText(value any) string {
+	var text strings.Builder
+	encoder := json.NewEncoder(&text)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(text.String())
 }
 
 // itemDisp is the per-item forwarding/drop disposition produced by the
@@ -791,7 +933,7 @@ func forwardImages(content []Content) ([]zeroruntime.ImageBlock, []itemDisp, ima
 	inspected := 0
 	var limitReason imageLimitReason
 	for i, item := range content {
-		if item.Type == "text" {
+		if blockText(item) != nil {
 			disp[i] = dispText
 			continue
 		}

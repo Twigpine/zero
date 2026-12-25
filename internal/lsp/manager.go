@@ -204,7 +204,7 @@ func (m *Manager) sessionFor(ctx context.Context, command []string) (*session, e
 		// later diagnostic fails forever against a permanently-dead session (H4).
 		delete(m.sessions, key)
 		m.mu.Unlock()
-		_ = sess.server.Shutdown(context.Background()) // best-effort reap of the dead server
+		_ = sess.server.Shutdown(ctx) // best-effort reap of the dead server
 	} else {
 		m.mu.Unlock()
 	}
@@ -218,7 +218,7 @@ func (m *Manager) sessionFor(ctx context.Context, command []string) (*session, e
 	m.mu.Lock()
 	if existing, ok := m.sessions[key]; ok && !existing.client.IsClosed() {
 		m.mu.Unlock()
-		_ = server.Shutdown(context.Background()) // lost the start race; discard ours
+		_ = server.Shutdown(ctx) // lost the start race; discard ours
 		return existing, nil
 	}
 	m.sessions[key] = sess // install ours (replacing an absent or already-dead entry)

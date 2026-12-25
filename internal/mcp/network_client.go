@@ -666,6 +666,11 @@ type initializeHTTPRejection struct {
 func (err *initializeHTTPRejection) Error() string { return err.cause.Error() }
 func (err *initializeHTTPRejection) Unwrap() error { return err.cause }
 
+// failedReader fails every read with err.
+type failedReader struct{ err error }
+
+func (reader failedReader) Read([]byte) (int, error) { return 0, reader.err }
+
 func httpRPCStatusError(server Server, response *http.Response, request rpcMessage, keys ...string) error {
 	if request.Method != "initialize" || response.StatusCode < http.StatusBadRequest ||
 		response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
@@ -679,8 +684,11 @@ func httpRPCStatusError(server Server, response *http.Response, request rpcMessa
 	response.Body = io.NopCloser(bytes.NewReader(body))
 	if readErr != nil {
 		// A partial response is a transport failure, not a version rejection.
+		// Replay the failure behind the bytes, so the status error is marked as
+		// cut, and name it in front, so the body stays at the end of the message.
 		// Do not expose read-error text that may contain an injected key.
-		return scrubAIMLAPIKeyError(fmt.Errorf("%v (response body read failed)", httpStatusError(server, response)), keys...)
+		response.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), failedReader{readErr}))
+		return scrubAIMLAPIKeyError(fmt.Errorf("response body read failed: %w", httpStatusError(server, response)), keys...)
 	}
 	var rejected rpcMessage
 	expectedID, validID := rpcMessageID(request.ID)
@@ -706,9 +714,55 @@ func httpRPCStatusError(server Server, response *http.Response, request rpcMessa
 	return &initializeHTTPRejection{cause: httpStatusError(server, response)}
 }
 
+// maxHTTPErrorDetail bounds how much of a failing response body is kept.
+const maxHTTPErrorDetail = 1024
+
+// statusError is an HTTP failure whose detail may have been cut at
+// maxHTTPErrorDetail.
+//
+// THE CUT IS REPORTED, NOT JUST MADE. A consumer that redacts by exact value
+// cannot match a credential this reader sliced in half, and it cannot tell that
+// anything was sliced: the /mcp failure view only repaired the tail of text IT
+// had truncated, and this error arrives well under its bound. A body that spends
+// the budget on bytes which later vanish (terminal control sequences) puts the
+// start of an echoed credential right at the cut, and the surviving prefix was
+// displayed and persisted. Reported by @jatmn.
+type statusError struct {
+	message   string
+	truncated bool
+}
+
+func (e *statusError) Error() string { return e.message }
+
+// DetailTruncated reports whether the detail was cut at the producer's limit
+// or ended early by a read that failed.
+func (e *statusError) DetailTruncated() bool { return e.truncated }
+
+// ErrorDetailTruncated reports whether any error in err's chain says its text
+// was cut short by the code that produced it, at a byte limit or by a failed
+// read. A caller that matches whole values treats the tail of such an error as
+// possibly partial.
+func ErrorDetailTruncated(err error) bool {
+	var marked interface{ DetailTruncated() bool }
+	return errors.As(err, &marked) && marked.DetailTruncated()
+}
+
 func httpStatusError(server Server, response *http.Response) error {
 	hint := aimlapiUnauthorizedHint(server, response.StatusCode)
-	body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
+	// One byte past the limit is what distinguishes "exactly this long" from
+	// "there was more", and it is never kept.
+	//
+	// A FAILED READ IS A CUT TOO. A server that promises 2048 bytes and closes
+	// after 24 ends the body just as early as the limit does, and the retained
+	// tail can be the start of a credential. Dropping the read error left that
+	// detail unmarked, so nothing downstream repaired it. Slicing still follows
+	// the length actually read, so a short failed read is never sliced past its
+	// end. Reported by @jatmn.
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxHTTPErrorDetail+1))
+	truncated := readErr != nil || len(body) > maxHTTPErrorDetail
+	if len(body) > maxHTTPErrorDetail {
+		body = body[:maxHTTPErrorDetail]
+	}
 	detail := strings.TrimSpace(string(body))
 	var err error
 	switch {
@@ -718,9 +772,17 @@ func httpStatusError(server Server, response *http.Response) error {
 		// looked at to tell a refused session.
 		err = fmt.Errorf("MCP %s server %s returned HTTP %d (response body omitted: the request carried your AI/ML API key)%s", server.Type, server.Name, response.StatusCode, hint)
 	case detail == "":
-		err = fmt.Errorf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint)
+		err = &statusError{
+			message:   fmt.Sprintf("MCP %s server %s returned HTTP %d%s", server.Type, server.Name, response.StatusCode, hint),
+			truncated: truncated,
+		}
 	default:
-		err = fmt.Errorf("MCP %s server %s returned HTTP %d: %s%s", server.Type, server.Name, response.StatusCode, detail, hint)
+		// The hint goes BEFORE the body, so the retained body stays at the end of
+		// the message, the only place a reader repairs a credential the cut split.
+		err = &statusError{
+			message:   fmt.Sprintf("MCP %s server %s returned HTTP %d%s: %s", server.Type, server.Name, response.StatusCode, hint, detail),
+			truncated: truncated,
+		}
 	}
 	return markSessionLost(err, response, detail)
 }

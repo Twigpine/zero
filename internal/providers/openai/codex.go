@@ -172,8 +172,8 @@ func (p *CodexProvider) StreamCompletion(ctx context.Context, request zeroruntim
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		providerio.RetryRefused(ctx, events, func(attempts int) *zeroruntime.StreamEvent {
-			return p.streamResponses(ctx, body, attempts, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return p.streamResponses(ctx, body, events)
 		})
 	}()
 	return events, nil

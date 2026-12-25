@@ -31,13 +31,17 @@ func codexFailed(code string) string {
 }
 
 // streamTurns answers the n-th request with the n-th list of payloads, and every later
-// one with the last list. It returns what the run sees and the number of requests.
+// one with the last list. An empty list stands for status 503. It returns what the run
+// sees and the number of requests.
 func streamTurns(t *testing.T, codex bool, turns ...[]string) (zeroruntime.CollectedStream, int) {
 	t.Helper()
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		turn := turns[min(requests, len(turns)-1)]
 		requests++
+		if len(turn) == 0 {
+			http.Error(w, "refused", http.StatusServiceUnavailable)
+		}
 		for _, payload := range turn {
 			writeSSE(w, payload)
 		}
@@ -83,10 +87,13 @@ func TestStreamWaitsWhenTheServerRefusesInsideTheStream(t *testing.T) {
 			if collected.Text != "answer" || collected.Error != "" || requests != 3 {
 				t.Errorf("text = %q, error = %q after %d requests, want the answer to the third", collected.Text, collected.Error, requests)
 			}
-			// It gives up after as many requests as for the HTTP status.
-			collected, requests = streamTurns(t, tc.codex, refused)
-			if !strings.HasPrefix(collected.Error, "rate limit error: ") || collected.ErrorStatusCode != tc.status || requests != 6 {
-				t.Errorf("error = %q with status %d after %d requests, want a rate limit with status %d after 6", collected.Error, collected.ErrorStatusCode, requests, tc.status)
+			// It gives up after as many requests as for the HTTP status, also when the
+			// server uses both ways.
+			for _, turns := range [][][]string{{refused}, {nil, refused}, {nil, nil, nil, nil, nil, refused}} {
+				collected, requests = streamTurns(t, tc.codex, turns...)
+				if !strings.HasPrefix(collected.Error, "rate limit error: ") || collected.ErrorStatusCode != tc.status || requests != 6 {
+					t.Errorf("error = %q with status %d after %d requests, want a rate limit with status %d after 6", collected.Error, collected.ErrorStatusCode, requests, tc.status)
+				}
 			}
 		})
 	}

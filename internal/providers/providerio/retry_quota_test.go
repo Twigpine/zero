@@ -125,7 +125,7 @@ func TestRetryRefusedStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make(chan zeroruntime.StreamEvent, 1)
 	calls := 0
-	RetryRefused(ctx, events, func(int) *zeroruntime.StreamEvent {
+	RetryRefused(ctx, events, func(context.Context) *zeroruntime.StreamEvent {
 		calls++
 		cancel()
 		return &zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: "refused"}
@@ -135,17 +135,29 @@ func TestRetryRefusedStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-// Without this, every refusal inside a stream would allow a full round of refusals by
-// status.
-func TestRetryRefusedLeavesFewerAttemptsForTheStatus(t *testing.T) {
+// A server can refuse by status and inside the stream. Without a shared count, each
+// refusal inside the stream would allow a full round of refusals by status.
+func TestRetryRefusedCountsBothKindsOfRefusal(t *testing.T) {
 	shrinkBackoff(t)
-	events := make(chan zeroruntime.StreamEvent, 1)
-	var attempts []int
-	RetryRefused(context.Background(), events, func(left int) *zeroruntime.StreamEvent {
-		attempts = append(attempts, left)
-		return &zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: "refused"}
-	})
-	if len(attempts) != defaultMaxRetryAttempts || attempts[0] != defaultMaxRetryAttempts || attempts[len(attempts)-1] != 1 || len(events) != 1 {
-		t.Errorf("attempts left = %v with %d errors, want 6 down to 1 and one error", attempts, len(events))
+	for byStatus := range defaultMaxRetryAttempts {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if requests++; requests <= byStatus {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		events := make(chan zeroruntime.StreamEvent, 1)
+		RetryRefused(context.Background(), events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			response, err := SendWithRetry(ctx, server.Client(), http.MethodPost, server.URL, []byte("{}"), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = response.Body.Close()
+			return &zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: "refused"}
+		})
+		server.Close()
+		if requests != defaultMaxRetryAttempts || len(events) != 1 {
+			t.Errorf("%d refusals by status first: %d requests and %d errors, want 6 and 1", byStatus, requests, len(events))
+		}
 	}
 }

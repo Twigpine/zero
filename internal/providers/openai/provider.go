@@ -21,6 +21,10 @@ import (
 
 const defaultBaseURL = "https://api.openai.com/v1"
 
+// chatReasoningProvider marks a ReasoningBlock that holds the reasoning_content of a
+// chat completion.
+const chatReasoningProvider = "openai-chat"
+
 // Options configures an OpenAI-compatible chat completions provider.
 type Options struct {
 	APIKey  string
@@ -160,8 +164,8 @@ func (provider *Provider) StreamCompletion(
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		providerio.RetryRefused(ctx, events, func(attempts int) *zeroruntime.StreamEvent {
-			return provider.stream(ctx, body, request.PromptCacheKey, attempts, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return provider.stream(ctx, body, request.PromptCacheKey, events)
 		})
 	}()
 
@@ -170,7 +174,7 @@ func (provider *Provider) StreamCompletion(
 
 // stream sends the request and passes the answer on. It returns the error of a
 // request that the server refused inside the stream, see providerio.RetryRefused.
-func (provider *Provider) stream(ctx context.Context, body []byte, sessionID string, attempts int, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
+func (provider *Provider) stream(ctx context.Context, body []byte, sessionID string, events chan<- zeroruntime.StreamEvent) *zeroruntime.StreamEvent {
 	endpoint := provider.endpoint
 
 	// streamCtx lets the idle watchdog abort an in-flight body read by cancelling
@@ -202,7 +206,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 			if provider.setRequestExtra != nil {
 				provider.setRequestExtra(request)
 			}
-		}, attempts)
+		}, 0)
 	if err != nil {
 		// A caller-driven cancel/deadline (parent ctx done) surfaces here as a
 		// transport error whose string can contain "context deadline exceeded" plus
@@ -251,7 +255,7 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 	if err != nil {
 		state.flushBufferedContent(events)
 		state.closeBufferedOpen(events)
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: provider.redact("provider stream error: " + err.Error())})
+		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventError, Error: providerio.ScanErrorMessage(err, provider.redact)})
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -263,7 +267,11 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 	if !state.done {
 		state.flushContent(ctx, events)
 		state.closeOpen(ctx, events)
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: state.finishReason})
+		sendEvent(ctx, events, zeroruntime.StreamEvent{
+			Type:            zeroruntime.StreamEventDone,
+			FinishReason:    state.finishReason,
+			ReasoningBlocks: provider.reasoningBlocks(state),
+		})
 	}
 	return state.refusal
 }
@@ -380,6 +388,7 @@ func (provider *Provider) emitChunk(
 				Content: reasoning,
 			})
 		}
+		state.reasoning.WriteString(choice.Delta.ReasoningContent)
 		if choice.Delta.Content != "" {
 			state.emitContent(ctx, events, choice.Delta.Content)
 		}
@@ -414,6 +423,39 @@ func (delta streamDelta) reasoningText() string {
 		return delta.ReasoningContent
 	}
 	return delta.Reasoning
+}
+
+// reasoningBlocks keeps the reasoning_content of a response with tool calls. DeepSeek
+// and Kimi refuse the next requests when the tool calls come back without it.
+func (provider *Provider) reasoningBlocks(state *toolState) []zeroruntime.ReasoningBlock {
+	if state.reasoning.Len() == 0 || len(state.calls) == 0 {
+		return nil
+	}
+	return []zeroruntime.ReasoningBlock{{
+		Provider: chatReasoningProvider,
+		Type:     "reasoning_content",
+		Text:     state.reasoning.String(),
+		Data:     provider.reasoningSource(),
+	}}
+}
+
+// reasoningContent returns the reasoning to send back with an assistant message.
+func (provider *Provider) reasoningContent(message zeroruntime.Message) string {
+	if len(message.ToolCalls) == 0 {
+		return ""
+	}
+	for _, block := range message.Reasoning {
+		if block.Provider == chatReasoningProvider && block.Data == provider.reasoningSource() {
+			return block.Text
+		}
+	}
+	return ""
+}
+
+// reasoningSource names where reasoning comes from. It goes back only there, because
+// other servers, and other models behind the same gateway, may refuse the field.
+func (provider *Provider) reasoningSource() string {
+	return provider.endpoint + " " + provider.model
 }
 
 // mapFinishReason maps OpenAI's finish_reason onto the runtime's normalized
@@ -504,7 +546,9 @@ func (provider *Provider) openAIRequest(request zeroruntime.CompletionRequest) c
 			strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
 			continue
 		}
-		messages = append(messages, mapMessage(message))
+		chat := mapMessage(message)
+		chat.ReasoningContent = provider.reasoningContent(message)
+		messages = append(messages, chat)
 	}
 
 	mapped := chatCompletionRequest{
