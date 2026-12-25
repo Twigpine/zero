@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Commands that start together all look up their roots in one file. When two of
@@ -12,6 +13,10 @@ import (
 // identity it was given, and the next command reads it from the file.
 func TestWindowsCapabilitySIDsKeepEveryRootAddedAtOnce(t *testing.T) {
 	const commands = 16
+	// All of them write several times, much more than real commands do.
+	limit := windowsCapabilitySIDLockTimeout
+	windowsCapabilitySIDLockTimeout = 2 * time.Minute
+	t.Cleanup(func() { windowsCapabilitySIDLockTimeout = limit })
 	home := filepath.Join(t.TempDir(), "home")
 	given := make([]map[string]string, commands)
 	errs := make([]error, commands)

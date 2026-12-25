@@ -551,7 +551,7 @@ func readWindowsCapabilitySIDs(path string) (WindowsCapabilitySIDs, bool, error)
 
 // windowsCapabilitySIDLockTimeout is far longer than an update takes, which is
 // one small file.
-const windowsCapabilitySIDLockTimeout = 10 * time.Second
+var windowsCapabilitySIDLockTimeout = 10 * time.Second
 
 func lockWindowsCapabilitySIDs(path string) (*lockutil.FileLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

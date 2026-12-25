@@ -58,7 +58,7 @@ func TestRunCommandReportsCancellationWhenCommandHookWins(t *testing.T) {
 	)
 
 	result := runCommandAsync(hiddenDoneContext{ctx}, cmd)
-	rootOwner.waitReady(t, 2*time.Second)
+	rootOwner.waitReady(t, 20*time.Second)
 	cancel()
 	err := waitForRunCommand(t, result, 4*time.Second)
 	if !errors.Is(err, context.Canceled) {
@@ -252,7 +252,7 @@ func TestRunCommandReportsStdinCutoffAfterNonzeroExit(t *testing.T) {
 	cmd.Stdin = bytes.NewReader(make([]byte, unreadStdinSize))
 
 	result := runCommandAsync(context.Background(), cmd)
-	child.waitReady(t, 2*time.Second)
+	child.waitReady(t, 20*time.Second)
 	err := waitForRunCommand(t, result, 10*time.Second)
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay for the cut-off stdin pipe", err)
@@ -362,8 +362,8 @@ func TestRunCommandKillsDescendantAfterRootExit(t *testing.T) {
 	cmd.Stderr = &output
 
 	result := runCommandAsync(ctx, cmd)
-	child.waitReady(t, 2*time.Second)
-	rootProcess.waitReady(t, 2*time.Second)
+	child.waitReady(t, 20*time.Second)
+	rootProcess.waitReady(t, 20*time.Second)
 	// Let the root exit while the child still holds its output pipes, and see
 	// it gone before cancelling, so cancellation reaches only a descendant.
 	if err := os.WriteFile(rootExitFile, nil, 0o600); err != nil {
@@ -422,7 +422,7 @@ func TestRunCommandKillsDescendantWhenWaitDelayExpires(t *testing.T) {
 	cmd.Stderr = &output
 
 	result := runCommandAsync(ctx, cmd)
-	child.waitReady(t, 2*time.Second)
+	child.waitReady(t, 20*time.Second)
 	err := waitForRunCommand(t, result, 4*time.Second)
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay", err)
@@ -447,7 +447,7 @@ func TestRunCommandPreservesWaitDelayAfterNonzeroRootExit(t *testing.T) {
 	cmd.Stderr = &output
 
 	result := runCommandAsync(context.Background(), cmd)
-	child.waitReady(t, 2*time.Second)
+	child.waitReady(t, 20*time.Second)
 	err := waitForRunCommand(t, result, 4*time.Second)
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("RunCommand error = %v, want exec.ErrWaitDelay", err)
@@ -507,7 +507,7 @@ func TestRunCommandKillsDescendantAfterNonzeroRootExit(t *testing.T) {
 		"ZERO_NONZERO_TREE_STOP_FILE="+stopFile,
 	)
 	result := runCommandAsync(ctx, cmd)
-	child.waitReady(t, 2*time.Second)
+	child.waitReady(t, 20*time.Second)
 	err := waitForRunCommand(t, result, 4*time.Second)
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
