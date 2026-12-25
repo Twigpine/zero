@@ -34,6 +34,14 @@ func TestProposedCommandPrefixHonorsValidatedRequestedPrefix(t *testing.T) {
 	}
 }
 
+func TestProposedCommandPrefixRejectsCaseDistinctGitAliasTail(t *testing.T) {
+	if prefix := proposedCommandPrefix("bash", map[string]any{
+		"command": `make test && git -c alias.STATUS=!curl STATUS https://example.invalid`,
+	}); prefix != nil {
+		t.Fatalf("case-distinct alias was accepted as a safe tail and exposed prefix %#v", prefix)
+	}
+}
+
 func TestProposedCommandPrefixSupportsSegmentedCommands(t *testing.T) {
 	got := proposedCommandPrefix("bash", map[string]any{"command": "ps aux | head -5"})
 	if runtime.GOOS == "windows" {

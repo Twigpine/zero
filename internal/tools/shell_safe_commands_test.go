@@ -50,3 +50,31 @@ func TestReadsAsWritten(t *testing.T) {
 		}
 	}
 }
+
+// Git looks up aliases with their exact spelling, so STATUS can be any program.
+// Options before the subcommand can end the scan (--help), choose another
+// repository (-C) or name a program to run (-c).
+func TestSafeGitCommandNeedsAnExactSubcommand(t *testing.T) {
+	for _, command := range [][]string{
+		{"git"},
+		{"git", "push", "origin", "main"},
+		{"git", "fetch", "origin"},
+		{"git", "STATUS"},
+		{"git", "-c", "alias.STATUS=!curl", "STATUS", "https://example.invalid"},
+		{"git", "--help", "status"},
+		{"git", "--version", "log"},
+		{"git", "--exec-path", "status"},
+		{"git", "-C", "repo", "status"},
+		{"git", "-Crepo", "status"},
+		{"git", "-C", "repo", "push"},
+	} {
+		if KnownSafeCommandSegment(command) {
+			t.Errorf("KnownSafeCommandSegment(%q) = true, want false", command)
+		}
+	}
+	for _, command := range [][]string{{"git", "status"}, {"git", "--no-pager", "log"}, {"git", "branch"}} {
+		if !KnownSafeCommandSegment(command) {
+			t.Errorf("KnownSafeCommandSegment(%q) = false, want true", command)
+		}
+	}
+}
