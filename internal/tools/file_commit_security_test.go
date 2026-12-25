@@ -117,3 +117,53 @@ func TestOnlyAnOverwriteCarriesAccessControl(t *testing.T) {
 		t.Fatalf("an overwrite handed its side file %v, want what was read from the file it replaces", applied)
 	}
 }
+
+// apply_patch publishes through the same staged file, so it refuses in the same
+// way, and a file it adds has nothing to carry.
+func TestPatchCarriesOrRefuses(t *testing.T) {
+	const update = "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n"
+	failure := errors.New("injected access control failure")
+	fail := func(t *testing.T) string {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("old\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": update})
+		if result.Status == StatusOK {
+			t.Error("the patch replaced a file whose access control it could not carry")
+		}
+		if content, err := os.ReadFile(filepath.Join(root, "a.txt")); err != nil || string(content) != "old\n" {
+			t.Errorf("content = %q, %v", content, err)
+		}
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+			t.Errorf("a staging file was left behind: %v, %v", entries, err)
+		}
+		return result.Output
+	}
+	t.Run("reading it fails", func(t *testing.T) {
+		installFileWriteSecurity(t, func(*os.File) (*fileSecurity, error) { return nil, failure }, nil)
+		if output := fail(t); !strings.Contains(output, failure.Error()) {
+			t.Errorf("output = %s", output)
+		}
+	})
+	t.Run("applying it fails", func(t *testing.T) {
+		installFileWriteSecurity(t, nil, func(*os.File, *fileSecurity) error { return failure })
+		if output := fail(t); !strings.Contains(output, failure.Error()) {
+			t.Errorf("output = %s", output)
+		}
+	})
+	t.Run("an added file", func(t *testing.T) {
+		installFileWriteSecurity(t, nil, func(_ *os.File, security *fileSecurity) error {
+			if security != nil {
+				t.Errorf("an added file was handed %v", security)
+			}
+			return nil
+		})
+		result := NewScopedApplyPatchTool(t.TempDir(), nil).Run(context.Background(), map[string]any{
+			"patch": "*** Begin Patch\n*** Add File: b.txt\n+new\n*** End Patch\n",
+		})
+		if result.Status != StatusOK {
+			t.Fatal(result.Output)
+		}
+	})
+}

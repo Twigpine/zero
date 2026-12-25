@@ -14,9 +14,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// overwriteWithBothTools runs prepare on a fresh file, replaces its content
-// through write_file and then through edit_file, and hands each result to check.
-func overwriteWithBothTools(t *testing.T, prepare, check func(t *testing.T, path string)) {
+// overwriteWithEachTool runs prepare on a fresh file, replaces its content
+// through one of the file tools, and hands the result to check.
+func overwriteWithEachTool(t *testing.T, prepare, check func(t *testing.T, path string)) {
 	t.Helper()
 	for _, testCase := range []struct {
 		name string
@@ -30,6 +30,11 @@ func overwriteWithBothTools(t *testing.T, prepare, check func(t *testing.T, path
 		{"edit_file", func(dir string) Result {
 			return NewScopedEditFileTool(dir, nil).Run(context.Background(), map[string]any{
 				"path": "a.txt", "old_string": "old", "new_string": "new",
+			})
+		}},
+		{"apply_patch", func(dir string) Result {
+			return NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{
+				"patch": "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n",
 			})
 		}},
 	} {
@@ -85,7 +90,7 @@ func groupOf(t *testing.T, path string) int {
 }
 
 func TestOverwriteKeepsExtendedAttributes(t *testing.T) {
-	overwriteWithBothTools(t, func(t *testing.T, path string) {
+	overwriteWithEachTool(t, func(t *testing.T, path string) {
 		setExtendedAttribute(t, path, "user.zero.note", []byte("kept\x00as is"))
 		setExtendedAttribute(t, path, "user.zero.empty", nil)
 	}, func(t *testing.T, path string) {
@@ -104,7 +109,7 @@ func TestOverwriteKeepsTheGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want int
-	overwriteWithBothTools(t, func(t *testing.T, path string) {
+	overwriteWithEachTool(t, func(t *testing.T, path string) {
 		current := groupOf(t, path)
 		index := slices.IndexFunc(groups, func(gid int) bool {
 			// A volume mounted without ownership accepts the change and drops it.
@@ -157,5 +162,68 @@ func TestCarriedGroupKeepsTheMode(t *testing.T) {
 		if got := carriedPermissions(0o660, security); got != 0o660 {
 			t.Errorf("mode = %04o, want 0660", got)
 		}
+	}
+}
+
+// A file that a patch moves is the same file to its owner, so it keeps them too.
+func TestPatchMoveKeepsTheGroupAndExtendedAttributes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(path, []byte("old\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	setExtendedAttribute(t, path, "user.zero.note", []byte("kept"))
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := groupOf(t, path)
+	for _, gid := range groups {
+		if gid != current && os.Chown(path, -1, gid) == nil {
+			break
+		}
+	}
+	want := groupOf(t, path)
+
+	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{
+		"patch": "*** Begin Patch\n*** Update File: a.txt\n*** Move to: sub/b.txt\n@@\n-old\n+new\n*** End Patch\n",
+	})
+	if result.Status != StatusOK {
+		t.Fatalf("move failed: %s", result.Output)
+	}
+	moved := filepath.Join(dir, "sub", "b.txt")
+	if value, ok := extendedAttributeOf(t, moved, "user.zero.note"); !ok || value != "kept" {
+		t.Errorf("user.zero.note = %q, present %t", value, ok)
+	}
+	if got := groupOf(t, moved); got != want {
+		t.Errorf("group = %d, want %d", got, want)
+	}
+	if info, err := os.Stat(moved); err != nil || info.Mode().Perm() != 0o640 {
+		t.Errorf("mode = %v, %v, want 0640", info.Mode(), err)
+	}
+}
+
+// Publishing a moved file sets its mode a second time. That must not give the
+// group bits back when the group was lost.
+func TestPatchMoveKeepsTheNarrowedModeOfALostGroup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "a.txt"), 0o664); err != nil {
+		t.Fatal(err)
+	}
+	installFileWriteSecurity(t, nil, func(_ *os.File, security *fileSecurity) error {
+		security.groupLost = true
+		return nil
+	})
+	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{
+		"patch": "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** End Patch\n",
+	})
+	if result.Status != StatusOK {
+		t.Fatalf("move failed: %s", result.Output)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "b.txt")); err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("mode = %v, %v, want 0644", info.Mode(), err)
 	}
 }

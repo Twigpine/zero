@@ -12,7 +12,7 @@ import (
 )
 
 func TestOverwriteKeepsAHiddenFileHidden(t *testing.T) {
-	overwriteWithBothTools(t, func(t *testing.T, path string) {
+	overwriteWithEachTool(t, func(t *testing.T, path string) {
 		if err := syscall.Chflags(path, hiddenFlag); err != nil {
 			t.Fatal(err)
 		}

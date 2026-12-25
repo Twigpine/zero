@@ -34,7 +34,7 @@ func aclReadingUser() []byte {
 
 func TestOverwriteKeepsThePOSIXACL(t *testing.T) {
 	var want string
-	overwriteWithBothTools(t, func(t *testing.T, path string) {
+	overwriteWithEachTool(t, func(t *testing.T, path string) {
 		setExtendedAttribute(t, path, accessACLAttribute, aclReadingUser())
 		want, _ = extendedAttributeOf(t, path, accessACLAttribute)
 	}, func(t *testing.T, path string) {
@@ -47,7 +47,7 @@ func TestOverwriteKeepsThePOSIXACL(t *testing.T) {
 // The staged file is new, so the directory's default ACL lands on it. A file
 // that had no ACL must not come out of an overwrite with that one.
 func TestOverwriteDoesNotTakeTheDirectoryDefaultACL(t *testing.T) {
-	overwriteWithBothTools(t, func(t *testing.T, path string) {
+	overwriteWithEachTool(t, func(t *testing.T, path string) {
 		setExtendedAttribute(t, filepath.Dir(path), "system.posix_acl_default", aclReadingUser())
 	}, func(t *testing.T, path string) {
 		if got, ok := extendedAttributeOf(t, path, accessACLAttribute); ok {

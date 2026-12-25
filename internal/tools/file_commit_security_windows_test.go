@@ -87,8 +87,8 @@ func testFileDACL(t *testing.T, path string) (string, bool) {
 // Publishing an overwrite by rename replaced the file with one that had only
 // the directory's inherited access control. A file with an extra entry lost
 // it, and a file whose owner had removed inheritance and kept access to
-// themselves came back readable by everyone the directory allows. Both tools
-// that publish through the rename are checked, against the list read back from
+// themselves came back readable by everyone the directory allows. Every tool
+// that publishes through the rename is checked, against the list read back from
 // the file itself.
 func TestOverwriteKeepsTheReplacedFilesAccessControl(t *testing.T) {
 	me := currentUserSIDString(t)
@@ -112,6 +112,11 @@ func TestOverwriteKeepsTheReplacedFilesAccessControl(t *testing.T) {
 			{name: "edit_file", run: func(root string) Result {
 				return NewScopedEditFileTool(root, nil).Run(context.Background(), map[string]any{
 					"path": "kept.txt", "old_string": "observed", "new_string": "replacement",
+				})
+			}},
+			{name: "apply_patch", run: func(root string) Result {
+				return NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{
+					"patch": "*** Begin Patch\n*** Update File: kept.txt\n@@\n-observed\n+replacement\n*** End Patch\n",
 				})
 			}},
 		} {

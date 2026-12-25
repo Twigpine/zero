@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Twigpine/zero/internal/pathjail"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -907,14 +906,18 @@ func applyStructuredPatchChange(root *os.Root, change structuredPatchChange) (st
 		if change.kind == structuredPatchCopy {
 			beforePublish = structuredPatchPrePublishGuard(root, change)
 		}
-		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, true, beforePublish)
+		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, nil, nil, true, beforePublish)
 		if err != nil {
 			return incompleteStructuredPatchWrite(root, change, published), err
 		}
 		return structuredPatchChangeOutcome{completed: []structuredPatchChange{change}}, nil
 	case structuredPatchUpdate:
 		moving := change.from.absolute != change.to.absolute
-		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, moving, structuredPatchPrePublishGuard(root, change))
+		security, attributes, err := captureStructuredPatchMetadata(root, change)
+		if err != nil {
+			return structuredPatchChangeOutcome{}, fmt.Errorf("writing %s: %w", change.to.relative, err)
+		}
+		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, security, attributes, moving, structuredPatchPrePublishGuard(root, change))
 		if err != nil {
 			return incompleteStructuredPatchWrite(root, change, published), err
 		}
@@ -948,27 +951,40 @@ func structuredPatchPrePublishGuard(root *os.Root, change structuredPatchChange)
 	}
 }
 
-func writeStructuredPatchFile(root *os.Root, target structuredPatchTarget, content string, mode os.FileMode, createOnly bool, beforePublish func() error) (bool, error) {
+// captureStructuredPatchMetadata reads what an updated or moved file keeps
+// besides its content and permission bits, as write_file and edit_file do.
+func captureStructuredPatchMetadata(root *os.Root, change structuredPatchChange) (*fileSecurity, *uint32, error) {
+	file, err := root.Open(change.from.relative)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if change.beforeInfo != nil && !os.SameFile(change.beforeInfo, info) {
+		return nil, nil, errFileChangedDuringWrite
+	}
+	security, err := fileWriteCaptureSecurity(file)
+	if err != nil {
+		return nil, nil, err
+	}
+	return security, carriedFileAttributes(info), nil
+}
+
+func writeStructuredPatchFile(root *os.Root, target structuredPatchTarget, content string, mode os.FileMode, security *fileSecurity, attributes *uint32, createOnly bool, beforePublish func() error) (bool, error) {
 	parent := filepath.Dir(target.relative)
 	if err := root.MkdirAll(parent, 0o755); err != nil {
 		return false, fmt.Errorf("creating parent directory for %s: %w", target.relative, err)
 	}
-	temp, tempName, err := pathjail.CreateTemp(root, parent, "zero-patch", ".tmp")
+	tempName, err := writeRootedSideFile(root, target.relative, mode, false, security, attributes, content)
 	if err != nil {
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
+		return false, err
 	}
 	defer func() { _ = removeStructuredPatchTemp(root, tempName) }()
-	if _, err := temp.WriteString(content); err != nil {
-		_ = temp.Close()
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
-	}
-	if err := temp.Chmod(mode.Perm()); err != nil {
-		_ = temp.Close()
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
-	}
-	if err := temp.Close(); err != nil {
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
-	}
+	// The publisher sets the bits once more, so it gets those of the staged file.
+	mode = carriedPermissions(mode.Perm(), security)
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
 			return false, err
