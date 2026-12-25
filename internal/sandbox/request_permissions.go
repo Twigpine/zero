@@ -267,7 +267,10 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 			var undo func()
 			var err error
 			if scope == PermissionGrantScopeSession {
-				_, err = engine.scope.AddRead(root)
+				var added string
+				if added, err = engine.scope.AddRead(root); err == nil {
+					engine.sessionRoots.addRead(added)
+				}
 			} else {
 				_, undo, err = engine.scope.AddTemporaryRead(root)
 				if undo != nil {
@@ -284,7 +287,10 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 			var undo func()
 			var err error
 			if scope == PermissionGrantScopeSession {
-				_, err = engine.scope.Add(root)
+				var added string
+				if added, err = engine.scope.Add(root); err == nil {
+					engine.sessionRoots.addWrite(added)
+				}
 			} else {
 				_, undo, err = engine.scope.AddTemporaryWrite(root)
 				if undo != nil {
@@ -299,7 +305,7 @@ func (engine *Engine) GrantRequestPermissions(profile RequestPermissionProfile, 
 	}
 	switch scope {
 	case PermissionGrantScopeSession:
-		engine.sessionProfiles.add(profile)
+		engine.sessionProfiles.add(withResolvedPaths(profile))
 		return func() {}, nil
 	case PermissionGrantScopeTurn:
 		remove := engine.turnProfiles.add(profile)
