@@ -2156,8 +2156,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Enter on file suggestions inserts the @file token for continued
 			// composing. Command suggestions execute only when the selected command
 			// is self-contained; commands that require a value are inserted so the
-			// user can finish the argument first.
-			if m.suggestionsActive() {
+			// user can finish the argument first. A file picker without rows has
+			// nothing to insert, so Enter sends the message.
+			if m.suggestionsActive() && (!m.suggestionsAreFiles || len(m.suggestions) > 0) {
 				return m.chooseSuggestion()
 			}
 			// Timing-based paste protection: under Termux, context-menu paste
