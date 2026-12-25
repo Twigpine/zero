@@ -418,11 +418,11 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 		provider := requestPermissionsOnlyProvider("", "done")
 		provider.turns[0][0].ToolName = "list_directory"
 		provider.turns[0][1].ArgumentsFragment = `{"path":` + quoteJSONString(path) + `}`
-		reason := ""
+		reason, opens := "", ""
 		if _, err := Run(context.Background(), "go", provider, Options{
 			Registry: registry, PermissionMode: PermissionModeAsk, Cwd: workspace, Sandbox: engine,
 			OnPermissionRequest: func(_ context.Context, request PermissionRequest) (PermissionDecision, error) {
-				reason = request.Reason
+				reason, opens = request.Reason, request.Opens
 				return PermissionDecision{Action: PermissionDecisionDeny}, nil
 			},
 		}); err != nil {
@@ -430,6 +430,9 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 		}
 		if reason == "" || strings.Contains(reason, "leads to "+elsewhere) != named {
 			t.Errorf("%s: reason = %q", path, reason)
+		}
+		if (opens == "read "+elsewhere) != named || (opens == "") == named {
+			t.Errorf("%s: opens = %q", path, opens)
 		}
 	}
 }

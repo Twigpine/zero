@@ -149,6 +149,10 @@ func permissionToolCall(req agent.PermissionRequest) ToolCallUpdate {
 		Status:     ToolStatusPending,
 		RawInput:   rawInputBytes(args),
 	}
+	if req.Opens != "" {
+		// The raw input has the path as the model wrote it, which may be a link.
+		upd.Content = []ToolCallContent{ToolContent(TextBlock("Approval covers: " + req.Opens))}
+	}
 	attachBrowserToolDetails(&upd, req.ToolName)
 	return upd
 }

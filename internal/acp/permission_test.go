@@ -1,6 +1,8 @@
 package acp
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/agent"
@@ -80,6 +82,21 @@ func TestPermissionToolCall(t *testing.T) {
 	}
 	if len(tc.RawInput) == 0 {
 		t.Error("expected rawInput from args")
+	}
+}
+
+func TestPermissionToolCallNamesWhatAnApprovalOpens(t *testing.T) {
+	request := agent.PermissionRequest{ToolCallID: "tc1", ToolName: "write_file", Args: map[string]any{"path": "/link/a"}}
+	if call := permissionToolCall(request); len(call.Content) != 0 {
+		t.Fatalf("content without resolved paths = %+v", call.Content)
+	}
+	request.Opens = "write /real/a"
+	data, err := json.Marshal(permissionToolCall(request))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"text":"Approval covers: write /real/a"`) {
+		t.Fatalf("tool call does not name the real path: %s", data)
 	}
 }
 

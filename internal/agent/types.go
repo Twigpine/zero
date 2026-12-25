@@ -207,15 +207,18 @@ type PostureEscalation struct {
 }
 
 type PermissionRequest struct {
-	ToolCallID         string                     `json:"toolCallId"`
-	ToolName           string                     `json:"name"`
-	Action             PermissionAction           `json:"action"`
-	Permission         string                     `json:"permission"`
-	PermissionMode     PermissionMode             `json:"permissionMode"`
-	Autonomy           string                     `json:"autonomy,omitempty"`
-	SideEffect         string                     `json:"sideEffect"`
-	Reason             string                     `json:"reason,omitempty"`
-	Scope              string                     `json:"scope,omitempty"`
+	ToolCallID     string           `json:"toolCallId"`
+	ToolName       string           `json:"name"`
+	Action         PermissionAction `json:"action"`
+	Permission     string           `json:"permission"`
+	PermissionMode PermissionMode   `json:"permissionMode"`
+	Autonomy       string           `json:"autonomy,omitempty"`
+	SideEffect     string           `json:"sideEffect"`
+	Reason         string           `json:"reason,omitempty"`
+	Scope          string           `json:"scope,omitempty"`
+	// Opens names the real places an approval opens, when the call's own
+	// arguments may not show them, for example because a path is a link.
+	Opens              string                     `json:"opens,omitempty"`
 	Risk               sandbox.Risk               `json:"risk"`
 	Args               map[string]any             `json:"args,omitempty"`
 	Block              *sandbox.Block             `json:"block,omitempty"`

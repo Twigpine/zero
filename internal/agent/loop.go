@@ -1513,6 +1513,14 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 			requestEvent.Reason = strings.TrimSpace(requestEvent.Reason + " This path leads to " + filesystem.leadsTo + ".")
 		}
 		request := permissionRequestFromEvent(requestEvent, args, options)
+		opens := []string{}
+		if inline.scope != "" {
+			opens = append(opens, inline.scope)
+		}
+		if filesystem.leadsTo != "" {
+			opens = append(opens, requestPermissionsScope(filesystem.prepared.Profile()))
+		}
+		request.Opens = strings.Join(opens, ", ")
 		decision, err := requestPermission(ctx, request, options)
 		if err != nil {
 			decision = PermissionDecision{Action: PermissionDecisionDeny, Reason: err.Error()}
