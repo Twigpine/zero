@@ -51,12 +51,16 @@ func TestNormalizePrefixForRootAgreesWithEvalSymlinks(t *testing.T) {
 }
 
 // madeSymlink reports whether link could be made. Windows refuses that to an ordinary
-// user, but the checks of a pull request run with the right to do it.
+// user. A test that goes on without the link then shows a skipped part. The checks of a
+// pull request run with the right to make links, so there it is a failure.
 func madeSymlink(t *testing.T, target, link string) bool {
 	t.Helper()
 	err := os.Symlink(target, link)
 	if err != nil && os.Getenv("CI") != "" {
 		t.Fatalf("the checks have to cover symlinks: %v", err)
+	}
+	if err != nil {
+		t.Run("symlinks", func(t *testing.T) { t.Skipf("not checked: %v", err) })
 	}
 	return err == nil
 }
