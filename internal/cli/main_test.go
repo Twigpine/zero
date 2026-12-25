@@ -70,10 +70,11 @@ var packageUserStateRoot string
 // tests that call it, and there are several hundred that do not.
 //
 // So the process starts out looking like a machine with an empty home and none
-// of the overrides above. Variables that change what Zero does rather than
-// where it keeps its state, such as the provider and its keys, are not touched
-// here. A test that needs its own root still calls isolateCLIUserState or
-// t.Setenv, which override this for that test and restore it afterwards.
+// of the overrides above, and downloads no model list. Other variables that
+// change what Zero does rather than where it keeps its state, such as the
+// provider and its keys, are not touched here. A test that needs its own root
+// still calls isolateCLIUserState or t.Setenv, which override this for that test
+// and restore it afterwards.
 func TestMain(m *testing.M) {
 	// A specialist child is this binary started as "zero exec". go test itself
 	// only passes flags, so the first argument tells the two apart.
@@ -99,9 +100,10 @@ func runPackageTests(run func() int) int {
 
 // isolatePackageUserState points the home directories of this process at one
 // new throwaway root, removes the variables that outrank them, and keeps
-// credentials in a file under that root. It returns the root and a function
-// that removes it. In a child of an isolated run it changes nothing and returns
-// the parent's root with a function that leaves it in place.
+// credentials in a file under that root. It also turns the download of the
+// model list off. It returns the root and a function that removes it. In a child
+// of an isolated run it changes nothing and returns the parent's root with a
+// function that leaves it in place.
 func isolatePackageUserState() (string, func(), error) {
 	if marker := os.Getenv(userStateIsolatedEnv); isLivePackageRoot(marker) {
 		return marker, func() {}, nil
@@ -135,6 +137,11 @@ func isolatePackageUserState() (string, func(), error) {
 	// a test key has no business in the real one.
 	if err := os.Setenv("ZERO_CRED_STORAGE", "encrypted-file"); err != nil {
 		return fail(fmt.Errorf("keep credentials in a file: %w", err))
+	}
+	// A run of the root command downloads the models.dev list in the background.
+	// That can still write when the test is over, and then its folder stays.
+	if err := os.Setenv("ZERO_DISABLE_MODELS_FETCH", "1"); err != nil {
+		return fail(fmt.Errorf("turn the model list download off: %w", err))
 	}
 	if err := os.WriteFile(filepath.Join(root, packageRootStamp), nil, 0o600); err != nil {
 		return fail(fmt.Errorf("stamp the root: %w", err))
@@ -217,6 +224,9 @@ func TestPackageRunsAgainstAThrowawayUserState(t *testing.T) {
 	if got := os.Getenv("ZERO_CRED_STORAGE"); got != "encrypted-file" {
 		t.Errorf("ZERO_CRED_STORAGE = %q, want credentials kept in a file", got)
 	}
+	if os.Getenv("ZERO_DISABLE_MODELS_FETCH") == "" {
+		t.Error("ZERO_DISABLE_MODELS_FETCH is not set, so a test can download the model list")
+	}
 	for name, resolve := range map[string]func() (string, error){
 		"os.UserHomeDir":   os.UserHomeDir,
 		"os.UserConfigDir": os.UserConfigDir,
@@ -245,6 +255,7 @@ func TestIsolatePackageUserStateReplacesTheHomeAndClearsTheOverrides(t *testing.
 		t.Setenv(name, filepath.Join(decoy, "override"))
 	}
 	t.Setenv("ZERO_CRED_STORAGE", "keyring")
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
 	t.Setenv(userStateIsolatedEnv, "")
 
 	root, cleanup, err := isolatePackageUserState()
@@ -269,6 +280,9 @@ func TestIsolatePackageUserStateReplacesTheHomeAndClearsTheOverrides(t *testing.
 	}
 	if got := os.Getenv("ZERO_CRED_STORAGE"); got != "encrypted-file" {
 		t.Errorf("ZERO_CRED_STORAGE = %q, want credentials kept in a file", got)
+	}
+	if os.Getenv("ZERO_DISABLE_MODELS_FETCH") == "" {
+		t.Error("ZERO_DISABLE_MODELS_FETCH is not set, so a test can download the model list")
 	}
 	if got := os.Getenv(userStateIsolatedEnv); got != root || !isLivePackageRoot(got) {
 		t.Errorf("%s = %q, want the live root %q; a child started by a test would isolate itself again", userStateIsolatedEnv, got, root)
@@ -402,9 +416,10 @@ func TestIsolatePackageUserStateIgnoresAMarkerItDidNotWrite(t *testing.T) {
 func TestPackageRunIgnoresAMarkerFromTheOutsideEnvironment(t *testing.T) {
 	decoy := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestPackageRunsAgainstAThrowawayUserState$", "-test.v")
-	// The parent's own setup already put ZERO_CRED_STORAGE in os.Environ, so
-	// set it back to the keychain: the child has to get the file from its setup.
-	cmd.Env = append(os.Environ(), userStateIsolatedEnv+"=1", "ZERO_CRED_STORAGE=keyring")
+	// The parent's own setup already put these two in os.Environ, so set them
+	// back: the child has to get its values from its own setup.
+	cmd.Env = append(os.Environ(), userStateIsolatedEnv+"=1", "ZERO_CRED_STORAGE=keyring",
+		"ZERO_DISABLE_MODELS_FETCH=")
 	for _, name := range everyPackageHomeEnvName {
 		cmd.Env = append(cmd.Env, name+"="+decoy)
 	}

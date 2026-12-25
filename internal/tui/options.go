@@ -63,9 +63,29 @@ type Options struct {
 	// AgentSessionsEnv overrides foreign-agent transcript roots. Nil uses the
 	// process environment; tests inject a temporary home so /resume never reads
 	// the developer machine's real transcripts.
-	AgentSessionsEnv    *agentsessions.Env
-	SandboxStore        *sandbox.GrantStore
-	MCPConfig           config.MCPConfig
+	AgentSessionsEnv *agentsessions.Env
+	SandboxStore     *sandbox.GrantStore
+	MCPConfig        config.MCPConfig
+	// MCPSkipped carries the servers that failed to start, so /mcp can report
+	// what is actually running rather than what is configured. Startup already
+	// records these; without them the panel derives state from config alone and
+	// shows a server that never connected as "enabled" with no explanation.
+	MCPSkipped []mcp.SkippedServer
+	// MCPLateSkipped reports failures that were not known when the model was
+	// built. Optional servers are registered on a background goroutine so a slow
+	// one cannot delay the first response, which means their failures land after
+	// this surface exists; MCPSkipped is a snapshot and cannot carry them.
+	// Optional: nil means every failure was already known.
+	MCPLateSkipped func() []mcp.SkippedServer
+	// MCPStartupCompleted closes when the background MCP registration has
+	// finished, so an ALREADY-OPEN manager can be told to rebuild.
+	//
+	// A getter that reports late failures is not enough on its own: nothing
+	// schedules another render, so an overlay opened while an optional server was
+	// still connecting keeps showing the configuration-derived enabled state until
+	// unrelated input or a resize happens to redraw it. Optional: nil means there
+	// is no background registration to wait for.
+	MCPStartupCompleted <-chan struct{}
 	MCPPermissionStore  *mcp.PermissionStore
 	MCPTokenStore       *mcp.TokenStore
 	MCPCommand          func(context.Context, []string) MCPCommandResult
