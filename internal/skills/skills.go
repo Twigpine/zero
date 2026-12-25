@@ -329,7 +329,7 @@ func load(dir string) ([]Skill, []DuplicateName, error) {
 }
 
 // parseSkill splits optional `---`-delimited frontmatter from the markdown body.
-// Frontmatter is a simple line parser for `name:`/`description:` keys (no YAML
+// Frontmatter is a simple parser for `name:`/`description:` keys (no YAML
 // dependency). Without frontmatter, Name defaults to the directory name and
 // Description is empty.
 func parseSkill(dirName string, path string, raw string) Skill {
@@ -340,10 +340,10 @@ func parseSkill(dirName string, path string, raw string) Skill {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	if frontmatter, remainder, ok := splitFrontmatter(normalized); ok {
 		body = remainder
-		if parsedName := frontmatterValue(frontmatter, "name"); parsedName != "" {
+		if parsedName := FrontmatterValue(frontmatter, "name"); parsedName != "" {
 			name = parsedName
 		}
-		description = frontmatterValue(frontmatter, "description")
+		description = FrontmatterValue(frontmatter, "description")
 	}
 
 	return Skill{
@@ -377,18 +377,60 @@ func splitFrontmatter(normalized string) (string, string, bool) {
 	return "", "", false
 }
 
-// frontmatterValue reads a single `key: value` pair from the frontmatter block.
-// Matching is case-insensitive on the key; the first occurrence wins.
-func frontmatterValue(frontmatter string, key string) string {
+// FrontmatterValue reads the text of a top-level key from a frontmatter block as
+// one line. Matching is case-insensitive on the key; the first occurrence wins.
+// A value may continue on the more indented lines below its key, either as plain
+// or quoted text or after a YAML block marker such as `>-` or `|`.
+func FrontmatterValue(frontmatter string, key string) string {
 	prefix := strings.ToLower(key) + ":"
-	for line := range strings.SplitSeq(frontmatter, "\n") {
+	lines := strings.Split(frontmatter, "\n")
+	top := -1
+	for index, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
-			value := strings.TrimSpace(trimmed[len(prefix):])
-			return strings.Trim(value, `"'`)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
 		}
+		if top < 0 {
+			top = indentation(line)
+		}
+		// A more indented line belongs to the key above it.
+		if indentation(line) > top || !strings.HasPrefix(strings.ToLower(trimmed), prefix) {
+			continue
+		}
+		value := strings.TrimSpace(trimmed[len(prefix):])
+		block := isBlockMarker(value)
+		if block {
+			value = ""
+		}
+		for _, next := range lines[index+1:] {
+			if strings.TrimSpace(next) != "" && indentation(next) <= top {
+				break
+			}
+			value += " " + next
+		}
+		value = strings.Join(strings.Fields(value), " ")
+		if block {
+			// Quotes in a block are part of the text.
+			return value
+		}
+		return strings.Trim(value, `"'`)
 	}
 	return ""
+}
+
+func indentation(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
+}
+
+// isBlockMarker reports whether value is the header of a YAML block scalar: `>`
+// or `|`, then optional indentation and chomping indicators and a comment.
+func isBlockMarker(value string) bool {
+	marker, rest, _ := strings.Cut(value, " ")
+	if rest = strings.TrimSpace(rest); rest != "" && rest[0] != '#' {
+		return false
+	}
+	return marker != "" && strings.ContainsRune(">|", rune(marker[0])) &&
+		strings.Trim(marker[1:], "+-123456789") == ""
 }
 
 func envValue(env map[string]string, key string) string {

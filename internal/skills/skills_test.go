@@ -80,6 +80,47 @@ func TestLoadParsesFrontmatter(t *testing.T) {
 	}
 }
 
+func TestLoadReadsDescriptionsOverSeveralLines(t *testing.T) {
+	const want = "Deploy the site. Use when: the user asks to ship."
+	for name, frontmatter := range map[string]string{
+		"folded":          "name: deploy\ndescription: >\n  Deploy the site.\n  Use when: the user asks to ship.\nlicense: MIT",
+		"folded stripped": "name: deploy\ndescription: >-\n  Deploy the site.\n\n  Use when: the user asks to ship.",
+		"literal":         "name: deploy\ndescription: |2+ # shown in the list\n    Deploy the site.\n  Use when: the user asks to ship.\n",
+		"plain":           "name: deploy\ndescription: Deploy the site.\n  Use when: the user asks to ship.",
+		"next line":       "name: deploy\ndescription:\n  Deploy the site. Use when: the user asks to ship.",
+		"quoted":          "name: deploy\ndescription: \"Deploy the site.\n  Use when: the user asks to ship.\"",
+		"nested keys":     "metadata:\n  name: other\n  description: not this one\nname: deploy\ndescription: >\n  Deploy the site.\n  Use when: the user asks to ship.",
+		"CRLF":            "name: deploy\r\ndescription: >-\r\n  Deploy the site.\r\n  Use when: the user asks to ship.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeSkill(t, root, "dir", "---\n"+frontmatter+"\n---\nBody.\n")
+			loaded, err := Load(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(loaded) != 1 || loaded[0].Name != "deploy" || loaded[0].Description != want || loaded[0].Content != "Body." {
+				t.Fatalf("loaded = %#v, want deploy with description %q", loaded, want)
+			}
+		})
+	}
+}
+
+func TestFrontmatterValueKeepsOneLineText(t *testing.T) {
+	for line, want := range map[string]string{
+		`description: "Say hi"`:                  "Say hi",
+		"description: > 5 files, use this":       "> 5 files, use this",
+		"description: |pipe| first":              "|pipe| first",
+		"description: >-\n  \"Fix it\" requests": `"Fix it" requests`,
+		"description: >-":                        "",
+		"description:\nlicense: MIT":             "",
+	} {
+		if got := FrontmatterValue(line, "description"); got != want {
+			t.Errorf("FrontmatterValue(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
 func TestLoadDerivesNameFromDirectoryWithoutFrontmatter(t *testing.T) {
 	dir := t.TempDir()
 	writeSkill(t, dir, "no-frontmatter", "# Just markdown\n\nNo frontmatter here.\n")
