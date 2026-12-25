@@ -110,8 +110,8 @@ func displayedErrorText(message string) string {
 	return stripControls(ansi.Strip(terminal.String()))
 }
 
-// rawErrorText drops only escape introducers (ESC [, ESC ] and lone ESC) and
-// other controls, keeping every byte a terminal sequence would consume. A CSI
+// rawErrorText drops escape introducers, string terminators and other
+// controls, keeping the text a terminal sequence would consume. A CSI
 // parameter such as the 9 in ESC [ 9 n can belong to the sequence or to the
 // secret, so callers read the text both with and without CSI parameter bytes.
 // offsets has the position in message of each byte of the text.
@@ -129,7 +129,9 @@ func rawErrorText(message string, keepParameters bool) (text string, offsets []i
 			i += size - 1
 			continue
 		}
-		if i+1 < len(message) && message[i+1] == ']' {
+		// An OSC string may end with BEL or ST. Drop both bytes of ST so
+		// its backslash cannot split a credential that starts inside the OSC.
+		if i+1 < len(message) && (message[i+1] == ']' || message[i+1] == '\\') {
 			i++
 		} else if i+1 < len(message) && message[i+1] == '[' {
 			i++

@@ -16,6 +16,8 @@ func TestRedactErrorWithholdsCredentialDamagedByEscapeSequence(t *testing.T) {
 		"expired opaque-\x1b[9subscription-bearer now",
 		"expired opaque-\x1b[?25subscription-bearer now",
 		"expired opaque-\x1b]subscription-bearer now",
+		// An OSC string can end with ST (ESC backslash) inside the credential.
+		"expired \x1b]0;o\x1b\\paque-subscription-bearer now",
 	} {
 		err := RedactError(errors.New(message), secret)
 		if !errors.Is(err, errWithheldDiscoveryDetails) {
@@ -35,6 +37,7 @@ func TestRedactErrorWithholdsDamagedCredentialBesideAWholeOne(t *testing.T) {
 		// A string that starts in front of the secret and ends inside it.
 		"opaque-\x1b[31mold-subscription and \x1b]0;opaque-new-\asubscription",
 		"\x1b]0;o\apaque-new-subscription and opaque-\x1b[31mold-subscription",
+		"opaque-\x1b[31mold-subscription and \x1b]0;opaque-new-\x1b\\subscription",
 	} {
 		if err := RedactError(errors.New(message), before, after); !errors.Is(err, errWithheldDiscoveryDetails) {
 			t.Errorf("RedactError(%q) = %q, want withheld", message, err)

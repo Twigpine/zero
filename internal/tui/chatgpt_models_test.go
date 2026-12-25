@@ -336,6 +336,20 @@ func TestSubscriptionPickerRedactsDiscoveryErrors(t *testing.T) {
 	}
 }
 
+func TestSubscriptionPickerWithholdsCredentialSplitByStringTerminator(t *testing.T) {
+	m := subscriptionTestModel(t)
+	m.picker = m.newModelPicker()
+	m = m.applyModelPickerModelsDiscovered(modelPickerModelsDiscoveredMsg{
+		providerID: "chatgpt", endpointKey: m.providerName,
+		err: errors.New("expired \x1b]0;o\x1b\\paque-subscription"), secrets: []string{"opaque-subscription"},
+	})
+	for _, text := range []string{m.modelPickerErrorsByProvider[m.providerName], m.modelListText(), m.modelPickerOverlay(100)} {
+		if strings.Contains(text, "paque-subscription") || !strings.Contains(text, "details withheld") {
+			t.Fatalf("unsafe discovery error:\n%s", text)
+		}
+	}
+}
+
 func TestSubscriptionPickerIgnoresSupersededRefresh(t *testing.T) {
 	m := subscriptionTestModel(t)
 	m.modelPickerDiscoveryRequests = map[string]int{"subscription": 2}
