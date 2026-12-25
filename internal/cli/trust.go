@@ -3,6 +3,8 @@ package cli
 import (
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/workspacetrust"
@@ -47,11 +49,17 @@ func trustCurrentDir(stdout io.Writer, stderr io.Writer, deps appDeps) int {
 		// Flatten with %s: ErrorMessage stringifies inline, so %w would be a no-op.
 		return writeAppError(stderr, redaction.ErrorMessage(fmt.Errorf("resolve workspace: %s", err), redaction.Options{}), exitCrash)
 	}
+	suspended := workspacetrust.IsSuspended(cwd)
 	if err := workspacetrust.Trust(cwd); err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 	}
 	if _, err := fmt.Fprintf(stdout, "Trusted %s\n", cwd); err != nil {
 		return exitCrash
+	}
+	if _, err := os.Lstat(filepath.Join(cwd, ".zero")); suspended && err == nil {
+		if _, err := fmt.Fprintln(stdout, "There was no .zero here when Zero last ran a command, so a command can have made it. Look at it before you start Zero here."); err != nil {
+			return exitCrash
+		}
 	}
 	return exitSuccess
 }
@@ -117,5 +125,8 @@ func writeTrustUsage(w io.Writer) {
 Trust lets Zero run project hooks, plugins, MCP servers and specialists
 (./.zero/specialists). It also lets the project select providers and models
 and set turn and swarm limits in ./.zero/config.json. Trust is exact per directory.
+
+On Windows a sandboxed command can make ./.zero where there is none. So trust in a
+directory without it ends when Zero runs a command there.
 `)
 }

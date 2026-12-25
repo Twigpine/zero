@@ -42,7 +42,7 @@ func registerMCPToolsForWorkspace(ctx context.Context, workspaceRoot string, reg
 }
 
 func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot string, registry *tools.Registry, deps appDeps, autonomy mcp.PermissionAutonomy, trustRoot string, options mcp.RegisterOptions) (mcpToolRuntime, trustSkip, error) {
-	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	excludeProject, trustCheckErrored := resolveTrust(workspaceRoot, trustRoot)
 	skip := trustSkip{
 		excludedProjectConfig: excludeProject && projectMCPConfigExists(workspaceRoot),
 		trustCheckErrored:     trustCheckErrored,

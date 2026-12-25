@@ -342,7 +342,7 @@ func runMCPCheck(ctx context.Context, args []string, stdout io.Writer, stderr io
 	// so it is a spawn site: gate the project layer behind the trust check (fail-closed)
 	// so a cloned repo cannot have `zero mcp check <its-server>` run its command. No
 	// --worktree reassignment on this command path, so trustRoot == cwd.
-	mcpExcludeProject, trustCheckErrored := resolveTrust(cwd)
+	mcpExcludeProject, trustCheckErrored := resolveTrust(cwd, cwd)
 	cfg, err := deps.resolveMCPConfig(cwd, mcpExcludeProject)
 	if err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)

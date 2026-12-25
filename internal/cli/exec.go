@@ -366,7 +366,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	// Before the MCP servers and git, so that they are all waited for at the same
 	// time.
 	defer tools.StartShellCheck(registry)()
-	sandboxEngine, err := buildExecSandboxEngine(workspaceRoot, resolved, deps, execScope)
+	sandboxEngine, err := buildExecSandboxEngine(workspaceRoot, trustRoot, resolved, deps, execScope)
 	if err != nil {
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "sandbox_error", err.Error())
 	}
@@ -1014,7 +1014,7 @@ func registerToolSearchIfEligible(registry *tools.Registry, deferThreshold int, 
 	registry.Register(tools.NewToolSearchTool(registry))
 }
 
-func buildExecSandboxEngine(workspaceRoot string, resolved config.ResolvedConfig, deps appDeps, scope *sandbox.Scope) (*sandbox.Engine, error) {
+func buildExecSandboxEngine(workspaceRoot, trustRoot string, resolved config.ResolvedConfig, deps appDeps, scope *sandbox.Scope) (*sandbox.Engine, error) {
 	store, err := deps.newSandboxStore()
 	if err != nil {
 		return nil, err
@@ -1028,6 +1028,7 @@ func buildExecSandboxEngine(workspaceRoot string, resolved config.ResolvedConfig
 		Backend:          backend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
+		MissingSettings:  suspendTrust(workspaceRoot, trustRoot),
 	}), nil
 }
 

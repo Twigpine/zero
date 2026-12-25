@@ -181,6 +181,13 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 			return CommandPlan{}, err
 		}
 	}
+	if preference != SandboxPreferenceForbid && engine.missingSettings != nil && backend.Name == BackendWindowsRestrictedToken {
+		if roots := rootsWithoutSettings(profile); len(roots) > 0 {
+			if err := engine.missingSettings(roots); err != nil {
+				return CommandPlan{}, err
+			}
+		}
+	}
 	var runtimeCleanup func()
 	if preference != SandboxPreferenceForbid {
 		runtimeState, cleanup, runtimeErr := prepareSandboxRuntime(workspaceRoot)
@@ -211,6 +218,17 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 	}
 	plan.cleanup = combineSandboxCleanups(plan.cleanup, runtimeCleanup)
 	return plan, nil
+}
+
+// rootsWithoutSettings returns the write roots in which there is no .zero.
+func rootsWithoutSettings(profile PermissionProfile) []string {
+	var out []string
+	for _, root := range profile.FileSystem.WriteRoots {
+		if _, err := os.Lstat(filepath.Join(root.Root, ".zero")); err != nil {
+			out = append(out, root.Root)
+		}
+	}
+	return out
 }
 
 func buildPlatformCommandPlan(execRequest SandboxExecutionRequest, policy Policy) (CommandPlan, error) {

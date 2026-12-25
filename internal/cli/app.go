@@ -152,7 +152,7 @@ func defaultAppDeps() appDeps {
 				if overrides.WorktreeSource != "" {
 					trustRoot = overrides.WorktreeSource
 				}
-				excludeProject, _ := resolveTrust(trustRoot)
+				excludeProject, _ := resolveTrust(workspaceRoot, trustRoot)
 				options.TrustProjectProviders = !excludeProject
 			}
 			options.Overrides = overrides
@@ -823,6 +823,8 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		_, _ = fmt.Fprintln(stderr, "[zero] "+notice)
 	}
 	sandboxBackend := deps.selectSandboxBackend(sandbox.BackendOptions{})
+	// The interactive TUI is not worktree-reassigned.
+	trustRoot := workspaceRoot
 	sandboxEngine := sandbox.NewEngine(sandbox.EngineOptions{
 		WorkspaceRoot:    workspaceRoot,
 		Policy:           applyConfiguredSandboxPolicy(sandbox.DefaultPolicy(), resolved.Sandbox),
@@ -830,10 +832,9 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		Backend:          sandboxBackend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
+		MissingSettings:  suspendTrust(workspaceRoot, trustRoot),
 	})
 	executionRunner.SetPreparer(sandboxEngine)
-	// The interactive TUI is not worktree-reassigned.
-	trustRoot := workspaceRoot
 	specialistRuntime, err := registerSpecialistTools(registry, workspaceRoot, trustRoot, resolved.Swarm.MaxTeamSize)
 	if err != nil {
 		return writeAppError(stderr, "failed to initialize specialist tools: "+err.Error(), 1)
@@ -843,7 +844,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// untrusted workspace must not spawn its ./.zero/config.json stdio MCP servers.
 	// Keep the store-read error so the notice below can distinguish a fail-closed
 	// store error from a clean untrusted verdict.
-	mcpExcludeProject, mcpTrustErrored := resolveTrust(workspaceRoot)
+	mcpExcludeProject, mcpTrustErrored := resolveTrust(workspaceRoot, trustRoot)
 	mcpSkip := trustSkip{
 		excludedProjectConfig: mcpExcludeProject && projectMCPConfigExists(workspaceRoot),
 		trustCheckErrored:     mcpTrustErrored,
@@ -1329,7 +1330,7 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 	}
 	// Use the same trust decision for the prompt, Task permission checks and
 	// execution. Keep the directory available for explicit profile creation.
-	excludeProject, storeErr := resolveTrust(trustRoot)
+	excludeProject, storeErr := resolveTrust(workspaceRoot, trustRoot)
 	load := specialist.LoadOptions{Paths: paths, IncludeProject: !excludeProject}
 	var skip trustSkip
 	if excludeProject && paths.ProjectDir != "" {
@@ -1340,6 +1341,12 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 	specialists, unavailable := specialistSummaries(load)
 	lifecycleHooks := &specialist.LifecycleHooks{}
 	executor := specialist.Executor{LoadOptions: load, LifecycleHooks: lifecycleHooks}
+	executor.Load = func(options specialist.LoadOptions) (specialist.LoadResult, error) {
+		// A command can have ended the trust since the start of the session.
+		excludeProject, _ := resolveTrust(workspaceRoot, trustRoot)
+		options.IncludeProject = options.IncludeProject && !excludeProject
+		return specialist.Load(options)
+	}
 	if trustRoot != workspaceRoot {
 		executor.TrustRoot = trustRoot
 	}

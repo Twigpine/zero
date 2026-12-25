@@ -27,7 +27,7 @@ type trustSkip struct {
 }
 
 // resolveTrust computes the fail-closed trust verdict for a chokepoint. It treats
-// any error OR an empty trustRoot as untrusted, so a forgotten or future call site
+// any error OR an empty root as untrusted, so a forgotten or future call site
 // cannot fail open. It returns whether the project layer should be excluded and
 // whether the decision was driven by a store-read error.
 //
@@ -37,15 +37,40 @@ type trustSkip struct {
 // Do NOT hoist it to the callers behind an excludeProject bool whose zero value
 // includes the project layer, that reintroduces a fail-open default. The extra
 // store read per session is negligible.
-func resolveTrust(trustRoot string) (excludeProject bool, trustCheckErrored bool) {
+func resolveTrust(workspaceRoot, trustRoot string) (excludeProject bool, trustCheckErrored bool) {
 	if trustRoot == "" {
 		return true, false
 	}
-	trusted, err := workspacetrust.IsTrusted(trustRoot)
+	trusted, err := workspacetrust.IsTrusted(trustRoot, workspaceRoot)
 	if err != nil {
 		return true, true
 	}
 	return !trusted, false
+}
+
+// suspendTrust returns what the sandbox does before a command that could make the missing
+// .zero in one of the roots. The settings in there would run outside the sandbox.
+func suspendTrust(workspaceRoot, trustRoot string) func(roots []string) error {
+	return func(roots []string) error {
+		for _, root := range roots {
+			err := workspacetrust.Suspend(root, root)
+			if err == nil && !otherFolder(root, workspaceRoot) {
+				err = workspacetrust.Suspend(trustRoot, root)
+			}
+			if err != nil {
+				return fmt.Errorf("end the trust in %s, which has no .zero: %w", root, err)
+			}
+		}
+		return nil
+	}
+}
+
+// otherFolder reports whether two paths, which can be spelled differently, are known to
+// be different folders.
+func otherFolder(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && !os.SameFile(infoA, infoB)
 }
 
 // newHookDispatcher builds the per-session hooks dispatcher for a workspace,
@@ -74,7 +99,7 @@ func newHookDispatcher(workspaceRoot string, trustRoot string, runners ...*execu
 // returned trustSkip lets the caller emit one combined notice; the notice itself
 // is NOT emitted here.
 func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, trustRoot string, runners ...*execution.Runner) (*hooks.Dispatcher, trustSkip) {
-	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	excludeProject, trustCheckErrored := resolveTrust(workspaceRoot, trustRoot)
 	skip := trustSkip{
 		excludedProjectConfig: excludeProject && projectHooksFileExists(workspaceRoot),
 		trustCheckErrored:     trustCheckErrored,

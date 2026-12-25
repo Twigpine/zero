@@ -44,7 +44,7 @@ type pluginActivation struct {
 // reassignment). The returned activation carries the skip report so the caller can
 // emit one combined notice; the notice itself is NOT emitted here.
 func activatePlugins(workspaceRoot string, registry *tools.Registry, deps appDeps, stderr io.Writer, trustRoot string, runners ...*execution.Runner) pluginActivation {
-	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	excludeProject, trustCheckErrored := resolveTrust(workspaceRoot, trustRoot)
 	skip := trustSkip{
 		excludedProjectConfig: excludeProject && projectPluginsDirExists(workspaceRoot),
 		trustCheckErrored:     trustCheckErrored,

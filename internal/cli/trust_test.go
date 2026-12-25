@@ -30,7 +30,7 @@ func TestRunTrustAddThenList(t *testing.T) {
 		t.Fatalf("trust stdout = %q, want it to contain %q", out.String(), "Trusted "+cwd)
 	}
 
-	trusted, err := workspacetrust.IsTrusted(cwd)
+	trusted, err := workspacetrust.IsTrusted(cwd, cwd)
 	if err != nil {
 		t.Fatalf("IsTrusted after trust: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestRunTrustRemoveCurrentDir(t *testing.T) {
 		t.Fatalf("trust remove stdout = %q, want it to contain %q", out.String(), "Untrusted "+cwd)
 	}
 
-	trusted, err := workspacetrust.IsTrusted(cwd)
+	trusted, err := workspacetrust.IsTrusted(cwd, cwd)
 	if err != nil {
 		t.Fatalf("IsTrusted after remove: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestRunTrustRemoveNamedPathNonCanonical(t *testing.T) {
 	if err := workspacetrust.Trust(target); err != nil {
 		t.Fatalf("Trust(target): %v", err)
 	}
-	trusted, err := workspacetrust.IsTrusted(target)
+	trusted, err := workspacetrust.IsTrusted(target, target)
 	if err != nil || !trusted {
 		t.Fatalf("target should be trusted before remove (trusted=%v err=%v)", trusted, err)
 	}
@@ -157,7 +157,7 @@ func TestRunTrustRemoveNamedPathNonCanonical(t *testing.T) {
 		t.Fatalf("trust remove <path> returned %d, want %d; stderr=%q", code, exitSuccess, errBuf.String())
 	}
 
-	trusted, err = workspacetrust.IsTrusted(target)
+	trusted, err = workspacetrust.IsTrusted(target, target)
 	if err != nil {
 		t.Fatalf("IsTrusted after named remove: %v", err)
 	}

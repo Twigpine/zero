@@ -2,14 +2,17 @@
 // trusted, so Zero can gate project-scoped executable config (hooks, plugins)
 // behind an opt-in per workspace and fail closed on any error.
 //
-// Trust is keyed on the normalized absolute workspace root (filepath.Abs then
-// filepath.EvalSymlinks), and membership is an EXACT match: a nested repo or
-// subdirectory under a trusted root is NOT trusted, so trusting a monorepo root
-// does not implicitly trust a vendored dependency or submodule that ships its
+// Trust is keyed on the folder that the workspace root opens (see normalize), and
+// membership is an EXACT match: a nested repo or subdirectory under a trusted root
+// is NOT trusted, so trusting a monorepo root does not implicitly trust a vendored
+// dependency or submodule that ships its
 // own .zero/. The store is a plaintext JSON file at
 // <UserConfigDir>/zero/trust.json; it holds workspace paths, not secrets, so it
 // is not encrypted, but it is written atomically with restrictive permissions
 // (dir 0o700, file 0o600).
+//
+// Trust is given to the settings that the user knows. Where a sandboxed command can make
+// .zero because there is none, Suspend ends the trust before the command runs.
 package workspacetrust
 
 import (
@@ -18,14 +21,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // store is the on-disk JSON shape: {"trusted": ["<abs path>", ...]}.
 type store struct {
 	Trusted []string `json:"trusted"`
+	// Suspended are the roots whose settings are not trusted until the user trusts them
+	// again, not even if they are used with the trust of another root.
+	Suspended []string `json:"suspended,omitempty"`
 }
 
 // storeFilePath returns <UserConfigDir>/zero/trust.json, reusing the config
@@ -38,23 +45,26 @@ func storeFilePath() (string, error) {
 	return filepath.Join(dir, "zero", "trust.json"), nil
 }
 
-// normalize resolves a workspace root to its canonical absolute form:
-// filepath.Abs then filepath.EvalSymlinks, falling back to the Abs path when
-// EvalSymlinks errors (typically because the path does not exist). Each incoming
-// path is normalized once, at its Trust/Untrust/IsTrusted entry point; stored
-// entries are then compared as canonical literals and never re-resolved (so a
-// retargeted symlink cannot drift or forge a stored match).
+// normalize resolves a workspace root to its canonical absolute form, the folder it
+// opens, so that a folder has one entry no matter which link or junction leads to it. It
+// falls back to filepath.EvalSymlinks where the file system cannot name the folder, and
+// to the absolute path when that errors too (typically because the path does not exist).
+// Each incoming path is normalized once, at the entry points below; stored entries are
+// then compared as canonical literals and never re-resolved (so a retargeted symlink
+// cannot drift or forge a stored match).
 func normalize(workspaceRoot string) (string, error) {
 	abs, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		return "", fmt.Errorf("resolve absolute path for %q: %w", workspaceRoot, err)
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		// The path may not exist yet; the absolute form is still a stable key.
-		return abs, nil
+	if resolved, err := sandbox.PhysicalPath(abs); err == nil {
+		return resolved, nil
 	}
-	return resolved, nil
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	// The path may not exist yet; the absolute form is still a stable key.
+	return abs, nil
 }
 
 // loadStore reads the trust store. A missing store is not an error: it returns
@@ -97,18 +107,14 @@ func saveStore(s store) error {
 
 	// Dedupe and sort so the on-disk form is stable. Entries are treated as
 	// already-canonical literals, never re-resolved.
-	seen := make(map[string]struct{}, len(s.Trusted))
-	roots := make([]string, 0, len(s.Trusted))
-	for _, entry := range s.Trusted {
-		if _, ok := seen[entry]; ok {
-			continue
-		}
-		seen[entry] = struct{}{}
-		roots = append(roots, entry)
+	slices.Sort(s.Trusted)
+	slices.Sort(s.Suspended)
+	s.Trusted, s.Suspended = slices.Compact(s.Trusted), slices.Compact(s.Suspended)
+	if s.Trusted == nil {
+		s.Trusted = []string{}
 	}
-	sort.Strings(roots)
 
-	data, err := json.MarshalIndent(store{Trusted: roots}, "", "  ")
+	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal trust store: %w", err)
 	}
@@ -142,16 +148,45 @@ func saveStore(s store) error {
 	return nil
 }
 
-// IsTrusted reports whether workspaceRoot's own normalized root is in the trust
-// store. It is an EXACT membership check: no ancestor or subtree walk, so a
-// nested repo under a trusted root is not trusted. An empty root returns
-// (false, nil). A missing store returns (false, nil). A store that exists but
-// cannot be read returns (false, non-nil) so callers fail closed.
-func IsTrusted(workspaceRoot string) (bool, error) {
-	if workspaceRoot == "" {
+// changeStore applies change to the store. Several sessions can do that at once, so the
+// store stays locked from reading to writing. Nothing is written if change returns false.
+func changeStore(change func(s *store) bool) (err error) {
+	path, err := storeFilePath()
+	if err != nil {
+		return err
+	}
+	unlock, err := config.LockFile(path)
+	if err != nil {
+		return fmt.Errorf("lock trust store: %w", err)
+	}
+	defer func() { err = errors.Join(err, unlock()) }()
+	s, err := loadStore()
+	if err != nil || !change(&s) {
+		return err
+	}
+	return saveStore(s)
+}
+
+// remove returns list without entry.
+func remove(list []string, entry string) []string {
+	return slices.DeleteFunc(list, func(other string) bool { return other == entry })
+}
+
+// IsTrusted reports whether the settings in settingsRoot may be used with the trust in
+// workspaceRoot. The two differ in a linked working tree, which has the trust of the
+// repository it was made from. It is an EXACT membership check of the normalized roots:
+// no ancestor or subtree walk, so a nested repo under a trusted root is not trusted. An
+// empty root returns (false, nil). A missing store returns (false, nil). A store that
+// exists but cannot be read returns (false, non-nil) so callers fail closed.
+func IsTrusted(workspaceRoot, settingsRoot string) (bool, error) {
+	if workspaceRoot == "" || settingsRoot == "" {
 		return false, nil
 	}
 	query, err := normalize(workspaceRoot)
+	if err != nil {
+		return false, err
+	}
+	settings, err := normalize(settingsRoot)
 	if err != nil {
 		return false, err
 	}
@@ -164,12 +199,40 @@ func IsTrusted(workspaceRoot string) (bool, error) {
 	// check, so a trusted path later replaced by a symlink to attacker content
 	// would re-resolve to the new target and match (a false positive). Only the
 	// incoming query is normalized.
-	for _, entry := range s.Trusted {
-		if entry == query {
-			return true, nil
-		}
+	return slices.Contains(s.Trusted, query) && !slices.Contains(s.Suspended, settings), nil
+}
+
+// IsSuspended reports whether Suspend has ended the trust in the settings of a root.
+func IsSuspended(settingsRoot string) bool {
+	settings, err := normalize(settingsRoot)
+	if err != nil {
+		return false
 	}
-	return false, nil
+	s, err := loadStore()
+	return err == nil && slices.Contains(s.Suspended, settings)
+}
+
+// Suspend ends the trust in the settings of settingsRoot, where there are none yet. It
+// changes nothing if workspaceRoot, whose trust they would have, is not trusted.
+func Suspend(workspaceRoot, settingsRoot string) error {
+	// Read without the lock first, because this runs before every command.
+	if trusted, err := IsTrusted(workspaceRoot, settingsRoot); err != nil || !trusted {
+		return err
+	}
+	settings, err := normalize(settingsRoot)
+	if err != nil {
+		return err
+	}
+	return changeStore(func(s *store) bool {
+		s.Trusted = remove(s.Trusted, settings)
+		// Trees that are gone would only add up.
+		s.Suspended = slices.DeleteFunc(s.Suspended, func(root string) bool {
+			_, err := os.Lstat(root)
+			return errors.Is(err, os.ErrNotExist)
+		})
+		s.Suspended = append(s.Suspended, settings)
+		return true
+	})
 }
 
 // Trust adds workspaceRoot's normalized root to the store. It is idempotent:
@@ -179,12 +242,11 @@ func Trust(workspaceRoot string) error {
 	if err != nil {
 		return err
 	}
-	s, err := loadStore()
-	if err != nil {
-		return err
-	}
-	s.Trusted = append(s.Trusted, norm)
-	return saveStore(s)
+	return changeStore(func(s *store) bool {
+		s.Trusted = append(s.Trusted, norm)
+		s.Suspended = remove(s.Suspended, norm)
+		return true
+	})
 }
 
 // Untrust removes workspaceRoot's normalized root from the store. Removing an
@@ -194,18 +256,17 @@ func Untrust(workspaceRoot string) error {
 	if err != nil {
 		return err
 	}
-	s, err := loadStore()
+	// Up to 0.15.1 a junction was stored by its own name. Such an entry has no effect
+	// any more, but the list still shows it.
+	name, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		return err
 	}
-	kept := make([]string, 0, len(s.Trusted))
-	for _, entry := range s.Trusted {
-		if entry == target {
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	return saveStore(store{Trusted: kept})
+	return changeStore(func(s *store) bool {
+		before := len(s.Trusted)
+		s.Trusted = remove(remove(s.Trusted, target), name)
+		return len(s.Trusted) < before
+	})
 }
 
 // List returns the sorted normalized trusted roots. A missing store returns an
@@ -215,7 +276,5 @@ func List() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	roots := append([]string(nil), s.Trusted...)
-	sort.Strings(roots)
-	return roots, nil
+	return slices.Sorted(slices.Values(s.Trusted)), nil
 }

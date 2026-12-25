@@ -398,6 +398,8 @@ The user config holds things that should follow the user across projects (defaul
 
 Review `.zero/config.json` before running `zero trust` in the workspace. Only a trusted workspace can add or change provider profiles, select the active provider or model, or set `maxTurns` and `swarm.maxTeamSize`. A project can still tighten rate limits and sandbox restrictions without trust.
 
+Trust is for the settings you have seen. On Windows a sandboxed command can make `.zero` in a project that has none, so trust in such a project ends when Zero runs a command there. After you add `.zero`, run `zero trust` again.
+
 The sandbox `additionalWriteRoots` key is **ignored in project config** by design — a checked-out repo cannot widen its own sandbox. Set it in the user config or pass `--add-dir` per-invocation.
 
 ## 8. End-to-end example
