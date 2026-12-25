@@ -248,7 +248,9 @@ func (m model) startSearchCommand(query string) (model, tea.Cmd) {
 	m.transcript = appendTranscriptRow(m.transcript, transcriptRow{
 		kind: rowSystem,
 		id:   rowID,
-		text: fmt.Sprintf("Searching local sessions for %q...", redaction.RedactString(query, redaction.Options{})),
+		// A row that is printed above the live view cannot be replaced any more.
+		waiting: true,
+		text:    fmt.Sprintf("Searching local sessions for %q...", redaction.RedactString(query, redaction.Options{})),
 	})
 	options := zsearch.Options{
 		Store:        m.sessionStore,
@@ -277,11 +279,7 @@ func (m model) showSearchResult(msg searchCommandResultMsg) model {
 	// A compaction may be reading the old rows in the background.
 	m.transcript = slices.Clone(m.transcript)
 	m.transcript[index].text = msg.text
-	// Settled rows are cached across frames. The cache is rebuilt here, not after
-	// Update, because syncChatScroll measures the body before that.
-	if index < m.flushed {
-		m.rebuildAltScreenSettledItems(m.chatColumnWidth())
-	}
+	m.transcript[index].waiting = false
 	_, _, after := m.transcriptHitTestLayout()
 	return m.followRowHeight(index, window.start, before, after)
 }

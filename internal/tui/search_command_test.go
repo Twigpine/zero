@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -65,6 +67,52 @@ func TestSearchCommandShowsThatItIsSearching(t *testing.T) {
 	}
 	if !transcriptContains(waiting.transcript, "Searching local sessions") {
 		t.Fatal("the result changed rows that a compaction may still read")
+	}
+}
+
+// printedText runs a command and returns the text of all its messages.
+func printedText(cmd tea.Cmd) string {
+	if cmd == nil {
+		return ""
+	}
+	msg := cmd()
+	// Bubble Tea has no exported type for commands that run one after another.
+	commands := reflect.ValueOf(msg)
+	if commands.Kind() != reflect.Slice {
+		return fmt.Sprintf("%+v", msg)
+	}
+	var text strings.Builder
+	for _, command := range commands.Seq2() {
+		text.WriteString(printedText(command.Interface().(tea.Cmd)))
+	}
+	return text.String()
+}
+
+// Without the alternate screen a finished row is printed above the live view, and
+// what is printed there cannot be replaced.
+func TestSearchPrintsItsResultWithoutTheAlternateScreen(t *testing.T) {
+	m := sizedTestModel(120)
+	m.sessionStore = searchTestStore(t, "alpha appears here", "beta appears here")
+	m, first := submitSearch(t, m, "alpha")
+	m, second := submitSearch(t, m, "beta")
+
+	var printed string
+	for _, search := range []tea.Cmd{second, first} {
+		if printed != "" || m.printInFlight || len(m.flushQueue) > 0 {
+			t.Fatalf("a row was printed before its search ended: %q %q", printed, m.flushQueue)
+		}
+		if view := viewString(m.View()); !strings.Contains(view, "Searching local sessions") {
+			t.Fatalf("expected the searching row in the live view, got %q", view)
+		}
+		updated, print := m.Update(execCmd(search))
+		m, printed = updated.(model), printedText(print)
+	}
+	alpha, beta := strings.Index(printed, "alpha appears here"), strings.Index(printed, "beta appears here")
+	if alpha < 0 || beta < alpha || strings.Contains(printed, "Searching local sessions") {
+		t.Fatalf("expected both results in the order of the searches, got %q", printed)
+	}
+	if view := viewString(m.View()); strings.Contains(view, "appears here") {
+		t.Fatalf("the printed results are still in the live view: %q", view)
 	}
 }
 
