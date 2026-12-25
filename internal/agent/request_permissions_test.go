@@ -431,7 +431,7 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 		if reason == "" || strings.Contains(reason, "leads to "+elsewhere) != named {
 			t.Errorf("%s: reason = %q", path, reason)
 		}
-		if len(opens) != 1 || opens[0] != "read "+elsewhere {
+		if len(opens) != 1 || opens[0] != "read "+plainPath(elsewhere) {
 			t.Errorf("%s: opens = %q", path, opens)
 		}
 	}
@@ -444,7 +444,7 @@ func TestPromptSaysThatAFileOpensItsFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := openedPlaces(prepared.Opened()); len(got) != 1 || got[0] != "write "+folder {
+	if got := openedPlaces(prepared.Opened()); len(got) != 1 || got[0] != "write "+plainPath(folder) {
 		t.Fatalf("opens = %q, want the folder %s", got, folder)
 	}
 }
