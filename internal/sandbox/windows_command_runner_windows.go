@@ -19,6 +19,18 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	// Before the permissions are checked, so that they belong to what stays in place.
+	job, err := newWindowsCommandJob(plan)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	defer job.close()
 	switch config.SandboxLevel {
 	case WindowsSandboxLevelRestrictedToken:
 		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
@@ -97,7 +109,7 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		return 1
 	}
 	defer token.Close()
-	exitCode, err := runWindowsCommandAsUser(token, config)
+	exitCode, err := runWindowsCommandAsUser(token, config, job)
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
