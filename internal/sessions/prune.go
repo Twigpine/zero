@@ -51,8 +51,8 @@ type PruneReport struct {
 	// Kept are sessions Prune left for a reason other than being recent.
 	Kept []PruneEntry `json:"kept"`
 	// Failed are sessions whose removal went wrong, or in a dry run could not be
-	// checked; Reason says how. A failure after the metadata was removed leaves
-	// a directory List no longer shows.
+	// checked; Reason says how. What a failed removal leaves is no longer shown
+	// by List, and the next Prune or Delete goes on with it.
 	Failed []PruneEntry `json:"failed"`
 }
 
@@ -63,6 +63,11 @@ const (
 	PruneKeptUpdated = "updated while pruning"
 	PruneKeptUndated = "its last update time could not be read"
 )
+
+// removedMetadataFile is what metadata.json is renamed to when a removal starts, and
+// the last file to go. A directory that still has it, and no metadata.json, is the
+// rest of a removal that failed.
+const removedMetadataFile = "metadata.removed.json"
 
 var errSessionDisappeared = errors.New("the session disappeared while it was being removed")
 
@@ -111,6 +116,14 @@ func (store *Store) Prune(options PruneOptions) (PruneReport, error) {
 	byID := make(map[string]Metadata, len(all))
 	for _, session := range all {
 		byID[session.SessionID] = session
+	}
+	// What an earlier removal could not finish goes by the same age. A newer one is
+	// not a kept session: its ancestors do not have to stay for it.
+	for _, session := range store.unfinishedRemovals(byID) {
+		if updated, err := time.Parse(time.RFC3339, session.UpdatedAt); err == nil && updated.Before(cutoff) {
+			all = append(all, session)
+			byID[session.SessionID] = session
+		}
 	}
 
 	candidates := map[string]bool{}
@@ -204,6 +217,37 @@ func (store *Store) Prune(options PruneOptions) (PruneReport, error) {
 		}
 	}
 	return report, nil
+}
+
+// unfinishedRemovals lists the sessions whose removal failed part way, by the
+// metadata they had. listed are the ones that are still there.
+func (store *Store) unfinishedRemovals(listed map[string]Metadata) []Metadata {
+	entries, err := os.ReadDir(store.RootDir)
+	if err != nil {
+		return nil
+	}
+	var unfinished []Metadata
+	for _, entry := range entries {
+		id := entry.Name()
+		if _, ok := listed[id]; ok || !entry.IsDir() || !ValidSessionID(id) {
+			continue
+		}
+		if _, err := store.readMetadata(id); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if session, err := store.readRemovedMetadata(id); err == nil {
+			unfinished = append(unfinished, session)
+		}
+	}
+	return unfinished
+}
+
+func (store *Store) readRemovedMetadata(sessionID string) (Metadata, error) {
+	data, err := os.ReadFile(filepath.Join(store.sessionPath(sessionID), removedMetadataFile))
+	if err != nil {
+		return Metadata{}, err
+	}
+	return decodeMetadata(sessionID, data)
 }
 
 // pruneAncestors lists a session's ancestors, nearest first, stopping at a
@@ -322,7 +366,12 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	defer storeDir.Close()
 	defer dir.Close()
 
-	data, err := dir.ReadFile(filepath.Base(store.metadataPath(sessionID)))
+	data, err := dir.ReadFile(MetadataFile)
+	unfinished := false
+	if errors.Is(err, fs.ErrNotExist) {
+		data, err = dir.ReadFile(removedMetadataFile)
+		unfinished = err == nil
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, "", errSessionDisappeared
@@ -355,8 +404,12 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	}
 
 	// THE METADATA FIRST. From here the session no longer exists to List or Get.
-	if err := dir.Remove(filepath.Base(store.metadataPath(sessionID))); err != nil {
-		return false, "", fmt.Errorf("remove the session metadata: %w", err)
+	// It keeps its content under another name until everything else is gone, so that a
+	// removal that fails here can be finished later.
+	if !unfinished {
+		if err := dir.Rename(MetadataFile, removedMetadataFile); err != nil {
+			return false, "", fmt.Errorf("remove the session metadata: %w", err)
+		}
 	}
 	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
@@ -365,7 +418,7 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	for _, entry := range entries {
 		// session.lock is held right here; it goes after the release below. The
 		// lease file is held too, but it was opened for deletion (openLeaseFile).
-		if entry.Name() == filepath.Base(store.lockPath(sessionID)) {
+		if entry.Name() == filepath.Base(store.lockPath(sessionID)) || entry.Name() == removedMetadataFile {
 			continue
 		}
 		if err := dir.RemoveAll(entry.Name()); err != nil {
@@ -384,6 +437,9 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 	// POSIX delete semantics: older builds, or FAT and exFAT volumes), this handle
 	// would keep the directory from being empty.
 	letLeaseGo()
+	if err := dir.Remove(removedMetadataFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return true, "", fmt.Errorf("remove the session metadata: %w", err)
+	}
 	_ = dir.Close()
 	if pruneRemoveDirSeam != nil {
 		pruneRemoveDirSeam(sessionID, leaseHeld)

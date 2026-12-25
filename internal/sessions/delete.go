@@ -37,7 +37,7 @@ type DeleteReport struct {
 // Delete removes one session, however recent. It refuses a session that a
 // process has open and one that another session was created from, under the locks
 // Prune uses. An error with Deleted set means that the session is gone and some
-// of its files are not.
+// of its files are not. Deleting it again goes on with those.
 //
 // Prune has a minimum age because a Zero from before leases is invisible to it.
 // Delete has none: the user named the session.
@@ -61,6 +61,9 @@ func (store *Store) Delete(sessionID string, dryRun bool) (DeleteReport, error) 
 	// Before the lease, because taking it would create a lease file in a directory
 	// that has no session in it.
 	session, err := store.readMetadata(sessionID)
+	if errors.Is(err, fs.ErrNotExist) {
+		session, err = store.readRemovedMetadata(sessionID)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		report.Refused = DeleteRefusedNotFound
 		return report, nil

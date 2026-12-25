@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -274,4 +275,91 @@ func fileNames(t *testing.T, dir string) []string {
 		names = append(names, entry.Name())
 	}
 	return names
+}
+
+// A file that cannot be removed stops the removal half way. The session is gone then,
+// and what is left of it goes once the reason is gone, with either command.
+func TestAFailedRemovalCanBeFinished(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a folder that nothing can be removed from")
+	}
+	const old = "2026-06-01T00:00:00Z"
+	for name, finish := range map[string]func(*Store) (bool, error){
+		"delete": func(store *Store) (bool, error) {
+			report, err := store.Delete("half", false)
+			return report.Deleted && report.Title == "title half", err
+		},
+		"prune": func(store *Store) (bool, error) {
+			report, err := store.Prune(PruneOptions{OlderThan: thirtyDays})
+			return slices.Equal(pruneIDs(report.Removed), []string{"half"}), err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			createFinishedSession(t, root, "half", old, "")
+			stuck := filepath.Join(root, "half", "stuck")
+			if err := os.MkdirAll(filepath.Join(stuck, "in"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(stuck, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(stuck, 0o700) })
+
+			// The second time it fails as well, and does not say "not found".
+			for range 2 {
+				report, err := pruneStore(root).Delete("half", false)
+				if err == nil || !report.Deleted {
+					t.Fatalf("report = %+v, %v; want an error and the session deleted", report, err)
+				}
+				if listed, err := pruneStore(root).List(); err != nil || len(listed) != 0 {
+					t.Fatalf("listed %v, %v; want nothing", listed, err)
+				}
+			}
+
+			if err := os.Chmod(stuck, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if preview, err := pruneStore(root).Delete("half", true); err != nil || !preview.Deleted || !sessionDirExists(t, root, "half") {
+				t.Fatalf("dry run = %+v, %v", preview, err)
+			}
+			if done, err := finish(pruneStore(root)); err != nil || !done {
+				t.Fatalf("finished = %v, %v", done, err)
+			}
+			if sessionDirExists(t, root, "half") {
+				t.Fatalf("left behind: %v", fileNames(t, filepath.Join(root, "half")))
+			}
+		})
+	}
+}
+
+// What is left of a newer session waits for its age, and does not keep its parent.
+// A folder that never was a session is not touched by either command.
+func TestPruneOnlyFinishesOldRemovals(t *testing.T) {
+	root := t.TempDir()
+	createFinishedSession(t, root, "parent", "2026-06-01T00:00:00Z", "")
+	createFinishedSession(t, root, "new", pruneNow, "parent")
+	createFinishedSession(t, root, "old", "2026-06-01T00:00:00Z", "parent")
+	for _, id := range []string{"new", "old"} {
+		if err := os.Rename(filepath.Join(root, id, MetadataFile), filepath.Join(root, id, removedMetadataFile)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "notes", "mine"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := pruneStore(root).Prune(PruneOptions{OlderThan: thirtyDays})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pruneIDs(report.Removed); !slices.Equal(got, []string{"old", "parent"}) || len(report.Kept)+len(report.Failed) != 0 {
+		t.Fatalf("report = %+v, want old and then parent removed", report)
+	}
+	if report := mustDelete(t, pruneStore(root), "notes", false); report.Refused != DeleteRefusedNotFound {
+		t.Fatalf("notes: %+v", report)
+	}
+	if got := sessionDirNames(t, root); !slices.Equal(got, []string{"new", "notes"}) {
+		t.Fatalf("left in the store: %v, want new and notes", got)
+	}
 }
