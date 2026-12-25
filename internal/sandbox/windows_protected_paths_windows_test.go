@@ -256,7 +256,7 @@ func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
 			refused(".git\\config")
 			after := testWindowsDescriptor(t, hooks).String()
 			// The one that takes the right to delete everything in the folder is new.
-			kept := strings.NewReplacer("D:PAI", "D:P", "(D;CI;DT;;;"+testUserSID(t)+")", "").Replace(after)
+			kept := strings.NewReplacer("D:PAI", "D:P", asWindowsPrints(t, "(D;CI;DT;;;"+testUserSID(t)+")"), "").Replace(after)
 			if test.keep && kept != before {
 				t.Errorf("the list changed from %s to %s", before, after)
 			}

@@ -289,6 +289,13 @@ func TestApplyKeepsALinkInPlace(t *testing.T) {
 	}
 }
 
+// asWindowsPrints returns an entry the way it appears in a list that Windows prints. Some
+// accounts have a short name there, for example the one that runs the tests in CI.
+func asWindowsPrints(t *testing.T, entry string) string {
+	t.Helper()
+	return strings.TrimPrefix(mustDescriptor(t, "D:"+entry).String(), "D:")
+}
+
 func mustDescriptor(t *testing.T, sddl string) *windows.SECURITY_DESCRIPTOR {
 	t.Helper()
 	descriptor, err := windows.SecurityDescriptorFromString(sddl)

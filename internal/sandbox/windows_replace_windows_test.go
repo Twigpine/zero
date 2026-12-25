@@ -364,7 +364,7 @@ func TestTheEntryOnGitLeavesWhatIsInItAlone(t *testing.T) {
 			if err := protectWindowsPaths(plan); err != nil {
 				t.Fatal(err)
 			}
-			if list := testWindowsDescriptor(t, filepath.Join(root, ".git")).String(); !strings.Contains(list, "(D;;DT;;;"+testUserSID(t)+")") {
+			if list := testWindowsDescriptor(t, filepath.Join(root, ".git")).String(); !strings.Contains(list, asWindowsPrints(t, "(D;;DT;;;"+testUserSID(t)+")")) {
 				t.Errorf("the entry is missing on .git: %s", list)
 			}
 			if after := testWindowsDescriptor(t, index).String(); after != before {
