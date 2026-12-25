@@ -84,15 +84,21 @@ func testLogonSID(t *testing.T) string {
 	return sidFromBytes(sid).String()
 }
 
-// dropDeleteEntry leaves a folder as the setup of an account does that deletes through the
-// folder above. The user cannot add the entry.
-func dropDeleteEntry(t *testing.T, config WindowsSandboxCommandConfig, folder string) {
+// deleteEntry is the entry that only keeps a folder in place.
+func deleteEntry(t *testing.T, config WindowsSandboxCommandConfig) string {
 	t.Helper()
 	plan, err := BuildWindowsACLPlan(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	list, entry := testWindowsDescriptor(t, folder).String(), "(D;;SDWDWO;;;"+plan.Entries[0].Capability+")"
+	return "(D;;SDWDWO;;;" + plan.Entries[0].Capability + ")"
+}
+
+// dropDeleteEntry leaves a folder as the setup of an account does that deletes through the
+// folder above. The user cannot add the entry.
+func dropDeleteEntry(t *testing.T, config WindowsSandboxCommandConfig, folder string) {
+	t.Helper()
+	list, entry := testWindowsDescriptor(t, folder).String(), deleteEntry(t, config)
 	if !strings.Contains(list, entry) {
 		t.Fatalf("no entry %s in %s", entry, list)
 	}
@@ -137,6 +143,17 @@ func TestCommandsRunWhereTheUserCannotChangePermissions(t *testing.T) {
 	}
 }
 
+// Only the entries that keep a folder in place may be missing, not the one that lets a
+// command write.
+func TestTheFirstSetupNeedsTheRightToChangePermissions(t *testing.T) {
+	root := makeFolder(t, modifyOnlyFolder(t), "project")
+	limitToModify(t, root)
+	code, output := runSandboxed(t, projectCommand(root, t.TempDir(), "echo x> new.txt"))
+	if code == 0 || !strings.Contains(output, "zero sandbox setup") {
+		t.Errorf("exit code %d: %s", code, output)
+	}
+}
+
 // The setup leaves out the entries that only keep a folder in place if its account
 // deletes through the folder above. Another account with the same sandbox home still
 // expects them, and may not be able to add them.
@@ -163,6 +180,31 @@ func TestCommandsRunAfterTheSetupOfAnotherAccount(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// Adding an entry writes the list of everything in the folder again. If it cannot be
+// added to a folder below, that must not be taken back and done again for each command.
+func TestAFolderTheUserCannotChangeDoesNotStopTheOthers(t *testing.T) {
+	root := makeFolder(t, modifyOnlyFolder(t), "project")
+	writeFiles(t, root, ".git/config", ".git/hooks/pre-commit")
+	config := projectCommand(root, t.TempDir(), "echo x> new.txt")
+	setUpAsAdministrator(t, &config)
+	before := testWindowsDescriptor(t, root).String()
+	dropDeleteEntry(t, config, filepath.Join(root, ".git"))
+	setOnlyThisWindowsDescriptor(t, root, mustDescriptor(t, strings.Replace(before, deleteEntry(t, config), "", 1)))
+	if code, output := runSandboxed(t, config); code != 0 {
+		t.Fatalf("exit code %d: %s", code, output)
+	}
+	if after := testWindowsDescriptor(t, root).String(); after != before {
+		t.Errorf("the list of the project is %s, want %s", after, before)
+	}
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !windowsACLsApplied(windowsProtectedPathEntries(plan)) {
+		t.Error("the next command waits for the setup of others")
 	}
 }
 
@@ -226,20 +268,24 @@ func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
 }
 
 func TestALinkInPlaceOfAProtectedPathIsExplained(t *testing.T) {
-	for _, setup := range []string{"none", "of another account"} {
-		t.Run(setup, func(t *testing.T) {
-			root := makeFolder(t, modifyOnlyFolder(t), "project")
-			config := projectCommand(root, t.TempDir(), "echo x> file.txt")
-			if setup != "none" {
-				setUpAsAdministrator(t, &config)
-				dropDeleteEntry(t, config, root)
-			}
-			makeLink(t, filepath.Join(root, ".agents"), makeFolder(t, root, "target"))
-			code, output := runSandboxed(t, config)
-			if code == 0 || !strings.Contains(output, "remove the link") || strings.Contains(output, "zero sandbox setup") {
-				t.Errorf("exit code %d: %s", code, output)
-			}
-		})
+	for _, setup := range []string{"no setup ", "setup of another account "} {
+		for _, link := range []string{".agents", ".git"} {
+			t.Run(setup+link, func(t *testing.T) {
+				root := makeFolder(t, modifyOnlyFolder(t), "project")
+				config := projectCommand(root, t.TempDir(), "echo x> file.txt")
+				if setup != "no setup " {
+					setUpAsAdministrator(t, &config)
+					dropDeleteEntry(t, config, root)
+				}
+				target := makeFolder(t, root, "target")
+				writeFiles(t, target, "config")
+				makeLink(t, filepath.Join(root, link), target)
+				code, output := runSandboxed(t, config)
+				if code == 0 || !strings.Contains(output, "remove the link") || strings.Contains(output, "zero sandbox setup") {
+					t.Errorf("exit code %d: %s", code, output)
+				}
+			})
+		}
 	}
 }
 
@@ -255,5 +301,9 @@ func TestFoldersMadeAfterTheSetupStayInPlace(t *testing.T) {
 	runSandboxed(t, config)
 	if _, err := os.Stat(filepath.Join(root, ".git", "config")); err != nil {
 		t.Fatal(err)
+	}
+	// While the command runs the folder is held in place too, so look at the entry.
+	if list := testWindowsDescriptor(t, filepath.Join(root, ".git")).String(); !strings.Contains(list, deleteEntry(t, config)) {
+		t.Errorf("no entry that keeps .git in place in %s", list)
 	}
 }

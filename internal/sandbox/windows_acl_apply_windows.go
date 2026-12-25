@@ -68,31 +68,34 @@ func applyMissingWindowsACLs(plan WindowsACLPlan) error {
 	return err
 }
 
-// applyWindowsACLsForCommand is applyMissingWindowsACLs for a command. The entries that
-// only keep a folder in place may be missing where the user cannot add them: the setup of
-// another account leaves them out if that account deletes through the folder above. While
-// a command runs the holder keeps these folders in place too.
-func applyWindowsACLsForCommand(plan WindowsACLPlan) error {
-	err := applyMissingWindowsACLs(plan)
-	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		return err
-	}
-	without := applyMissingWindowsACLs(WindowsACLPlan{Entries: windowsACLEntriesWithoutDelete(plan.Entries)})
-	// A link has a remedy of its own, another setup would not help.
-	if link := (windowsACLLinkError{}); without == nil || errors.As(without, &link) {
-		return without
-	}
-	return err
-}
-
 // windowsACLsApplied reports whether applyMissingWindowsACLs has nothing to write.
 func windowsACLsApplied(plan WindowsACLPlan) bool {
 	for _, group := range groupWindowsACLPlanByPath(plan) {
-		if !windowsACLGroupApplied(group) {
+		if !windowsACLGroupSettled(group) {
 			return false
 		}
 	}
 	return true
+}
+
+// windowsACLGroupSettled reports whether there is nothing to write for the group. The
+// entries that only keep a folder in place may be missing where the user cannot add them:
+// the setup of another account leaves them out if that account deletes through the folder
+// above. While a command runs the holder keeps these folders in place too.
+func windowsACLGroupSettled(group windowsACLPathGroup) bool {
+	if windowsACLGroupApplied(group) {
+		return true
+	}
+	all := len(group.Entries)
+	group.Entries = windowsACLEntriesWithoutDelete(group.Entries)
+	if len(group.Entries) == all || len(group.Entries) > 0 && !windowsACLGroupApplied(group) {
+		return false
+	}
+	handle, _, err := openWindowsACLObject(group.Path, windows.READ_CONTROL|windows.WRITE_DAC, len(group.Entries) == 0)
+	if err == nil {
+		windows.CloseHandle(handle)
+	}
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
 // windowsACLGroupApplied reports whether the target holds every entry of the group. It
@@ -179,7 +182,7 @@ func groupWindowsACLPlanByPath(plan WindowsACLPlan) []windowsACLPathGroup {
 
 func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
 	path := strings.TrimSpace(group.Path)
-	if path == "" || len(group.Entries) == 0 || group.SkipUnchanged && windowsACLGroupApplied(group) {
+	if path == "" || len(group.Entries) == 0 || group.SkipUnchanged && windowsACLGroupSettled(group) {
 		return windowsACLSnapshot{}, false, nil
 	}
 	// Open ONE no-follow handle to the target and drive every ACL operation
