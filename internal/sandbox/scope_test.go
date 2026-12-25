@@ -448,7 +448,7 @@ func TestPathListsNameTheFolderBehindALink(t *testing.T) {
 	linkFolder(t, data, link)
 	names := []string{file, filepath.Join(link, "sub", "secret.txt")}
 	// A link to the link. On Windows that is a symlink to a junction.
-	if second := filepath.Join(base, "second"); os.Symlink(link, second) == nil {
+	if second := filepath.Join(base, "second"); madeSymlink(t, link, second) {
 		names = append(names, filepath.Join(second, "sub", "secret.txt"))
 	}
 	scope, err := NewScope(workspace, nil)

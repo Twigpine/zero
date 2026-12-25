@@ -50,6 +50,17 @@ func TestNormalizePrefixForRootAgreesWithEvalSymlinks(t *testing.T) {
 	}
 }
 
+// madeSymlink reports whether link could be made. Windows refuses that to an ordinary
+// user, but the checks of a pull request run with the right to do it.
+func madeSymlink(t *testing.T, target, link string) bool {
+	t.Helper()
+	err := os.Symlink(target, link)
+	if err != nil && os.Getenv("CI") != "" {
+		t.Fatalf("the checks have to cover symlinks: %v", err)
+	}
+	return err == nil
+}
+
 // A junction outside of the root is followed, as a symlink is. EvalSymlinks stops at a
 // junction that a symlink leads to. What is below that one stays as it was written, so
 // that nothing looks as if it were somewhere else.
@@ -75,7 +86,7 @@ func TestNormalizePrefixForRootFollowsAJunction(t *testing.T) {
 	paths := []string{filepath.Join(base, "JUNCTION", "INNER", "deep")}
 	// A symlink can lead to a junction, or to something below one.
 	link, below := filepath.Join(base, "Link"), filepath.Join(base, "Below")
-	links := os.Symlink(junction, link) == nil && os.Symlink(filepath.Join(junction, "Inner"), below) == nil
+	links := madeSymlink(t, junction, link) && madeSymlink(t, filepath.Join(junction, "Inner"), below)
 	if links {
 		paths = append(paths, filepath.Join(link, "INNER", "deep"), filepath.Join(below, "deep"))
 	}
