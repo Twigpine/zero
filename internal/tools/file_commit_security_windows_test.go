@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -311,5 +312,33 @@ func TestOverwriteOnAVolumeWithoutAccessControlListsCarriesNothing(t *testing.T)
 	}
 	if len(applied) != 1 || applied[0] != nil {
 		t.Fatalf("the side file was handed %v; a volume without access control lists has none to carry", applied)
+	}
+}
+
+// A move that can neither link nor rename the staged file must not write a
+// second one, which would have the directory's access control at first.
+func TestPatchMoveOnWindowsDoesNotFallBackToACopy(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("injected rename failure")
+	priorPublish, priorRename := structuredPatchPublishNoReplace, fileWriteNoReplaceRename
+	structuredPatchPublishNoReplace = func(root *os.Root, source, target string, mode os.FileMode, security *fileSecurity, attributes *uint32) (bool, error) {
+		return publishStructuredPatchNoReplaceWith(root, source, target, mode, security, attributes,
+			func(string, string) error { return errors.New("hard links unsupported") })
+	}
+	fileWriteNoReplaceRename = func(*os.Root, string, string) error { return refused }
+	t.Cleanup(func() { structuredPatchPublishNoReplace, fileWriteNoReplaceRename = priorPublish, priorRename })
+
+	result := NewScopedApplyPatchTool(dir, nil).Run(context.Background(), map[string]any{
+		"patch": "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** End Patch\n",
+	})
+	if result.Status == StatusOK || !strings.Contains(result.Output, refused.Error()) {
+		t.Fatalf("move = %s: %s", result.Status, result.Output)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "a.txt" {
+		t.Fatalf("directory after a refused move: %v, %v", entries, err)
 	}
 }

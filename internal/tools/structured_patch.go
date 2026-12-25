@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/sandbox"
@@ -1021,8 +1022,10 @@ func publishStructuredPatchNoReplaceWith(root *os.Root, source, target string, m
 		return false, fmt.Errorf("creating %s: %w", target, linkErr)
 	} else if renameErr := fileWriteNoReplaceRename(root, source, target); renameErr == nil {
 		return true, nil
-	} else if errors.Is(renameErr, os.ErrExist) {
-		return false, fmt.Errorf("creating %s: %w", target, renameErr)
+	} else if errors.Is(renameErr, os.ErrExist) || runtime.GOOS == "windows" {
+		// Windows always has this rename, so there the reason is another one. A
+		// second file would also have the directory's access control at first.
+		return false, fmt.Errorf("creating %s: %w", target, errors.Join(linkErr, renameErr))
 	} else {
 		// Only where neither works is a second file written.
 		committed, copyErr := copyStructuredPatchNoReplace(root, source, target, mode, security, attributes)
