@@ -4069,8 +4069,14 @@ func (m model) chatScrollMetrics() (int, int) {
 }
 
 func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
+	_, viewport, ok := m.chatTranscriptLayout()
+	return viewport, ok
+}
+
+// chatTranscriptLayout measures the rows of the view on screen.
+func (m model) chatTranscriptLayout() (transcriptBodyLayout, transcriptViewport, bool) {
 	if !m.altScreen || m.height <= 0 {
-		return transcriptViewport{}, false
+		return transcriptBodyLayout{}, transcriptViewport{}, false
 	}
 	header, items, width := m.transcriptHitTestSource()
 	footer := m.footerView(width)
@@ -4079,7 +4085,7 @@ func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
 	}
 	body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
 	frame := m.scrollableTranscriptFrame(header, footer)
-	return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+	return body, transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
 }
 
 // syncChatScroll pins the viewport to what the user is reading. The scroll offset

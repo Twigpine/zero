@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 // The subchat drill-in (viewing a subagent/swarm child session) swaps the
@@ -263,6 +264,54 @@ func TestDetailedTranscriptAndSubchatKeepTheirPositions(t *testing.T) {
 		if got := messagesOnScreen(t, m); got != mainBefore {
 			t.Errorf("%d rows: after closing the session the main chat shows %s, want %s", 2*mainRows, got, mainBefore)
 		}
+	}
+}
+
+func TestDetailedTranscriptEndsAtTheSameLine(t *testing.T) {
+	// Every fifth row is a command result that is longer than its card, so the
+	// detailed view has more lines above and below the line that is read.
+	long := transcriptRow{kind: rowToolResult, tool: "bash", id: "call", status: tools.StatusOK, detail: numberedLines(cardBodyMaxLines + 20)}
+	lastMessage := func(m model) string {
+		_, last, _ := strings.Cut(messagesOnScreen(t, m), " to ")
+		return last
+	}
+	m := subchatTestModel(t, 30)
+	rows := m.transcript
+	m.transcript = nil
+	for i, row := range rows {
+		m.transcript = append(m.transcript, row)
+		if i%5 == 2 {
+			card := long
+			card.id = fmt.Sprintf("call-%d", i)
+			m.transcript = append(m.transcript, card)
+		}
+	}
+	m.chatScrollOffset, m.chatBodyLines = 0, 0
+	for i := 0; i < 10 && !strings.Contains(plainRender(t, m.View()), "fix tests"); i++ {
+		m = sendToModel(m, testKey(tea.KeyPgUp))
+	}
+	mainBefore := messagesOnScreen(t, m)
+	want := lastMessage(m)
+
+	detailed := sendToModel(m, testKeyCtrl('o'))
+	if got := lastMessage(detailed); got != want {
+		t.Errorf("the detailed view ends at %s, want %s", got, want)
+	}
+	if got := messagesOnScreen(t, sendToModel(detailed, testKeyCtrl('o'))); got != mainBefore {
+		t.Errorf("after the detailed view the main chat shows %s, want %s", got, mainBefore)
+	}
+
+	session := openSubchat(t, m)
+	for i := 60; i < 75; i++ {
+		session.transcript = appendRow(session.transcript, rowUser, fmt.Sprintf("main-%03d", i))
+	}
+	session = sendToModel(session, nil, testKeyCtrl('o'))
+	if got := lastMessage(session); got != want {
+		t.Errorf("over an open session the detailed view ends at %s, want %s", got, want)
+	}
+	session = sendToModel(session, testKeyCtrl('o'), testKey(tea.KeyEsc))
+	if got := messagesOnScreen(t, session); got != mainBefore {
+		t.Errorf("after closing the session the main chat shows %s, want %s", got, mainBefore)
 	}
 }
 
