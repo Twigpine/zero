@@ -446,6 +446,11 @@ func TestPathListsNameTheFolderBehindALink(t *testing.T) {
 	}
 	link := filepath.Join(base, "blocked")
 	linkFolder(t, data, link)
+	names := []string{file, filepath.Join(link, "sub", "secret.txt")}
+	// A link to the link. On Windows that is a symlink to a junction.
+	if second := filepath.Join(base, "second"); os.Symlink(link, second) == nil {
+		names = append(names, filepath.Join(second, "sub", "secret.txt"))
+	}
 	scope, err := NewScope(workspace, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -454,7 +459,7 @@ func TestPathListsNameTheFolderBehindALink(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range []string{link, filepath.Join(link, "sub"), filepath.Join(link, "sub", "secret.txt")} {
-		for _, path := range []string{file, filepath.Join(link, "sub", "secret.txt")} {
+		for _, path := range names {
 			block := validateWritePath(scope, Policy{DenyWrite: []string{entry}}, true, workspace, path)
 			if block == nil || block.Code != BlockDenied {
 				t.Errorf("DenyWrite %s, write to %s: %+v, want a refusal by DenyWrite", entry, path, block)

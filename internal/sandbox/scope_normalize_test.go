@@ -71,13 +71,28 @@ func TestNormalizePrefixForRootFollowsAJunction(t *testing.T) {
 	if output, err := mklink.CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, output)
 	}
-	want := map[string]string{filepath.Join(base, "JUNCTION"): filepath.Join(target, "Inner", "Deep")}
-	if link := filepath.Join(base, "Link"); os.Symlink(junction, link) == nil {
-		want[link] = filepath.Join(junction, "INNER", "deep")
+	want := filepath.Join(target, "Inner", "Deep")
+	paths := []string{filepath.Join(base, "JUNCTION", "INNER", "deep")}
+	// A symlink can lead to a junction, or to something below one.
+	link, below := filepath.Join(base, "Link"), filepath.Join(base, "Below")
+	links := os.Symlink(junction, link) == nil && os.Symlink(filepath.Join(junction, "Inner"), below) == nil
+	if links {
+		paths = append(paths, filepath.Join(link, "INNER", "deep"), filepath.Join(below, "deep"))
 	}
-	for folder, want := range want {
-		if got := NormalizePrefixForRoot(filepath.Join(folder, "INNER", "deep"), t.TempDir()); got != want {
-			t.Errorf("in %q: got %q, want %q", folder, got, want)
+	for _, path := range paths {
+		if got := NormalizePrefixForRoot(path, t.TempDir()); got != want {
+			t.Errorf("%q: got %q, want %q", path, got, want)
+		}
+	}
+	// The name of a root can have a junction in it.
+	root := filepath.Join(junction, "Inner")
+	paths = []string{filepath.Join(root, "Deep")}
+	if links {
+		paths = append(paths, filepath.Join(link, "Inner", "Deep"))
+	}
+	for _, path := range paths {
+		if got, want := NormalizePrefixForRoot(path, root), filepath.Join(root, "Deep"); got != want {
+			t.Errorf("%q in %q: got %q, want %q", path, root, got, want)
 		}
 	}
 }
