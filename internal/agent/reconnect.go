@@ -124,7 +124,7 @@ func shouldReconnect(ctx context.Context, err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	if isContextLimitError(msg) || isImageRejectionError(err) {
+	if isContextLimitError(msg) || isImageRejectionError(err) || errhint.IsNotAStream(msg) {
 		return false
 	}
 	// HTTP 5xx statuses are non-reconnectable and must be excluded BEFORE the
@@ -205,7 +205,7 @@ var classifiedNonTransportPrefixes = []string{
 // tools, so a bounded re-issue is safe (same safety rules as the stall path).
 func isMidStreamTransportAbort(message string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" || isContextLimitError(lowered) {
+	if lowered == "" || isContextLimitError(lowered) || errhint.IsNotAStream(lowered) {
 		return false
 	}
 	for _, prefix := range classifiedNonTransportPrefixes {

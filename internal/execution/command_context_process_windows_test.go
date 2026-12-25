@@ -95,7 +95,7 @@ func (owner *helperProcessOwner) awaitExit(t *testing.T) {
 	if owner.handle == 0 {
 		t.Fatal("helper process handle was not retained")
 	}
-	status, err := windows.WaitForSingleObject(owner.handle, 2_000)
+	status, err := windows.WaitForSingleObject(owner.handle, uint32(helperExitLimit.Milliseconds()))
 	if err != nil {
 		t.Fatalf("wait for helper process %d: %v", owner.pid, err)
 	}

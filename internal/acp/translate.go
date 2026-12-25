@@ -332,17 +332,6 @@ func planStatusToACP(s string) string {
 	}
 }
 
-// promptText concatenates the text content blocks of an inbound prompt.
-func promptText(blocks []ContentBlock) string {
-	var b strings.Builder
-	for _, blk := range blocks {
-		if blk.Type == "text" {
-			b.WriteString(blk.Text)
-		}
-	}
-	return b.String()
-}
-
 // notifier sends translated updates over a connection for one session.
 type notifier struct {
 	conn      *Conn

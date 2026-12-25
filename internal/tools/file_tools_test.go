@@ -255,8 +255,8 @@ func TestListDirectoryToolListsRecursivelyAndIgnoresJunk(t *testing.T) {
 	if !strings.Contains(result.Output, "README.md") {
 		t.Fatalf("expected README.md, got %q", result.Output)
 	}
-	if strings.Contains(result.Output, "node_modules") || strings.Contains(result.Output, "leftpad") {
-		t.Fatalf("expected ignored junk directory, got %q", result.Output)
+	if !strings.Contains(result.Output, "node_modules/ (not listed)") || strings.Contains(result.Output, "leftpad") {
+		t.Fatalf("expected the junk directory to be named but not opened, got %q", result.Output)
 	}
 }
 
