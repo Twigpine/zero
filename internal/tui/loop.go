@@ -627,6 +627,9 @@ func (m model) validateLoopTarget(prompt string) (string, bool) {
 		case commandUnknown:
 			name, _ := splitUserCommand(p)
 			if _, ok := m.lookupUserCommand(name); !ok {
+				if name == reviewCommandName {
+					return "A loop can only run a prompt or a custom /command, not /review.", false
+				}
 				return "No command /" + name + " — a loop can only run a prompt or an existing custom /command.", false
 			}
 		default:

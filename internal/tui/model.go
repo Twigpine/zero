@@ -5572,6 +5572,9 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		if next, cmd, handled := m.handleSkillCommand(command.text); handled {
 			return next, cmd
 		}
+		if next, cmd, handled := m.handleReviewCommand(command.text); handled {
+			return next, cmd
+		}
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{
 			kind: actionAppendError,
 			text: "unknown command: " + command.text,

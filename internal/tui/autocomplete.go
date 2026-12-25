@@ -225,6 +225,7 @@ func (m model) matchCommandSuggestions(token string) []commandSuggestion {
 	})
 	out = append(out, m.matchUserCommandSuggestions(token)...)
 	out = append(out, m.matchSkillSuggestions(token)...)
+	out = append(out, m.matchReviewSuggestion(token)...)
 	// Each source caps itself, but the merged list must honor the shared cap too
 	// (three sources could otherwise stack up to ~3x the palette bound).
 	if len(out) > maxCommandSuggestions {
