@@ -486,6 +486,7 @@ func TestFilePaletteStaysOpenForNoMatches(t *testing.T) {
 }
 
 func TestEnterSendsPromptThatEndsWithAtWord(t *testing.T) {
+	t.Setenv("TERMUX_VERSION", "") // there, Enter after fast keys is a new line
 	root := t.TempDir()
 	mustWriteFile(t, root, "src/client/api/tests/setup.ts")
 	mustWriteFile(t, root, "src/types/node.ts")
