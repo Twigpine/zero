@@ -284,7 +284,7 @@ func (reader *schemaReader) joinLimits(chosen map[string]any, others []map[strin
 		chosen["type"] = types
 	}
 	for _, other := range others {
-		types := schemaTypes(reader.target(other))
+		types := allowedTypes(reader.target(other))
 		sameType := len(types) == 0 || slices.Contains(types, shown) || isNumber(shown) && slices.ContainsFunc(types, isNumber)
 		if !sameType {
 			continue
@@ -425,10 +425,12 @@ func mergeSchema(target, outer map[string]any, key string) map[string]any {
 }
 
 // choices returns the schemas a parameter can choose from, without those that
-// allow no value but null, and the key they are listed under. A schema with a type
-// other than object, or with fields of its own, uses such a list only to restrict
-// them. A list whose entries only say which fields are required is a restriction
-// too.
+// allow no value but null, and the key they are listed under. Those that do not
+// say what a value looks like, such as true, come last, because they allow any.
+//
+// A schema with a type other than object, or with fields of its own, uses such a
+// list only to restrict them. A list whose entries only say which fields are
+// required is a restriction too.
 func (reader *schemaReader) choices(input map[string]any) (string, []map[string]any) {
 	if firstString(input["type"], "object") != "object" || input["properties"] != nil {
 		return "", nil
@@ -438,15 +440,18 @@ func (reader *schemaReader) choices(input map[string]any) (string, []map[string]
 		if key == "allOf" && len(list) != 1 {
 			continue
 		}
-		var choices []map[string]any
+		var choices, open []map[string]any
 		for _, raw := range list {
 			choice, ok := raw.(map[string]any)
-			if ok && !allowsNoValue(reader.target(choice)) {
+			switch {
+			case raw == true || ok && !saysForm(choice) && !allowsNoValue(choice):
+				open = append(open, choice)
+			case ok && !allowsNoValue(reader.target(choice)):
 				choices = append(choices, choice)
 			}
 		}
-		if slices.ContainsFunc(choices, saysForm) {
-			return key, choices
+		if len(choices) > 0 {
+			return key, append(choices, open...)
 		}
 	}
 	return "", nil
@@ -564,19 +569,27 @@ func isNumber(name string) bool {
 // schemaTypes returns the JSON types of a schema. When it names none, its other
 // keywords tell the type.
 func schemaTypes(schema map[string]any) []string {
-	types := realTypes(schema["type"])
-	enum, _ := schema["enum"].([]any)
 	switch {
-	case len(types) > 0:
+	case len(realTypes(schema["type"])) > 0:
 	case schema["properties"] != nil:
-		types = []string{"object"}
+		return []string{"object"}
 	case schema["items"] != nil || schema["prefixItems"] != nil:
-		types = []string{"array"}
-	default:
-		for _, value := range enum {
-			if name := jsonType(value); name != "" && !slices.Contains(types, name) {
-				types = append(types, name)
-			}
+		return []string{"array"}
+	}
+	return allowedTypes(schema)
+}
+
+// allowedTypes returns the only JSON types a schema allows, or nil when it allows
+// every one. Fields and entries alone do not exclude a value of another type.
+func allowedTypes(schema map[string]any) []string {
+	types := realTypes(schema["type"])
+	if len(types) > 0 {
+		return types
+	}
+	enum, _ := schema["enum"].([]any)
+	for _, value := range enum {
+		if name := jsonType(value); name != "" && !slices.Contains(types, name) {
+			types = append(types, name)
 		}
 	}
 	return types
