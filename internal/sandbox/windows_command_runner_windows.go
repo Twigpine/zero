@@ -24,32 +24,12 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
-	// Before the permissions are checked, so that they belong to what stays in place.
-	job, err := newWindowsCommandJob(plan)
+	job, err := newWindowsCommandJob(plan, func() error { return ensureWindowsSetup(config) })
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
 	defer job.close()
-	switch config.SandboxLevel {
-	case WindowsSandboxLevelRestrictedToken:
-		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-		if err := ensureWindowsProtectedPaths(config); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-	case WindowsSandboxLevelUnelevated:
-		if err := ensureWindowsUnelevatedSetup(config); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-	default:
-		fmt.Fprintf(stderr, "%s: unsupported Windows sandbox level %q\n", WindowsSandboxCommandRunnerName, config.SandboxLevel)
-		return 1
-	}
 	if err := ValidateWindowsNetworkPolicy(config.PermissionProfile.Network); err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
@@ -119,6 +99,21 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		return 1
 	}
 	return exitCode
+}
+
+// ensureWindowsSetup makes sure that the permissions for the command are there.
+func ensureWindowsSetup(config WindowsSandboxCommandConfig) error {
+	switch config.SandboxLevel {
+	case WindowsSandboxLevelRestrictedToken:
+		if err := ValidateWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(config)); err != nil {
+			return err
+		}
+		return ensureWindowsProtectedPaths(config)
+	case WindowsSandboxLevelUnelevated:
+		return ensureWindowsUnelevatedSetup(config)
+	default:
+		return fmt.Errorf("unsupported Windows sandbox level %q", config.SandboxLevel)
+	}
 }
 
 // ensureWindowsUnelevatedSetup applies the workspace ACL plan from the current
