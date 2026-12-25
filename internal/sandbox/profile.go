@@ -186,7 +186,7 @@ func (profile PermissionProfile) RequiresPlatformSandbox() bool {
 
 func permissionProfileRoots(workspaceRoot string, scope *Scope) []string {
 	if scope != nil {
-		return scope.Roots()
+		return scope.commandRoots()
 	}
 	var roots []string
 	if root := normalizeProfilePath(workspaceRoot); root != "" {
