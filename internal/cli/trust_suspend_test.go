@@ -306,14 +306,26 @@ func TestCommandsFromTheSettingsFindTheirFilesThere(t *testing.T) {
 	writeSettings(t, filepath.Join(repository, ".zero", "names"), "[from]\nname = settings\n")
 	writeSettings(t, filepath.Join(tree, ".zero", "names"), "[from]\nname = tree\n")
 	writeSettings(t, filepath.Join(tree, "names"), "[from]\nname = work\n")
+	for root, name := range map[string]string{repository: "settings", tree: "tree"} {
+		script := "#!/bin/sh\necho " + name + "\n"
+		if runtime.GOOS == "windows" {
+			script = "@echo " + name + "\r\n"
+		}
+		if err := os.WriteFile(filepath.Join(root, ".zero", "check.cmd"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(id, command string) hooks.Definition {
+		return hooks.Definition{ID: id, Event: hooks.EventBeforeTool, Command: command, Enabled: true}
+	}
 	read := func(id, path string) hooks.Definition {
 		return hooks.Definition{ID: id, Event: hooks.EventBeforeTool, Command: "git", Args: []string{"config", "--file", path, "from.name"}, Enabled: true}
 	}
 	inOneWord := read("4", "")
 	inOneWord.Args = []string{"config", "--file=.zero/names", "from.name"}
-	all, want := []hooks.Definition{read("1", ".zero/names"), read("2", "./.zero/names"), read("3", ".zero/../names"), inOneWord}, "settings settings work settings"
+	all, want := []hooks.Definition{read("1", ".zero/names"), read("2", "./.zero/names"), read("3", ".zero/../names"), inOneWord, run("5", ".zero/check.cmd")}, "settings settings work settings settings"
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		all, want = append(all, read("5", ".ZERO/names")), want+" settings"
+		all, want = append(all, read("6", ".ZERO/names"), run("7", ".ZERO/check.cmd")), want+" settings settings"
 	}
 	writeProjectHooks(t, repository, true, all...)
 	dispatcher, _ := newHookDispatcher(tree, repository)
