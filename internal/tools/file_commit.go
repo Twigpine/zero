@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/Twigpine/zero/internal/pathjail"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 var errFileChangedDuringWrite = errors.New("file changed on disk before the write committed")
@@ -102,6 +103,10 @@ var fileWriteRemove = func(root *os.Root, name string) error {
 // relativePath is the target expressed relative to root; absolutePath is
 // retained only for the test hooks and error reporting.
 //
+// A protected credential is never a target. The overwrite takes that decision
+// from the opened object, and verifyRootedPublishTarget then holds the rename to
+// the same object.
+//
 // expectedInfo nil means the caller observed a missing path. expectedContent
 // may be nil for an existing but unreadable file; that path may still be
 // overwritten, but callers must omit rich before/after evidence.
@@ -110,7 +115,11 @@ func commitRootedFileContents(root *os.Root, absolutePath, relativePath string, 
 		fileWriteBeforeCommit(absolutePath)
 	}
 
+	path := filepath.Join(root.Name(), relativePath)
 	if expectedInfo == nil {
+		if err := protectedMutationDenied(path, root.Name()); err != nil {
+			return err
+		}
 		return commitRootedFileCreate(root, relativePath, content)
 	}
 
@@ -126,6 +135,11 @@ func commitRootedFileContents(root *os.Root, absolutePath, relativePath string, 
 	if err != nil {
 		_ = file.Close()
 		return err
+	}
+	exclusions := sandbox.ProtectedCredentialExclusions(root.Name())
+	if exclusions.FileHandleExcluded(path, file, openedInfo) {
+		_ = file.Close()
+		return protectedCredentialErr(path, "writable")
 	}
 	if !os.SameFile(expectedInfo, openedInfo) {
 		_ = file.Close()

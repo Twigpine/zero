@@ -25,6 +25,7 @@ type writeFileTool struct {
 	// replace it to simulate an unreadable preimage; production uses
 	// readRootedFile so bytes and identity come from the same descriptor.
 	readRooted func(*os.Root, string) ([]byte, os.FileInfo, error)
+	formatter  writtenFileFormatter
 }
 
 func NewScopedWriteFileTool(workspaceRoot string, scope PathScope) Tool {
@@ -50,6 +51,7 @@ func NewScopedWriteFileTool(workspaceRoot string, scope PathScope) Tool {
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
 		scope:         scope,
 		readRooted:    readRootedFile,
+		formatter:     maybeFormatWrittenFile,
 	}
 }
 
@@ -172,7 +174,7 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 			return errorResult("Error writing file " + relativePath + ": " + err.Error())
 		}
 	}
-	if err := recheckScopedWriteTarget(tool.workspaceRoot, tool.scope, requestedPath); err != nil {
+	if err := protectedMutationDenied(absolutePath, tool.workspaceRoot); err != nil {
 		return errorResult("Error writing file " + relativePath + ": " + err.Error())
 	}
 	var expectedContent *string
@@ -186,31 +188,28 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 	// Optional format-on-write (ZERO_FORMAT_ON_WRITE). Must run BEFORE the
 	// FileTracker baseline: recording pre-format content would make the very
 	// next edit look like an external modification and trip the conflict guard.
-	restoreMode := os.FileMode(0o644)
-	if priorInfo != nil {
-		restoreMode = priorInfo.Mode().Perm()
+	formatter := tool.formatter
+	if formatter == nil {
+		formatter = maybeFormatWrittenFile
 	}
-	formatting := maybeFormatWrittenFileScoped(ctx, tool.workspaceRoot, tool.scope, absolutePath, content, restoreMode)
-	content = formatting.Content
-	finalContentKnown := formatting.ContentKnown
-	// Baseline the freshly written content so a later edit/overwrite in this
-	// session compares against what is now on disk.
-	newInfo := formatting.Info
-	if newInfo == nil {
-		newInfo, _ = root.Stat(rootedRelative)
+	formatting := formatter(ctx, root, rootedRelative, absolutePath, tool.workspaceRoot, tool.scope, content)
+	// Re-read what was actually published through the same root: the formatter
+	// may have replaced the bytes, and only a descriptor-bound read can vouch
+	// for what the tracker, diagnostics and diff preview are about to consume.
+	published, newInfo, err := readRootedFile(root, rootedRelative)
+	if err != nil {
+		options.FileTracker.Forget(absolutePath)
+		return errorResult("Error reading written file " + relativePath + ": " + err.Error())
 	}
+	content = string(published)
 	// Encoding preservation must be the last thing to touch the bytes. Formatters
 	// such as gofmt normalize endings to LF, so re-impose the same BOM and ending
 	// decision on their output and publish it through the same rooted, guarded
 	// commit. The result is then the preserved form of what the model sent
 	// whenever the formatter changed nothing else, which keeps the whole-file
 	// observation.
-	if existed && finalContentKnown {
+	if existed {
 		if reencoded := encoding.apply(content); reencoded != content {
-			if newInfo == nil {
-				options.FileTracker.Forget(absolutePath)
-				return errorResult("Error writing file " + relativePath + ": cannot restore line endings and BOM after formatting: the formatted file could not be inspected")
-			}
 			formatted := content
 			if err := commitRootedFileContents(root, absolutePath, rootedRelative, newInfo, &formatted, reencoded); err != nil {
 				options.FileTracker.Forget(absolutePath)
@@ -220,12 +219,10 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 			newInfo, _ = root.Stat(rootedRelative)
 		}
 	}
-	if finalContentKnown {
-		options.FileTracker.Record(absolutePath, []byte(content), newInfo)
-	} else {
-		options.FileTracker.Forget(absolutePath)
-	}
-	if finalContentKnown && content == modelEquivalentContent {
+	// Baseline the freshly written content so a later edit/overwrite in this
+	// session compares against what is now on disk.
+	options.FileTracker.Record(absolutePath, []byte(content), newInfo)
+	if content == modelEquivalentContent {
 		options.FileTracker.RecordSeenRange(absolutePath, 1, trackedLineTotal(content), trackedLineTotal(content))
 	}
 	if !existed {
@@ -244,9 +241,7 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 	}
 	summary := fmt.Sprintf("%s %s (%d lines).", verb, relativePath, lines)
 	summary += formatting.notice(relativePath)
-	if finalContentKnown {
-		summary += inlineDiagnostics(ctx, options, absolutePath, relativePath)
-	}
+	summary += inlineDiagnostics(ctx, options, absolutePath, relativePath)
 	if commitErr != nil {
 		summary += "\n" + commitErr.Error()
 	}
@@ -257,14 +252,14 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 	result.ChangedFiles = []string{relativePath}
 	// Do not pretend an unreadable overwrite was a creation. The write may be
 	// valid, but ACP only receives an exact before/after pair we actually saw.
-	if priorContentKnown && finalContentKnown {
+	if priorContentKnown {
 		result.setFileDiff(options, absolutePath, priorContent, content, existed)
 	}
 	// Card-only preview: a real unified diff (all-green for a create, red/green for
 	// an overwrite) on Display.Preview. Output stays the summary, so the model never
 	// re-reads the file — the rich preview costs zero model tokens.
 	preview := ""
-	if priorContentKnown && finalContentKnown {
+	if priorContentKnown {
 		preview = boundedUnifiedDiff(relativePath, priorContent, content)
 	}
 	result.Display = Display{Summary: summary, Kind: "file", Preview: preview}

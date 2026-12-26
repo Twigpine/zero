@@ -13,12 +13,20 @@ import (
 // fileToolCallAsks reports whether a file tool call needs the user's yes.
 func fileToolCallAsks(t *testing.T, engine *Engine, tool string, args map[string]any) bool {
 	t.Helper()
+	var patchPaths []string
+	if tool == "apply_patch" {
+		// apply_patch supplies its targets itself. The patches here add one file.
+		_, name, _ := strings.Cut(args["patch"].(string), "*** Add File: ")
+		name, _, _ = strings.Cut(name, "\n")
+		patchPaths = []string{name}
+	}
 	decision := engine.Evaluate(context.Background(), Request{
 		ToolName:       tool,
 		SideEffect:     SideEffectWrite,
 		Permission:     PermissionPrompt,
 		PermissionMode: PermissionModeAuto,
 		Args:           args,
+		PatchPaths:     patchPaths,
 	})
 	switch {
 	case decision.Action == ActionPrompt && decision.Block == nil:
@@ -195,33 +203,5 @@ func TestOtherCaseOnLinuxDependsOnTheFileSystem(t *testing.T) {
 				t.Errorf("%s: %q is not protected", goos, name)
 			}
 		}
-	}
-}
-
-// The sandbox has to see every target the apply_patch tool reads from a unified
-// diff, not only the ones in plain --- and +++ lines.
-func TestApplyPatchAsksForEveryTargetTheToolReads(t *testing.T) {
-	root := protectedMetadataWorkspace(t)
-	engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy()})
-	change := "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\n"
-	for name, patch := range map[string]string{
-		"rename":                         change + "rename from old.json\nrename to TARGET\n",
-		"copy":                           change + "copy from old.json\ncopy to TARGET\n",
-		"quoted name":                    "--- /dev/null\n+++ \"b/TARGET\"\n@@ -0,0 +1 @@\n+{}\n",
-		"name with a space":              "--- /dev/null\n+++ b/my docs/../TARGET\n@@ -0,0 +1 @@\n+{}\n",
-		"empty file":                     "diff --git a/my old docs/../TARGET b/my old docs/../TARGET\nnew file mode 100644\n",
-		"byte order mark":                "\ufeffdiff --git a/TARGET b/TARGET\nnew file mode 100644\n" + change,
-		"tab after the name":             "--- /dev/null\n+++ b/TARGET\t2020-01-01\n@@ -0,0 +1 @@\n+{}\n",
-		"plain --- and +++":              "--- a/TARGET\n+++ b/TARGET\n@@ -1 +1 @@\n-a\n+b\n",
-		"move in the other patch format": "*** Begin Patch\n*** Update File: notes.txt\n*** Move to: TARGET\n@@\n-a\n+b\n*** End Patch\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			for target, want := range map[string]bool{".zero/hooks.json": true, "docs/new.json": false} {
-				args := map[string]any{"patch": strings.ReplaceAll(patch, "TARGET", target)}
-				if got := fileToolCallAsks(t, engine, "apply_patch", args); got != want {
-					t.Errorf("patch with target %s asks = %v, want %v", target, got, want)
-				}
-			}
-		})
 	}
 }

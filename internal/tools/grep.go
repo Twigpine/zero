@@ -64,15 +64,18 @@ func NewScopedGrepTool(workspaceRoot string, scope PathScope) Tool {
 }
 
 func (tool grepTool) Run(ctx context.Context, args map[string]any) Result {
-	return tool.runWith(ctx, args, readExcluder{}, true)
+	return tool.runWith(ctx, args, sandboxReadExcluderWithin(nil, tool.workspaceRoot), true)
 }
 
+// RunWithOptions falls back to sandboxReadExcluderWithin rather than a bare
+// no-op excluder when options.Sandbox is nil. Registry.Run funnels into this
+// with an empty RunOptions, which is a real production path (MCP tool
+// dispatch that predates a Sandbox engine, and any future caller of the plain
+// registry API) — without the fallback, grep could return the bridge token's
+// contents from a workspace search whenever no engine happened to be passed,
+// even though list_directory's equivalent engine-less path already protects it.
 func (tool grepTool) RunWithOptions(ctx context.Context, args map[string]any, options RunOptions) Result {
-	exclude := readExcluder{}
-	if options.Sandbox != nil {
-		exclude = sandboxReadExcluder(options.Sandbox)
-	}
-	return tool.runWith(ctx, args, exclude, false)
+	return tool.runWith(ctx, args, sandboxReadExcluderWithin(options.Sandbox, tool.workspaceRoot), false)
 }
 
 // RunWithSandbox runs the search while skipping subtrees the sandbox policy
@@ -377,7 +380,7 @@ func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, gl
 		if !regular {
 			opener = nil
 		}
-		return scanGrepFile(ctx, opener, resolvedRoot, absolutePaths, file, matcher, emit)
+		return scanGrepFile(ctx, opener, resolvedRoot, absolutePaths, file, exclude, matcher, emit)
 	})
 	if errors.Is(err, errGrepLimitReached) {
 		return nil
@@ -519,7 +522,7 @@ func openGrepFile(folders *grepFolders, resolvedRoot string, file string) (handl
 	return handle, relative, resolvedPath, true
 }
 
-func scanGrepFile(ctx context.Context, folders *grepFolders, resolvedRoot string, absolutePaths bool, file string, matcher grepLineMatcher, emit func(grepMatch) bool) error {
+func scanGrepFile(ctx context.Context, folders *grepFolders, resolvedRoot string, absolutePaths bool, file string, exclude readExcluder, matcher grepLineMatcher, emit func(grepMatch) bool) error {
 	handle, fileLabel, resolvedPath, ok := openGrepFile(folders, resolvedRoot, file)
 	if !ok {
 		return nil
@@ -531,6 +534,17 @@ func scanGrepFile(ctx context.Context, folders *grepFolders, resolvedRoot string
 		// name can't resolve under the workspace and hit the wrong file when
 		// the same name exists in both roots.
 		fileLabel = filepath.ToSlash(resolvedPath)
+	}
+
+	// The walk-time exclusion above inspected a PATHNAME; this open selects the
+	// object. A workspace writer can replace an ordinary candidate with a
+	// symlink or hard link to the protected credential in between, so the
+	// decision that actually authorizes the scan has to come from this handle's
+	// own metadata — the same binding protectedReadOpen and MCP resources/read
+	// use. The earlier check stays as a walk pruning optimization.
+	info, err := handle.Stat()
+	if err != nil || exclude.openedFileExcluded(resolvedPath, handle, info) {
+		return nil
 	}
 
 	reader := bufio.NewReader(handle)

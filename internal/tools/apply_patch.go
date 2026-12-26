@@ -15,6 +15,51 @@ type applyPatchTool struct {
 	scope         PathScope
 }
 
+type applyPatchPreparation struct {
+	patch      string
+	operations []structuredPatchOperation
+	paths      []string
+}
+
+func prepareApplyPatchArguments(args map[string]any) (*applyPatchPreparation, error) {
+	patch, err := aliasedStringArg(args, []string{"patch", "diff"}, "", true, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid arguments for apply_patch: %w", err)
+	}
+	var operations []structuredPatchOperation
+	if isStructuredPatch(patch) {
+		operations, err = parseStructuredPatch(patch)
+	} else {
+		operations, err = parseUnifiedPatch(patch)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &applyPatchPreparation{
+		patch:      patch,
+		operations: operations,
+		paths:      structuredPatchOperationPaths(operations),
+	}, nil
+}
+
+func preparedPatchPaths(prepared *applyPatchPreparation) []string {
+	if prepared == nil {
+		return nil
+	}
+	return prepared.paths
+}
+
+// ApplyPatchPaths derives preflight paths with the executor's parser. Invalid
+// input returns nil so sandbox preflight fails closed; execution reports the
+// detailed preparation error. Paths remain relative to the patch's cwd.
+func ApplyPatchPaths(args map[string]any) []string {
+	prepared, err := prepareApplyPatchArguments(args)
+	if err != nil {
+		return nil
+	}
+	return preparedPatchPaths(prepared)
+}
+
 func (applyPatchTool) isBuiltInApplyPatch() {}
 
 // PrepareFreeformApplyPatchArguments converts native structured-patch input
@@ -150,45 +195,17 @@ func (tool applyPatchTool) RunWithOptions(ctx context.Context, args map[string]a
 	if err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
-	if isStructuredPatch(patch) {
-		return tool.runStructuredPatch(applyRoot, relativeRoot, patch, options)
+	prepared := options.preparedApplyPatch
+	if prepared == nil || prepared.patch != patch {
+		prepared, err = prepareApplyPatchArguments(args)
+		if err != nil {
+			return errorResult("Error applying patch: " + err.Error())
+		}
 	}
-	// Unified diffs are translated into the same operations and applied by
-	// the same os.Root engine, so neither format opens a target by pathname
-	// after validation (no check-to-use window) and git is not needed.
-	operations, err := parseUnifiedPatch(patch)
-	if err != nil {
+	if err := validatePatchPaths(applyRoot, prepared.paths); err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
-	return tool.applyOperations(applyRoot, relativeRoot, operations, options)
-}
-
-// changedFilesFromPatch extracts the unique, WORKSPACE-relative paths a patch
-// touches, reusing the same per-line parser used for validation. Patch paths are
-// relative to the apply cwd, so relativeRoot (the workspace-relative cwd, e.g.
-// "sub/dir", or "." for the workspace root) is prefixed so callers get true
-// workspace-relative paths regardless of cwd. When the apply cwd resolves to an
-// extra write root, resolveScopedPath returns the absolute path as relativeRoot;
-// in that case the entries in the returned slice are absolute paths, since
-// workspace-relative would be ambiguous there.
-func changedFilesFromPatch(relativeRoot string, patch string) []string {
-	seen := map[string]bool{}
-	var paths []string
-	for _, path := range sandbox.PatchHeaderPaths(patch) {
-		if path == "" || path == "/dev/null" {
-			continue
-		}
-		workspacePath := path
-		if relativeRoot != "" && relativeRoot != "." {
-			workspacePath = filepath.ToSlash(filepath.Join(relativeRoot, path))
-		}
-		if seen[workspacePath] {
-			continue
-		}
-		seen[workspacePath] = true
-		paths = append(paths, workspacePath)
-	}
-	return paths
+	return tool.applyOperations(applyRoot, relativeRoot, prepared.operations, options)
 }
 
 // normalizePatchPathForRoot resolves platform-level symlinks (macOS /var ->
@@ -209,8 +226,8 @@ func normalizePatchPathForRoot(root string, path string) string {
 	return sandbox.NormalizePrefixForRoot(path, resolvedRoot)
 }
 
-func validatePatchPaths(root string, patch string) error {
-	for _, path := range sandbox.PatchHeaderPaths(patch) {
+func validatePatchPaths(root string, patchPaths []string) error {
+	for _, path := range patchPaths {
 		if path == "" || path == "/dev/null" {
 			continue
 		}
@@ -219,19 +236,32 @@ func validatePatchPaths(root string, patch string) error {
 		if path == ".." || strings.HasPrefix(path, "../") {
 			return fmt.Errorf("patch path %q must stay inside the workspace", path)
 		}
-		if _, _, err := resolveWorkspaceTargetPath(root, normalizePatchPathForRoot(root, path)); err != nil {
+		absolute, _, err := resolveWorkspaceTargetPath(root, normalizePatchPathForRoot(root, path))
+		if err != nil {
+			return err
+		}
+		// The apply path refuses a protected credential per target inside
+		// planStructuredPatch; repeat the lexical refusal here so a permission
+		// preview never advertises the token as a writable target either.
+		if err := protectedMutationDenied(absolute, root); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// patchFileHeaderPath reads a "--- "/"+++ " header through the same parser that
+// produced patchPaths above. The executor must not re-interpret these bytes: a
+// second reading that trims or unquotes differently would let the gate authorize
+// `bridge-token ` while the executor opens the protected `bridge-token` beside
+// it. Only the parser's own refusals are surfaced here.
+func patchFileHeaderPath(line string) (string, bool) {
+	return sandbox.PatchFileHeaderPath(line)
+}
+
+// stripPatchPrefix removes a single a/ or b/ prefix so a real directory named
+// "a" or "b" is preserved. It preserves every other byte, including surrounding
+// spaces, which are pathname data in an unquoted header operand.
 func stripPatchPrefix(path string) string {
-	path = strings.TrimSpace(path)
-	// A unified-diff path carries exactly one of the a/ or b/ prefixes; strip a
-	// single one so a real directory literally named "a" or "b" is preserved.
-	if strings.HasPrefix(path, "a/") || strings.HasPrefix(path, "b/") {
-		path = path[2:]
-	}
-	return filepath.ToSlash(path)
+	return sandbox.StripPatchPrefix(path)
 }

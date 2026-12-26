@@ -68,6 +68,10 @@ type RunOptions struct {
 	// changed file before and after. Only callers that pass it on should set it:
 	// blanking the secrets in both texts takes about 8 ms for a 12 KB file.
 	FileDiffs bool
+	// preparedApplyPatch carries the built-in parser's result from the sandbox
+	// gate into execution, so one parse chooses both the authorized paths and the
+	// operations that touch the filesystem.
+	preparedApplyPatch *applyPatchPreparation
 }
 
 type sandboxAwareTool interface {
@@ -230,6 +234,13 @@ func (registry *Registry) RunWithOptions(ctx context.Context, name string, args 
 			return res
 		}
 	}
+	if _, builtIn := tool.(interface{ isBuiltInApplyPatch() }); builtIn {
+		prepared, err := prepareApplyPatchArguments(args)
+		if err != nil {
+			return errorResult("Error applying patch: " + err.Error())
+		}
+		options.preparedApplyPatch = prepared
+	}
 
 	permission := effectiveToolPermission(tool, args)
 	sandboxGrantAuthorized := false
@@ -242,6 +253,7 @@ func (registry *Registry) RunWithOptions(ctx context.Context, name string, args 
 			PermissionGranted: options.PermissionGranted,
 			PermissionMode:    sandbox.PermissionMode(options.PermissionMode),
 			Args:              args,
+			PatchPaths:        preparedPatchPaths(options.preparedApplyPatch),
 			Reason:            tool.Safety().Reason,
 		})
 		sandboxDecision = &d

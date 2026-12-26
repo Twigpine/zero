@@ -1582,7 +1582,7 @@ func TestApplyPatchToolRejectsHunkCountInflationHidingEscapePath(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "safe.txt"), "old\n")
 	// A crafted section heading after the closing "@@" injects a "+9,999999"
-	// token. If PatchHeaderPaths scanned the whole line it would treat 999999 as
+	// token. If the hunk header parser scanned the whole line it would treat 999999 as
 	// the new-line count, stay stuck in hunk mode, and swallow the second file
 	// header below — hiding the ../escape.txt write from path validation.
 	patch := strings.Join([]string{

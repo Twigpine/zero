@@ -4,7 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // The model takes the listing at its word: a folder that is missing from it does
@@ -35,6 +38,50 @@ func TestListDirectoryNamesTheFoldersItDoesNotOpen(t *testing.T) {
 			got := NewListDirectoryTool(root).Run(context.Background(), tc.args)
 			if got.Status != StatusOK || got.Output != tc.want {
 				t.Fatalf("%s:\n%s\nwant:\n%s", got.Status, got.Output, tc.want)
+			}
+		})
+	}
+}
+
+// A folder that is only named, not opened, still has to stay out of the listing
+// when reading it is denied.
+func TestListDirectoryDoesNotNameADeniedSkippedFolder(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"dist", "node_modules"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		allow []string
+	}{
+		{"denied", nil},
+		{"denied with an allowed folder inside", []string{filepath.Join(root, "node_modules", "open")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := sandbox.NewEngine(sandbox.EngineOptions{
+				WorkspaceRoot: root,
+				Policy: sandbox.Policy{
+					Mode:             sandbox.ModeEnforce,
+					EnforceWorkspace: true,
+					DenyRead:         []string{filepath.Join(root, "node_modules")},
+					AllowRead:        tc.allow,
+				},
+			})
+			registry := NewRegistry()
+			registry.Register(NewScopedListDirectoryTool(root, nil))
+			result := registry.RunWithOptions(context.Background(), "list_directory", map[string]any{
+				"recursive": true,
+			}, RunOptions{Sandbox: engine})
+			if result.Status != StatusOK || !strings.Contains(result.Output, "dist/ (not listed)") {
+				t.Fatalf("result = %s: %s", result.Status, result.Output)
+			}
+			if strings.Contains(result.Output, "node_modules") {
+				t.Fatalf("a denied folder was named:\n%s", result.Output)
 			}
 		})
 	}

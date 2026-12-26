@@ -117,3 +117,36 @@ func TestFileToolsAskBeforeTheyWriteToAProtectedFolder(t *testing.T) {
 		})
 	}
 }
+
+// The sandbox has to see every target the apply_patch tool reads from a unified
+// diff, not only the ones in plain --- and +++ lines.
+func TestApplyPatchAsksForEveryTargetTheToolReads(t *testing.T) {
+	root := t.TempDir()
+	engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: root, Policy: sandbox.DefaultPolicy()})
+	change := "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-a\n+b\n"
+	for name, patch := range map[string]string{
+		"rename":                         change + "rename from old.json\nrename to TARGET\n",
+		"copy":                           change + "copy from old.json\ncopy to TARGET\n",
+		"quoted name":                    "--- /dev/null\n+++ \"b/TARGET\"\n@@ -0,0 +1 @@\n+{}\n",
+		"name with a space":              "--- /dev/null\n+++ b/my docs/../TARGET\n@@ -0,0 +1 @@\n+{}\n",
+		"empty file":                     "diff --git a/my old docs/../TARGET b/my old docs/../TARGET\nnew file mode 100644\n",
+		"byte order mark":                "\ufeffdiff --git a/TARGET b/TARGET\nnew file mode 100644\n",
+		"tab after the name":             "--- /dev/null\n+++ b/TARGET\t2020-01-01\n@@ -0,0 +1 @@\n+{}\n",
+		"plain --- and +++":              "--- a/TARGET\n+++ b/TARGET\n@@ -1 +1 @@\n-a\n+b\n",
+		"move in the other patch format": "*** Begin Patch\n*** Update File: notes.txt\n*** Move to: TARGET\n@@\n-a\n+b\n*** End Patch\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			for target, want := range map[string]bool{".zero/hooks.json": true, "docs/new.json": false} {
+				args := map[string]any{"patch": strings.ReplaceAll(patch, "TARGET", target)}
+				decision := engine.Evaluate(context.Background(), sandbox.Request{
+					ToolName: "apply_patch", SideEffect: sandbox.SideEffectWrite, Permission: sandbox.PermissionPrompt, PermissionMode: sandbox.PermissionModeAuto,
+					Args: args, PatchPaths: ApplyPatchPaths(args),
+				})
+				asks := decision.Action == sandbox.ActionPrompt && decision.Block == nil
+				if asks != want || (!want && !decision.AutoAllowed) {
+					t.Errorf("patch with target %s: decision = %+v, want a question = %v", target, decision, want)
+				}
+			}
+		})
+	}
+}
