@@ -17,27 +17,29 @@ import (
 )
 
 type networkClient struct {
-	server    Server
-	client    *http.Client
-	mu        sync.Mutex
-	nextID    int
-	sessionID string
+	server          Server
+	client          *http.Client
+	mu              sync.Mutex
+	nextID          int
+	sessionID       string
+	protocolVersion string
 	// turn is held for a whole call, including opening a new session and sending
 	// the request again, and is taken before mu.
 	turn turnLock
 }
 
 type remoteSSEClient struct {
-	server       Server
-	client       *http.Client
-	mu           sync.Mutex
-	nextID       int
-	endpointURL  string
-	streamBody   io.Closer
-	streamCancel context.CancelFunc
-	pending      map[string]chan ssePendingResponse
-	streamErr    error
-	closed       bool
+	server          Server
+	client          *http.Client
+	mu              sync.Mutex
+	nextID          int
+	endpointURL     string
+	streamBody      io.Closer
+	streamCancel    context.CancelFunc
+	pending         map[string]chan ssePendingResponse
+	streamErr       error
+	closed          bool
+	protocolVersion string
 	// streamKeys are the injected AI/ML API keys the stream request carried,
 	// redirect hops included. openStream sets them once, before the reader
 	// starts; the endpoint and the messages on the stream come from a server
@@ -94,37 +96,29 @@ func connectRemoteSSE(ctx context.Context, server Server) (ToolClient, error) {
 }
 
 func (client *networkClient) initialize(ctx context.Context) error {
-	var result struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := client.request(ctx, "initialize", map[string]any{
-		"protocolVersion": "2024-11-05",
-		"capabilities":    map[string]any{},
-		"clientInfo": map[string]any{
-			"name":    "zero",
-			"version": "dev",
-		},
-	}, &result); err != nil {
+	initCtx, cancel := context.WithTimeout(ctx, initializeTimeout)
+	defer cancel()
+	version, err := negotiateProtocol(initCtx, client.request)
+	if err != nil {
 		return err
 	}
-	return client.notify(ctx, "notifications/initialized", map[string]any{})
+	client.mu.Lock()
+	client.protocolVersion = version
+	client.mu.Unlock()
+	return client.notify(initCtx, "notifications/initialized", map[string]any{})
 }
 
 func (client *remoteSSEClient) initialize(ctx context.Context) error {
-	var result struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	if err := client.request(ctx, "initialize", map[string]any{
-		"protocolVersion": "2024-11-05",
-		"capabilities":    map[string]any{},
-		"clientInfo": map[string]any{
-			"name":    "zero",
-			"version": "dev",
-		},
-	}, &result); err != nil {
+	initCtx, cancel := context.WithTimeout(ctx, initializeTimeout)
+	defer cancel()
+	version, err := negotiateProtocol(initCtx, client.request)
+	if err != nil {
 		return err
 	}
-	return client.notify(ctx, "notifications/initialized", map[string]any{})
+	client.mu.Lock()
+	client.protocolVersion = version
+	client.mu.Unlock()
+	return client.notify(initCtx, "notifications/initialized", map[string]any{})
 }
 
 func (client *networkClient) ListTools(ctx context.Context) ([]RemoteTool, error) {
@@ -215,7 +209,7 @@ func (client *networkClient) request(ctx context.Context, method string, params 
 	if err != nil {
 		return err
 	}
-	message, err := client.post(ctx, rpcMessage{
+	message, sessionID, err := client.post(ctx, rpcMessage{
 		JSONRPC: "2.0",
 		ID:      id,
 		Method:  method,
@@ -231,12 +225,17 @@ func (client *networkClient) request(ctx context.Context, method string, params 
 		return fmt.Errorf("MCP %s response id mismatch for server %s", method, client.server.Name)
 	}
 	if message.Error != nil {
-		return fmt.Errorf("MCP %s failed: %s", method, message.Error.Message)
+		return fmt.Errorf("MCP %s failed: %w", method, message.Error)
 	}
 	if target != nil && len(message.Result) > 0 {
 		if err := json.Unmarshal(message.Result, target); err != nil {
 			return fmt.Errorf("decode MCP %s result: %w", method, err)
 		}
+	}
+	if method == "initialize" {
+		// A rejected proposal must not assign a session to its retry. Publish
+		// the candidate only after the initialize response has been validated.
+		client.sessionID = sessionID
 	}
 	return nil
 }
@@ -288,7 +287,7 @@ func (client *remoteSSEClient) request(ctx context.Context, method string, param
 			return fmt.Errorf("MCP %s response id mismatch for server %s", method, client.server.Name)
 		}
 		if message.Error != nil {
-			return fmt.Errorf("MCP %s failed: %s", method, message.Error.Message)
+			return fmt.Errorf("MCP %s failed: %w", method, message.Error)
 		}
 		if target != nil && len(message.Result) > 0 {
 			if err := json.Unmarshal(message.Result, target); err != nil {
@@ -314,7 +313,7 @@ func (client *networkClient) notify(ctx context.Context, method string, params a
 	if err != nil {
 		return err
 	}
-	_, err = client.post(ctx, rpcMessage{
+	_, _, err = client.post(ctx, rpcMessage{
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  rawParams,
@@ -338,10 +337,10 @@ func (client *remoteSSEClient) notify(ctx context.Context, method string, params
 	return err
 }
 
-func (client *networkClient) post(ctx context.Context, message rpcMessage, expectResponse bool) (result rpcMessage, err error) {
+func (client *networkClient) post(ctx context.Context, message rpcMessage, expectResponse bool) (result rpcMessage, sessionID string, err error) {
 	body, err := json.Marshal(message)
 	if err != nil {
-		return rpcMessage{}, err
+		return rpcMessage{}, "", err
 	}
 	ctx, sent := withAIMLAPISentKeys(ctx)
 	// From here an error can quote the server or a URL it chose, a redirect
@@ -350,34 +349,34 @@ func (client *networkClient) post(ctx context.Context, message rpcMessage, expec
 	defer func() { err = scrubAIMLAPIKeyError(err, sent.list()...) }()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.server.URL, bytes.NewReader(body))
 	if err != nil {
-		return rpcMessage{}, fmt.Errorf("create MCP %s request for %s: %w", client.server.Type, client.server.Name, err)
+		return rpcMessage{}, "", fmt.Errorf("create MCP %s request for %s: %w", client.server.Type, client.server.Name, err)
 	}
 	client.applyHeaders(request)
+	if message.Method == "initialize" {
+		request.Header.Del("MCP-Protocol-Version")
+	}
 
 	response, err := client.client.Do(request)
 	if err != nil {
-		return rpcMessage{}, fmt.Errorf("call MCP %s server %s: %w", client.server.Type, client.server.Name, err)
+		return rpcMessage{}, "", fmt.Errorf("call MCP %s server %s: %w", client.server.Type, client.server.Name, err)
 	}
 	defer closeResponseBody(&err, client.server, response.Body)
 
-	if sessionID := strings.TrimSpace(response.Header.Get("Mcp-Session-Id")); sessionID != "" {
-		client.sessionID = sessionID
-	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return rpcMessage{}, client.statusError(response)
+		return rpcMessage{}, "", httpRPCStatusError(client.server, response, message, sent.list()...)
 	}
 	if !expectResponse {
 		_, _ = io.Copy(io.Discard, response.Body)
-		return rpcMessage{}, nil
+		return rpcMessage{}, "", nil
 	}
 	if response.StatusCode == http.StatusNoContent {
-		return rpcMessage{}, fmt.Errorf("MCP %s server %s returned no response body", client.server.Type, client.server.Name)
+		return rpcMessage{}, "", fmt.Errorf("MCP %s server %s returned no response body", client.server.Type, client.server.Name)
 	}
 	decoded, err := client.decodeResponse(response)
 	if err != nil {
-		return rpcMessage{}, err
+		return rpcMessage{}, "", err
 	}
-	return scrubAIMLAPIKeys(decoded, sent.list()...), nil
+	return scrubAIMLAPIKeys(decoded, sent.list()...), strings.TrimSpace(response.Header.Get("Mcp-Session-Id")), nil
 }
 
 func (client *remoteSSEClient) openStream(ctx context.Context) (err error) {
@@ -438,6 +437,9 @@ func (client *remoteSSEClient) post(ctx context.Context, message rpcMessage) (se
 		return nil, fmt.Errorf("create MCP SSE post for %s: %w", client.server.Name, err)
 	}
 	client.applyPostHeaders(request)
+	if message.Method == "initialize" {
+		request.Header.Del("MCP-Protocol-Version")
+	}
 
 	response, err := client.client.Do(request)
 	if err != nil {
@@ -445,7 +447,7 @@ func (client *remoteSSEClient) post(ctx context.Context, message rpcMessage) (se
 	}
 	defer closeResponseBody(&err, client.server, response.Body)
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, httpStatusError(client.server, response)
+		return nil, httpRPCStatusError(client.server, response, message, append(append([]string(nil), client.streamKeys...), sent.list()...)...)
 	}
 	_, _ = io.Copy(io.Discard, response.Body)
 	return nil, nil
@@ -457,6 +459,10 @@ func (client *networkClient) applyHeaders(request *http.Request) {
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
+	request.Header.Del("MCP-Protocol-Version")
+	if client.protocolVersion != "" {
+		request.Header.Set("MCP-Protocol-Version", client.protocolVersion)
+	}
 	if client.sessionID != "" {
 		request.Header.Set("Mcp-Session-Id", client.sessionID)
 	}
@@ -468,6 +474,7 @@ func (client *remoteSSEClient) applyStreamHeaders(request *http.Request) {
 		request.Header.Set(key, value)
 	}
 	request.Header.Set("Accept", "text/event-stream")
+	request.Header.Del("MCP-Protocol-Version")
 	applyAIMLAPIRequestHeaders(client.server, request)
 }
 
@@ -477,6 +484,13 @@ func (client *remoteSSEClient) applyPostHeaders(request *http.Request) {
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
+	client.mu.Lock()
+	version := client.protocolVersion
+	client.mu.Unlock()
+	request.Header.Del("MCP-Protocol-Version")
+	if version != "" {
+		request.Header.Set("MCP-Protocol-Version", version)
+	}
 	applyAIMLAPIRequestHeaders(client.server, request)
 }
 
@@ -499,10 +513,6 @@ func (client *networkClient) decodeResponse(response *http.Response) (rpcMessage
 		return rpcMessage{}, fmt.Errorf("decode MCP %s response from %s: %w", client.server.Type, client.server.Name, err)
 	}
 	return message, nil
-}
-
-func (client *networkClient) statusError(response *http.Response) error {
-	return httpStatusError(client.server, response)
 }
 
 func (client *remoteSSEClient) readStream(reader io.Reader, ready chan<- error) {
@@ -641,6 +651,67 @@ func (client *remoteSSEClient) failPending(err error) {
 		channel <- ssePendingResponse{err: err}
 		close(channel)
 	}
+}
+
+// Servers may reject an initialize proposal with any HTTP error status.
+// Preserve JSON-RPC error data for negotiation, while authentication failures
+// retain the ordinary diagnostics and credential-body policy without a retry.
+type initializeHTTPRejection struct {
+	cause error
+	// Only strings from clientProtocolVersions may be retained here.
+	versions  []string
+	unrelated bool
+}
+
+func (err *initializeHTTPRejection) Error() string { return err.cause.Error() }
+func (err *initializeHTTPRejection) Unwrap() error { return err.cause }
+
+// failedReader fails every read with err.
+type failedReader struct{ err error }
+
+func (reader failedReader) Read([]byte) (int, error) { return 0, reader.err }
+
+func httpRPCStatusError(server Server, response *http.Response, request rpcMessage, keys ...string) error {
+	if request.Method != "initialize" || response.StatusCode < http.StatusBadRequest ||
+		response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		return httpStatusError(server, response)
+	}
+	omitBody := sentAIMLAPIServiceKey(server, response.Request)
+	const maxErrorBytes = 64 * 1024
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxErrorBytes+1))
+	// The caller already deferred closing the original body. Restore these
+	// bytes for the ordinary status diagnostic if this is not a JSON-RPC error.
+	response.Body = io.NopCloser(bytes.NewReader(body))
+	if readErr != nil {
+		// A partial response is a transport failure, not a version rejection.
+		// Replay the failure behind the bytes, so the status error is marked as
+		// cut, and name it in front, so the body stays at the end of the message.
+		// Do not expose read-error text that may contain an injected key.
+		response.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), failedReader{readErr}))
+		return scrubAIMLAPIKeyError(fmt.Errorf("response body read failed: %w", httpStatusError(server, response)), keys...)
+	}
+	var rejected rpcMessage
+	expectedID, validID := rpcMessageID(request.ID)
+	if len(body) <= maxErrorBytes && json.Unmarshal(body, &rejected) == nil &&
+		rejected.JSONRPC == "2.0" && !rejected.isRequestOrNotification() && rejected.Error != nil &&
+		(rejected.ID == nil || (validID && rpcIDMatches(rejected.ID, expectedID))) {
+		if omitBody {
+			// Keep server text and error data out of the entire error chain.
+			// Negotiation only needs the intersection with our fixed versions.
+			safe := &initializeHTTPRejection{cause: httpStatusError(server, response)}
+			safe.unrelated = unrelatedInitializeRejection(rejected.Error)
+			advertised, _ := advertisedProtocolVersions(rejected.Error)
+			for _, version := range clientProtocolVersions {
+				if advertised[version] {
+					safe.versions = append(safe.versions, version)
+				}
+			}
+			return safe
+		}
+		rejected = scrubAIMLAPIKeys(rejected, keys...)
+		return fmt.Errorf("MCP %s server %s returned HTTP %d: %w", server.Type, server.Name, response.StatusCode, rejected.Error)
+	}
+	return &initializeHTTPRejection{cause: httpStatusError(server, response)}
 }
 
 // maxHTTPErrorDetail bounds how much of a failing response body is kept.

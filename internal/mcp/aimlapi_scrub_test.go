@@ -20,6 +20,21 @@ import (
 // it; a shape pattern would leave it alone.
 const scrubTestKey = "aiml0123456789abcdef0123456789abcd"
 
+func TestAIMLAPIErrorRedactionPreservesInitializeRejection(t *testing.T) {
+	original := &initializeHTTPRejection{cause: fmt.Errorf("HTTP 422: server echoed %s", scrubTestKey), versions: []string{"2025-06-18"}}
+	scrubbed := scrubAIMLAPIKeyError(original, scrubTestKey)
+	var rejected *initializeHTTPRejection
+	if !errors.As(scrubbed, &rejected) {
+		t.Fatalf("sanitized initialize rejection lost its retry classification: %v", scrubbed)
+	}
+	if len(rejected.versions) != 1 || rejected.versions[0] != "2025-06-18" {
+		t.Fatalf("sanitized initialize rejection lost its safe version hints: %v", rejected.versions)
+	}
+	for cause := scrubbed; cause != nil; cause = errors.Unwrap(cause) {
+		assertNoPartOf(t, cause.Error(), scrubTestKey)
+	}
+}
+
 // aimlapiEcho stands in for mcp.aimlapi.com over streamable HTTP. It answers
 // each JSON-RPC request with reply(method, id), as a JSON body or as one SSE
 // event, and records the Authorization header every request carried.
@@ -479,12 +494,15 @@ func TestAIMLAPIMCPScrubsEveryKeySentAcrossRedirectHops(t *testing.T) {
 		location string
 		// hopKey is the key the redirect hop must carry, "" for none.
 		hopKey string
-		second func(*http.Request, json.RawMessage) (*http.Response, error)
+		// A JSON-RPC initialize rejection gets one final legacy proposal.
+		wantHops int
+		second   func(*http.Request, json.RawMessage) (*http.Response, error)
 	}{
 		{
 			name:     "error echoes the first hop's key",
 			location: "https://mcp.aimlapi.com/mcp/",
 			hopKey:   second,
+			wantHops: 3,
 			second: func(request *http.Request, id json.RawMessage) (*http.Response, error) {
 				return fakeHTTPResponse(request, http.StatusOK, rpcReply(id, "error", map[string]any{"code": -32001, "message": "stale " + first})), nil
 			},
@@ -492,6 +510,7 @@ func TestAIMLAPIMCPScrubsEveryKeySentAcrossRedirectHops(t *testing.T) {
 		{
 			name:     "status body after a hop that dropped the key",
 			location: "https://user@mcp.aimlapi.com/mcp",
+			wantHops: 3,
 			second: func(request *http.Request, _ json.RawMessage) (*http.Response, error) {
 				return fakeHTTPResponse(request, http.StatusPaymentRequired, `{"error":"invalid credential `+first+`"}`), nil
 			},
@@ -500,6 +519,7 @@ func TestAIMLAPIMCPScrubsEveryKeySentAcrossRedirectHops(t *testing.T) {
 			name:     "transport error quoting the redirect target",
 			location: "https://mcp.aimlapi.com/mcp?session=" + first,
 			hopKey:   second,
+			wantHops: 2,
 			second: func(*http.Request, json.RawMessage) (*http.Response, error) {
 				return nil, errors.New("connection reset by peer")
 			},
@@ -515,15 +535,20 @@ func TestAIMLAPIMCPScrubsEveryKeySentAcrossRedirectHops(t *testing.T) {
 			echo.mu.Lock()
 			auth := append([]string(nil), echo.auth...)
 			echo.mu.Unlock()
-			if len(auth) != 2 || auth[0] != "Bearer "+first {
+			if len(auth) != tc.wantHops || auth[0] != "Bearer "+first {
 				t.Fatalf("Authorization per hop = %q, want the first key on the first request and a redirect hop", auth)
 			}
-			if tc.hopKey != "" && auth[1] != "Bearer "+tc.hopKey {
-				t.Fatalf("redirect hop Authorization = %q, want the key resolved again for it", auth[1])
+			for _, authorization := range auth[1:] {
+				if tc.hopKey != "" && authorization != "Bearer "+tc.hopKey {
+					t.Fatalf("redirect/retry Authorization = %q, want the currently resolved key", authorization)
+				}
 			}
 			// With no key, net/http fills Basic auth from the hop's own userinfo.
 			if tc.hopKey == "" && (strings.Contains(auth[1], first) || strings.Contains(auth[1], second)) {
 				t.Fatalf("redirect hop Authorization = %q, want no automatic key", auth[1])
+			}
+			if tc.hopKey == "" && auth[2] != "Bearer "+second {
+				t.Fatalf("legacy retry Authorization = %q, want the current key on the original endpoint", auth[2])
 			}
 			if err == nil {
 				t.Fatal("initialize succeeded against a failing server")

@@ -164,7 +164,8 @@ func TestHTTPClientOpensANewSessionWhenTheAnswerIsLeftOut(t *testing.T) {
 	}
 
 	fake.restart()
-	fake.brokenInits = 1
+	// Refuse both proposals in the first renewal's bounded negotiation.
+	fake.brokenInits = 2
 	_, err := client.CallTool(context.Background(), "ping", nil)
 	if err == nil || !strings.Contains(err.Error(), "response body omitted") {
 		t.Fatalf("err = %v, want the refusal without the server's text", err)
@@ -175,8 +176,8 @@ func TestHTTPClientOpensANewSessionWhenTheAnswerIsLeftOut(t *testing.T) {
 	if _, err := client.CallTool(context.Background(), "ping", nil); err != nil {
 		t.Fatalf("the call did not recover: %v", err)
 	}
-	if fake.inits != 3 || fake.calls != 1 {
-		t.Fatalf("initialize requests = %d, calls = %d, want 3 and 1", fake.inits, fake.calls)
+	if fake.inits != 4 || fake.calls != 1 {
+		t.Fatalf("initialize requests = %d, calls = %d, want 4 and 1", fake.inits, fake.calls)
 	}
 }
 
@@ -186,7 +187,8 @@ func TestHTTPClientRetriesTheNewSessionOnTheNextCall(t *testing.T) {
 	server := newSessionServer(t)
 	client := server.connect(t)
 	server.restart()
-	server.brokenInits = 1
+	// Refuse both proposals so this tests a failed renewal, not a successful fallback.
+	server.brokenInits = 2
 	_, err := client.CallTool(context.Background(), "ping", nil)
 	if err == nil || !strings.Contains(err.Error(), "session not found") || !strings.Contains(err.Error(), "starting up") {
 		t.Fatalf("err = %v, want the refusal and why the new session failed", err)
