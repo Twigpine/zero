@@ -159,6 +159,9 @@ func resolveScopeAbs(raw string, workspaceRoot string) string {
 		return filepath.Clean(trimmed)
 	}
 	if root := strings.TrimSpace(workspaceRoot); root != "" {
+		if anchored := AnchorLeavingPath(root, trimmed); anchored != trimmed {
+			return anchored
+		}
 		return filepath.Clean(filepath.Join(root, trimmed))
 	}
 	if abs, err := filepath.Abs(trimmed); err == nil {
@@ -207,6 +210,20 @@ func normalizeHostScope(raw string) string {
 // otherwise a persisted grant (including a deny) could be silently bypassed by
 // spelling the same path with different case.
 func grantCovers(grant Grant, reqScope string) bool {
+	if scopeCovers(grant, reqScope) {
+		return true
+	}
+	// A saved "never" also holds when the file is reached through a link, or was
+	// saved under the name of one. An "always" stays with the name it was given for.
+	if grant.Decision != GrantDeny || (grant.ScopeKind != ScopeFile && grant.ScopeKind != ScopeDir) ||
+		!filepath.IsAbs(grant.Scope) || !filepath.IsAbs(reqScope) {
+		return false
+	}
+	grant.Scope = NormalizePrefixForRoot(grant.Scope, "")
+	return scopeCovers(grant, NormalizePrefixForRoot(reqScope, ""))
+}
+
+func scopeCovers(grant Grant, reqScope string) bool {
 	switch grant.ScopeKind {
 	case ScopeToolWide:
 		return true

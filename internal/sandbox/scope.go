@@ -412,8 +412,8 @@ func dedupeScopeRoots(roots []string) []string {
 }
 
 // validate reports whether requestedPath is allowed by any scope root.
-// Relative paths resolve against the workspace root only; absolute paths are
-// accepted if they validate (including per-segment symlink checks) under ANY
+// Relative paths resolve against the workspace root; absolute paths, and relative
+// ones that leave the workspace with "..", are accepted if they validate (including per-segment symlink checks) under ANY
 // root. A symlink whose final target lies inside any granted root is allowed —
 // this is a deliberate semantic widening compared with single-root validation,
 // because the true write target is inside an allowed root.
@@ -449,6 +449,11 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 			Code:   BlockOutsideWorkspace,
 			Path:   requestedPath,
 			Reason: fmt.Sprintf("%s is outside the workspace", requestedPath),
+		}
+	}
+	if anchored := AnchorLeavingPath(roots[0], requestedPath); anchored != requestedPath {
+		if s.validateAgainstRoots(anchored, roots) == nil {
+			return nil
 		}
 	}
 	if !filepath.IsAbs(requestedPath) {

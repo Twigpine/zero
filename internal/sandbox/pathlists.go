@@ -261,6 +261,14 @@ func validatePathWithPolicy(scope *Scope, policy Policy, sideEffect SideEffect, 
 		}
 		return nil
 	}
+	if anchored := AnchorLeavingPath(workspaceRoot, path); anchored != path {
+		block := validatePathWithPolicy(scope, policy, sideEffect, enforceWorkspace, workspaceRoot, anchored)
+		if block != nil {
+			block.Path = path
+			block.Reason = strings.ReplaceAll(block.Reason, anchored, path)
+		}
+		return block
+	}
 	switch sideEffect {
 	case SideEffectRead:
 		if readDenied(policy, workspaceRoot, path) {
