@@ -177,7 +177,8 @@ func TestRunSessionsRewindNamesTheSkippedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := t.TempDir()
-	event, err := store.CaptureToolCheckpoint("rw", other, "write_file", []string{"odd\x1b[2J.txt", "other.txt"})
+	secret := "ghp_" + strings.Repeat("c", 36)
+	event, err := store.CaptureToolCheckpoint("rw", other, "write_file", []string{"odd\x1b[2J.txt", "\n" + secret, "other.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +194,9 @@ func TestRunSessionsRewindNamesTheSkippedFiles(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), "\x1b") {
 		t.Fatalf("stdout = %q, want no raw control characters", stdout.String())
+	}
+	if strings.Contains(stdout.String(), secret) {
+		t.Fatalf("stdout = %q, want the secret in a file name redacted", stdout.String())
 	}
 }
 

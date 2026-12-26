@@ -99,3 +99,39 @@ func TestRewindUsesCheckpointsWithoutARecordedFolder(t *testing.T) {
 		t.Fatalf("a.txt = %q, want the older checkpoint restored", got)
 	}
 }
+
+// Resuming in a folder below (or above) the workspace changes files that the
+// workspace has too, so these are restored, under their own path.
+func TestRewindRestoresFilesOfAFolderInsideTheWorkspace(t *testing.T) {
+	store, root := newCkStore(t)
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(root, "x.txt"), "never touched by the session")
+	mustWriteFile(t, filepath.Join(sub, "x.txt"), "at the target")
+
+	for _, step := range []struct{ folder, path, content string }{
+		{sub, "x.txt", "after the first edit"},
+		{root, filepath.Join("sub", "x.txt"), "after the second edit"},
+	} {
+		if _, err := store.CaptureToolCheckpoint("s", step.folder, "write_file", []string{step.path}); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, filepath.Join(sub, "x.txt"), step.content)
+	}
+
+	report, err := store.ApplyRewind("s", root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(sub, "x.txt")); string(got) != "at the target" {
+		t.Errorf("sub/x.txt = %q, want the state at the target", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(root, "x.txt")); string(got) != "never touched by the session" {
+		t.Errorf("x.txt = %q, want it left alone", got)
+	}
+	if report.FilesRestored != 1 || len(report.Skipped) != 0 {
+		t.Errorf("report = %+v, want 1 restored and none skipped", report)
+	}
+}

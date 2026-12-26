@@ -427,13 +427,14 @@ func runSessionsRewind(store *sessions.Store, sessionID string, options sessionC
 	if len(report.Skipped) > 0 {
 		skipped := make([]string, len(report.Skipped))
 		for i, file := range report.Skipped {
-			skipped[i] = file
+			// Redact first: quoting can hide the start of a secret.
+			skipped[i] = redact(file)
 			// A file name may hold line breaks or terminal control characters.
-			if strings.ContainsFunc(file, func(r rune) bool { return !unicode.IsPrint(r) }) {
-				skipped[i] = strconv.Quote(file)
+			if strings.ContainsFunc(skipped[i], func(r rune) bool { return !unicode.IsPrint(r) }) {
+				skipped[i] = strconv.Quote(skipped[i])
 			}
 		}
-		if _, err := fmt.Fprintf(stdout, "Skipped (not recoverable): %s\n", redact(strings.Join(skipped, ", "))); err != nil {
+		if _, err := fmt.Fprintf(stdout, "Skipped (not recoverable): %s\n", strings.Join(skipped, ", ")); err != nil {
 			return exitCrash
 		}
 	}
