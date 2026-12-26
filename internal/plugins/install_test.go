@@ -1240,3 +1240,108 @@ func TestNonUTF8FileNamesAreInstalledHashedAndToggled(t *testing.T) {
 		t.Fatal("an edit to the non-UTF-8 file was not reported as drift")
 	}
 }
+
+// Updating replaces the installed tree, and the disabled state lives in that
+// tree's manifest, so it has to be carried over or the update turns the
+// plugin's tools and hooks back on.
+func TestInstallKeepsADisabledPluginDisabled(t *testing.T) {
+	const id = "zero.demo"
+	install := func(t *testing.T, src, dir string, force bool) InstallResult {
+		t.Helper()
+		result, err := Install(context.Background(), InstallOptions{Source: src, Dir: dir, Force: force})
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		return result
+	}
+	setEnabled := func(t *testing.T, dir string, enabled bool) {
+		t.Helper()
+		if _, err := SetEnabledByID(enableTestOptions(dir), id, enabled); err != nil {
+			t.Fatalf("SetEnabledByID(%t): %v", enabled, err)
+		}
+	}
+	check := func(t *testing.T, dir string, result InstallResult, enabled bool, version string) {
+		t.Helper()
+		plugin, ok, err := FindByID(enableTestOptions(dir), id)
+		if err != nil || !ok {
+			t.Fatalf("FindByID: ok=%t err=%v", ok, err)
+		}
+		if plugin.Enabled != enabled || result.Enabled != enabled || plugin.Version != version {
+			t.Fatalf("installed enabled=%t version=%s, reported enabled=%t; want enabled=%t version=%s",
+				plugin.Enabled, plugin.Version, result.Enabled, enabled, version)
+		}
+		// Interrupted-commit recovery matches the installed tree against this hash.
+		lock, err := ReadLock(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash, err := hashTree(filepath.Join(dir, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lock[id].Hash != hash || result.Hash != hash {
+			t.Fatalf("lock hash %s, reported %s, installed tree %s", lock[id].Hash, result.Hash, hash)
+		}
+	}
+	source := func(t *testing.T, version string) string {
+		t.Helper()
+		manifest := validManifest()
+		manifest["version"] = version
+		return writeSourcePlugin(t, filepath.Join(t.TempDir(), "src"), manifest)
+	}
+
+	t.Run("new version", func(t *testing.T) {
+		dir, src := t.TempDir(), source(t, "0.1.0")
+		check(t, dir, install(t, src, dir, false), true, "0.1.0")
+		setEnabled(t, dir, false)
+		manifest := validManifest()
+		manifest["version"], manifest["enabled"] = "0.2.0", true
+		writeSourcePlugin(t, src, manifest)
+		result := install(t, src, dir, false)
+		check(t, dir, result, false, "0.2.0")
+		if !result.Updated {
+			t.Fatal("a new version must be reported as an update")
+		}
+	})
+	t.Run("unchanged source", func(t *testing.T) {
+		dir, src := t.TempDir(), source(t, "0.1.0")
+		install(t, src, dir, false)
+		setEnabled(t, dir, false)
+		result := install(t, src, dir, false)
+		check(t, dir, result, false, "0.1.0")
+		if result.Updated {
+			t.Fatal("reinstalling the same content must not be reported as an update")
+		}
+	})
+	t.Run("forced from another source", func(t *testing.T) {
+		dir := t.TempDir()
+		install(t, source(t, "0.1.0"), dir, false)
+		setEnabled(t, dir, false)
+		check(t, dir, install(t, source(t, "0.2.0"), dir, true), false, "0.2.0")
+	})
+	t.Run("enabled again", func(t *testing.T) {
+		dir, src := t.TempDir(), source(t, "0.1.0")
+		install(t, src, dir, false)
+		setEnabled(t, dir, false)
+		install(t, src, dir, false)
+		setEnabled(t, dir, true)
+		check(t, dir, install(t, src, dir, false), true, "0.1.0")
+	})
+	t.Run("removed first", func(t *testing.T) {
+		dir, src := t.TempDir(), source(t, "0.1.0")
+		install(t, src, dir, false)
+		setEnabled(t, dir, false)
+		if err := Remove(dir, id); err != nil {
+			t.Fatal(err)
+		}
+		check(t, dir, install(t, src, dir, false), true, "0.1.0")
+	})
+	t.Run("broken installed manifest", func(t *testing.T) {
+		dir, src := t.TempDir(), source(t, "0.1.0")
+		install(t, src, dir, false)
+		if err := os.WriteFile(filepath.Join(dir, id, manifestFileName), []byte("{"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		check(t, dir, install(t, src, dir, false), true, "0.1.0")
+	})
+}
