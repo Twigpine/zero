@@ -656,3 +656,45 @@ func TestSavedDenyHoldsForEveryNameOfTheFileArgument(t *testing.T) {
 		}
 	}
 }
+
+// A saved "never" is for the file, however the call or the saved entry spells it.
+// A saved "always" is not carried over to another name.
+func TestSavedDenyHoldsThroughLinks(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, lib := filepath.Join(base, "work"), filepath.Join(base, "lib")
+	for _, dir := range []string{workspace, filepath.Join(lib, "closed")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(base, "alias")
+	linkFolder(t, lib, alias)
+	workspaceAlias := filepath.Join(base, "workalias")
+	linkFolder(t, workspace, workspaceAlias)
+
+	for _, root := range []string{workspace, workspaceAlias} {
+		for _, folder := range []string{lib, alias} { // the name the decision was saved under
+			for kind, saved := range map[ScopeKind]string{ScopeDir: filepath.Join(folder, "closed"), ScopeFile: filepath.Join(folder, "closed", "new.txt")} {
+				for _, decision := range []GrantDecision{GrantDeny, GrantAllow} {
+					grant := Grant{ToolName: "write_file", Decision: decision, Scope: saved, ScopeKind: kind}
+					for _, requested := range []string{"../lib/closed/new.txt", "../alias/closed/new.txt", filepath.Join(lib, "closed", "new.txt"), filepath.Join(alias, "closed", "new.txt")} {
+						request := resolveScopeAbs(requested, root)
+						want := decision == GrantDeny || strings.HasPrefix(request, folder+string(filepath.Separator))
+						if got := grantCovers(grant, request); got != want {
+							t.Errorf("%s saved for %s, request %s in %s: matched %v, want %v", decision, saved, requested, root, got, want)
+						}
+					}
+					if grantCovers(grant, filepath.Join(lib, "open.txt")) {
+						t.Errorf("%s saved for %s matches a file beside it", decision, saved)
+					}
+				}
+			}
+		}
+		own := Grant{ToolName: "write_file", Decision: GrantDeny, Scope: resolveScopeAbs("secret.txt", root), ScopeKind: ScopeFile}
+		for _, requested := range []string{"secret.txt", "../work/secret.txt", filepath.Join(workspace, "secret.txt"), filepath.Join(workspaceAlias, "secret.txt")} {
+			if !grantCovers(own, resolveScopeAbs(requested, root)) {
+				t.Errorf("deny for secret.txt in %s does not hold for %s", root, requested)
+			}
+		}
+	}
+}
