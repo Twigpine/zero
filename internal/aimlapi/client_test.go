@@ -157,3 +157,29 @@ func TestParseAmountUSD(t *testing.T) {
 		})
 	}
 }
+
+// The session token goes to the configured server and nowhere else.
+func TestRequestDoesNotFollowARedirectToAnotherServer(t *testing.T) {
+	reached := make(chan string, 4)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"key":"sk-issued","id":"key-id"}`))
+	}))
+	defer other.Close()
+	server := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer server.Close()
+
+	for _, httpClient := range []*http.Client{nil, server.Client()} {
+		client := NewClient(Endpoints{}, httpClient)
+		err := client.request(context.Background(), http.MethodPost, server.URL, "session-token", map[string]string{}, nil)
+		var apiErr APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTemporaryRedirect {
+			t.Errorf("error = %v, want the redirect reported", err)
+		}
+	}
+	select {
+	case token := <-reached:
+		t.Fatalf("the other server was reached, with Authorization %q", token)
+	default:
+	}
+}
