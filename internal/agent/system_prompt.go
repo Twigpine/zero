@@ -226,9 +226,10 @@ func specialistDelegationContext(options Options) string {
 // byte-for-byte.
 // skillsContextListBudget bounds the bytes spent listing individual skills so a
 // workspace with an extreme number of them can't bloat every turn's prompt.
-// Skills past the budget are summarized as a count rather than dropped — the
-// model can still load any of them by name (an unknown name returns the full
-// list from the skill tool).
+// Every name comes first: a skill whose description no longer fits is listed by
+// name alone. Only when the names themselves are past the budget is the rest
+// summarized as a count — the model can still load any of them by name (an
+// unknown name returns the full list from the skill tool).
 //
 // The budget is deliberately generous — roughly 18 skills with maximally long
 // (200-rune, ASCII) descriptions, or 40+ with typical terser ones; non-ASCII
@@ -246,17 +247,27 @@ func skillsContext(options Options) string {
 	var b strings.Builder
 	b.WriteString("<available_skills>\n")
 	b.WriteString("Reusable, on-demand instruction sets you can load with the skill tool. Before acting on a request, scan this list; when the request matches a skill's name or description, call skill with its exact name FIRST and follow the loaded guidance — do not guess names, do not skip a matching skill, and do not substitute your own approach for its instructions.\n")
+	// The bytes that the names not listed yet still need.
+	names := 0
+	for _, info := range options.Skills {
+		if name := strings.TrimSpace(info.Name); name != "" {
+			names += len("- " + name + "\n")
+		}
+	}
 	listed, spent, omitted := 0, 0, 0
 	for _, info := range options.Skills {
 		name := strings.TrimSpace(info.Name)
 		if name == "" {
 			continue
 		}
-		line := "- " + name
+		line := "- " + name + "\n"
+		names -= len(line)
 		if desc := strings.TrimSpace(info.Description); desc != "" {
-			line += ": " + truncateForSkillLine(desc)
+			full := "- " + name + ": " + truncateForSkillLine(desc) + "\n"
+			if spent+len(full)+names <= skillsContextListBudget {
+				line = full
+			}
 		}
-		line += "\n"
 		// Always list at least one skill; past the budget, summarize the remainder
 		// as a count instead of silently dropping it.
 		if listed > 0 && spent+len(line) > skillsContextListBudget {
