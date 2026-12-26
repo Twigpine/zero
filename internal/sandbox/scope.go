@@ -208,12 +208,18 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
+	return root, s.holdTemporaryRead(root), nil
+}
+
+// holdTemporaryRead grants root, which is already normalized, to one more reader
+// and returns the function that ends that reader's grant.
+func (s *Scope) holdTemporaryRead(root string) func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Genuinely permanent — the workspace root, or a session-scoped grant. It
 	// outlives this reader, so there is nothing to release.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, func() {}, nil
+		return func() {}
 	}
 	// A TEMPORARY write root covering this path is NOT borrowed, and this is the
 	// one place the distinction bites hardest.
@@ -240,7 +246,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	// else while ExtraReadRoots() also read it, and that accessor has since been
 	// removed as belonging to a different change.
 	if s.permanentReadRootCoversLocked(root) {
-		return root, func() {}, nil
+		return func() {}
 	}
 	if s.tempReads == nil {
 		s.tempReads = map[string]int{}
@@ -249,7 +255,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	// match shares — a narrower request must not, which is the whole point below.
 	if _, held := s.tempReads[root]; held {
 		s.tempReads[root]++
-		return root, oncePerHolder(func() { s.releaseTemporaryRead(root) }), nil
+		return oncePerHolder(func() { s.releaseTemporaryRead(root) })
 	}
 	// A NARROWER REQUEST RECORDS ITS OWN ROOT, even under a broader temporary
 	// read that currently covers it.
@@ -266,7 +272,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 		s.tempReads = map[string]int{}
 	}
 	s.tempReads[root] = 1
-	return root, oncePerHolder(func() { s.releaseTemporaryRead(root) }), nil
+	return oncePerHolder(func() { s.releaseTemporaryRead(root) })
 }
 
 func (s *Scope) AddTemporaryWrite(path string) (string, func(), error) {
@@ -446,7 +452,14 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 		}
 	}
 	if !filepath.IsAbs(requestedPath) {
-		return validateWorkspacePath(roots[0], requestedPath)
+		block := validateWorkspacePath(roots[0], requestedPath)
+		if runtime.GOOS == "windows" && block != nil && block.Code == BlockSymlinkTraversal && len(roots) > 1 &&
+			s.validateAgainstRoots(filepath.Join(roots[0], requestedPath), roots[1:]) == nil {
+			// The link leads into a folder the user added. The patch and shell
+			// tools follow a junction there, also when it has a relative name.
+			return nil
+		}
+		return block
 	}
 	// For each root, normalize the leading path prefix so that platform-level
 	// symlinks (e.g. macOS /var -> /private/var) are resolved before comparing
@@ -495,8 +508,10 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 // It is exported because the tools layer shares it to normalize absolute
 // paths per scope root before running its own single-root checks.
 //
-// Algorithm: walk absPath component-by-component, resolving each via
-// EvalSymlinks. Once the running resolved prefix equals resolvedRoot we are
+// Algorithm: walk absPath component-by-component, resolving each link via
+// EvalSymlinks. Of everything else only its own name is looked up, because the
+// path to it is resolved by then, and this runs for every file a search visits.
+// Once the running resolved prefix equals resolvedRoot we are
 // inside the root — stop resolving and append the remaining components
 // verbatim. If a component inside the root is a symlink, leave it for
 // validateWorkspacePath to handle. Non-existent tail components are always
@@ -519,6 +534,7 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 	tail := strings.TrimPrefix(filepath.Clean(absPath), volume)
 	parts := strings.Split(strings.TrimPrefix(tail, string(filepath.Separator)), string(filepath.Separator))
 	current := volumeRoot
+	resolvable := true
 	for i, part := range parts {
 		if part == "" {
 			continue
@@ -535,27 +551,37 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 			// Non-existent component — append rest verbatim.
 			return filepath.Join(append([]string{current}, parts[i:]...)...)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		// EvalSymlinks leaves a Windows junction as it is. One that is part of the
+		// root's own name stays, so the two still compare equal.
+		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 && !pathWithinRoot(next, resolvedRoot) {
 			// Symlink. Only resolve it if we're still outside the root.
 			if pathWithinRoot(resolvedRoot, current) {
 				// Inside root — leave this symlink for validateWorkspacePath.
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
 			// Outside root (or a jump into the root) — resolve this platform-level symlink.
-			resolved, err := filepath.EvalSymlinks(next)
+			resolved, err := resolveLinksOutside(next, resolvedRoot)
 			if err != nil {
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
 			current = resolved
+			// The link can lead to a junction in the root's name, see below.
+			target, err := os.Lstat(resolved)
+			resolvable = err == nil && target.IsDir()
 			continue
 		}
 		// Regular component outside root — resolve it.
-		resolved, err := filepath.EvalSymlinks(next)
-		if err != nil {
-			current = next
-		} else {
-			current = resolved
+		if resolvable {
+			if resolved, err := resolvedChild(current, part); err == nil {
+				next = resolved
+			} else {
+				resolvable = false
+			}
 		}
+		current = next
+		// What is below a name that cannot be resolved stays as it is written, and so
+		// does what is below a junction, which is not a folder for EvalSymlinks.
+		resolvable = resolvable && info.IsDir()
 	}
 	return current
 }
@@ -575,6 +601,26 @@ func normalizeWorkspaceRootBestEffort(workspaceRoot string) string {
 	return filepath.Clean(absolute)
 }
 
+// resolveLinks is filepath.EvalSymlinks that follows Windows junctions as well.
+// Everything that names a folder for the policy, a grant or a refusal, goes
+// through it, so that two names of one folder stay equal.
+func resolveLinks(absolute string) (string, error) {
+	return resolveLinksOutside(absolute, "")
+}
+
+// resolveLinksOutside is resolveLinks, but a junction that root lies in stays.
+func resolveLinksOutside(absolute, root string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		// On Windows this also fails for a path that lies below a junction.
+		return PhysicalPath(absolute)
+	}
+	if info, err := os.Lstat(resolved); err == nil && info.Mode()&os.ModeIrregular != 0 && (root == "" || !pathWithinRoot(resolved, root)) {
+		return PhysicalPath(resolved)
+	}
+	return resolved, nil
+}
+
 func normalizeScopeRoot(path string) (string, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -591,7 +637,7 @@ func normalizeScopeRoot(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
+	resolved, err := resolveLinks(absolute)
 	if err != nil {
 		return "", fmt.Errorf("write root must exist: %w", err)
 	}

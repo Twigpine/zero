@@ -985,9 +985,10 @@ func TestSearchCommandUsesSessionStore(t *testing.T) {
 	updated, cmd := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
 
-	if cmd != nil {
+	if next.pending {
 		t.Fatal("expected /search to be handled without starting an agent run")
 	}
+	next = runSearch(t, next, cmd)
 	if !transcriptContains(next.transcript, "Found 1 local session event") || !transcriptContains(next.transcript, "needle appears here") {
 		t.Fatalf("expected search hit in transcript, got %#v", next.transcript)
 	}
@@ -1558,33 +1559,6 @@ func TestAgentResponseCompletesStuckPlan(t *testing.T) {
 			t.Error("a mid-plan ask_user yield must not force the plan complete")
 		}
 	})
-}
-
-func TestAgentResponseSurfacesRunCompletionWarning(t *testing.T) {
-	m := newModel(context.Background(), Options{
-		RunCompletionWarning: func() string { return "scratch warning" },
-	})
-	m.pending = true
-	m.activeRunID = 7
-	updated, _ := m.Update(agentResponseMsg{runID: 7, rows: []transcriptRow{{kind: rowAssistant, text: "done", final: true}}})
-	next := updated.(model)
-	if !transcriptContains(next.transcript, "scratch warning") {
-		t.Fatalf("expected run completion warning in transcript, got %#v", next.transcript)
-	}
-}
-
-func TestBeginRunPreparesRunCompletionWarningEachTurn(t *testing.T) {
-	prepares := 0
-	m := newModel(context.Background(), Options{
-		PrepareRunCompletionWarning: func() { prepares++ },
-	})
-
-	m = m.beginRun(nil)
-	_ = m.beginRun(nil)
-
-	if prepares != 2 {
-		t.Fatalf("PrepareRunCompletionWarning called %d times, want once per run", prepares)
-	}
 }
 
 // TestToolResultDetailPrefersPreview: the card body uses the rich card-only

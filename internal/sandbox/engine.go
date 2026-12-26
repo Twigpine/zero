@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -80,32 +81,20 @@ func (engine *Engine) CanPersistGrants() bool {
 	return engine != nil && engine.store != nil
 }
 
-// DegradedNotice is the line a session shows when this engine's sandbox cannot
-// enforce what its policy asks for, or "" when it can or the sandbox is off.
-//
-// Built from the engine's own backend and policy through the same plan `zero
-// sandbox policy` prints, so the notice and the command that explains it cannot
-// describe two different sandboxes.
-//
-// EXCEPT WHERE THE RUNNER TAKES A DIFFERENT PATH. With the nesting markers set,
-// BuildCommandPlan passes every command through unwrapped, trusting an outer
-// sandbox to contain it, and the markers are ambient environment that nothing
-// authenticates (#727). The plan above does not model that, so a session started
-// with them ran every command unwrapped and said nothing. Reported by CodeRabbit.
+// DegradedNotice reports the same backend limitations as zero sandbox policy.
+// A nesting warning must not obscure an actual loss of enforcement.
 func (engine *Engine) DegradedNotice() string {
 	if engine == nil || engine.policy.Mode == ModeDisabled {
 		return ""
 	}
-	if IsAlreadySandboxed() {
-		return nestedSandboxNotice
+	notice := engine.backend.BuildPlan(engine.workspaceRoot, engine.policy).DegradedNotice()
+	if hasSandboxMarkers() {
+		const warning = "Zero cannot verify an outer sandbox from " + EnvSandboxed + " and " + EnvSandboxBackend +
+			". The configured sandbox policy still applies. Sandbox-based shell auto-allow is disabled."
+		return strings.TrimSpace(notice + " " + warning)
 	}
-	return engine.backend.BuildPlan(engine.workspaceRoot, engine.policy).DegradedNotice()
+	return notice
 }
-
-// nestedSandboxNotice says why a session with the nesting markers set does not
-// wrap its commands, and that the outer sandbox it relies on is unverified.
-const nestedSandboxNotice = "Sandbox enforcement is degraded: " + EnvSandboxed + " and " + EnvSandboxBackend +
-	" say this session already runs inside a sandbox, so it does not wrap commands again, and Zero cannot verify that outer sandbox."
 
 func (engine *Engine) ConsumeGrantMigrationNotice() (string, error) {
 	if engine == nil || engine.store == nil {
@@ -253,8 +242,8 @@ func newScopeBestEffort(workspaceRoot string) *Scope {
 	return &Scope{workspaceRoot: normalizeWorkspaceRootBestEffort(workspaceRoot)}
 }
 
-// shellSandboxActive reports whether a native wrapping sandbox would actually
-// wrap a shell command under the given policy. It is true only when the policy
+// shellSandboxActive reports whether to rely on native wrapping for shell
+// auto-allow under the given policy. It is true only when the policy
 // is enforcing and the engine's backend can wrap commands with native isolation
 // (bubblewrap / sandbox-exec available). An unavailable backend, a disabled
 // policy, or a nil engine all report false, so ordinary shell auto-allow never
@@ -266,13 +255,9 @@ func (engine *Engine) shellSandboxActive(policy Policy) bool {
 	if policy.Mode == ModeDisabled {
 		return false
 	}
-	// Re-entrancy skips wrapping: when the process carries the sandbox markers,
-	// the runner returns a pass-through (unwrapped) plan, so the native sandbox
-	// is NOT the boundary for THIS command. Because the markers are ambient and
-	// forgeable at an unsandboxed process boundary (issue #727), auto-allowing a
-	// shell command on that basis would run it unwrapped with no prompt. Mirror
-	// the runner: report inactive so the command takes the normal approval path.
-	if IsAlreadySandboxed() {
+	// Keep the extra approval check for potential nesting (#727). The runner
+	// still applies the configured sandbox after approval.
+	if hasSandboxMarkers() {
 		return false
 	}
 	backend := engine.backend
@@ -353,9 +338,15 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	reqRaw, reqKind := DeriveScope(request.ToolName, request.Args)
 	reqScope := resolveScopeForKind(reqRaw, reqKind, request.WorkspaceRoot)
 	var persistentAllow *Grant
-	if engine.store != nil {
+	// A tool whose name the store does not accept cannot have a saved decision.
+	if engine.store != nil && ValidateToolName(request.ToolName) == nil {
 		match, err := engine.store.Lookup(request.ToolName, reqScope)
-		if err == nil && match.Matched {
+		if err != nil {
+			// The file may hold a deny for this call. Going on without it would
+			// run what the user said should never run.
+			return deny(request, risk, BlockDenied, "", "saved approvals could not be read, and one of them may deny this call: "+err.Error(), false)
+		}
+		if match.Matched {
 			grant := match.Grant
 			if grant.Decision == GrantDeny {
 				decision := deny(request, risk, BlockPersistentDeny, "", "persistent sandbox deny grant matched", true)
@@ -522,6 +513,10 @@ func workspaceWriteAutoAllowed(policy Policy, request Request, scope *Scope) boo
 	if len(paths) == 0 || requestPathsTouchProtectedMetadata(scope, request.WorkspaceRoot, paths) {
 		return false
 	}
+	untrimmed := requestPathsAs(request, untrimmedArg)
+	if !slices.Equal(untrimmed, paths) && requestPathsTouchProtectedMetadata(scope, request.WorkspaceRoot, untrimmed) {
+		return false
+	}
 	switch request.ToolName {
 	case "write_file", "edit_file", "apply_patch":
 		return true
@@ -579,54 +574,6 @@ func requestPathsTouchProtectedMetadata(scope *Scope, workspaceRoot string, path
 	}
 	for _, path := range paths {
 		if pathTouchesProtectedMetadata(scope, workspaceRoot, path) {
-			return true
-		}
-	}
-	return false
-}
-
-func pathTouchesProtectedMetadata(scope *Scope, workspaceRoot string, path string) bool {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return false
-	}
-	if !filepath.IsAbs(path) {
-		return relativePathTouchesProtectedMetadata(path)
-	}
-	roots := []string{}
-	if scope != nil {
-		roots = scope.Roots()
-	} else if workspaceRoot != "" {
-		roots = []string{workspaceRoot}
-	}
-	for _, root := range roots {
-		root = normalizeWorkspaceRootBestEffort(root)
-		if root == "" {
-			continue
-		}
-		normalized := NormalizePrefixForRoot(filepath.Clean(path), root)
-		relative, err := filepath.Rel(root, normalized)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-			continue
-		}
-		if relativePathTouchesProtectedMetadata(relative) {
-			return true
-		}
-	}
-	return false
-}
-
-func relativePathTouchesProtectedMetadata(path string) bool {
-	cleaned := filepath.Clean(filepath.FromSlash(strings.TrimSpace(path)))
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
-		return false
-	}
-	first := cleaned
-	if index := strings.Index(first, string(filepath.Separator)); index >= 0 {
-		first = first[:index]
-	}
-	for _, protected := range protectedMetadataNames {
-		if first == protected {
 			return true
 		}
 	}

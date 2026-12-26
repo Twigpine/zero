@@ -1,10 +1,104 @@
 package tools
 
 import (
+	"context"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+// runForFileDiffs runs a file tool as an editor session does.
+func runForFileDiffs(tool Tool, args map[string]any) Result {
+	return tool.(optionsAwareTool).RunWithOptions(context.Background(), args, RunOptions{FileDiffs: true})
+}
+
+// changeWithEachFileTool replaces the line "before" of a file with "after", once
+// with every tool that can do it, through the registry like a run does.
+func changeWithEachFileTool(t *testing.T, content string, options RunOptions) map[string]Result {
+	t.Helper()
+	if strings.Count(content, "before\n") != 1 {
+		t.Fatalf("content needs one line to change: %q", content)
+	}
+	options.PermissionGranted = true
+	root := t.TempDir()
+	path := filepath.Join(root, "file.txt")
+	registry := NewRegistry()
+	registry.RegisterBatch(CoreWriteToolsScoped(root, nil))
+	results := map[string]Result{}
+	for name, args := range map[string]map[string]any{
+		"edit_file":   {"path": "file.txt", "old_string": "before\n", "new_string": "after\n"},
+		"write_file":  {"path": "file.txt", "content": strings.Replace(content, "before\n", "after\n", 1), "overwrite": true},
+		"apply_patch": {"patch": "*** Begin Patch\n*** Update File: file.txt\n@@\n-before\n+after\n*** End Patch\n"},
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		result := registry.RunWithOptions(context.Background(), name, args, options)
+		if result.Status != StatusOK || len(result.ChangedFiles) != 1 {
+			t.Fatalf("%s failed: %s", name, result.Output)
+		}
+		results[name] = result
+	}
+	return results
+}
+
+// Blanking the secrets in the text before and after a change is slow, so it is
+// only done for a caller that asks for the text. The rest of the result is the
+// same.
+func TestFileToolsReturnFileDiffsOnlyWhenAsked(t *testing.T) {
+	asked := changeWithEachFileTool(t, "one\nbefore\n", RunOptions{FileDiffs: true})
+	for name, result := range changeWithEachFileTool(t, "one\nbefore\n", RunOptions{}) {
+		if len(result.FileDiffs) != 0 {
+			t.Errorf("%s returned %d file diffs nobody asked for", name, len(result.FileDiffs))
+		}
+		want := asked[name]
+		if len(want.FileDiffs) != 1 || want.FileDiffs[0].OldText != "one\nbefore\n" || want.FileDiffs[0].NewText != "one\nafter\n" {
+			t.Errorf("%s file diffs when asked = %#v", name, want.FileDiffs)
+		}
+		result.FileDiffs, want.FileDiffs = nil, nil
+		if !reflect.DeepEqual(result, want) {
+			t.Errorf("%s result without file diffs = %#v, want %#v", name, result, want)
+		}
+	}
+}
+
+// zero exec and saved sessions report Redacted and never ask for file diffs, so
+// the mark of a file that hides a credential must not depend on them.
+func TestFileToolsMarkCredentialsWithoutFileDiffs(t *testing.T) {
+	const secret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	hidden := secret[:20] + "\u200b" + secret[20:]
+	far := strings.Repeat("filler\n", 10)
+	for _, tc := range []struct {
+		name          string
+		content       string
+		want          bool
+		wantWithDiffs bool
+	}{
+		{"no credential", far + "before\n", false, false},
+		{"hidden next to the change", hidden + "\nbefore\n", true, true},
+		{"hidden far from the change", hidden + "\n" + far + "before\n", true, true},
+		{"plain next to the change", secret + "\nbefore\n", true, true},
+		// It is only in the file diff, so nothing is blanked without one.
+		{"plain far from the change", secret + "\n" + far + "before\n", false, true},
+	} {
+		for _, fileDiffs := range []bool{false, true} {
+			want := tc.want
+			if fileDiffs {
+				want = tc.wantWithDiffs
+			}
+			for name, result := range changeWithEachFileTool(t, tc.content, RunOptions{FileDiffs: fileDiffs}) {
+				if result.Redacted != want {
+					t.Errorf("%s, %s, file diffs %t: redacted = %t, want %t", tc.name, name, fileDiffs, result.Redacted, want)
+				}
+				if strings.Contains(result.Display.Preview, secret) || strings.Contains(result.Display.Preview, hidden) {
+					t.Errorf("%s, %s: the preview shows the credential: %q", tc.name, name, result.Display.Preview)
+				}
+			}
+		}
+	}
+}
 
 func TestBoundedFileDiffRefusesPartialOrBinaryContent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.txt")

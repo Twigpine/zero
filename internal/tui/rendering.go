@@ -2800,7 +2800,7 @@ func bashCardBody(command string, detail string, width int, opts cardRenderOptio
 			output = append(output, commandOutputLine{text: line, style: style})
 		}
 	}
-	lines := renderCommandOutputLines(output, width, opts)
+	lines := renderCommandOutputLines(output, width)
 	return cardBody{lines: capCardLines(lines, opts.bodyCap), footer: footer}
 }
 
@@ -2837,7 +2837,7 @@ func execCommandCardBody(command string, detail string, width int, opts cardRend
 			output = append(output, commandOutputLine{text: line, style: style})
 		}
 	}
-	lines := renderCommandOutputLines(output, width, opts)
+	lines := renderCommandOutputLines(output, width)
 	return cardBody{lines: capCardLines(lines, opts.bodyCap), footer: footer}
 }
 
@@ -2846,7 +2846,7 @@ type commandOutputLine struct {
 	style lipgloss.Style
 }
 
-func renderCommandOutputLines(output []commandOutputLine, width int, opts cardRenderOptions) []string {
+func renderCommandOutputLines(output []commandOutputLine, width int) []string {
 	output = trimTrailingEmptyCommandOutput(output)
 	if len(output) == 0 {
 		return nil
@@ -2856,7 +2856,7 @@ func renderCommandOutputLines(output []commandOutputLine, width int, opts cardRe
 		prefix := "  └ "
 		budget := maxInt(8, width-lipgloss.Width(prefix))
 		text := truncateDisplayWidth(output[0].text, budget)
-		return capCardLines([]string{zeroTheme.faint.Render(prefix) + output[0].style.Render(text)}, opts.bodyCap)
+		return []string{zeroTheme.faint.Render(prefix) + output[0].style.Render(text)}
 	}
 
 	lines := make([]string, 0, len(output))
@@ -2866,7 +2866,7 @@ func renderCommandOutputLines(output []commandOutputLine, width int, opts cardRe
 		text := truncateDisplayWidth(item.text, budget)
 		lines = append(lines, zeroTheme.faint.Render(prefix)+item.style.Render(text))
 	}
-	return capCardLines(lines, opts.bodyCap)
+	return lines
 }
 
 func trimTrailingEmptyCommandOutput(output []commandOutputLine) []commandOutputLine {

@@ -648,7 +648,14 @@ func buildReleaseHelper(ctx context.Context, rootDir string, output string, goos
 func buildGoPackage(ctx context.Context, rootDir string, output string, version string, goos string, goarch string, pkg string) error {
 	args := []string{"build", "-trimpath"}
 	if version != "" {
-		args = append(args, "-ldflags", BuildLdflags(version))
+		flags := BuildLdflags(version)
+		if key := os.Getenv("ZERO_RELEASE_PUBLIC_KEY"); key != "" {
+			if _, err := ParseUpdatePublicKey(key); err != nil {
+				return fmt.Errorf("ZERO_RELEASE_PUBLIC_KEY: %w", err)
+			}
+			flags += " -X github.com/Twigpine/zero/internal/update.releasePublicKey=" + key
+		}
+		args = append(args, "-ldflags", flags)
 	}
 	args = append(args, "-o", output, pkg)
 	command := exec.CommandContext(ctx, "go", args...)

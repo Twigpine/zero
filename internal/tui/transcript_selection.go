@@ -1,11 +1,15 @@
 package tui
 
 import (
+	"encoding/base64"
 	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -140,6 +144,17 @@ func (l transcriptBodyLayout) totalLines() int {
 		return last.startY + last.height
 	}
 	return len(l.lines)
+}
+
+// rowSpan returns false when the row is not in the body, for example because a
+// file is shown instead of the transcript.
+func (l transcriptBodyLayout) rowSpan(rowIndex int) (transcriptBodyItemSpan, bool) {
+	for _, span := range l.spans {
+		if span.kind == transcriptBodyItemRow && span.rowIndex == rowIndex {
+			return span, true
+		}
+	}
+	return transcriptBodyItemSpan{}, false
 }
 
 // padTranscriptBodyLines left-indents transcript body rows when a non-zero
@@ -624,6 +639,9 @@ func (m model) renderExploreResultGroup(rows []transcriptRow, width int, rc rowC
 // session's events). It mirrors the main loop's logic but operates on the
 // provided rows instead of m.transcript, and skips pending/permission state.
 func (m model) transcriptBodyItemsFromRows(rows []transcriptRow, width int) []transcriptBodyItem {
+	if m.transcriptInteraction != nil {
+		m.transcriptInteraction.set(m.transcriptSelection, m.hover)
+	}
 	items := []transcriptBodyItem{}
 	if len(rows) == 0 {
 		items = append(items, transcriptBlockBodyItem(transcriptBodyItemEmpty, -1, "No events in this subagent session."))
@@ -650,13 +668,20 @@ func (m model) transcriptBodyItemsFromRows(rows []transcriptRow, width int) []tr
 			items = append(items, transcriptBlankBodyItem())
 		}
 		rowIndex, transcriptRow := index, row
+		heightCacheKey, heightCacheStable := m.transcriptRowBodyHeightCacheKeyOpts(transcriptRow, contentWidth, rc, cardBodyMaxLines)
 		items = append(items, transcriptBodyItem{
-			kind:           transcriptBodyItemRow,
-			rowIndex:       rowIndex,
-			heightCacheKey: "subchat:" + strconv.Itoa(index) + ":" + strconv.Itoa(contentWidth),
+			kind:              transcriptBodyItemRow,
+			rowIndex:          rowIndex,
+			heightCacheKey:    heightCacheKey,
+			heightCacheStable: heightCacheStable,
 			render: func(startBodyY int) transcriptBodyRenderedItem {
-				rendered, selectable := m.renderTranscriptRow(rowIndex, transcriptRow, contentWidth, rc, startBodyY)
-				return m.finalizeTranscriptBodyRow(rendered, selectable, gutter, startBodyY)
+				identity := transcriptRowIdentity{rowIndex: rowIndex}
+				if transcriptRow.specialistInfo != nil {
+					identity.specialistID = transcriptRow.specialistInfo.childSessionID
+				}
+				return m.cachedTranscriptBodyRender(heightCacheKey, heightCacheStable, startBodyY, func() (string, []transcriptSelectableLine) {
+					return m.renderTranscriptRow(rowIndex, transcriptRow, contentWidth, rc, 0)
+				}, gutter, identity)
 			},
 		})
 		shownAny = true
@@ -1209,7 +1234,7 @@ func splitPlainAtDisplayWidth(text string, width int) (string, string) {
 	return text, ""
 }
 
-// transcriptHitTestSource returns the header/body-items/width mouse hit-testing
+// transcriptHitTestSource returns the header/body-items/width scrolling and mouse hit-testing
 // must use to match what's actually on screen. It mirrors transcriptView's own
 // branching exactly: the subchat drill-in swaps BOTH the header (nav bar instead
 // of the pinned title bar) and the row source (the child session's rows instead
@@ -1453,7 +1478,7 @@ func (m model) handleTranscriptSelectionMouse(msg tea.MouseMsg) (model, tea.Cmd,
 		if line.specialistCard {
 			// Click on a specialist card drills into its child session.
 			title := m.specialistTitleFor(line.specialistID)
-			if errMsg := m.subchat.enter(m.sessionStore, line.specialistID, title, m.chatScrollOffset); errMsg != "" {
+			if errMsg := m.subchat.enter(m.sessionStore, line.specialistID, title, m.currentScrollPlace()); errMsg != "" {
 				m = m.appendSystemNotice(errMsg)
 			}
 			m.chatScrollOffset = 0
@@ -1542,12 +1567,17 @@ func (m model) handleTranscriptSelectionMouse(msg tea.MouseMsg) (model, tea.Cmd,
 // toggleTranscriptRow flips the collapse state of a collapsible row (a provider
 // thought or a tool result card).
 func (m model) toggleTranscriptRow(rowIndex int) model {
-	if rowIndex < 0 || rowIndex >= len(m.transcript) {
+	// The index belongs to the rows of transcriptHitTestSource.
+	rows := m.transcript
+	if m.subchat.active && !m.transcriptDetailed {
+		rows = m.subchat.childRows
+	}
+	if rowIndex < 0 || rowIndex >= len(rows) {
 		return m
 	}
-	switch m.transcript[rowIndex].kind {
+	switch rows[rowIndex].kind {
 	case rowReasoning, rowToolResult:
-		m.transcript[rowIndex].expanded = !m.transcript[rowIndex].expanded
+		rows[rowIndex].expanded = !rows[rowIndex].expanded
 		// Settled alt-screen rows are cached across frames; force a rebuild so an
 		// expand/collapse interaction is reflected immediately.
 		if rowIndex < m.flushed {
@@ -1631,7 +1661,7 @@ func copyTranscriptSelectionCmd(text string) tea.Cmd {
 		// at all — so the auto-copy-on-select actually lands on the clipboard. Fall
 		// back to OSC52 (forwarded by the terminal) for remote/SSH sessions where no
 		// local clipboard utility is reachable.
-		if err := clipboard.WriteAll(text); err != nil {
+		if err := writeClipboard(text); err != nil {
 			if _, oscErr := os.Stdout.WriteString(ansi.SetSystemClipboard(text)); oscErr != nil {
 				// Both paths failed; report it rather than claiming a copy that
 				// never reached any clipboard.
@@ -1640,4 +1670,65 @@ func copyTranscriptSelectionCmd(text string) tea.Cmd {
 		}
 		return transcriptCopiedMsg{chars: utf8.RuneCountInString(text)}
 	}
+}
+
+var (
+	isWSLFunc         = detectWSL
+	writeWSLFunc      = writeWSLClipboard
+	clipboardWriteAll = clipboard.WriteAll
+)
+
+func writeClipboard(text string) error {
+	if isWSLFunc() {
+		if err := writeWSLFunc(text); err == nil {
+			return nil
+		}
+	}
+	return clipboardWriteAll(text)
+}
+
+func detectWSL() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if os.Getenv("WSL_DISTRO_NAME") != "" {
+		return true
+	}
+	data, err := os.ReadFile("/proc/version")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(data)), "microsoft")
+}
+
+func writeWSLClipboard(text string) error {
+	exe, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		return err
+	}
+	return buildWSLClipboardCommand(exe, text).Run()
+}
+
+func buildWSLClipboardCommand(exe, text string) *exec.Cmd {
+	encoded, payloadB64 := powershellSetClipboardInvocation(text)
+	cmd := exec.Command(exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+	cmd.Stdin = strings.NewReader(payloadB64)
+	return cmd
+}
+
+const powershellSetClipboardScript = "Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([Console]::In.ReadToEnd())))"
+
+// powershellSetClipboardInvocation returns a fixed-size UTF-16LE Base64
+// -EncodedCommand script and an ASCII Base64 stdin payload for text. Sending
+// the payload via stdin avoids the Windows 32,767-character command-line limit
+// on large selections while keeping non-ASCII bytes out of the Windows ANSI
+// code page (e.g. clip.exe + CP932).
+func powershellSetClipboardInvocation(text string) (encodedCmd, stdinPayload string) {
+	u16 := utf16.Encode([]rune(powershellSetClipboardScript))
+	raw := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		raw[i*2] = byte(v)
+		raw[i*2+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(raw), base64.StdEncoding.EncodeToString([]byte(text))
 }

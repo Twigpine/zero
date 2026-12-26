@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -412,7 +413,87 @@ func TestCodexTurnSessionReportsWebSocketIdleTimeout(t *testing.T) {
 	}
 }
 
+// onWaitContext calls then when Stream begins to wait for the stream before it. That
+// is the second time it asks for Done, after the wait for the connection.
+type onWaitContext struct {
+	context.Context
+	asked atomic.Int32
+	then  func()
+}
+
+func (ctx *onWaitContext) Done() <-chan struct{} {
+	if ctx.asked.Add(1) == 2 {
+		ctx.then()
+	}
+	return ctx.Context.Done()
+}
+
+// The caller reads the last event of an answer a moment before the session is free
+// again. A request sent in that moment waits instead of ending the run.
+func TestCodexTurnSessionStreamWaitsForTheOneBefore(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer connection.CloseNow()
+		for {
+			if _, _, err := connection.Read(request.Context()); err != nil {
+				return
+			}
+			<-release
+			writeWebSocketEvents(request.Context(), connection, codexText, codexDone)
+		}
+	}))
+	defer server.Close()
+	session := openCodexSession(t, newCodexSessionTestProvider(t, server))
+	defer session.Close()
+
+	first, err := session.Stream(t.Context(), codexHello)
+	if err != nil {
+		t.Fatalf("first Stream: %v", err)
+	}
+	second, err := session.Stream(&onWaitContext{Context: t.Context(), then: func() { close(release) }}, codexHello)
+	if err != nil {
+		t.Fatalf("second Stream: %v", err)
+	}
+	for name, stream := range map[string]<-chan zeroruntime.StreamEvent{"first": first, "second": second} {
+		if collected := zeroruntime.CollectStream(t.Context(), stream); collected.Text == "" || collected.Error != "" {
+			t.Errorf("%s stream: text = %q, error = %q, want an answer", name, collected.Text, collected.Error)
+		}
+	}
+}
+
+// A cancel can arrive together with the end of the stream before. It must win, or the
+// request would go out with a cancelled context and close the connection.
+func TestCodexTurnSessionStreamCancelledWhileItWaits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if connection, err := websocket.Accept(writer, request, nil); err == nil {
+			defer connection.CloseNow()
+			_, _, _ = connection.Read(request.Context())
+		}
+	}))
+	defer server.Close()
+	session := openCodexSession(t, newCodexSessionTestProvider(t, server)).(*codexTurnSession)
+	defer session.Close()
+
+	for range 20 {
+		session.mu.Lock()
+		session.streamDone = make(chan struct{})
+		session.mu.Unlock()
+		parent, cancel := context.WithCancel(t.Context())
+		stream, err := session.Stream(&onWaitContext{Context: parent, then: func() { session.releaseStream(); cancel() }}, codexHello)
+		if stream != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Stream = %v, %v, want no stream and the cancel", stream, err)
+		}
+	}
+}
+
 func TestCodexTurnSessionRejectsOverlappingStreams(t *testing.T) {
+	previous := streamEndWait
+	streamEndWait = 50 * time.Millisecond
+	defer func() { streamEndWait = previous }()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -509,6 +590,31 @@ func TestCodexTurnSessionCloseDoesNotStartPrewarm(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("Close blocked without a prewarm attempt")
+	}
+}
+
+func TestCodexWebSocketRejectsCrossOriginRedirect(t *testing.T) {
+	var redirected atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Store(true)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer target.Close()
+	var authenticated atomic.Bool
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authenticated.Store(r.Header.Get("Authorization") != "")
+		w.Header().Set("Location", target.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	provider := newCodexSessionTestProvider(t, origin)
+	conn, err := provider.dialResponsesWebSocket(t.Context())
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
+	if err == nil || !authenticated.Load() || redirected.Load() {
+		t.Fatalf("want only the authenticated original handshake, got authenticated=%t redirected=%t err=%v", authenticated.Load(), redirected.Load(), err)
 	}
 }
 

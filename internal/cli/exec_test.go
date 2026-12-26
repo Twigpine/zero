@@ -18,6 +18,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -882,14 +883,18 @@ func TestReasoningEffortNoticeCoercesUnsupportedEffort(t *testing.T) {
 	}
 	// claude-sonnet-4.5 supports low/medium/high with a medium default; xhigh is
 	// unsupported and should be coerced to the model default.
-	notice := reasoningEffortNotice(registry, "claude-sonnet-4.5", "xhigh")
+	noticeFor := func(model, requested string) string {
+		_, notice := execReasoningEffort(registry, config.ProviderProfile{Model: model}, requested)
+		return notice
+	}
+	notice := noticeFor("claude-sonnet-4.5", "xhigh")
 	if !strings.Contains(notice, "not supported") || !strings.Contains(notice, "medium") {
 		t.Fatalf("expected coercion notice to default medium, got %q", notice)
 	}
-	if got := reasoningEffortNotice(registry, "claude-sonnet-4.5", "high"); got != "" {
+	if got := noticeFor("claude-sonnet-4.5", "high"); got != "" {
 		t.Fatalf("expected no notice for a supported effort, got %q", got)
 	}
-	if got := reasoningEffortNotice(registry, "gpt-4.1", "high"); !strings.Contains(got, "does not support") {
+	if got := noticeFor("gpt-4.1", "high"); !strings.Contains(got, "does not support") {
 		t.Fatalf("expected unsupported-model notice, got %q", got)
 	}
 }
@@ -913,8 +918,8 @@ func TestForwardedReasoningEffortGating(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := forwardedReasoningEffort(registry, tc.model, tc.requested); got != tc.want {
-				t.Fatalf("forwardedReasoningEffort(%q, %q) = %q, want %q", tc.model, tc.requested, got, tc.want)
+			if got, _ := execReasoningEffort(registry, config.ProviderProfile{Model: tc.model}, tc.requested); got != tc.want {
+				t.Fatalf("execReasoningEffort(%q, %q) = %q, want %q", tc.model, tc.requested, got, tc.want)
 			}
 		})
 	}
@@ -940,9 +945,13 @@ func TestRunExecJSONUnsafeOutputsWarningEvent(t *testing.T) {
 	}
 }
 
-func TestRunExecUsesProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
+func TestRunExecUsesTrustedProjectConfigAndOpenAICompatibleProvider(t *testing.T) {
 	clearProviderEnv(t)
+	setTrustConfigRoot(t)
 	root := t.TempDir()
+	if err := workspacetrust.Trust(root); err != nil {
+		t.Fatal(err)
+	}
 	configDir := filepath.Join(root, ".zero")
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		t.Fatal(err)

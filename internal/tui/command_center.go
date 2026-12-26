@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -25,6 +27,10 @@ import (
 )
 
 const doctorStatusRowID = "doctor/status"
+
+// searchCommandSeq numbers the searches of the process, not of one model: a BTW
+// conversation and its parent both start searches, and their rows must differ.
+var searchCommandSeq atomic.Uint64
 
 func (m model) startDoctorCommand(args string) (model, tea.Cmd) {
 	connectivity, fix, help, err := parseDoctorCommandArgs(args)
@@ -230,17 +236,78 @@ func (m model) setDoctorStatusRow(text string) model {
 	return m
 }
 
-func (m model) searchText(query string) string {
+// startSearchCommand runs the search outside Update, because it can take seconds
+// with many stored sessions. Each search has its own row, so several can run.
+func (m model) startSearchCommand(query string) (model, tea.Cmd) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return "Search\nusage: /search <query>"
+		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: "Search\nusage: /search <query>"})
+		return m, nil
 	}
-	result, err := zsearch.Sessions(query, zsearch.Options{
+	rowID := fmt.Sprintf("search/%d", searchCommandSeq.Add(1))
+	m.transcript = appendTranscriptRow(m.transcript, transcriptRow{
+		kind: rowSystem,
+		id:   rowID,
+		// A row that is printed above the live view cannot be replaced any more.
+		waiting: true,
+		text:    fmt.Sprintf("Searching local sessions for %q...", redaction.RedactString(query, redaction.Options{})),
+	})
+	options := zsearch.Options{
 		Store:        m.sessionStore,
 		Limit:        5,
 		ContextChars: 120,
 		Now:          m.now,
-	})
+	}
+	return m, func() tea.Msg {
+		return searchCommandResultMsg{rowID: rowID, text: searchText(query, options)}
+	}
+}
+
+// searchRowIndex returns -1 when /clear or a session change removed the row.
+func (m model) searchRowIndex(rowID string) int {
+	return slices.IndexFunc(m.transcript, func(row transcriptRow) bool { return row.id == rowID })
+}
+
+// showSearchResult drops the result of a search whose row is gone, so that it
+// does not turn up in a cleared transcript or in another session.
+func (m model) showSearchResult(msg searchCommandResultMsg) model {
+	index := m.searchRowIndex(msg.rowID)
+	if index < 0 {
+		return m
+	}
+	_, window, before := m.transcriptHitTestLayout()
+	// A compaction may be reading the old rows in the background.
+	m.transcript = slices.Clone(m.transcript)
+	m.transcript[index].text = msg.text
+	m.transcript[index].waiting = false
+	_, _, after := m.transcriptHitTestLayout()
+	return m.followRowHeight(index, window.start, before, after)
+}
+
+// followRowHeight keeps the read position and the selection on their text after
+// a row got another height. All lines below the row moved by the difference.
+func (m model) followRowHeight(rowIndex int, viewportTop int, before transcriptBodyLayout, after transcriptBodyLayout) model {
+	oldRow, hadRow := before.rowSpan(rowIndex)
+	newRow, hasRow := after.rowSpan(rowIndex)
+	if !hadRow || !hasRow {
+		return m
+	}
+	gained := newRow.height - oldRow.height
+	// syncChatScroll adds all new lines to the scroll offset, which counts the
+	// lines below the viewport. New lines above the viewport must not be added.
+	if m.chatBodyLines > 0 && oldRow.startY < viewportTop {
+		m.chatBodyLines += gained
+	}
+	for _, point := range []*transcriptSelectionPoint{&m.transcriptSelection.anchor, &m.transcriptSelection.cursor} {
+		if point.bodyY >= oldRow.startY+oldRow.height {
+			point.bodyY += gained
+		}
+	}
+	return m.clearHover()
+}
+
+func searchText(query string, options zsearch.Options) string {
+	result, err := zsearch.Sessions(query, options)
 	if err != nil {
 		return "Search\nerror: " + err.Error()
 	}
@@ -514,13 +581,11 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 	}
 	// Drop a known-unsupported preference, void any profile bookkeeping the
 	// drop erased, and re-derive an active profile's per-model effort fill.
-	// The ring is authoritative only for catalog-resolved targets
-	// (target.entry non-nil); live-discovered/custom targets carry no support
-	// knowledge, so an explicit preference survives onto them. resetEffort
-	// reports a dropped preference nothing refilled (shown as a reset to
-	// auto).
+	// An explicit preference survives onto a model whose levels are not known.
+	// resetEffort reports a dropped preference nothing refilled (shown as a
+	// reset to auto).
 	var resetEffort bool
-	m, resetEffort = m.reconcileEffortForModelSwitch(target.reasoningEfforts, target.entry != nil)
+	m, resetEffort = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	effortLine := "effort: " + m.effortDisplay()
 	if resetEffort {
 		// Preference was dropped: show "auto" (model default applies), not a
@@ -603,13 +668,10 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	m.providerName = target.Name
 	m.modelName = target.Model
 	m.serviceTier = ""
-	// An active profile's effort fill is per-model: re-derive it for the
-	// destination, exactly like handleModelCommand does. No generic
-	// unsupported-drop here: cross-provider targets are often custom models
-	// the catalog cannot vouch for either way, so an explicit preference is
-	// carried (pre-existing behavior) while the profile's own fill stays
-	// conservative — it only ever applies where support is known.
-	m = m.reconcileProfileAfterModelSwitch(m.availableReasoningEfforts())
+	// Exactly like handleModelCommand: a level the destination is known not to
+	// have is dropped, and an active profile's fill is derived again.
+	var resetEffort bool
+	m, resetEffort = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	// Keep sub-agent child processes on the same provider we just switched to.
 	config.SetActiveProviderEnv(target.Name)
 	path := strings.TrimSpace(m.userConfigPath)
@@ -642,6 +704,9 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 		}
 	}
 	status := fmt.Sprintf("Model\nSwitched to %s · %s", target.Name, target.Model)
+	if resetEffort {
+		status += " · effort auto (reset)"
+	}
 	if path != "" && persistErr == nil {
 		status += " · saved"
 	} else if persistErr != nil {
@@ -765,20 +830,18 @@ func (m model) persistSelectedModel(profile config.ProviderProfile) (bool, error
 }
 
 type modelSwitchTarget struct {
-	modelID          string
-	entry            *modelregistry.ModelEntry
-	notice           string
-	reasoningEfforts []modelregistry.ReasoningEffort
+	modelID string
+	entry   *modelregistry.ModelEntry
+	notice  string
 }
 
 func (m model) resolveModelSwitchTarget(registry modelregistry.Registry, args string) (modelSwitchTarget, bool) {
 	entry, notice, ok := registry.ResolveWithFallback(args)
 	if ok {
 		return modelSwitchTarget{
-			modelID:          entry.ID,
-			entry:            &entry,
-			notice:           notice,
-			reasoningEfforts: entry.ReasoningEfforts,
+			modelID: entry.ID,
+			entry:   &entry,
+			notice:  notice,
 		}, true
 	}
 	if provider, ok := m.activeProviderDescriptor(); ok {

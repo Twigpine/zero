@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -559,5 +560,175 @@ func TestWindowsACLDenyWriteMigratesCombinedLegacyReadWriteDeny(t *testing.T) {
 	}
 	if dacl2.AceCount != dacl.AceCount {
 		t.Fatalf("second apply changed ACE count: %d vs %d", dacl2.AceCount, dacl.AceCount)
+	}
+}
+
+const testWindowsTempSID = "S-1-5-21-1111111111-2222222222-3333333333-4444"
+
+func testWindowsAllowWritePlan(path string, sids ...string) WindowsACLPlan {
+	var plan WindowsACLPlan
+	for _, sid := range sids {
+		plan.Entries = append(plan.Entries, WindowsACLEntry{Action: WindowsACLAllowWrite, Path: path, Capability: sid})
+	}
+	return plan
+}
+
+func testWindowsDescriptor(t *testing.T, path string) *windows.SECURITY_DESCRIPTOR {
+	t.Helper()
+	descriptor, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo %s: %v", path, err)
+	}
+	return descriptor
+}
+
+func testWindowsHasSID(t *testing.T, path, sid string) bool {
+	t.Helper()
+	return strings.Contains(testWindowsDescriptor(t, path).String(), sid)
+}
+
+// setOnlyThisWindowsDescriptor puts descriptor on path and nothing else. Unlike
+// SetSecurityInfo it does not touch the files below or add inherited entries.
+func setOnlyThisWindowsDescriptor(t *testing.T, path string, descriptor *windows.SECURITY_DESCRIPTOR) {
+	t.Helper()
+	handle, _, err := openWindowsACLTarget(path)
+	if err != nil {
+		t.Fatalf("openWindowsACLTarget %s: %v", path, err)
+	}
+	defer windows.CloseHandle(handle)
+	if err := windows.SetKernelObjectSecurity(handle, windows.DACL_SECURITY_INFORMATION, descriptor); err != nil {
+		t.Fatalf("SetKernelObjectSecurity %s: %v", path, err)
+	}
+}
+
+// Setting a DACL on a directory rewrites every file below it. The file here has
+// its entry taken away after the first apply, so it shows whether the second
+// one wrote anything.
+func TestApplyMissingWindowsACLsLeavesAFinishedFolderAlone(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := testWindowsDescriptor(t, file)
+	plan := testWindowsAllowWritePlan(dir, testWindowsTempSID)
+
+	if err := applyMissingWindowsACLs(plan); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	if !testWindowsHasSID(t, dir, testWindowsTempSID) || !testWindowsHasSID(t, file, testWindowsTempSID) {
+		t.Fatal("the first apply did not reach the folder and the file below it")
+	}
+
+	setOnlyThisWindowsDescriptor(t, file, before)
+	if err := applyMissingWindowsACLs(plan); err != nil {
+		t.Fatalf("second apply: %v", err)
+	}
+	if testWindowsHasSID(t, file, testWindowsTempSID) {
+		t.Fatal("the second apply rewrote a file below a folder that already had its entry")
+	}
+
+	// The elevated setup is also how a user repairs a workspace, so it still
+	// writes everything.
+	if _, err := applyWindowsACLPlan(plan); err != nil {
+		t.Fatalf("full apply: %v", err)
+	}
+	if !testWindowsHasSID(t, file, testWindowsTempSID) {
+		t.Fatal("a full apply left the file without its entry")
+	}
+}
+
+// Windows writes the folder itself last, so an apply that was killed leaves some
+// files done and the folder not. The next apply has to finish the rest.
+func TestApplyMissingWindowsACLsFinishesAnInterruptedApply(t *testing.T) {
+	dir := t.TempDir()
+	done, missed := filepath.Join(dir, "a-done.txt"), filepath.Join(dir, "b-missed.txt")
+	for _, path := range []string{done, missed} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	folderBefore, missedBefore := testWindowsDescriptor(t, dir), testWindowsDescriptor(t, missed)
+	plan := testWindowsAllowWritePlan(dir, testWindowsTempSID)
+	if err := applyMissingWindowsACLs(plan); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	setOnlyThisWindowsDescriptor(t, dir, folderBefore)
+	setOnlyThisWindowsDescriptor(t, missed, missedBefore)
+
+	if err := applyMissingWindowsACLs(plan); err != nil {
+		t.Fatalf("second apply: %v", err)
+	}
+	for _, path := range []string{dir, done, missed} {
+		if !testWindowsHasSID(t, path, testWindowsTempSID) {
+			t.Fatalf("%s has no entry after the apply was repeated", filepath.Base(path))
+		}
+	}
+}
+
+func TestApplyMissingWindowsACLsAddsANewEntryToAFinishedFolder(t *testing.T) {
+	const other = "S-1-5-21-1111111111-2222222222-3333333333-5555"
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMissingWindowsACLs(testWindowsAllowWritePlan(dir, testWindowsTempSID)); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	if err := applyMissingWindowsACLs(testWindowsAllowWritePlan(dir, testWindowsTempSID, other)); err != nil {
+		t.Fatalf("second apply: %v", err)
+	}
+	for _, sid := range []string{testWindowsTempSID, other} {
+		if !testWindowsHasSID(t, dir, sid) || !testWindowsHasSID(t, file, sid) {
+			t.Fatalf("%s did not reach the folder and the file below it", sid)
+		}
+	}
+}
+
+func TestSameWindowsDACL(t *testing.T) {
+	parse := func(entries string) *windows.ACL {
+		t.Helper()
+		descriptor, err := windows.SecurityDescriptorFromString("D:" + entries)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString %q: %v", entries, err)
+		}
+		dacl, _, err := descriptor.DACL()
+		if err != nil {
+			t.Fatalf("DACL %q: %v", entries, err)
+		}
+		return dacl
+	}
+	const everyone, users = "(A;OICI;FA;;;WD)", "(A;OICI;FA;;;BU)"
+	// Rebuilding a list leaves spare room after its last entry.
+	roomy := make([]byte, 256)
+	list := parse(everyone + users)
+	copy(roomy, unsafe.Slice((*byte)(unsafe.Pointer(list)), (*windowsACLHeader)(unsafe.Pointer(list)).AclSize))
+	(*windowsACLHeader)(unsafe.Pointer(&roomy[0])).AclSize = uint16(len(roomy))
+
+	for _, tc := range []struct {
+		name string
+		a, b *windows.ACL
+		want bool
+	}{
+		{"same entries", parse(everyone + users), parse(everyone + users), true},
+		{"spare room", list, (*windows.ACL)(unsafe.Pointer(&roomy[0])), true},
+		{"both empty", parse(""), parse(""), true},
+		{"other order", parse(everyone + users), parse(users + everyone), false},
+		{"one more entry", parse(everyone), parse(everyone + users), false},
+		{"one entry less", parse(everyone + users), parse(everyone), false},
+		{"other rights", parse("(A;OICI;FA;;;WD)"), parse("(A;OICI;FR;;;WD)"), false},
+		{"other inheritance", parse("(A;OICI;FA;;;WD)"), parse("(A;;FA;;;WD)"), false},
+		{"deny instead of allow", parse("(A;OICI;FA;;;WD)"), parse("(D;OICI;FA;;;WD)"), false},
+		{"other length", parse(everyone), parse("(A;OICI;FA;;;" + testWindowsTempSID + ")"), false},
+		{"no list before", nil, parse(""), false},
+		{"no list after", parse(""), nil, false},
+		{"no list at all", nil, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameWindowsDACL(tc.a, tc.b); got != tc.want {
+				t.Fatalf("sameWindowsDACL = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

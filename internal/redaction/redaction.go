@@ -1,6 +1,7 @@
 package redaction
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -87,6 +88,9 @@ var openaiKeyPattern = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{20,}`)
 // (both segments start with eyJ) and a looser three-segment form.
 var textSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}`),
+	regexp.MustCompile(`\bxai-[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,}`),
+	regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}`),
 	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}`),
 	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{36,}`),
 	regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{12,}`),
@@ -102,6 +106,9 @@ var textSecretPatterns = []*regexp.Regexp{
 // trigger prefixes appear in the input.
 var textSecretPrefixes = [][]string{
 	{"sk-ant-"},
+	{"xai-"},
+	{"gsk_"},
+	{"hf_"},
 	{"github_pat_"},
 	{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"},
 	{"glpat-"},
@@ -387,8 +394,10 @@ func runReach(s string, off int) int {
 
 var (
 	privateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
-	jsonStringPattern = regexp.MustCompile(`("([^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`)
-	assignPattern     = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s&]+))`)
+	// A string of any length, or a number of at least six digits. A shorter number
+	// is more often a limit or a version than a secret, as in "password_min_length": 12.
+	jsonValuePattern = regexp.MustCompile(`("([^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|-?[0-9]{6,}(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b)`)
+	assignPattern    = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s&]+))`)
 	// Redact the ENTIRE credential after the scheme (to end of line), not just the
 	// first token: parameterized schemes (Digest, OAuth, AWS4-HMAC-SHA256) spread
 	// the secret across comma-separated params (…, response=…, Signature=…), so a
@@ -399,6 +408,18 @@ var (
 	secretHeader  = regexp.MustCompile(`(?i)\b(x-api-key|api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)`)
 	queryPattern  = regexp.MustCompile(`([?&])([^=&#\s]+)=([^&#\s]+)`)
 )
+
+// unescapedKey returns a key of JSON text without its escapes: "pass\u0077ord" is
+// the same key as "password".
+func unescapedKey(key string) string {
+	if strings.Contains(key, `\`) {
+		var plain string
+		if json.Unmarshal([]byte(`"`+key+`"`), &plain) == nil {
+			return plain
+		}
+	}
+	return key
+}
 
 func IsSensitiveKey(key string, options Options) bool {
 	normalized := normalizeKey(key)
@@ -470,9 +491,9 @@ func RedactString(value string, options Options) string {
 		redacted = privateKeyPattern.ReplaceAllString(redacted, replacement)
 	}
 	if strings.Contains(redacted, ":") && strings.Contains(redacted, "\"") {
-		redacted = jsonStringPattern.ReplaceAllStringFunc(redacted, func(match string) string {
-			parts := jsonStringPattern.FindStringSubmatch(match)
-			if len(parts) < 3 || !IsSensitiveKey(parts[2], options) {
+		redacted = jsonValuePattern.ReplaceAllStringFunc(redacted, func(match string) string {
+			parts := jsonValuePattern.FindStringSubmatch(match)
+			if len(parts) < 3 || !IsSensitiveKey(unescapedKey(parts[2]), options) {
 				return match
 			}
 			return parts[1] + `"` + replacement + `"`

@@ -25,7 +25,11 @@ func (m model) modelAppliedNoticeFor(persistErr error) (string, transientNoticeT
 }
 
 func (m model) effortAppliedNotice() string {
-	return "Reasoning effort: " + m.effortDisplay()
+	notice := "Reasoning effort: " + m.effortDisplay()
+	if m.reasoningEffort != "" && !reasoningEffortAllowed(m.availableReasoningEfforts(), m.reasoningEffort) {
+		notice += " · not known whether " + m.modelName + " has it"
+	}
+	return notice
 }
 
 func (m model) fastAppliedNotice() string {

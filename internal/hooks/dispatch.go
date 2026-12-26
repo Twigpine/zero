@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // defaultHookTimeout bounds a single hook command so a hung or slow hook cannot
@@ -113,7 +114,7 @@ func executionCommandRunner(runner *execution.Runner) commandRunner {
 			Request: execution.Request{
 				Origin:           execution.OriginHook,
 				Mode:             execution.ModeCaptured,
-				Command:          execution.Command{Name: command, Args: append([]string(nil), args...), Env: append([]string(nil), env...)},
+				Command:          execution.Command{Name: command, Args: append([]string(nil), args...), Env: env},
 				WorkingDirectory: cwd,
 				WorkspaceRoots:   []string{cwd},
 				Approval:         execution.ApprovalContext{PolicyVersion: execution.PolicyVersion},
@@ -147,6 +148,27 @@ func executionCommandRunner(runner *execution.Runner) commandRunner {
 // Only beforeTool gates the tool; other events are observational.
 func blocksOn(event Event) bool {
 	return event == EventBeforeTool
+}
+
+// HasHooks reports whether any hook can run.
+func (dispatcher *Dispatcher) HasHooks() bool {
+	if dispatcher == nil || !dispatcher.config.Enabled {
+		return false
+	}
+	return slices.ContainsFunc(dispatcher.config.Hooks, func(hook Definition) bool { return hook.Enabled })
+}
+
+// WatchesTool reports whether a hook runs before or after calls of the tool.
+func (dispatcher *Dispatcher) WatchesTool(toolName string) bool {
+	if dispatcher == nil {
+		return false
+	}
+	for _, event := range []Event{EventBeforeTool, EventAfterTool} {
+		if len(Select(dispatcher.config, SelectInput{Event: event, ToolName: toolName})) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Dispatch runs every enabled hook configured for the input event (and matcher,
@@ -197,10 +219,7 @@ func (dispatcher *Dispatcher) Dispatch(ctx context.Context, input DispatchInput)
 func (dispatcher *Dispatcher) runWithTimeout(ctx context.Context, hook Definition, stdin []byte) commandResult {
 	runCtx, cancel := context.WithTimeout(ctx, dispatcher.timeout)
 	defer cancel()
-	env := os.Environ()
-	if len(dispatcher.env) > 0 {
-		env = append(env, dispatcher.env...)
-	}
+	env := sandbox.ScrubSensitiveEnv(append(os.Environ(), dispatcher.env...))
 	result := dispatcher.run(runCtx, hook.Command, hook.Args, stdin, dispatcher.cwd, env)
 	// A deadline or cancellation that fired while the hook was running is distinct
 	// from a launch failure: the hook DID start, we just never got its verdict.
@@ -306,13 +325,12 @@ func execCommandRunner(ctx context.Context, command string, args []string, stdin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := execution.RunCommand(ctx, cmd)
 	result := commandResult{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err == nil {
 		return result
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := execution.AsPureExitError(err); ok {
 		result.ExitCode = exitErr.ExitCode()
 		return result
 	}

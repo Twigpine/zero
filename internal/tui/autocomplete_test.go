@@ -3,7 +3,11 @@ package tui
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -471,13 +475,147 @@ func TestFilePaletteStaysOpenForNoMatches(t *testing.T) {
 		t.Fatalf("expected no file matches, got %v", suggestionNames(m))
 	}
 	plain := plainRender(t, m.View())
-	for _, want := range []string{"Files", "search > missing", "no matching files"} {
+	for _, want := range []string{"Files", "search > missing", "no matching files", "Enter send"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("no-match file palette should include %q in %q", want, plain)
 		}
 	}
 	if strings.Contains(plain, "@missing") {
 		t.Fatalf("bare @ query should stay inside palette display without @ prefix, got %q", plain)
+	}
+}
+
+func TestEnterSendsPromptThatEndsWithAtWord(t *testing.T) {
+	t.Setenv("TERMUX_VERSION", "") // there, Enter after fast keys is a new line
+	root := t.TempDir()
+	mustWriteFile(t, root, "src/client/api/tests/setup.ts")
+	mustWriteFile(t, root, "src/types/node.ts")
+	mustWriteFile(t, root, "src/jane.ts")
+
+	for _, prompt := range []string{
+		"upgrade to react@19",
+		"upgrade to react@latest", // the letters of "latest" match setup.ts
+		"pip install pkg[extra]@latest",
+		"set the author to jane.doe@example.com",
+		"clone git@github.com:acme/widget.git",
+		"why does it need @Override",
+		"install @babel/core@7",
+		"read https://medium.com/@jane",
+		"!git show @",
+		"!npm i @types/node",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			m := newModel(context.Background(), Options{Cwd: root})
+			m = typeRunes(t, m, prompt)
+
+			// The returned command is not run, so nothing leaves the test.
+			updated, _ := m.Update(testKey(tea.KeyEnter))
+			m = updated.(model)
+
+			if got := m.composerValue(); got != "" {
+				t.Fatalf("Enter should send the prompt, composer still holds %q", got)
+			}
+			if got := m.inputHistory; len(got) != 1 || got[0] != prompt {
+				t.Fatalf("sent input = %q, want %q", got, prompt)
+			}
+			if m.suggestionsActive() {
+				t.Fatal("the file picker should be closed after the prompt was sent")
+			}
+		})
+	}
+}
+
+func TestAtSignOpensFilePickerUnlessInsideWord(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, root, "src/main.ts")
+	mustWriteFile(t, root, "src/page@v2.ts")
+	mustWriteFile(t, root, "src/@types/node.d.ts")
+	mustWriteFile(t, root, "src/logo(1)@2x.svg")
+
+	for _, tc := range []struct{ typed, want string }{
+		{"read @main", "read @src/main.ts "},
+		{"read (@main", "read (@src/main.ts "},
+		{"read [@main", "read [@src/main.ts "},
+		{`read "@main`, `read "@src/main.ts `},
+		{"看@main", "看@src/main.ts "},
+		{"read @page@v2", "read @src/page@v2.ts "},
+		{"read @src/@types/node", "read @src/@types/node.d.ts "},
+		{"read @logo(1)@2x", "read @src/logo(1)@2x.svg "},
+	} {
+		t.Run(tc.typed, func(t *testing.T) {
+			m := newModel(context.Background(), Options{Cwd: root})
+			m = typeRunes(t, m, tc.typed)
+			updated, _ := m.Update(testKey(tea.KeyEnter))
+			if got := updated.(model).composerValue(); got != tc.want {
+				t.Fatalf("composer after Enter = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, typed := range []string{"react@", "v1.@", "a_@", "a-@", "a+@", "19@", "josé@", "src/@", `src\@`, "f()@", "a[0]@", "${T}@", "<T>@", "!cat @"} {
+		if m := typeRunes(t, newModel(context.Background(), Options{Cwd: root}), typed); m.suggestionsActive() {
+			t.Errorf("%q should not open the file picker, got %v", typed, suggestionNames(m))
+		}
+	}
+}
+
+func TestTabAndEscOnWordWithAtSign(t *testing.T) {
+	for _, tc := range []struct{ typed, afterEsc string }{
+		{"add @types/node", "add "}, // the picker owns the word
+		{"add react@19", ""},        // plain text: Esc clears the composer
+	} {
+		m := newModel(context.Background(), Options{Cwd: t.TempDir()})
+		m = typeRunes(t, m, tc.typed)
+
+		updated, _ := m.Update(testKey(tea.KeyTab))
+		m = updated.(model)
+		if got := m.composerValue(); got != tc.typed {
+			t.Errorf("%q: Tab changed the text to %q", tc.typed, got)
+		}
+		updated, _ = m.Update(testKey(tea.KeyEsc))
+		if got := updated.(model).composerValue(); got != tc.afterEsc {
+			t.Errorf("%q: composer after Esc = %q, want %q", tc.typed, got, tc.afterEsc)
+		}
+	}
+}
+
+func TestWordInFoldedPasteOpensNoFilePicker(t *testing.T) {
+	root := t.TempDir()
+	mustWriteFile(t, root, "src/main.ts")
+
+	for _, tc := range []struct{ name, paste, typed string }{
+		{"three lines", "error in line 1\nerror in line 2\nplease look at @main", ""},
+		{"one long line", strings.Repeat("error in line 1, ", 20) + "please look at @main", ""},
+		{"word typed on", strings.Repeat("error in line 1, ", 20) + "please look at @ma", "in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newModel(context.Background(), Options{Cwd: root})
+			updated, _ := m.Update(testPaste(tc.paste))
+			m = updated.(model)
+			if len(m.composerPastePreviews) != 1 {
+				t.Fatalf("setup: the paste should be folded, got %d previews", len(m.composerPastePreviews))
+			}
+			m = typeRunes(t, m, tc.typed)
+			text := tc.paste + tc.typed
+
+			// The first Esc during a run keeps the draft when no picker is open.
+			running := m
+			running.pending = true
+			updated, _ = running.Update(testKey(tea.KeyEsc))
+			if got := updated.(model).composerValue(); got != text {
+				t.Errorf("composer after Esc = %q, want %q", got, text)
+			}
+
+			// The returned command is not run, so nothing leaves the test.
+			updated, _ = m.Update(testKey(tea.KeyEnter))
+			m = updated.(model)
+			if got := m.composerValue(); got != "" {
+				t.Fatalf("Enter should send the paste, composer holds %q", got)
+			}
+			if got := m.inputHistory; len(got) != 1 || got[0] != text {
+				t.Fatalf("sent input = %q, want %q", got, text)
+			}
+		})
 	}
 }
 
@@ -808,7 +946,7 @@ func TestFileSuggestionsUseWorkspaceIndexSkipRules(t *testing.T) {
 // bounded in directory-heavy trees.
 func TestFileSuggestionsBoundCountsDirectories(t *testing.T) {
 	root := t.TempDir()
-	// Many empty directories sort before "zzz" lexically, so WalkDir visits them
+	// Many empty directories sort before "zzz" lexically, so the walk visits them
 	// first and exhausts the budget before reaching the matching file.
 	for i := 0; i < 50; i++ {
 		if err := os.MkdirAll(filepath.Join(root, "dir"+string(rune('a'+i%26))+string(rune('0'+i/26))), 0o755); err != nil {
@@ -831,6 +969,122 @@ func TestFileSuggestionsBoundCountsDirectories(t *testing.T) {
 	if got := suggestionTokens(fileSuggestionsBounded(root, "needle", maxFileWalk)); !contains(got, "@zzz/needle.go") {
 		t.Fatalf("with an ample budget the match should be found, got %v", got)
 	}
+}
+
+// At the limit the deepest files are missing, and those of build and cache
+// folders before any other, whatever their place in the alphabet is.
+func TestFileSuggestionsFindFilesBesideABigFolder(t *testing.T) {
+	tests := []struct {
+		name, big string
+		files     []string
+	}{
+		{"environment that sorts first", ".venv/lib", []string{"manage.py", "shop/views/list.py"}},
+		{"folder that sorts first", "assets/icons", []string{"package.json", "src/app.ts"}},
+		{"build folder below a package", "crates/core/target", []string{"crates/core/tests/it/main.rs", "readme.md"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for i := range 20 {
+				mustWriteFile(t, root, tc.big+"/item"+strconv.Itoa(i)+".txt")
+			}
+			for _, file := range tc.files {
+				mustWriteFile(t, root, file)
+			}
+			for _, file := range tc.files {
+				if got := suggestionTokens(fileSuggestionsBounded(root, file, 15)); !contains(got, "@"+file) {
+					t.Errorf("@%s offers %v", file, got)
+				}
+			}
+			if got := suggestionTokens(fileSuggestionsBounded(root, "item19", 15)); len(got) != 0 {
+				t.Errorf("the rest of the big folder should be beyond the limit, got %v", got)
+			}
+			if got := suggestionTokens(fileSuggestions(root, "item19")); !contains(got, "@"+tc.big+"/item19.txt") {
+				t.Errorf("below the limit the big folder must stay findable, got %v", got)
+			}
+		})
+	}
+}
+
+func TestFileSuggestionsOrderOfASmallProject(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{".venv/lib/dep.py", "app/main.py", "app/target/out.txt", "docs/guide.md", "readme.md"} {
+		mustWriteFile(t, root, file)
+	}
+	want := []string{
+		"@readme.md", "@.venv/", "@app/", "@docs/",
+		"@app/main.py", "@docs/guide.md", "@.venv/lib/", "@app/target/",
+		"@.venv/lib/dep.py", "@app/target/out.txt",
+	}
+	if got := suggestionTokens(fileSuggestions(root, "")); !slices.Equal(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+}
+
+func TestFileSuggestionsDoNotFollowLinksToFolders(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	mustWriteFile(t, root, "main.go")
+	mustWriteFile(t, outside, "elsewhere.go")
+	link := filepath.Join(root, "link")
+	if runtime.GOOS == "windows" {
+		// A junction needs no privilege, unlike a symlink.
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, outside).CombinedOutput(); err != nil {
+			t.Skipf("cannot create a junction: %v %s", err, out)
+		}
+	} else if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("cannot create a symlink: %v", err)
+	}
+	if got, want := suggestionTokens(fileSuggestions(root, "")), []string{"@link", "@main.go"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// A project that was itself opened through a link is listed.
+	if got, want := suggestionTokens(fileSuggestions(link, "")), []string{"@elsewhere.go"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestFilePaletteSaysWhenTheListIsIncomplete(t *testing.T) {
+	const notice = "no matching files, the list stops after 4000 entries"
+	root := t.TempDir()
+	mustWriteFile(t, root, "manage.py")
+	open := func(input string) model {
+		m := newModel(context.Background(), Options{Cwd: root})
+		m.width, m.height = 96, 30
+		return typeRunes(t, m, input)
+	}
+	if plain := plainRender(t, open("@missing").View()); !strings.Contains(plain, "no matching files") || strings.Contains(plain, notice) {
+		t.Fatalf("the list of a small project is complete, got %q", plain)
+	}
+
+	root = t.TempDir()
+	mustWriteFile(t, root, "manage.py")
+	for i := range maxFileWalk {
+		if err := os.MkdirAll(filepath.Join(root, ".venv", strconv.Itoa(i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := suggestionNames(open("read @manage.py")); !slices.Equal(got, []string{"@manage.py"}) {
+		t.Errorf("@manage.py offers %v", got)
+	}
+	m := open("@missing")
+	if plain := plainRender(t, m.View()); !strings.Contains(plain, notice) {
+		t.Errorf("want %q in %q", notice, plain)
+	}
+	for _, width := range []int{57, 40, 24} {
+		// Without the frame, a notice on several rows reads as one line.
+		words := strings.Fields(strings.ReplaceAll(plainRender(t, m.suggestionOverlay(width)), "│", " "))
+		if text := strings.Join(words, " "); !strings.Contains(text, notice) {
+			t.Errorf("at width %d: want %q in %q", width, notice, text)
+		}
+	}
+}
+
+func fileSuggestions(cwd, partial string) []commandSuggestion {
+	return fileSuggestionsBounded(cwd, partial, maxFileWalk)
+}
+
+func fileSuggestionsBounded(cwd, partial string, maxVisited int) []commandSuggestion {
+	return rankedFileSuggestions(cachedFileSuggestionsIndex(cwd, maxVisited), partial, maxFileSuggestions)
 }
 
 func suggestionTokens(s []commandSuggestion) []string {

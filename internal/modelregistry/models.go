@@ -59,8 +59,22 @@ const (
 )
 
 type ContextLimits struct {
+	// ContextWindow is the total window, prompt and output together.
 	ContextWindow   int
 	MaxOutputTokens int
+	// MaxInputTokens is the longest prompt the provider accepts, for models that
+	// take less than their window. Zero means no separate limit is known.
+	MaxInputTokens int
+}
+
+// PromptLimit returns how long a prompt may get. Everything that budgets the
+// prompt has to use it instead of ContextWindow: a provider refuses a prompt
+// above the input limit even though the window has room left.
+func (limits ContextLimits) PromptLimit() int {
+	if limits.MaxInputTokens > 0 && limits.MaxInputTokens < limits.ContextWindow {
+		return limits.MaxInputTokens
+	}
+	return limits.ContextWindow
 }
 
 type ModelCost struct {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sessions"
@@ -100,6 +101,47 @@ func TestSearchSessionsMatchesMapKeys(t *testing.T) {
 	}
 	if result.TotalHits != 1 || result.Hits[0].Event.Type != sessions.EventError {
 		t.Fatalf("expected map key search hit, got %#v", result)
+	}
+}
+
+func TestFindMatchDoesNotCopyATextWithoutTheTerms(t *testing.T) {
+	text := strings.Repeat("the build of the parser ", 100)
+	allocs := testing.AllocsPerRun(10, func() {
+		if _, ok := findMatch(text, "build missing", []string{"build", "missing"}); ok {
+			t.Error("matched a text that has only one of the terms")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("a text that cannot match took %v allocations", allocs)
+	}
+}
+
+func TestFindMatchFindsSpecialLetters(t *testing.T) {
+	for _, test := range []struct{ text, query, want string }{
+		{"the \u212Aey here", "KEY", "\u212Aey"},
+		{"in İstanbul today", "istanbul", "İstanbul"},
+		{"ΟΔΟΣ 5", "οδοσ", "ΟΔΟΣ"},
+		{"a \xff byte", "\uFFFD BYTE", "\xff byte"},
+		{"ÄPFEL und Öl", "öl äpfel", "ÄPFEL und Öl"},
+		{"Straße", "strasse", ""},
+	} {
+		query := NormalizeQuery(test.query)
+		match, ok := findMatch(test.text, query, splitTerms(query))
+		if got := test.text[match.Start:match.End]; ok != (test.want != "") || got != test.want {
+			t.Errorf("findMatch(%q, %q) = %q, %v, want %q", test.text, test.query, got, ok, test.want)
+		}
+	}
+
+	// findMatch relies on both ways to lower a text giving the same string.
+	var letters strings.Builder
+	for _, cased := range unicode.CaseRanges {
+		for letter := cased.Lo; letter <= cased.Hi; letter++ {
+			letters.WriteRune(rune(letter))
+		}
+	}
+	text := letters.String() + "\xff\xc3"
+	if lowered, _ := lowerWithOffsets(text); lowered != strings.ToLower(text) {
+		t.Error("lowerWithOffsets and strings.ToLower differ")
 	}
 }
 

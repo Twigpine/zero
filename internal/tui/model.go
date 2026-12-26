@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -101,14 +102,30 @@ type model struct {
 	// other language servers) stay warm — a fresh manager per run would cold-start
 	// the server on the first edit of every turn. Nil when cwd is unknown; runs then
 	// fall back to a per-run manager. Torn down in quit().
-	lspManager           *lsp.Manager
-	sessionStore         *sessions.Store
-	peerService          *peermsg.Service
-	peerInbox            []peermsg.InboundMessage
-	peerApprovalQueue    []peermsg.InboundMessage
-	peerPendingApproval  *peermsg.InboundMessage
-	sandboxStore         *sandbox.GrantStore
-	mcpConfig            config.MCPConfig
+	lspManager          *lsp.Manager
+	sessionStore        *sessions.Store
+	peerService         *peermsg.Service
+	peerInbox           []peermsg.InboundMessage
+	peerApprovalQueue   []peermsg.InboundMessage
+	peerPendingApproval *peermsg.InboundMessage
+	sandboxStore        *sandbox.GrantStore
+	mcpConfig           config.MCPConfig
+	mcpSkipped          []internalmcp.SkippedServer
+	// mcpSkippedCredentials fingerprints the credential material that existed
+	// when mcpSkipped was captured, so a later render cannot re-derive a weaker
+	// redaction for the same retained error. See staleMCPObservation.
+	mcpSkippedCredentials string
+	// mcpLateSkipped pulls failures that were recorded after this model was
+	// built, and mcpStartupConfig is the configuration they were observed
+	// against, so the same invalidation the startup snapshot gets can be applied
+	// to them. mcpLateSkippedCount is what the cached view state was built from,
+	// so a new arrival invalidates the cache without a config change.
+	mcpLateSkipped func() []internalmcp.SkippedServer
+	// mcpStartupCompleted closes when the background registration finishes, so an
+	// already-open manager can be told to rebuild rather than waiting for input.
+	mcpStartupCompleted  <-chan struct{}
+	mcpStartupConfig     config.MCPConfig
+	mcpLateSkippedCount  int
 	mcpPermissionStore   *internalmcp.PermissionStore
 	mcpTokenStore        *internalmcp.TokenStore
 	mcpCommand           func(context.Context, []string) MCPCommandResult
@@ -142,8 +159,7 @@ type model struct {
 	prState                     PrState
 	prWatcherStop               func()
 	runtimeMessageSink          func(tea.Msg)
-	prepareRunCompletionWarning func()
-	runCompletionWarning        func() string
+	prepareRunCompletionWarning func(context.Context) func() string
 	agentOptions                agent.Options
 	notifier                    *notify.Notifier
 	permissionMode              agent.PermissionMode
@@ -361,7 +377,10 @@ type model struct {
 	// contaminate the new session's log with the old run's events. The
 	// agentResponseMsg handler persists each such run's session events (only) so
 	// the checkpoints stay referenced, then removes the id.
-	flushRunIDs     map[int]string
+	flushRunIDs map[int]string
+	// finishedAnswer is the answer of the active run once it has one and is only
+	// being checked for files it left behind (see agentAnswerMsg).
+	finishedAnswer  []transcriptRow
 	liveUsageCounts map[int]int
 	// swarmSessionMap maps a swarm task id to its member's durable child session
 	// id (carried up by swarm_collect's Meta), so the AGENTS sidebar rows can drill
@@ -506,6 +525,9 @@ type model struct {
 	// rather than "/command" matches, so completion inserts a path token instead
 	// of replacing the whole input.
 	suggestionsAreFiles bool
+	// fileListTruncated is true when the "@file" list does not cover the whole
+	// project, so a search without a match can say so.
+	fileListTruncated bool
 	// suggestionsAreSpecialists is true when the overlay is showing leading
 	// "@specialist" matches; completion inserts "@name " and the submit path
 	// expands the mention into a Task-delegation directive (launchPrompt).
@@ -714,6 +736,8 @@ type agentResponseMsg struct {
 	// ttft is time-to-first-token for the turn (0 when nothing streamed — a
 	// tool-only or errored turn). Set only on the success path.
 	ttft time.Duration
+	// completionWarning is the notice about files the run left behind, or "".
+	completionWarning string
 }
 
 // usageModelIDAt is the model in force when usageEvents[index] fired. The
@@ -767,6 +791,14 @@ func isPeerDelivery(msg tea.Msg) bool {
 type agentRowMsg struct {
 	runID int
 	row   transcriptRow
+}
+
+// agentAnswerMsg carries the final answer of a run, and the notices below it, that
+// is only being checked for files it left behind. The run ends with its
+// agentResponseMsg as always; this one is for a cancel in between.
+type agentAnswerMsg struct {
+	runID int
+	rows  []transcriptRow
 }
 
 // planUpdateMsg carries a snapshot of plan items from the update_plan tool
@@ -861,6 +893,11 @@ type mcpCommandResultMsg struct {
 type doctorCommandResultMsg struct {
 	id   int
 	text string
+}
+
+type searchCommandResultMsg struct {
+	rowID string
+	text  string
 }
 
 type sandboxSetupCommandResultMsg struct {
@@ -1101,6 +1138,11 @@ func newModel(ctx context.Context, options Options) model {
 		peerService:                 options.PeerService,
 		sandboxStore:                sandboxStore,
 		mcpConfig:                   options.MCPConfig,
+		mcpSkipped:                  options.MCPSkipped,
+		mcpLateSkipped:              options.MCPLateSkipped,
+		mcpStartupCompleted:         options.MCPStartupCompleted,
+		mcpStartupConfig:            options.MCPConfig,
+		mcpSkippedCredentials:       mcpCredentialFingerprint(options.MCPTokenStore.CredentialMaterial()),
 		mcpPermissionStore:          options.MCPPermissionStore,
 		mcpTokenStore:               options.MCPTokenStore,
 		mcpCommand:                  options.MCPCommand,
@@ -1131,7 +1173,6 @@ func newModel(ctx context.Context, options Options) model {
 		input:                       input,
 		spinner:                     runSpinner,
 		prepareRunCompletionWarning: options.PrepareRunCompletionWarning,
-		runCompletionWarning:        options.RunCompletionWarning,
 		now:                         time.Now,
 		notifier:                    notifier,
 		altScreen:                   options.AltScreen,
@@ -1276,6 +1317,9 @@ func (m model) armComposerBlink() (model, tea.Cmd) {
 
 func (m model) Init() tea.Cmd {
 	cmds := []tea.Cmd{textinput.Blink, composerBlinkCmd(m.composerBlinkSeq)}
+	if m.mcpStartupCompleted != nil {
+		cmds = append(cmds, waitForMCPStartupCompletion(m.mcpStartupCompleted))
+	}
 	if m.petAnimation != nil && !m.reducedMotion {
 		cmds = append(cmds, petTickCmd(m.petTickSeq, m.petFrameDelay()))
 	}
@@ -1648,6 +1692,13 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, dragEdgeScrollTickCmd(m.edgeScrollSeq)
 	case providerWizardOAuthMsg:
 		return m.applyProviderWizardOAuth(msg)
+	case mcpStartupCompletedMsg:
+		// The background registration is done, so the observations it produced are
+		// available now. Rebuilding HERE is what makes an already-open manager show
+		// them: nothing else schedules a render once Bubble Tea is idle, so a getter
+		// that reports late failures is not on its own enough.
+		m.refreshMCPViewState()
+		return m, nil
 	case aimlapiOnboardMsg:
 		return m.applyAimlapiOnboard(msg)
 	case aimlapiExistingBalanceMsg:
@@ -1956,9 +2007,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dictation.active() && !wasConfirmingCancel {
 				return m.cancelDictation()
 			}
-			// Subchat view exits on Esc (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			// Subchat view exits on Esc (returns to main chat), a detailed view over it first.
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -1981,8 +2032,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.transcriptDetailed {
-				m.transcriptDetailed = false
-				return m, nil
+				return m.toggleDetailedTranscript(), nil
 			}
 			// Esc on an ask-user prompt: from the "type my own" free-text it steps
 			// back to the selector for that question; otherwise it cancels the
@@ -2110,8 +2160,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Enter on file suggestions inserts the @file token for continued
 			// composing. Command suggestions execute only when the selected command
 			// is self-contained; commands that require a value are inserted so the
-			// user can finish the argument first.
-			if m.suggestionsActive() {
+			// user can finish the argument first. A file picker without rows has
+			// nothing to insert, so Enter sends the message.
+			if m.suggestionsActive() && (!m.suggestionsAreFiles || len(m.suggestions) > 0) {
 				return m.chooseSuggestion()
 			}
 			// Timing-based paste protection: under Termux, context-menu paste
@@ -2358,8 +2409,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case keyIs(msg, tea.KeyUp):
 			// ArrowUp exits subchat view (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -2921,6 +2972,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.runCancel = nil
 		m.activeRunID = 0
+		m.finishedAnswer = nil
 		m.terminalAutoAttach = nil
 		m.plan.frozenAt = m.now() // freeze the plan clock while idle (no run in flight)
 		// A fully successful turn means the task is done. Weaker models often
@@ -2984,10 +3036,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				turnElapsed: msg.turnElapsed,
 			})
 		}
-		if m.runCompletionWarning != nil {
-			if notice := strings.TrimSpace(m.runCompletionWarning()); notice != "" {
-				m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
-			}
+		if notice := strings.TrimSpace(msg.completionWarning); notice != "" {
+			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: notice})
 		}
 		m.streamingText = nil
 		m.streamingReasoning = nil
@@ -3163,13 +3213,14 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// entry's childSessionID to the real session ID so subchat.enter can
 		// find the child session's events in the store.
 		m.specialists.complete(msg.toolCallID, msg.status, 0, msg.errorMsg, m.now())
+		// Read the entry first: a resumed specialist has the session ID of its
+		// earlier run, which has an entry of its own.
+		info, ok := m.specialists.getBySessionID(msg.toolCallID)
 		if msg.childSessionID != "" && msg.childSessionID != msg.toolCallID {
 			m.specialists.reconcileSessionID(msg.toolCallID, msg.childSessionID)
+			info.childSessionID = msg.childSessionID
 		}
-		if info, ok := m.specialists.getBySessionID(msg.childSessionID); ok {
-			if info.childSessionID == "" {
-				info.childSessionID = msg.toolCallID
-			}
+		if ok {
 			cardRow := transcriptRow{
 				kind:           rowSpecialist,
 				runID:          msg.runID,
@@ -3194,6 +3245,11 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
+		return m, nil
+	case agentAnswerMsg:
+		if msg.runID == m.activeRunID {
+			m.finishedAnswer = msg.rows
+		}
 		return m, nil
 	case agentRowMsg:
 		if msg.runID != m.activeRunID {
@@ -3326,6 +3382,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.setDoctorStatusRow(msg.text)
 		}
 		return m, nil
+	case searchCommandResultMsg:
+		return m.showSearchResult(msg), nil
 	case sandboxSetupCommandResultMsg:
 		if msg.id == 0 || msg.id == m.sandboxSetupSeq {
 			m.sandboxSetupInFlight = false
@@ -4030,9 +4088,11 @@ func (m model) chatViewportHeight() int {
 
 // resetChatScrollToBottom snaps the viewport to the tail for a real submission
 // and, if a full-file reload is pending, records the same intent so completion
-// cannot restore the reader's pre-submission position.
+// cannot restore the reader's pre-submission position. The answer goes to the
+// main chat, so its saved place behind an open child session is reset as well.
 func (m model) resetChatScrollToBottom() model {
 	m.chatScrollOffset = 0
+	m.subchat.parentPlace = scrollPlace{}
 	if m.fileView.loading {
 		m.fileView.preservedScrollOffset = 0
 	}
@@ -4048,22 +4108,23 @@ func (m model) chatScrollMetrics() (int, int) {
 }
 
 func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
+	_, viewport, ok := m.chatTranscriptLayout()
+	return viewport, ok
+}
+
+// chatTranscriptLayout measures the rows of the view on screen.
+func (m model) chatTranscriptLayout() (transcriptBodyLayout, transcriptViewport, bool) {
 	if !m.altScreen || m.height <= 0 {
-		return transcriptViewport{}, false
+		return transcriptBodyLayout{}, transcriptViewport{}, false
 	}
-	width := m.chatColumnWidth()
+	header, items, width := m.transcriptHitTestSource()
+	footer := m.footerView(width)
 	if m.transcriptDetailed {
-		items := m.transcriptBodyItems(width, "", true)
-		body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-		header := detailedTranscriptHeader(width) + "\n" + zeroTheme.line.Render(strings.Repeat("-", width))
-		footer := m.detailedTranscriptFooter(width)
-		frame := m.scrollableTranscriptFrame(header, footer)
-		return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+		footer = m.detailedTranscriptFooter(width)
 	}
-	items := m.transcriptBodyItems(width, "", false)
 	body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-	frame := m.scrollableTranscriptFrame(m.pinnedTitleBar(width), m.footerView(width))
-	return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+	frame := m.scrollableTranscriptFrame(header, footer)
+	return body, transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
 }
 
 // syncChatScroll pins the viewport to what the user is reading. The scroll offset
@@ -5328,8 +5389,7 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 	case commandDoctor:
 		return m.startDoctorCommand(command.text)
 	case commandSearch:
-		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.searchText(command.text)})
-		return m, nil
+		return m.startSearchCommand(command.text)
 	case commandResume:
 		if m.pending {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{
@@ -5778,9 +5838,6 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 // turnStartedAt previously dropped the elapsed timer on spec-mode runs.
 func (m model) beginRun(cancel context.CancelFunc) model {
 	m = m.cancelIdleRecap()
-	if m.prepareRunCompletionWarning != nil {
-		m.prepareRunCompletionWarning()
-	}
 	m.runID++
 	m.activeRunID = m.runID
 	m.terminalAutoAttach = nil
@@ -5915,7 +5972,13 @@ func (m *model) cancelRun() {
 		if row, ok := reasoningTranscriptRow("", m.activeRunID, m.streamingReasoningString()); ok {
 			m.transcript = appendTranscriptRow(m.transcript, row)
 		}
-		if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
+		// A run that already has its answer shows that instead: it holds all of the
+		// streamed text, and also exists when nothing was streamed.
+		if len(m.finishedAnswer) > 0 {
+			for _, row := range m.finishedAnswer {
+				m.transcript = appendTranscriptRow(m.transcript, row)
+			}
+		} else if text := strings.TrimRight(m.streamingTextString(), "\n"); strings.TrimSpace(text) != "" {
 			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowAssistant, text: text})
 		}
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: "Run cancelled."})
@@ -5942,6 +6005,7 @@ func (m *model) cancelRun() {
 	m.pending = false
 	m.runCancel = nil
 	m.activeRunID = 0
+	m.finishedAnswer = nil
 	m.terminalAutoAttach = nil
 	m.cancelConfirmActive = false // whatever path got here, there's nothing left to confirm cancelling
 	m.plan.frozenAt = m.now()     // freeze the plan clock while idle (no run in flight)
@@ -5990,10 +6054,45 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 	}
 	catalog := m.modelCatalog
 
-	return func() tea.Msg {
+	return func() (msg tea.Msg) {
 		started := m.now()
 		if m.turnTimer != nil {
 			m.turnTimer.start(started)
+		}
+		// awaitStartingState has to be called before the run does anything that can
+		// change files, so that nothing it changes ends up in its own starting state.
+		awaitStartingState := func() {}
+		if m.prepareRunCompletionWarning != nil {
+			// This can take a while in a large repository, so the model request goes
+			// out meanwhile. The state stays with this run: a cancelled run that is
+			// still winding down cannot replace the one the next run compares against.
+			var completionWarning func() string
+			recorded := make(chan struct{})
+			go func() {
+				defer close(recorded)
+				completionWarning = m.prepareRunCompletionWarning(runCtx)
+			}()
+			awaitStartingState = func() { <-recorded }
+			defer func() {
+				response, ok := msg.(agentResponseMsg)
+				if !ok || runCtx.Err() != nil {
+					return
+				}
+				m.sendFinishedAnswer(runID, response.rows)
+				awaitStartingState()
+				if runCtx.Err() == nil {
+					response.completionWarning = completionWarning()
+				}
+				// The turn stays open during the check, so the time it settles on
+				// has to include it.
+				response.turnElapsed = m.activeTurnElapsed(started)
+				for index := range response.rows {
+					if response.rows[index].final {
+						response.rows[index].turnElapsed = response.turnElapsed
+					}
+				}
+				msg = response
+			}()
 		}
 		// firstTokenElapsed is stamped from the pause-aware turn timer when the
 		// first reasoning or text token streams, so TTFT and total elapsed use
@@ -6020,6 +6119,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 			m.awaitToolReadiness(runCtx)
 		}
 		options := m.agentOptions
+		if options.Hooks.HasHooks() {
+			awaitStartingState()
+		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
 			sessions.IsResumableKind(m.activeSession.SessionKind)
@@ -6314,6 +6416,9 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 
 		onToolCall := options.OnToolCall
 		options.OnToolCall = func(call agent.ToolCall) {
+			if options.Registry.Capabilities(call.Name).Effect != tools.EffectReadOnly {
+				awaitStartingState()
+			}
 			flushReasoning(m.now())
 			toolCalls++
 			callSeq[call.ID]++
@@ -6605,6 +6710,20 @@ func tuiPermissionEventType(event agent.PermissionEvent) sessions.EventType {
 		return sessions.EventPermissionDecision
 	}
 	return sessions.EventPermission
+}
+
+// sendFinishedAnswer tells the screen about the final answer in rows, if there is
+// one, before the run is over. The rows are copied: the run still changes its own.
+func (m model) sendFinishedAnswer(runID int, rows []transcriptRow) {
+	if m.runtimeMessageSink == nil {
+		return
+	}
+	for index, row := range rows {
+		if row.final {
+			m.runtimeMessageSink(agentAnswerMsg{runID: runID, rows: slices.Clone(rows[index:])})
+			return
+		}
+	}
 }
 
 func (m model) sendAgentRow(runID int, row transcriptRow) {

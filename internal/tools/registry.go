@@ -64,6 +64,10 @@ type RunOptions struct {
 	// it introduced in the same turn instead of waiting for a later verification
 	// pass. nil disables inline diagnostics.
 	Diagnostics func(ctx context.Context, absPath string) string
+	// FileDiffs asks the file tools for Result.FileDiffs, the full text of a
+	// changed file before and after. Only callers that pass it on should set it:
+	// blanking the secrets in both texts takes about 8 ms for a 12 KB file.
+	FileDiffs bool
 }
 
 type sandboxAwareTool interface {

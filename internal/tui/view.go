@@ -499,7 +499,7 @@ func (m model) usageCostSegment() string {
 // (green <75% → amber ≥75% → red ≥90%). ok is false until a usage event lands or
 // when the model's window is unknown. Shared by the status-line gauge and the
 // sidebar context chip so they grade identically. This is the "you're at X% of
-// context" reading the compaction trigger already reasons about at ~80%.
+// context" reading the compaction trigger already reasons about at 70%.
 func (m model) contextFillPercent() (pct, used, window int, style lipgloss.Style, ok bool) {
 	if m.usageTracker == nil {
 		return 0, 0, 0, lipgloss.Style{}, false
@@ -647,6 +647,7 @@ func (m model) suggestionOverlay(width int) string {
 	title := "Commands"
 	query := commandSuggestionQuery(m.input.Value())
 	footer := "↑/↓ move   Enter run   Esc close"
+	noMatch := "no matching commands"
 	if m.selectedCommandSuggestionRequiresInput() {
 		footer = "↑/↓ move   Enter insert   Esc close"
 	}
@@ -654,8 +655,15 @@ func (m model) suggestionOverlay(width int) string {
 		title = "Files"
 		query = fileSuggestionQuery(m.input.Value())
 		footer = "↑/↓ move   Enter insert   Esc close"
+		if len(m.suggestions) == 0 {
+			footer = "Enter send   Esc close"
+		}
+		noMatch = "no matching files"
+		if m.fileListTruncated {
+			noMatch = fmt.Sprintf("no matching files, the list stops after %d entries", maxFileWalk)
+		}
 	}
-	return centerRenderedBlock(renderSuggestionPalette(selectableItems(m.suggestions, m.suggestionsAreFiles), m.suggestionIdx, width, title, query, footer), width)
+	return centerRenderedBlock(renderSuggestionPalette(selectableItems(m.suggestions, m.suggestionsAreFiles), m.suggestionIdx, width, title, query, noMatch, footer), width)
 }
 
 func commandSuggestionQuery(value string) string {
@@ -676,7 +684,7 @@ func fileSuggestionQuery(value string) string {
 	return ""
 }
 
-func renderSuggestionPalette(items []selectableListItem, selected, width int, title, query, footer string) string {
+func renderSuggestionPalette(items []selectableListItem, selected, width int, title, query, noMatch, footer string) string {
 	if width <= 0 {
 		width = defaultStartupWidth
 	}
@@ -730,11 +738,9 @@ func renderSuggestionPalette(items []selectableListItem, selected, width int, ti
 		lines = append(lines, fillPaletteLine(line, innerWidth, surface))
 	}
 	if len(visible) == 0 {
-		message := "no matching commands"
-		if strings.EqualFold(strings.TrimSpace(title), "Files") {
-			message = "no matching files"
+		for _, line := range wrapPlainText(noMatch, innerWidth-searchInset) {
+			lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(line), innerWidth, transparentSurface))
 		}
-		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(message), innerWidth, transparentSurface))
 	}
 
 	if footer = strings.TrimSpace(footer); footer != "" {

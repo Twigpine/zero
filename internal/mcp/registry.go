@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,12 @@ import (
 // so total startup cost is the slowest reachable server, not the sum.
 const defaultConnectTimeout = 8 * time.Second
 
+// defaultToolTimeout bounds one MCP tool call when the server's config sets no
+// limit of its own. Without a bound, a server that accepts a call and never
+// answers holds the run until the user interrupts it, and a headless run
+// forever.
+const defaultToolTimeout = 5 * time.Minute
+
 type RegisterOptions struct {
 	PermissionStore *PermissionStore
 	Autonomy        PermissionAutonomy
@@ -32,6 +40,18 @@ type RegisterOptions struct {
 	ConnectTimeout time.Duration
 	Execution      *execution.Runner
 	WorkspaceRoot  string
+	// SecretValues reports the credential material that exists right now, which
+	// is the token store's CredentialMaterial, and is sampled BEFORE the connect
+	// phase so every skipped entry can record the context that made its error
+	// safe to display. See SkippedServer.Credentials.
+	// Optional: nil records no context and claims nothing.
+	SecretValues func() []string
+	// SkipDefault reports whether a built-in server may be left unconnected
+	// because the run can neither show nor call its tools. It gets a tool as the
+	// server would register it and the prefix that all its tool names share. It
+	// is only asked about a server the user did not configure, and only while no
+	// approval for any server is stored.
+	SkipDefault func(example tools.Tool, namePrefix string) bool
 }
 
 // SkippedServer records an MCP server that was not registered because it could
@@ -45,6 +65,23 @@ type SkippedServer struct {
 	// server is an out-of-the-box default the user never configured, so a
 	// caller can skip warning loudly about it.
 	UnconfiguredDefault bool
+	// Credentials fingerprints the credential material that existed when Err was
+	// produced.
+	//
+	// THE CONTEXT THAT MAKES AN ERROR SAFE HAS TO BE RECORDED WHERE THE ERROR IS.
+	// Err is the RAW failure and is redacted at display time against whatever the
+	// token store holds then, so a consumer needs to know whether that set is
+	// still the one that was hiding the credential. Sampling it at the consumer
+	// instead is too late: startup registers here and the interactive surface is
+	// built seconds later, after plugin activation and the rest of startup, and a
+	// refresh, a logout, or another process can rotate the store in between. The
+	// consumer would then compare the current set against itself, find no change,
+	// and print an error containing a bearer that no longer exists anywhere in the
+	// candidate set.
+	//
+	// Empty means no context was recorded, which is a claim of nothing rather than
+	// a claim that nothing changed.
+	Credentials string
 }
 
 type Runtime struct {
@@ -77,6 +114,12 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 	servers, err := NormalizeConfig(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if options.SkipDefault != nil {
+		servers = slices.DeleteFunc(servers, func(server Server) bool {
+			return server.UnconfiguredDefault && !mayHoldApprovals(options.PermissionStore) &&
+				options.SkipDefault(newRegistryTool(server, RemoteTool{Name: "example"}, nil, options), registryToolNamePrefix(server.Name))
+		})
 	}
 	runtime := &Runtime{}
 	if len(servers) == 0 {
@@ -111,6 +154,17 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 		cancel context.CancelFunc
 		err    error
 	}
+	// Sampled BEFORE connecting, not after. A 401 during connect triggers a
+	// refresh that rotates the stored bearer, and the error text captured on that
+	// same attempt can contain the OLD one. A sample taken afterwards would record
+	// the new set, match at display time, and let the old bearer through with
+	// nothing left in the candidate set to hide it. Sampling first means such a
+	// rotation reads as a change and the reason is withheld, which is the safe
+	// direction to be wrong in.
+	credentials := ""
+	if options.SecretValues != nil {
+		credentials = CredentialFingerprint(options.SecretValues())
+	}
 	results := make([]connectResult, len(servers))
 	var wg sync.WaitGroup
 	for index := range servers {
@@ -120,8 +174,10 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 			server := servers[index]
 			serverCtx, cancel := context.WithCancel(ctx)
 			done := make(chan connectResult, 1)
+			// Only for this connect: a later connection keeps a line of its own.
+			stray := &strayLine{}
 			go func() {
-				client, remote, err := connectAndList(serverCtx, factory, server)
+				client, remote, err := connectAndList(serverCtx, factory, server, stray)
 				done <- connectResult{client: client, remote: remote, err: err}
 			}()
 			select {
@@ -130,6 +186,9 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 					cancel() // failed: nothing to keep
 				} else {
 					res.cancel = cancel // keep the context alive; released at Close
+					res.client = newReconnectingClient(serverCtx, res.client, func(ctx context.Context) (ToolClient, error) {
+						return factory(ctx, server)
+					})
 				}
 				results[index] = res
 			case <-time.After(timeout):
@@ -141,7 +200,7 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 						_ = res.client.Close()
 					}
 				}()
-				results[index] = connectResult{err: fmt.Errorf("connect timed out after %s", timeout)}
+				results[index] = connectResult{err: stray.explain(fmt.Errorf("connect timed out after %s", timeout))}
 			}
 		}(index)
 	}
@@ -158,7 +217,7 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 	for index, server := range servers {
 		res := results[index]
 		if res.err != nil {
-			runtime.skipped = append(runtime.skipped, SkippedServer{Name: server.Name, Err: res.err, UnconfiguredDefault: server.UnconfiguredDefault})
+			runtime.skipped = append(runtime.skipped, SkippedServer{Name: server.Name, Err: res.err, UnconfiguredDefault: server.UnconfiguredDefault, Credentials: credentials})
 			continue
 		}
 		serverTools, validateErr := buildServerTools(registry, server, res.remote, res.client, options, stagedNames)
@@ -167,7 +226,7 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 				res.cancel()
 			}
 			_ = res.client.Close()
-			runtime.skipped = append(runtime.skipped, SkippedServer{Name: server.Name, Err: validateErr, UnconfiguredDefault: server.UnconfiguredDefault})
+			runtime.skipped = append(runtime.skipped, SkippedServer{Name: server.Name, Err: validateErr, UnconfiguredDefault: server.UnconfiguredDefault, Credentials: credentials})
 			continue
 		}
 		runtime.clients = append(runtime.clients, res.client)
@@ -190,15 +249,15 @@ func RegisterTools(ctx context.Context, registry *tools.Registry, cfg config.MCP
 // connectAndList connects to one server and lists its tools. It does ONLY I/O
 // (no registry, permission-store, or other shared state), so it is safe to run
 // concurrently for every server. On a list error it closes the client.
-func connectAndList(ctx context.Context, factory func(context.Context, Server) (ToolClient, error), server Server) (ToolClient, []RemoteTool, error) {
-	client, err := factory(ctx, server)
+func connectAndList(ctx context.Context, factory func(context.Context, Server) (ToolClient, error), server Server, stray *strayLine) (ToolClient, []RemoteTool, error) {
+	client, err := factory(context.WithValue(ctx, strayLineContextKey{}, stray), server)
 	if err != nil {
 		return nil, nil, err
 	}
 	remoteTools, err := client.ListTools(ctx)
 	if err != nil {
 		_ = client.Close()
-		return nil, nil, fmt.Errorf("list MCP tools for %s: %w", server.Name, err)
+		return nil, nil, fmt.Errorf("list MCP tools for %s: %w", server.Name, stray.explain(err))
 	}
 	return client, remoteTools, nil
 }
@@ -318,11 +377,22 @@ func (tool registryTool) MCPServerName() string {
 }
 
 func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Result {
-	result, err := tool.client.CallTool(ctx, tool.remote.Name, args)
+	limit := tool.server.ToolTimeout
+	if limit <= 0 {
+		limit = defaultToolTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	result, err := tool.client.CallTool(callCtx, tool.remote.Name, args)
 	if err != nil {
+		reason := err.Error()
+		if ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			reason = fmt.Sprintf("no answer within %s, so Zero stopped waiting. The call may still take effect on the server; check before calling it again. "+
+				"To wait longer, set \"toolTimeoutSeconds\" for this MCP server in config.json.", limit)
+		}
 		return tools.Result{
 			Status: tools.StatusError,
-			Output: "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + err.Error(),
+			Output: "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + reason,
 			Meta:   tool.meta(),
 		}
 	}
@@ -332,10 +402,19 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	}
 	output := TextContent(result.Content)
 	images, disp, limitReason := forwardImages(result.Content)
+	// Structured content is shown only when the server sent nothing else. An empty
+	// text says nothing, so it counts as nothing.
+	redacted := false
+	if output == "" && dispCount(disp, dispText) == len(disp) {
+		output, redacted = structuredText(result.StructuredContent)
+	}
+	if result.note != "" {
+		output = strings.TrimSpace(output + "\n" + result.note)
+	}
 	// Image blocks with valid data ride Result.Images, the same channel capture
 	// tools already use. Everything else non-text is still named rather than
 	// silently dropped, because Zero still has nowhere to put audio, embedded
-	// resources, or a block whose payload could not be decoded (#823).
+	// blobs, or a block whose payload could not be decoded (#823).
 	//
 	// Conversion happens once: the drop note is built from the same pass's
 	// per-item disposition, so a valid image is not decoded again just to
@@ -350,7 +429,7 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	// text-only result is byte-for-byte what it was before, and a successfully
 	// forwarded image is not described as unforwardable.
 	//
-	// Unforwardable blocks (audio, resource, failed decode) say retrying
+	// Unforwardable blocks (audio, blob, failed decode) say retrying
 	// cannot RECOVER the payload: Zero still has nowhere to put them.
 	// Budget-skipped images are different — Zero can forward them, and a
 	// retry with fewer images can recover the payload — so they get their
@@ -386,10 +465,11 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 		output = "(empty MCP tool result)"
 	}
 	return tools.Result{
-		Status: status,
-		Output: output,
-		Images: images,
-		Meta:   tool.meta(),
+		Status:   status,
+		Output:   output,
+		Images:   images,
+		Redacted: redacted,
+		Meta:     tool.meta(),
 	}
 }
 
@@ -402,12 +482,15 @@ func (tool registryTool) meta() map[string]string {
 }
 
 func registryToolName(serverName string, toolName string) string {
-	serverPart := sanitizeToolNamePart(serverName)
 	toolPart := sanitizeToolNamePart(toolName)
 	if toolPart == "" {
 		toolPart = "tool"
 	}
-	return "mcp_" + serverPart + "_" + toolPart
+	return registryToolNamePrefix(serverName) + toolPart
+}
+
+func registryToolNamePrefix(serverName string) string {
+	return "mcp_" + sanitizeToolNamePart(serverName) + "_"
 }
 
 func sanitizeToolNamePart(value string) string {
@@ -432,6 +515,16 @@ func isPersistentlyApproved(store *PermissionStore, server Server, toolName stri
 		RequestedAutonomy: autonomy,
 	})
 	return err == nil && approved
+}
+
+// mayHoldApprovals reports whether the store holds any approval. A store that
+// cannot be read counts as holding one.
+func mayHoldApprovals(store *PermissionStore) bool {
+	if store == nil {
+		return false
+	}
+	grants, err := store.List()
+	return err != nil || len(grants) > 0
 }
 
 // appendServerNote joins a [zero] note to output, choosing "returned" or

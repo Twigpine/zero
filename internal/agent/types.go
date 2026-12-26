@@ -65,6 +65,9 @@ type StopReason string
 
 const (
 	StopReasonSpecReviewRequired StopReason = "spec_review_required"
+	// StopReasonMaxTurns means the run used all its turns. There can still be a
+	// final answer: the model is asked for a closing one without tools.
+	StopReasonMaxTurns StopReason = "max_turns"
 )
 
 const (
@@ -344,6 +347,10 @@ type Options struct {
 	ServiceTier      string
 	Cwd              string
 	SystemPrompt     string
+	// WorkspaceScan is a scan of Cwd the caller started earlier, so that it runs
+	// while something else is slow. nil, or a scan of another directory, makes Run
+	// do its own.
+	WorkspaceScan *WorkspaceScan
 	// TransientSystemPrompt adds trusted runtime guidance for this run only.
 	// Empty preserves the ordinary system prompt byte-for-byte.
 	TransientSystemPrompt string
@@ -393,6 +400,9 @@ type Options struct {
 	// can detect a file changed on disk outside Zero since it was last read. nil
 	// disables the check. Created once per session and threaded into every tool run.
 	FileTracker *tools.FileTracker
+	// FileDiffs fills ToolResult.FileDiffs for the tools that write files. Set it
+	// only where the diffs are passed on, see tools.RunOptions.FileDiffs.
+	FileDiffs bool
 	// Hooks, when set, runs configured beforeTool (blocking) and afterTool
 	// (advisory) commands around each tool call. nil disables hooks entirely; a
 	// dispatcher built from an empty config is also a safe no-op.
@@ -401,7 +411,12 @@ type Options struct {
 	DisabledTools []string
 	OnText        func(string)
 	OnReasoning   func(string)
-	OnToolCall    func(ToolCall)
+	// OnNotice receives a one-line message about the run that is not model
+	// output, such as waiting for the network to come back. When it is nil the
+	// message goes to OnReasoning, so a surface that shows reasoning needs no
+	// extra wiring.
+	OnNotice   func(string)
+	OnToolCall func(ToolCall)
 	// OnToolCallStart / OnToolCallDelta stream a tool call's arguments LIVE as the
 	// model generates them — OnToolCallStart on open (id, tool name), then
 	// OnToolCallDelta for each argument fragment. A surface can render the
@@ -524,7 +539,7 @@ func (result Result) TruncationNotice() string {
 	switch result.FinishReason {
 	case zeroruntime.FinishReasonLength:
 		return "Response was cut off at the output token limit and may be incomplete. " +
-			"Raise the model's max output tokens or ask zero to continue."
+			"Ask zero to continue, or to do the work in smaller parts."
 	case zeroruntime.FinishReasonContentFilter:
 		return "Response was withheld or cut off by the provider's content filter and may be incomplete."
 	case "":

@@ -324,6 +324,13 @@ func (m model) routeBTWParentMessage(msg tea.Msg) (model, tea.Cmd, bool) {
 		}
 		return m, nil, false
 	}
+	if found, ok := msg.(searchCommandResultMsg); ok {
+		// A search the parent started before /btw has its row there.
+		if m.btw.parent.searchRowIndex(found.rowID) >= 0 {
+			return m.routeBTWMessageToParent(msg)
+		}
+		return m, nil, false
+	}
 	runID, ok := btwMessageRunID(msg)
 	if !ok || runID <= 0 || runID >= m.btw.sideRunIDBase {
 		return m, nil, false
@@ -382,6 +389,8 @@ func btwMessageRunID(msg tea.Msg) (int, bool) {
 	case agentResponseMsg:
 		return typed.runID, true
 	case agentRowMsg:
+		return typed.runID, true
+	case agentAnswerMsg:
 		return typed.runID, true
 	case toolCallStreamStartMsg:
 		return typed.runID, true

@@ -46,16 +46,41 @@ type Options struct {
 	DiscoverProviderModels      func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
 	DiscoverOllamaContextWindow func(ctx context.Context, baseURL string, model string) (int, error)
 	RuntimeMessageSink          func(tea.Msg)
-	PrepareRunCompletionWarning func()
-	RunCompletionWarning        func() string
+	// PrepareRunCompletionWarning records the state a run starts from and returns
+	// the check that compares against it when that run has ended; the check
+	// returns the notice to show, or "". Both may run git, so Update never calls
+	// them. The state is recorded next to the first model request and is complete
+	// before the run calls a hook or a tool that can change files. The context is
+	// the run's, so cancelling the run stops them.
+	PrepareRunCompletionWarning func(context.Context) func() string
 	Registry                    *tools.Registry
 	// AwaitToolReadiness gives prompt-critical integration startup a bounded
 	// chance to publish its tools before this turn snapshots the registry. The
 	// wait runs inside the asynchronous agent command, so the TUI stays usable.
-	AwaitToolReadiness  func(context.Context)
-	SessionStore        *sessions.Store
-	SandboxStore        *sandbox.GrantStore
-	MCPConfig           config.MCPConfig
+	AwaitToolReadiness func(context.Context)
+	SessionStore       *sessions.Store
+	SandboxStore       *sandbox.GrantStore
+	MCPConfig          config.MCPConfig
+	// MCPSkipped carries the servers that failed to start, so /mcp can report
+	// what is actually running rather than what is configured. Startup already
+	// records these; without them the panel derives state from config alone and
+	// shows a server that never connected as "enabled" with no explanation.
+	MCPSkipped []mcp.SkippedServer
+	// MCPLateSkipped reports failures that were not known when the model was
+	// built. Optional servers are registered on a background goroutine so a slow
+	// one cannot delay the first response, which means their failures land after
+	// this surface exists; MCPSkipped is a snapshot and cannot carry them.
+	// Optional: nil means every failure was already known.
+	MCPLateSkipped func() []mcp.SkippedServer
+	// MCPStartupCompleted closes when the background MCP registration has
+	// finished, so an ALREADY-OPEN manager can be told to rebuild.
+	//
+	// A getter that reports late failures is not enough on its own: nothing
+	// schedules another render, so an overlay opened while an optional server was
+	// still connecting keeps showing the configuration-derived enabled state until
+	// unrelated input or a resize happens to redraw it. Optional: nil means there
+	// is no background registration to wait for.
+	MCPStartupCompleted <-chan struct{}
 	MCPPermissionStore  *mcp.PermissionStore
 	MCPTokenStore       *mcp.TokenStore
 	MCPCommand          func(context.Context, []string) MCPCommandResult
