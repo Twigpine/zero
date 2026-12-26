@@ -43,7 +43,9 @@ type PrepareExecOptions struct {
 	TaskID           string
 	Resume           string
 	ResumeLatest     bool
-	Fork             string
+	// ResumeFolders are the folders whose latest session ResumeLatest continues.
+	ResumeFolders []string
+	Fork          string
 }
 
 type PreparedExec struct {
@@ -55,6 +57,9 @@ type PreparedExec struct {
 	// small one gets less of the earlier conversation.
 	ContextWindow int
 }
+
+// NoSessionToResume says that ResumeLatest found nothing, and how to go on.
+const NoSessionToResume = "No Zero session of this folder to resume. Use --resume <id> for one of another folder; `zero sessions list` shows them all."
 
 func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 	resumeID := strings.TrimSpace(options.Resume)
@@ -96,12 +101,12 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 	if resumeID != "" || options.ResumeLatest {
 		sessionID := resumeID
 		if sessionID == "" && options.ResumeLatest {
-			latest, err := store.LatestResumable()
+			latest, err := store.LatestResumable(options.ResumeFolders...)
 			if err != nil {
 				return PreparedExec{}, err
 			}
 			if latest == nil {
-				return PreparedExec{}, ExecError{"No Zero sessions available to resume."}
+				return PreparedExec{}, ExecError{NoSessionToResume}
 			}
 			sessionID = latest.SessionID
 		}

@@ -1785,7 +1785,7 @@ Flags:
                                     Select text, JSON, or schema-versioned JSONL output
                                     ("debug" is accepted as a stream-json alias)
       --prompt <prompt>              Provide prompt text as a flag
-      --resume [id]                  Resume a session; omit id to use the latest
+      --resume [id]                  Resume a session; omit id to use the latest one of this folder
       --fork <id>                    Fork an existing session into a new session
       --trust-root <path>            Directory to check workspace trust against in specialist child runs
       --calling-session-id <id>      Parent session id for specialist child runs

@@ -218,6 +218,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if options.trustRoot != "" {
 		trustRoot = options.trustRoot
 	}
+	// --resume without an id continues the latest session of the folder this was
+	// started in. A named worktree can have sessions of its own.
+	resumeFolders := []string{workspaceRoot}
 	if options.worktree {
 		preparedWorktree, err := deps.prepareWorktree(context.Background(), worktrees.Options{
 			Cwd:     workspaceRoot,
@@ -234,6 +237,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 		}
 		workspaceRoot = preparedWorktree.Path
+		resumeFolders = append(resumeFolders, workspaceRoot)
 		// When this run's own Prepare call took the worktree lock, its
 		// lifetime is bound to this function: release the lock once it returns
 		// so Clean can reclaim the worktree later if it goes stale. A reused
@@ -344,7 +348,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	resolved, err := deps.resolveConfig(workspaceRoot, overrides)
 	if err != nil {
 		if !options.listTools {
-			if preflightErr := preflightExecSession(options); preflightErr != nil {
+			if preflightErr := preflightExecSession(options, resumeFolders...); preflightErr != nil {
 				return writeExecFormatUsageError(stdout, stderr, options.outputFormat, preflightErr.Error())
 			}
 			if _, _, promptErr := resolveExecPrompt(options, workspaceRoot, deps.stdin); promptErr != nil {
@@ -435,7 +439,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		}
 		return exitSuccess
 	}
-	if err := preflightExecSession(options); err != nil {
+	if err := preflightExecSession(options, resumeFolders...); err != nil {
 		return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 	}
 
@@ -589,6 +593,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			TaskID:           options.initSessionID,
 			Resume:           options.resume,
 			ResumeLatest:     options.resumeLatest,
+			ResumeFolders:    resumeFolders,
 			Fork:             options.fork,
 		})
 		if err != nil {

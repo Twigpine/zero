@@ -15,7 +15,7 @@ func TestPreflightRejectsSideSessions(t *testing.T) {
 	}
 
 	err := preflightExecSession(execOptions{resumeLatest: true})
-	if err == nil || !strings.Contains(err.Error(), "No Zero sessions available to resume") {
+	if err == nil || !strings.Contains(err.Error(), "No Zero session of this folder to resume") {
 		t.Fatalf("preflightExecSession error = %v, want no resumable sessions", err)
 	}
 
