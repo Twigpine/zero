@@ -49,6 +49,7 @@ func NewSpecialistLauncher(executor specialist.Executor) MemberLauncher {
 			ParentModel:    spec.Model,
 			Cwd:            spec.Cwd,
 			PermissionMode: permissionMode,
+			DisabledTools:  spec.DisabledTools,
 			// A swarm member runs headless and is meant to do real work, so it
 			// gets in-workspace write/edit + sandboxed shell (member autonomy)
 			// rather than the read-only "low" a plain specialist child would get.
