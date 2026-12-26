@@ -228,7 +228,10 @@ func publishRootedCreate(root *os.Root, tempName, relativePath string) error {
 	}
 	if linkErr := fileWriteLink(root, tempName, relativePath); linkErr != nil {
 		if hardLinkUnsupported(linkErr) {
-			return publishRootedCreateOverClaim(root, tempName, relativePath)
+			if err := publishRootedCreateOverClaim(root, tempName, relativePath); err != nil {
+				return errors.Join(err, linkErr)
+			}
+			return nil
 		}
 		return fmt.Errorf("creating %s: %w", relativePath, errors.Join(renameErr, linkErr))
 	}
@@ -243,15 +246,18 @@ func publishRootedCreate(root *os.Root, tempName, relativePath string) error {
 // publishRootedCreateOverClaim publishes a create where the filesystem has
 // neither a no-replace rename nor hard links. An exclusive open takes the name,
 // which refuses one that already exists, and the staged file is then renamed
-// over that empty file. A reader can see the empty file for a moment.
+// over that empty file. A reader can see the empty file for a moment. As with
+// an overwrite, the check before the rename is the last thing that can be done
+// about another writer: there is no rename that compares first.
 func publishRootedCreateOverClaim(root *os.Root, tempName, relativePath string) error {
 	claim, err := root.OpenFile(relativePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("creating %s: %w", relativePath, err)
 	}
-	claimInfo, statErr := claim.Stat()
+	claimInfo, statErr := fileWriteStat(claim)
 	if err := errors.Join(statErr, claim.Close()); err != nil {
-		return fmt.Errorf("creating %s: %w", relativePath, err)
+		// Without its identity the file cannot be removed safely.
+		return fmt.Errorf("creating %s: %w (an empty file was left there)", relativePath, err)
 	}
 	if fileWriteBeforePublish != nil {
 		fileWriteBeforePublish(filepath.Join(root.Name(), relativePath))

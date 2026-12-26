@@ -402,13 +402,28 @@ func TestCreateWithoutHardLinksLeavesNothingWhenTheRenameFails(t *testing.T) {
 	root := t.TempDir()
 	installFilesystemWithoutHardLinks(t, syscall.ENOTSUP)
 	installFileWriteRename(t, func(*os.Root, string, string) error { return errors.New("injected rename failure") })
-	if result := createWithoutHardLinks(t, root); result.Status != StatusError || !strings.Contains(result.Output, "injected rename failure") {
+	if result := createWithoutHardLinks(t, root); result.Status != StatusError || !strings.Contains(result.Output, "injected rename failure") || !strings.Contains(result.Output, "linkat") {
 		t.Fatalf("create = %s: %s", result.Status, result.Output)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("root holds %v, err=%v, want nothing", entries, err)
 	}
+}
+
+// The empty file cannot be told from another writer's without its identity, so
+// it stays and the error says so.
+func TestCreateWithoutHardLinksReportsAnEmptyFileItLeaves(t *testing.T) {
+	root := t.TempDir()
+	installFilesystemWithoutHardLinks(t, syscall.ENOTSUP)
+	prior := fileWriteStat
+	fileWriteStat = func(*os.File) (os.FileInfo, error) { return nil, errors.New("injected stat failure") }
+	t.Cleanup(func() { fileWriteStat = prior })
+	result := createWithoutHardLinks(t, root)
+	if result.Status != StatusError || !strings.Contains(result.Output, "injected stat failure") || !strings.Contains(result.Output, "an empty file was left there") {
+		t.Fatalf("create = %s: %s", result.Status, result.Output)
+	}
+	assertOnlyFile(t, root, "created.txt", "")
 }
 
 // A link that fails for another reason is still an error.
