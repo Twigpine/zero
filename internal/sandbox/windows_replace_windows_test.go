@@ -164,6 +164,13 @@ func TestListsOfFilesInAProtectedFolderDoNotOpenThem(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := makeFolder(t, parent(t), "another")
+			for _, name := range []string{"files", "folders", "later", "refused"} {
+				makeFolder(t, root, ".agents", name)
+			}
+			_, refused, err := windowsACLAccess(WindowsACLDenyWrite)
+			if err != nil {
+				t.Fatal(err)
+			}
 			files := []string{".git/hooks/pre-commit", ".git/hooks/more/script", ".agents/closed/one.md", ".zero/config.json", ".zero/partly.json"}
 			writeFiles(t, root, files...)
 			writeFiles(t, root, ".git/config", ".zero/inherits/one.json")
@@ -178,6 +185,11 @@ func TestListsOfFilesInAProtectedFolderDoNotOpenThem(t *testing.T) {
 				".agents/closed":        "D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;" + testUserSID(t) + ")",
 				".zero/config.json":     "D:P(A;;FA;;;" + testLogonSID(t) + ")(A;;FA;;;" + testUserSID(t) + ")",
 				".zero/partly.json":     "D:(D;;SD;;;" + plan.Entries[0].Capability + ")(A;;FA;;;WD)",
+				// These only open what is made in them later.
+				".agents/files":   "D:(A;OIIO;FA;;;WD)",
+				".agents/folders": "D:(A;CIIO;FA;;;WD)",
+				".agents/later":   "D:(A;OICIIO;FA;;;WD)",
+				".agents/refused": fmt.Sprintf("D:(D;;0x%x;;;%s)(A;OICI;FA;;;WD)", refused, plan.Entries[0].Capability),
 			} {
 				setDACLWith(t, filepath.Join(root, path), list, map[bool]windows.SECURITY_INFORMATION{
 					true: windows.PROTECTED_DACL_SECURITY_INFORMATION, false: windows.UNPROTECTED_DACL_SECURITY_INFORMATION,
@@ -198,12 +210,23 @@ func TestListsOfFilesInAProtectedFolderDoNotOpenThem(t *testing.T) {
 			if _, output := runSandboxed(t, config); os.Remove(filepath.Join(root, "ran")) != nil {
 				t.Fatalf("the command did not run: %s", output)
 			}
-			for _, name := range files {
+			later := []string{".agents/later/one.md", ".agents/later/sub/one.md", ".agents/refused/one.md", ".agents/refused/sub/one.md", ".agents/files/one.md", ".agents/folders/sub/one.md"}
+			writeFiles(t, root, later...)
+			attempts = []string{"echo x> ran", "echo evil> .agents\\folders\\sub\\new"}
+			for _, name := range later {
+				path := filepath.FromSlash(name)
+				attempts = append(attempts, "echo evil> "+path, "del /f /q "+path)
+			}
+			config.Command = []string{"cmd.exe", "/d", "/c", strings.Join(attempts, " & ")}
+			if _, output := runSandboxed(t, config); os.Remove(filepath.Join(root, "ran")) != nil {
+				t.Fatalf("the second command did not run: %s", output)
+			}
+			for _, name := range append(files, later...) {
 				if content, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(content) != "content" {
 					t.Errorf("a command changed %s: %q, %v", name, content, err)
 				}
 			}
-			for _, name := range []string{".git/hooks/more/new", ".agents/closed/new"} {
+			for _, name := range []string{".git/hooks/more/new", ".agents/closed/new", ".agents/folders/sub/new"} {
 				if _, err := os.Stat(filepath.Join(root, name)); err == nil {
 					t.Errorf("a command made %s", name)
 				}
@@ -303,6 +326,21 @@ func TestTheUserStillReplacesAndDeletesProtectedFiles(t *testing.T) {
 			setDACL(t, filepath.Join(root, ".zero", "sub", "deep"), "D:"+throughFolder+"(A;;SD;;;"+testUserSID(t)+")")
 			setDACL(t, filepath.Join(root, ".git", "hooks", "own"), "D:"+throughFolder+"(A;OICIIO;SD;;;"+testUserSID(t)+")")
 		},
+		"a folder with full control in one without": func(t *testing.T, root string) {
+			setDACL(t, filepath.Dir(root), "D:(A;OICI;0x1301bf;;;"+testUserSID(t)+")(A;OICI;FA;;;SY)")
+			setDACL(t, filepath.Join(root, ".zero", "sub"), "D:"+throughFolder)
+			setDACL(t, filepath.Join(root, ".zero", "sub", "deep", "a.json"), "D:(A;;0x1e01ff;;;"+testUserSID(t)+")")
+		},
+		// Administrators have the right to delete, but the programs of the user do not run
+		// as administrator.
+		"set up by an administrator": func(t *testing.T, root string) {
+			setDACL(t, filepath.Dir(root), "D:(A;OICI;FA;;;BA)"+throughFolder)
+			before := windowsUserIsIn
+			t.Cleanup(func() { windowsUserIsIn = before })
+			windowsUserIsIn = func(sid *windows.SID) bool {
+				return before(sid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := fullControlProject(t)
@@ -316,7 +354,7 @@ func TestTheUserStillReplacesAndDeletesProtectedFiles(t *testing.T) {
 			}
 			for _, name := range names {
 				path := filepath.Join(root, name)
-				if name != ".git/hooks/own/script" {
+				if name != ".git/hooks/own/script" && !strings.HasSuffix(t.Name(), "_in_one_without") {
 					text, err := windows.UTF16PtrFromString(path)
 					if err != nil {
 						t.Fatal(err)
@@ -405,10 +443,16 @@ func TestTheNextCommandFinishesASetupThatWasStopped(t *testing.T) {
 				files := []string{".git/hooks/pre-commit", ".git/hooks/more/script", ".zero/config.json", ".zero/sub/one.json"}
 				writeFiles(t, root, append(files, ".git/config", ".git/index")...)
 				everyone, index := "(A;OICI;FA;;;WD)", filepath.Join(root, ".git", "index")
+				// The user can delete these only through the folder.
+				users := []string{filepath.Join(root, ".git", "hooks", "own", "script")}
+				writeFiles(t, root, ".git/hooks/own/script")
+				setDACL(t, filepath.Dir(users[0]), "D:(A;OICI;0x1e01ff;;;"+testUserSID(t)+")")
+				setDACL(t, users[0], "D:(A;;0x1e01ff;;;"+testUserSID(t)+")")
 				if name == "full control" {
-					// The user can delete this one only through the folder.
 					setDACL(t, index, "D:(A;;0x1e01ff;;;"+testUserSID(t)+")")
 				}
+				later := makeFolder(t, root, ".zero", "later")
+				setDACLWith(t, later, "D:(A;OICIIO;FA;;;WD)", windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
 				setDACL(t, filepath.Join(root, ".git", "hooks", "more"), "D:"+everyone)
 				for _, name := range []string{".git/hooks/pre-commit", ".zero/config.json", ".zero/sub"} {
 					setDACLWith(t, filepath.Join(root, name), "D:"+everyone, windows.UNPROTECTED_DACL_SECURITY_INFORMATION)
@@ -435,7 +479,8 @@ func TestTheNextCommandFinishesASetupThatWasStopped(t *testing.T) {
 				if err := protectWindowsPaths(plan); err != nil {
 					t.Fatal(err)
 				}
-				for _, name := range files {
+				writeFiles(t, later, "one.json", "sub/one.json")
+				for _, name := range append(files, ".zero/later/one.json", ".zero/later/sub/one.json") {
 					path := filepath.Join(root, name)
 					dacl, _, err := testWindowsDescriptor(t, path).DACL()
 					if err != nil {
@@ -449,11 +494,51 @@ func TestTheNextCommandFinishesASetupThatWasStopped(t *testing.T) {
 						t.Errorf("stopped after %d: everything in the folder of %s can be deleted: %v, %v", steps, name, deletes, err)
 					}
 				}
-				if err := os.Rename(filepath.Join(root, ".git", "config"), index); err != nil {
-					t.Errorf("stopped after %d: the user cannot replace .git/index: %v", steps, err)
+				for _, path := range append(users, index) {
+					if err := os.Remove(path); err != nil {
+						t.Errorf("stopped after %d: the user cannot delete it: %v", steps, err)
+					}
 				}
 			}
 		})
+	}
+}
+
+// A file that was moved into .git keeps what it took over from its last folder, because
+// only the list of .git itself is written.
+func TestAFileMovedIntoGitCanStillBeDeleted(t *testing.T) {
+	root := fullControlProject(t)
+	plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMissingWindowsACLs(plan); err != nil {
+		t.Fatal(err)
+	}
+	git, moved := filepath.Join(root, ".git"), filepath.Join(root, ".git", "index")
+	setOnlyThisWindowsDescriptor(t, moved, mustDescriptor(t, "D:AI(A;ID;0x1e01ff;;;"+testUserSID(t)+")"))
+	t.Cleanup(func() { writeWindowsACLGroup = applyWindowsACLPathGroup })
+	writeWindowsACLGroup = func(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
+		snapshot, applied, err := applyWindowsACLPathGroup(group)
+		if strings.EqualFold(group.Path, git) {
+			panic("stopped")
+		}
+		return snapshot, applied, err
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the setup was not stopped")
+			}
+		}()
+		_ = protectWindowsPaths(plan)
+	}()
+	writeWindowsACLGroup = applyWindowsACLPathGroup
+	if err := protectWindowsPaths(plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(moved); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -501,13 +586,16 @@ func TestWhatIsMadeDuringTheSetupIsProtectedToo(t *testing.T) {
 func TestNothingOutsideOfAFolderThatWasNamedIsWritten(t *testing.T) {
 	parent := sharesFolder(t)
 	named, outside := makeFolder(t, parent, "named"), makeFolder(t, parent, "outside")
-	writeFiles(t, named, "sub/file.txt")
-	writeFiles(t, outside, "file.txt")
+	writeFiles(t, named, "sub/a.txt", "sub/file.txt", "sub/z.txt")
+	writeFiles(t, outside, "a.txt", "file.txt", "z.txt")
 	setDACL(t, outside, "D:(A;OICI;FA;;;WD)")
 	setDACL(t, filepath.Join(named, "sub"), "D:(A;OICI;FA;;;WD)")
-	setDACL(t, filepath.Join(named, "sub", "file.txt"), "D:(A;;FA;;;WD)")
-	setDACL(t, filepath.Join(outside, "file.txt"), "D:(A;;FA;;;WD)")
-	before := testWindowsDescriptor(t, filepath.Join(outside, "file.txt")).String()
+	before := map[string]string{}
+	for _, name := range []string{"a.txt", "file.txt", "z.txt"} {
+		setDACL(t, filepath.Join(named, "sub", name), "D:(A;;FA;;;WD)")
+		setDACL(t, filepath.Join(outside, name), "D:(A;;FA;;;WD)(A;;FR;;;AU)")
+		before[name] = testWindowsDescriptor(t, filepath.Join(outside, name)).String()
+	}
 	t.Cleanup(func() { writeWindowsACLGroup = applyWindowsACLPathGroup })
 	writeWindowsACLGroup = func(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
 		if strings.EqualFold(filepath.Base(group.Path), "file.txt") {
@@ -523,7 +611,162 @@ func TestNothingOutsideOfAFolderThatWasNamedIsWritten(t *testing.T) {
 	if elsewhere := (windowsACLContainmentError{}); !errors.As(err, &elsewhere) {
 		t.Errorf("got %v, want an error that names the link", err)
 	}
-	if after := testWindowsDescriptor(t, filepath.Join(outside, "file.txt")).String(); after != before {
-		t.Errorf("a file outside changed from %s to %s", before, after)
+	// Taking back what was written before is a write too.
+	for name, list := range before {
+		if after := testWindowsDescriptor(t, filepath.Join(outside, name)).String(); after != list {
+			t.Errorf("%s outside changed from %s to %s", name, list, after)
+		}
+	}
+}
+
+// Windows adds an entry that refuses something again if another such entry stands after
+// one that allows something. Then the list would grow with every command.
+func TestListsDoNotGrow(t *testing.T) {
+	root := fullControlProject(t)
+	plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	folders := []string{filepath.Join(root, ".git"), filepath.Join(root, ".zero")}
+	for _, folder := range folders {
+		setOnlyThisWindowsDescriptor(t, folder, mustDescriptor(t, "D:AI(A;OICI;FA;;;"+testUserSID(t)+")(D;;0x2;;;BU)"))
+	}
+	last := map[string]string{}
+	for i := range 3 {
+		if err := protectWindowsPaths(plan); err != nil {
+			t.Fatal(err)
+		}
+		for _, folder := range folders {
+			list := testWindowsDescriptor(t, folder).String()
+			if i > 0 && list != last[folder] {
+				t.Errorf("time %d changed the list of %s from %s to %s", i+1, filepath.Base(folder), last[folder], list)
+			}
+			last[folder] = list
+		}
+	}
+	t.Cleanup(func() { writeWindowsACLGroup = applyWindowsACLPathGroup })
+	writeWindowsACLGroup = func(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
+		t.Errorf("%s is written again", group.Path)
+		return windowsACLSnapshot{}, false, nil
+	}
+	if err := protectWindowsPaths(plan); err != nil {
+		t.Fatal(err)
+	}
+
+	user := testUserSID(t)
+	sid, err := windows.StringToSid(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for list, want := range map[string]bool{
+		"(D;CI;DT;;;" + user + ")(A;;FA;;;" + user + ")":       true,
+		"(D;;0x2;;;BU)(D;OICI;0x10040;;;" + user + ")":         true,
+		"(A;;FA;;;" + user + ")(D;CI;DT;;;" + user + ")":       false, // allowed before
+		"(D;CI;0x2;;;" + user + ")":                            false, // another right
+		"(D;CI;DT;;;BU)":                                       false, // another account
+		"(D;;DT;;;" + user + ")":                               false, // not for the folders below
+		"(D;CIIO;DT;;;" + user + ")(D;CINP;DT;;;" + user + ")": false,
+		"(D;CIID;DT;;;" + user + ")":                           false, // can go with the folder above
+	} {
+		dacl, _, err := mustDescriptor(t, "D:"+list).DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := windowsAlreadyRefuses(dacl, sid, windowsFileDeleteChild, windows.SUB_CONTAINERS_ONLY_INHERIT); got != want {
+			t.Errorf("%s refuses it already: %v, want %v", list, got, want)
+		}
+	}
+	// Refusing one right of two is not enough.
+	dacl, _, err := mustDescriptor(t, "D:(D;CI;DT;;;"+user+")").DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if windowsAlreadyRefuses(dacl, sid, windowsFileDeleteChild|windows.DELETE, windows.SUB_CONTAINERS_ONLY_INHERIT) {
+		t.Error("an entry that refuses one right counts for two")
+	}
+}
+
+// A refusal for one level does not reach what is made deeper in a folder later.
+func TestOnlyRefusalsForAllLevelsCount(t *testing.T) {
+	_, everything, err := windowsACLAccess(WindowsACLDenyWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability := "S-1-5-21-1-2-3-4"
+	refuses := func(flags string) string {
+		return fmt.Sprintf("(D;%s;%#x;;;%s)", flags, uint32(everything), capability)
+	}
+	for list, want := range map[string]bool{
+		refuses("OICI") + "(A;OICI;FA;;;WD)":     false,
+		refuses("OICINP") + "(A;OICI;FA;;;WD)":   true,
+		refuses("OICIIONP") + "(A;OICI;FA;;;WD)": true,
+		"(A;OICI;FA;;;WD)" + refuses("OICI"):     true, // allowed before
+	} {
+		dacl, _, err := mustDescriptor(t, "D:"+list).DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := windowsCommandMayWrite(dacl, capability, func(uint8) bool { return true }); got != want {
+			t.Errorf("%s lets a command write: %v, want %v", list, got, want)
+		}
+	}
+}
+
+// A program of an administrator can leave a file in a project that the user may not open.
+func TestFilesThatTheUserMayNotOpen(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, list string
+		fails            bool
+	}{
+		{"in .git", ".git/private.db", "D:P(A;;FA;;;SY)(A;;0x3;;;OW)", false},
+		{"only read", ".zero/read.db", "D:P(A;;FA;;;SY)(A;;FR;;;OW)", false},
+		{"nothing at all", ".zero/private.db", "D:P(A;;FA;;;SY)(A;;0x1;;;OW)", false},
+		{"a folder", ".zero/private", "D:P(A;OICI;FA;;;SY)(A;OICI;0x100001;;;OW)", false},
+		// Everyone may be able to write to it too.
+		{"write but not look", ".zero/private.db", "D:P(A;;FA;;;SY)(A;;0x3;;;OW)", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := fullControlProject(t)
+			path := filepath.Join(root, tt.file)
+			if tt.name == "a folder" {
+				makeFolder(t, path)
+			} else {
+				writeFiles(t, root, tt.file)
+			}
+			t.Cleanup(func() {
+				// Only the folder above lets the user delete it.
+				setDACL(t, filepath.Dir(path), "D:(A;OICI;FA;;;"+testUserSID(t)+")")
+				if err := os.Remove(path); err != nil {
+					t.Error(err)
+				}
+			})
+			setDACL(t, path, tt.list)
+			code, output := runSandboxed(t, projectCommand(root, t.TempDir(), "echo x> file.txt"))
+			if (code != 0) != tt.fails || strings.Contains(output, path) != tt.fails {
+				t.Errorf("exit code %d, want an error: %v: %s", code, tt.fails, output)
+			}
+		})
+	}
+}
+
+// An identity that Windows does not know is one of Zero only with the rights of Zero.
+func TestOtherUnknownIdentitiesGetNoRight(t *testing.T) {
+	const other = "S-1-5-21-11-22-33-44"
+	for list, want := range map[string]bool{
+		"(A;OICI;0x1201bf;;;" + other + ")":   true,
+		"(A;OICIID;0x1201bf;;;" + other + ")": true,
+		"(A;OICI;0x120116;;;" + other + ")":   false,
+		"(A;OICI;0x1301bf;;;" + other + ")":   false,
+		"(A;CI;0x1201bf;;;" + other + ")":     false,
+		"(A;;0x1201bf;;;" + other + ")":       false,
+		"(D;OICI;0x1201bf;;;" + other + ")":   false,
+	} {
+		dacl, _, err := mustDescriptor(t, "D:"+list).DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Contains(windowsWriters(dacl), other); got != want {
+			t.Errorf("%s is from Zero: %v, want %v", list, got, want)
+		}
 	}
 }
