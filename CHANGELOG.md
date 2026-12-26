@@ -6,6 +6,68 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once the first release is
 tagged. Until then, source builds report the version `dev`.
 
+## [0.15.2](https://github.com/Twigpine/zero/compare/v0.15.1...v0.15.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **acp:** compact long sessions before the model refuses them ([#1328](https://github.com/Twigpine/zero/issues/1328)) ([4b50279](https://github.com/Twigpine/zero/commit/4b502791632782fda157e8a78540479ce36bfa0b))
+* **acp:** pass on file mentions and report the turn limit in editor sessions ([#1375](https://github.com/Twigpine/zero/issues/1375)) ([074a67d](https://github.com/Twigpine/zero/commit/074a67dc6d1c4d62e47b80f22acd8f0c74dcebd1))
+* **agent:** do not wait forever for a language server after an edit ([#1352](https://github.com/Twigpine/zero/issues/1352)) ([0cb5d74](https://github.com/Twigpine/zero/commit/0cb5d744caa90b83dd09dcc3ab2f8b8533e2b828))
+* **daemon:** stop the workers when a signal ends the daemon ([#1377](https://github.com/Twigpine/zero/issues/1377)) ([7d53d38](https://github.com/Twigpine/zero/commit/7d53d382c6c4337ec5ce3f856829b8ea428926c1))
+* **errhint:** take "too many tokens" with status 429 as a rate limit ([#1347](https://github.com/Twigpine/zero/issues/1347)) ([605b93d](https://github.com/Twigpine/zero/commit/605b93d49270207878eb0e0d207008e0224c2655))
+* **mcp:** show the model text that comes as a resource ([#1362](https://github.com/Twigpine/zero/issues/1362)) ([a77ad4a](https://github.com/Twigpine/zero/commit/a77ad4afc42dba24701f219d7c52ecb1f104a4fd))
+* **mcp:** skip ordinary text that an MCP server prints on stdout ([#1365](https://github.com/Twigpine/zero/issues/1365)) ([8f8f8d3](https://github.com/Twigpine/zero/commit/8f8f8d38d2112fccd1b3bbad11b11d9c69beba4b))
+* **mcp:** tell the model the real types of MCP parameters ([#1406](https://github.com/Twigpine/zero/issues/1406)) ([6be24f0](https://github.com/Twigpine/zero/commit/6be24f0fdc7125170025369774544ea6603f6e84))
+* **openai:** let the next ChatGPT request wait for the last one to end ([#1354](https://github.com/Twigpine/zero/issues/1354)) ([e16ad84](https://github.com/Twigpine/zero/commit/e16ad84103affef82da1b706d4e9a74fdbb47613))
+* **openai:** name the ChatGPT sign-in only when a new one can help ([#1348](https://github.com/Twigpine/zero/issues/1348)) ([9c0bfea](https://github.com/Twigpine/zero/commit/9c0bfeae8fefa15179076a5606bd34cfae7442ba))
+* **openai:** send reasoning back so DeepSeek and Kimi accept tool calls ([#1351](https://github.com/Twigpine/zero/issues/1351)) ([86df9f5](https://github.com/Twigpine/zero/commit/86df9f5a22b3289b0cd6c7142f417d8d9e0cc149))
+* **openai:** treat errors inside a stream like the same HTTP status ([#1346](https://github.com/Twigpine/zero/issues/1346)) ([4747754](https://github.com/Twigpine/zero/commit/47477541a46048d752df85e8285a62d3869ab9b2))
+* **providers:** ask Gemini again when it sent an unreadable tool call ([#1360](https://github.com/Twigpine/zero/issues/1360)) ([432a6b2](https://github.com/Twigpine/zero/commit/432a6b25ed4701790237a098b93d8aac4f37f12e))
+* **providers:** read live model lists that have odd entries or are long ([#1341](https://github.com/Twigpine/zero/issues/1341)) ([92c0ff8](https://github.com/Twigpine/zero/commit/92c0ff8266509a54895c7dfe9a128b67fb08c5db))
+* **providers:** say when a server does not answer with an event stream ([#1385](https://github.com/Twigpine/zero/issues/1385)) ([e5b2100](https://github.com/Twigpine/zero/commit/e5b2100679cdfb0a4748b131535fa6186289f1de))
+* **providers:** wait when a busy server says so inside the stream ([#1353](https://github.com/Twigpine/zero/issues/1353)) ([6e9514e](https://github.com/Twigpine/zero/commit/6e9514edfe699f3b8b950db2103011efdb736d74))
+* **redaction:** find numbers and escaped keys in JSON text ([#1378](https://github.com/Twigpine/zero/issues/1378)) ([ae3e30f](https://github.com/Twigpine/zero/commit/ae3e30fa07d83611cec58553b6f3fe4673e7f556))
+* **sandbox:** ask before writing to protected folders under another name ([#1408](https://github.com/Twigpine/zero/issues/1408)) ([64d0472](https://github.com/Twigpine/zero/commit/64d0472dd65183c7785fdc6e0e76d0a63a7c059f))
+* **sandbox:** end the trust in a project before a command can make its .zero ([#1423](https://github.com/Twigpine/zero/issues/1423)) ([0a4ed1d](https://github.com/Twigpine/zero/commit/0a4ed1d12bc0792e709006508d65941de4105dbc))
+* **sandbox:** follow Windows junctions when checking a path ([#1413](https://github.com/Twigpine/zero/issues/1413)) ([1850e37](https://github.com/Twigpine/zero/commit/1850e37707339ced00bf75bd1068236eaa4e4bac))
+* **sandbox:** keep protected files on Windows from being replaced ([#1424](https://github.com/Twigpine/zero/issues/1424)) ([f1bbe38](https://github.com/Twigpine/zero/commit/f1bbe38449e2f9619cdbbdcd424aa73d88fdf41b))
+* **sandbox:** let git, Python and PowerShell start in the Windows sandbox ([#1345](https://github.com/Twigpine/zero/issues/1345)) ([c9d6dda](https://github.com/Twigpine/zero/commit/c9d6dda7976cdcd775ceca91f0cc48b2a04880fc))
+* **sandbox:** let Windows commands delete and rename their own files ([#1410](https://github.com/Twigpine/zero/issues/1410)) ([f973e40](https://github.com/Twigpine/zero/commit/f973e405093eb8ecd645f4eb347bff230009a24e))
+* **sandbox:** protect paths on Windows that appear after the setup ([#1415](https://github.com/Twigpine/zero/issues/1415)) ([355d2f2](https://github.com/Twigpine/zero/commit/355d2f2f0927abf87242414afcdbbc7e8481cd0e))
+* **sandbox:** run commands in a workspace that is a Windows junction ([#1426](https://github.com/Twigpine/zero/issues/1426)) ([9fd5642](https://github.com/Twigpine/zero/commit/9fd5642799f1b0f834cd39868f5f5258d28eae05))
+* **sandbox:** run python, node and SQL scripts given on stdin ([#1350](https://github.com/Twigpine/zero/issues/1350)) ([e03ab77](https://github.com/Twigpine/zero/commit/e03ab7738867f4fcb0f1aa085180ad55aa095a1f))
+* **tools:** keep all output of 2&gt;&1 commands in Windows PowerShell 5.1 ([#1381](https://github.com/Twigpine/zero/issues/1381)) ([000e1c8](https://github.com/Twigpine/zero/commit/000e1c873253e3feaedc69505b097572ff800d8a))
+* **tools:** keep line ends and indentation of the file in edit_file ([#1386](https://github.com/Twigpine/zero/issues/1386)) ([bd49235](https://github.com/Twigpine/zero/commit/bd492356c1785e3cfe261aa99b3ce05df38efacf))
+* **tools:** keep the characters of files that are not UTF-8 ([#1380](https://github.com/Twigpine/zero/issues/1380)) ([5ce167d](https://github.com/Twigpine/zero/commit/5ce167d4256b1222c5364ea796be6b8cd511a6ed))
+* **tools:** keep the end of long command output with many warnings ([#1387](https://github.com/Twigpine/zero/issues/1387)) ([1c76d58](https://github.com/Twigpine/zero/commit/1c76d58235c8958fa82840f0be73f512849bbaea))
+* **tools:** name the folders list_directory does not open ([#1401](https://github.com/Twigpine/zero/issues/1401)) ([eee8903](https://github.com/Twigpine/zero/commit/eee8903c370435b73602079fe0bd073a992f69a1))
+* **tools:** refuse commands with several lines in cmd.exe ([#1379](https://github.com/Twigpine/zero/issues/1379)) ([a430973](https://github.com/Twigpine/zero/commit/a4309732f5f5d388ce96b25bc830229faab557a4))
+* **tools:** say when grep and glob did not search ([#1332](https://github.com/Twigpine/zero/issues/1332)) ([e8dd733](https://github.com/Twigpine/zero/commit/e8dd7339d1fa3b7608aa8ca92453f382ed86474f))
+* **tools:** support {a,b} and [ab] in glob patterns ([#1343](https://github.com/Twigpine/zero/issues/1343)) ([f00f037](https://github.com/Twigpine/zero/commit/f00f037832743fecd090e35ca8e600a54d7d46d8))
+* **tools:** treat log lines with the level WARN as warnings ([#1392](https://github.com/Twigpine/zero/issues/1392)) ([04a9095](https://github.com/Twigpine/zero/commit/04a909559843df839f85ef7efa5d1157f968f832))
+* **tui,mcp:** show MCP servers that failed to start in /mcp, bound to their server and with credentials redacted ([#835](https://github.com/Twigpine/zero/issues/835)) ([39e532e](https://github.com/Twigpine/zero/commit/39e532ef185186fe45a421230fba6c3bb9113f7c))
+* **tui:** find project files behind a big folder with @ ([#1361](https://github.com/Twigpine/zero/issues/1361)) ([983038c](https://github.com/Twigpine/zero/commit/983038c0a4fbb3a54669de4f40155158510dbd6c))
+* **tui:** give each finished specialist its own card ([#1355](https://github.com/Twigpine/zero/issues/1355)) ([7fdc792](https://github.com/Twigpine/zero/commit/7fdc792aef918cf66d69f5641e6f48bff5ba9290))
+* **tui:** keep the interface usable while /search runs ([#1417](https://github.com/Twigpine/zero/issues/1417)) ([71157c5](https://github.com/Twigpine/zero/commit/71157c56c6fa4f0e668b135f315f0ef5f03126a2))
+* **tui:** scroll and click in the opened session of a specialist ([#1409](https://github.com/Twigpine/zero/issues/1409)) ([b8332bd](https://github.com/Twigpine/zero/commit/b8332bddfad7008d545673f2fc423c5586d7bf69))
+* **tui:** send prompts that end with a word like react@19 on Enter ([#1407](https://github.com/Twigpine/zero/issues/1407)) ([4a1b553](https://github.com/Twigpine/zero/commit/4a1b553c74ac3cbf4fd4013898ab1455a0b3d913))
+* **tui:** show how many output lines a command card hides ([#1393](https://github.com/Twigpine/zero/issues/1393)) ([9f92d0d](https://github.com/Twigpine/zero/commit/9f92d0d80d583adbbe3716933b40aefa6ff9d5f6))
+* **tui:** show the right run and time on cards of resumed specialists ([#1421](https://github.com/Twigpine/zero/issues/1421)) ([6720b2a](https://github.com/Twigpine/zero/commit/6720b2a6a09d8ce5c31f4e22514ba56ee120aa06))
+* **tui:** show the right time for overlapping runs of a specialist ([#1427](https://github.com/Twigpine/zero/issues/1427)) ([41ae1d6](https://github.com/Twigpine/zero/commit/41ae1d61e67c978e38641dce2b84c29a4bb015e7))
+* **workspaceindex:** show the model the full root of a large repository ([#1420](https://github.com/Twigpine/zero/issues/1420)) ([2d39a3c](https://github.com/Twigpine/zero/commit/2d39a3c56a43c30c4da6be9d6d931d66efbdabef))
+
+
+### Performance Improvements
+
+* **cli:** find the shell while the MCP servers connect ([#1337](https://github.com/Twigpine/zero/issues/1337)) ([dc71a2b](https://github.com/Twigpine/zero/commit/dc71a2b9865902b18170ee6543f66aa8740f1e24))
+* **cli:** look up models without decoding the whole model list ([#1344](https://github.com/Twigpine/zero/issues/1344)) ([ae4036e](https://github.com/Twigpine/zero/commit/ae4036efbff6215b28a1c2f9e92e998e9dde6390))
+* **exec:** leave the default MCP server alone when its tools are hidden ([#1331](https://github.com/Twigpine/zero/issues/1331)) ([968039a](https://github.com/Twigpine/zero/commit/968039a23065ed94d63913d9641f28bf7d2370a6))
+* **sandbox:** look up each folder of a path only once ([#1349](https://github.com/Twigpine/zero/issues/1349)) ([b8e3bff](https://github.com/Twigpine/zero/commit/b8e3bffab0e62ea11fd261c8778192cd724e87cc))
+* **sandbox:** parse a command once when looking for its input ([#1374](https://github.com/Twigpine/zero/issues/1374)) ([6fb402e](https://github.com/Twigpine/zero/commit/6fb402e16bf5332c5f80166f91e0cf6bbaaebeb1))
+* **sessions:** do not read the session files back for every event ([#1334](https://github.com/Twigpine/zero/issues/1334)) ([2130b3e](https://github.com/Twigpine/zero/commit/2130b3eea214dc5720d099238e541882dabb747b))
+* **tools:** run commands that only read faster and side by side ([#1339](https://github.com/Twigpine/zero/issues/1339)) ([9ec2e59](https://github.com/Twigpine/zero/commit/9ec2e5966896022a131182cc9b7c025d5f9c1b47))
+
 ## [0.15.1](https://github.com/Twigpine/zero/compare/v0.15.0...v0.15.1) (2026-12-23)
 
 
