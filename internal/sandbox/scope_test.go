@@ -504,3 +504,74 @@ func TestDenyWriteCoversAFolderBehindALink(t *testing.T) {
 		}
 	}
 }
+
+// "../lib/x" gets the answer that the full path of the same file gets, also when
+// the workspace was opened through a link, where ".." seen from the link would be
+// another folder.
+func TestPathsThatLeaveTheWorkspaceMatchTheirFullPath(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	parent, elsewhere := filepath.Join(base, "parent"), filepath.Join(base, "elsewhere")
+	workspace := filepath.Join(parent, "work")
+	for _, dir := range []string{
+		filepath.Join(workspace, "sub"), filepath.Join(parent, "lib", "secret"), filepath.Join(parent, "docs"),
+		filepath.Join(parent, "allowed"), filepath.Join(parent, "other"), filepath.Join(elsewhere, "lib"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkFolder(t, filepath.Join(parent, "other"), filepath.Join(parent, "lib", "out"))
+	alias := filepath.Join(elsewhere, "alias")
+	linkFolder(t, workspace, alias)
+
+	policy := DefaultPolicy()
+	policy.DenyRead = []string{filepath.Join(parent, "lib", "secret")}
+	policy.DenyWrite = policy.DenyRead
+	policy.AllowWrite = []string{filepath.Join(parent, "allowed")}
+	for _, root := range []string{workspace, alias} {
+		scope, err := NewScope(root, []string{filepath.Join(parent, "lib")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := scope.AddTemporaryRead(filepath.Join(parent, "docs")); err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range map[string]struct{ read, write BlockCode }{
+			"../lib":              {},
+			"../lib/new.txt":      {},
+			"sub/../../lib/a.txt": {},
+			"../work/sub/a.txt":   {},
+			"../lib/out/a.txt":    {BlockSymlinkTraversal, BlockSymlinkTraversal},
+			"../lib/secret/key":   {BlockDenied, BlockDenied},
+			"../docs/a.txt":       {"", BlockOutsideWorkspace},
+			"../allowed/a.txt":    {BlockOutsideWorkspace, ""},
+			"../other/a.txt":      {BlockOutsideWorkspace, BlockOutsideWorkspace},
+			"../library/a.txt":    {BlockOutsideWorkspace, BlockOutsideWorkspace},
+			"..":                  {BlockOutsideWorkspace, BlockOutsideWorkspace},
+		} {
+			for _, requested := range []string{path, filepath.Join(workspace, path)} {
+				for sideEffect, want := range map[SideEffect]BlockCode{SideEffectRead: want.read, SideEffectWrite: want.write} {
+					var got BlockCode
+					if block := validatePathWithPolicy(scope, policy, sideEffect, true, root, requested); block != nil {
+						got = block.Code
+						if block.Path != requested || !strings.Contains(block.Reason, requested) {
+							t.Errorf("%s %s in %s: the refusal names %q: %s", sideEffect, requested, root, block.Path, block.Reason)
+						}
+					}
+					if got != want {
+						t.Errorf("%s %s in %s: got %q, want %q", sideEffect, requested, root, got, want)
+					}
+				}
+			}
+		}
+
+		want := filepath.Join(parent, "lib", "a.txt")
+		if got := resolveScopeAbs("../lib/a.txt", root); got != want {
+			t.Errorf("a saved decision in %s is for %s, want %s", root, got, want)
+		}
+		request := Request{ToolName: "write_file", SideEffect: SideEffectWrite, WorkspaceRoot: root, Args: map[string]any{"path": "../lib/a.txt"}}
+		if risk := classifyWithScope(request, scope); HasRiskCategory(risk, "out_of_workspace") {
+			t.Errorf("an added folder counts as outside the workspace in %s: %v", root, risk.Categories)
+		}
+	}
+}

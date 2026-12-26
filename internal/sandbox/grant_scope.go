@@ -159,6 +159,9 @@ func resolveScopeAbs(raw string, workspaceRoot string) string {
 		return filepath.Clean(trimmed)
 	}
 	if root := strings.TrimSpace(workspaceRoot); root != "" {
+		if anchored := AnchorLeavingPath(root, trimmed); anchored != trimmed {
+			return anchored
+		}
 		return filepath.Clean(filepath.Join(root, trimmed))
 	}
 	if abs, err := filepath.Abs(trimmed); err == nil {

@@ -13,6 +13,22 @@ type pathBlock struct {
 	Reason string
 }
 
+// AnchorLeavingPath gives a relative path that leaves workspaceRoot with ".." its
+// absolute form, so that it is compared with the same folders as an absolute
+// path. The root is resolved first, as the tools do: seen through a link, ".."
+// would be another folder. Every other path comes back unchanged, also one with
+// spaces around it, because the policy judges it without them.
+func AnchorLeavingPath(workspaceRoot string, path string) string {
+	if strings.TrimSpace(workspaceRoot) == "" || filepath.IsAbs(path) || strings.TrimSpace(path) != path {
+		return path
+	}
+	cleaned := filepath.Clean(path)
+	if cleaned != ".." && !strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return filepath.Join(normalizeWorkspaceRootBestEffort(workspaceRoot), cleaned)
+}
+
 func validateWorkspacePath(workspaceRoot string, requestedPath string) *pathBlock {
 	root, err := filepath.Abs(workspaceRoot)
 	if err != nil {
