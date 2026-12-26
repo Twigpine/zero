@@ -3,6 +3,7 @@ package worktrees
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -786,8 +787,12 @@ func defaultRunGit(ctx context.Context, dir string, args ...string) (CommandResu
 	return CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, err
 }
 
+// defaultWorktreeName returns a name for a run that did not ask for one. Its end is
+// random, because runs can start in the same second and must not share a worktree.
 func defaultWorktreeName(now time.Time) string {
-	return "task-" + now.UTC().Format("20060102-150405")
+	end := make([]byte, 4)
+	_, _ = rand.Read(end) // never fails
+	return "task-" + now.UTC().Format("20060102-150405") + "-" + hex.EncodeToString(end)
 }
 
 func repoKey(repoRoot string) string {
