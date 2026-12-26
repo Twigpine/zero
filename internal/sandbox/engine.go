@@ -340,7 +340,7 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	var persistentAllow *Grant
 	// A tool whose name the store does not accept cannot have a saved decision.
 	if engine.store != nil && ValidateToolName(request.ToolName) == nil {
-		match, err := engine.store.Lookup(request.ToolName, reqScope)
+		match, err := engine.lookupSavedGrant(request, reqScope)
 		if err != nil {
 			// The file may hold a deny for this call. Going on without it would
 			// run what the user said should never run.
@@ -448,6 +448,27 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 		return Decision{Action: ActionAllow, Risk: risk, Reason: permissionReason(request)}
 	}
 	return Decision{Action: ActionPrompt, Risk: risk, Reason: permissionReason(request)}
+}
+
+// lookupSavedGrant finds the saved decision for reqScope, or a deny for any other
+// path of the call: a tool takes its file under several argument names, and
+// reqScope is only one of them.
+func (engine *Engine) lookupSavedGrant(request Request, reqScope string) (GrantLookup, error) {
+	match, err := engine.store.Lookup(request.ToolName, reqScope)
+	if err != nil || (match.Matched && match.Grant.Decision == GrantDeny) {
+		return match, err
+	}
+	for _, path := range requestPaths(request) {
+		scope := resolveScopeAbs(path, request.WorkspaceRoot)
+		if scope == reqScope {
+			continue
+		}
+		other, err := engine.store.Lookup(request.ToolName, scope)
+		if err != nil || (other.Matched && other.Grant.Decision == GrantDeny) {
+			return other, err
+		}
+	}
+	return match, nil
 }
 
 func requestRequiresEscalatedSandbox(request Request) bool {

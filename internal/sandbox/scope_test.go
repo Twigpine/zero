@@ -655,6 +655,27 @@ func TestSavedDenyHoldsForEveryNameOfTheFileArgument(t *testing.T) {
 			}
 		}
 	}
+
+	// An argument that the tool does not use must not hide the one it does, and
+	// must not make a saved "always" fit either.
+	if _, err := engine.Grant(GrantInput{ToolName: "grep", Decision: GrantDeny, Scope: filepath.Join(lib, "closed"), ScopeKind: ScopeDir}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Grant(GrantInput{ToolName: "grep", Decision: GrantAllow, Scope: filepath.Join(lib, "open"), ScopeKind: ScopeDir}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []map[string]any{
+		{"file_path": "../lib/open", "dir": "../lib/closed"},
+		{"path": "../lib/open", "dir": "../lib/closed"},
+		{"path": "../lib/open", "filename": "../lib/closed"},
+	} {
+		if got := engine.Evaluate(context.Background(), Request{ToolName: "grep", SideEffect: SideEffectRead, Permission: PermissionAllow, Args: args}); got.Action != ActionDeny {
+			t.Errorf("grep %v: %s (%s), want deny", args, got.Action, got.Reason)
+		}
+	}
+	if got := engine.Evaluate(context.Background(), Request{ToolName: "grep", SideEffect: SideEffectRead, Permission: PermissionPrompt, Args: map[string]any{"file_path": "../lib/open"}}); got.GrantMatched {
+		t.Error("a saved always for one folder fits a grep that names no folder")
+	}
 }
 
 // A saved "never" is for the file, however the call or the saved entry spells it.
