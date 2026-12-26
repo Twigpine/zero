@@ -32,6 +32,7 @@ func TestExecResumeWithoutAnIDStaysInTheFolder(t *testing.T) {
 		{"in_worktree", worktree, "said in the worktree"},
 		{"here", here, "said here"},
 		{"elsewhere", elsewhere, "said elsewhere"},
+		{"unknown_folder", "", "said somewhere"},
 	} {
 		if _, err := store.Create(sessions.CreateInput{SessionID: session.id, Cwd: session.cwd}); err != nil {
 			t.Fatal(err)
@@ -67,7 +68,7 @@ func TestExecResumeWithoutAnIDStaysInTheFolder(t *testing.T) {
 
 	// The worktree is new to the session, so the folder it was made from counts.
 	code, prompt, stderr := run(here, "--worktree")
-	if code != exitSuccess || !strings.Contains(prompt, "said here") || strings.Contains(prompt, "said elsewhere") {
+	if code != exitSuccess || !strings.Contains(prompt, "said here") || strings.Contains(prompt, "said elsewhere") || strings.Contains(prompt, "said somewhere") {
 		t.Errorf("with --worktree: exit = %d, prompt = %q, stderr = %q", code, prompt, stderr)
 	}
 	code, prompt, stderr = run(empty, "--worktree")
@@ -81,7 +82,7 @@ func TestExecResumeWithoutAnIDStaysInTheFolder(t *testing.T) {
 	}
 	for _, folder := range folders {
 		code, prompt, stderr := run(folder)
-		if code != exitSuccess || !strings.Contains(prompt, "said here") || strings.Contains(prompt, "said elsewhere") {
+		if code != exitSuccess || !strings.Contains(prompt, "said here") || strings.Contains(prompt, "said elsewhere") || strings.Contains(prompt, "said somewhere") {
 			t.Errorf("in %s: exit = %d, prompt = %q, stderr = %q", folder, code, prompt, stderr)
 		}
 	}

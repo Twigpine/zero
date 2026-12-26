@@ -461,6 +461,9 @@ func (store *Store) LatestResumable(folders ...string) (*Metadata, error) {
 		if len(folders) == 0 {
 			return &resumable[i], nil
 		}
+		if strings.TrimSpace(resumable[i].Cwd) == "" {
+			continue // nobody chose this session, so do not guess that it belongs here
+		}
 		for _, folder := range folders {
 			if BelongsToFolder(resumable[i].Cwd, folder) {
 				return &resumable[i], nil
