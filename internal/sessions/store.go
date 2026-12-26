@@ -447,15 +447,47 @@ func (store *Store) ListResumable() ([]Metadata, error) {
 	return resumable, nil
 }
 
-// LatestResumable returns the most-recently-updated resumable session, or nil
-// when none exist. Used by `/resume latest` so it lands on a real conversation
-// instead of the newest child/spec sub-run.
-func (store *Store) LatestResumable() (*Metadata, error) {
+// LatestResumable returns the most-recently-updated resumable session that
+// belongs to one of folders (to any folder without folders), or nil when none
+// exist. Used by `zero exec --resume`
+// without an id so it lands on a real conversation of this project instead of
+// another project's, or the newest child/spec sub-run.
+func (store *Store) LatestResumable(folders ...string) (*Metadata, error) {
 	resumable, err := store.ListResumable()
-	if err != nil || len(resumable) == 0 {
+	if err != nil {
 		return nil, err
 	}
-	return &resumable[0], nil
+	for i := range resumable {
+		if len(folders) == 0 {
+			return &resumable[i], nil
+		}
+		for _, folder := range folders {
+			if BelongsToFolder(resumable[i].Cwd, folder) {
+				return &resumable[i], nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// BelongsToFolder reports whether a session recorded in sessionCwd belongs to
+// folder. A session with no recorded Cwd (older runs) or an unknown folder
+// matches, so the scoping never hides history it can't confidently place
+// elsewhere. One folder can have several paths: through a symlink, or in another
+// letter case.
+func BelongsToFolder(sessionCwd, folder string) bool {
+	sessionCwd = strings.TrimSpace(sessionCwd)
+	folder = strings.TrimSpace(folder)
+	if sessionCwd == "" || folder == "" {
+		return true
+	}
+	a, b := filepath.Clean(sessionCwd), filepath.Clean(folder)
+	if a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 func (store *Store) Fork(parentSessionID string, input ForkInput) (Metadata, error) {

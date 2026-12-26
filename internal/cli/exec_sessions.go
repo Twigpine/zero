@@ -41,7 +41,7 @@ func shouldUseExecSession(options execOptions) bool {
 		options.initSessionID != ""
 }
 
-func preflightExecSession(options execOptions) error {
+func preflightExecSession(options execOptions, resumeFolders ...string) error {
 	if options.resume == "" && !options.resumeLatest && options.fork == "" {
 		return nil
 	}
@@ -71,12 +71,12 @@ func preflightExecSession(options execOptions) error {
 			return execUsageError{"Zero session is not resumable: " + options.resume}
 		}
 	case options.resumeLatest:
-		latest, err := store.LatestResumable()
+		latest, err := store.LatestResumable(resumeFolders...)
 		if err != nil {
 			return err
 		}
 		if latest == nil {
-			return execUsageError{"No Zero sessions available to resume."}
+			return execUsageError{sessions.NoSessionToResume}
 		}
 	}
 	return nil
