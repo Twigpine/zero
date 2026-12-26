@@ -87,10 +87,7 @@ func fuzzyEditMatch(content, find string, replaceAll bool) (string, error) {
 func isDisproportionateEditMatch(search, find string) bool {
 	findLines := strings.Count(find, "\n") + 1
 	searchLines := strings.Count(search, "\n") + 1
-	limit := findLines + 3
-	if findLines*2 > limit {
-		limit = findLines * 2
-	}
+	limit := max(findLines*2, findLines+3)
 	if searchLines >= limit {
 		return true
 	}
@@ -99,10 +96,7 @@ func isDisproportionateEditMatch(search, find string) bool {
 	}
 	searchTrimmed := len(strings.TrimSpace(search))
 	findTrimmed := len(strings.TrimSpace(find))
-	byteLimit := findTrimmed + 500
-	if findTrimmed*4 > byteLimit {
-		byteLimit = findTrimmed * 4
-	}
+	byteLimit := max(findTrimmed*4, findTrimmed+500)
 	return searchTrimmed > byteLimit
 }
 

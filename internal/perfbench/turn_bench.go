@@ -229,10 +229,7 @@ func RunTurnBench(ctx context.Context, set TaskSet, cfg TurnBenchConfig) (TurnBe
 		}
 		benchProfile = profile.Name
 	}
-	iterations := cfg.Iterations
-	if iterations < 1 {
-		iterations = 1
-	}
+	iterations := max(cfg.Iterations, 1)
 	now := cfg.Now
 	if now == nil {
 		now = time.Now

@@ -300,10 +300,7 @@ func earliestSwallowedCut(s string, start, end, shape int) (int, bool) {
 	if end-start <= 1 {
 		return 0, false
 	}
-	lookahead := end + longestTrigger
-	if lookahead > len(s) {
-		lookahead = len(s)
-	}
+	lookahead := min(end+longestTrigger, len(s))
 	window := s[start+1 : lookahead]
 
 	// A trigger occurrence whose bytes begin inside the span may extend past

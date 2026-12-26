@@ -285,13 +285,7 @@ func (c *fileViewRenderCache) requiredRevisionLocked(targetPath string) uint64 {
 // scales with the entry budget but never drops below a small floor and never
 // grows past a hard cap.
 func (c *fileViewRenderCache) maxPathRevisions() int {
-	limit := c.maxEntries * 4
-	if limit < fileViewMinPathRevisions {
-		limit = fileViewMinPathRevisions
-	}
-	if limit > fileViewMaxPathRevisions {
-		limit = fileViewMaxPathRevisions
-	}
+	limit := min(max(c.maxEntries*4, fileViewMinPathRevisions), fileViewMaxPathRevisions)
 	return limit
 }
 
@@ -576,10 +570,7 @@ func readFileViewBoundedCancellable(path string, maxLines int, maxLineBytes int,
 		}
 
 		consumed := counter.delivered(reader)
-		budget := maxTotalBytes - start
-		if budget < 0 {
-			budget = 0
-		}
+		budget := max(maxTotalBytes-start, 0)
 		kept := raw
 		if len(kept) > budget {
 			kept = kept[:budget]
