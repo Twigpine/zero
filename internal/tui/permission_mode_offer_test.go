@@ -143,7 +143,7 @@ func TestMouseMotionAloneDoesNotCancelTheOffer(t *testing.T) {
 func TestConfirmKeyAloneNeverEntersUnsafe(t *testing.T) {
 	for _, start := range []agent.PermissionMode{agent.PermissionModeAuto, agent.PermissionModeAsk} {
 		m := modelInMode(t, start)
-		for press := 0; press < 3; press++ {
+		for press := range 3 {
 			m = pressKey(t, m, tea.Key{Code: 'g', Mod: tea.ModCtrl})
 			if m.permissionMode == agent.PermissionModeFullAuto {
 				t.Fatalf("ctrl+g alone from %s reached full-auto on press %d", start, press+1)
@@ -156,7 +156,7 @@ func TestConfirmKeyAloneNeverEntersUnsafe(t *testing.T) {
 // Someone holding the key down must not end up with prompts disabled.
 func TestHoldingShiftTabNeverCommitsUnsafe(t *testing.T) {
 	m := modelInMode(t, agent.PermissionModeAuto)
-	for press := 0; press < 10; press++ {
+	for press := range 10 {
 		m = pressKey(t, m, tea.Key{Code: tea.KeyTab, Mod: tea.ModShift})
 		if m.permissionMode == agent.PermissionModeFullAuto {
 			t.Fatalf("shift+tab alone reached full-auto on press %d", press+1)

@@ -30,7 +30,7 @@ func (tool commandReducerFixtureTool) Run(context.Context, map[string]any) Resul
 func TestReduceCommandOutputCompactsPassingGoPackagesAndKeepsRawArtifact(t *testing.T) {
 	var lines []string
 	lines = append(lines, "output:")
-	for index := 0; index < commandReducerMinPassingLines+3; index++ {
+	for index := range commandReducerMinPassingLines + 3 {
 		lines = append(lines, fmt.Sprintf("ok  \texample.test/pkg%d\t0.01s", index))
 	}
 	lines = append(lines, "exit_code: 0")
@@ -181,7 +181,7 @@ func TestReduceCommandOutputCompactsRecognizedTestAndBuildNoise(t *testing.T) {
 func TestReduceCommandOutputPreservesFailureEvidence(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	passing := make([]string, 0, commandReducerMinPassingLines+2)
-	for index := 0; index < commandReducerMinPassingLines+2; index++ {
+	for index := range commandReducerMinPassingLines + 2 {
 		passing = append(passing, fmt.Sprintf("test module::case_%02d ... ok", index))
 	}
 	original := strings.Join(append(passing,

@@ -292,7 +292,7 @@ func TestScanSSEDataWithContextContentResetsOnData(t *testing.T) {
 		// with ~470ms of slack under the 500ms idle timeout, so a scheduling stall
 		// on a busy shared runner does not trip it), so the content watchdog keeps
 		// resetting, then close cleanly.
-		for i := 0; i < 25; i++ {
+		for range 25 {
 			if _, err := io.WriteString(pw, "data: chunk\n\n"); err != nil {
 				return
 			}

@@ -110,7 +110,7 @@ func TestClientMatchesConcurrentResponsesByID(t *testing.T) {
 	go call("alpha")
 	go call("beta")
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case r := <-results:
 			if r.err != nil {
@@ -359,7 +359,7 @@ func TestClientNotificationBurstDoesNotBlockResponse(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		for i := 0; i < notificationBurstSize; i++ {
+		for i := range notificationBurstSize {
 			if err := writeMessage(serverWriter, map[string]any{
 				"jsonrpc": "2.0",
 				"method":  fmt.Sprintf("queued-%03d", i),
@@ -429,11 +429,11 @@ const notificationBurstSize = 512
 // nothing even though the server published findings.
 func TestClientNotificationQueueIsLossless(t *testing.T) {
 	client := &Client{notifyReady: make(chan struct{}, 1)}
-	for i := 0; i < notificationBurstSize; i++ {
+	for i := range notificationBurstSize {
 		client.enqueueNotification(notification{method: fmt.Sprintf("notification-%03d", i)})
 	}
 
-	for i := 0; i < notificationBurstSize; i++ {
+	for i := range notificationBurstSize {
 		item, ok, _ := client.dequeueNotification()
 		if !ok {
 			t.Fatalf("notification %d was discarded by the queue", i)
@@ -590,7 +590,7 @@ func TestClientFailsOnNotificationBacklogOverload(t *testing.T) {
 		pending:     make(map[int64]chan rpcResponse),
 		closed:      make(chan struct{}),
 	}
-	for i := 0; i < notifyQueueLimit; i++ {
+	for range notifyQueueLimit {
 		client.enqueueNotification(notification{method: "spam"})
 	}
 	if client.IsClosed() {
@@ -629,7 +629,7 @@ func TestClientFailsOnNotificationBacklogByteOverload(t *testing.T) {
 	}
 	const messageCount = 16
 	const method = "spam"
-	for i := 0; i < messageCount; i++ {
+	for range messageCount {
 		client.enqueueNotification(notification{
 			method: method,
 			params: make(json.RawMessage, notifyQueueByteLimit/messageCount-len(method)),
@@ -816,7 +816,7 @@ func TestClientDropsNotificationsAfterClose(t *testing.T) {
 	}
 	// The transport stays writable, exactly as it does between Client.Close and
 	// stdin.Close in Server.Shutdown.
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		if err := writeMessage(serverWriter, map[string]any{
 			"jsonrpc": "2.0",
 			"method":  fmt.Sprintf("after-close-%03d", i),

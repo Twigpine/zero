@@ -1931,7 +1931,7 @@ func TestTextPetHidesNoTranscriptOrFooterText(t *testing.T) {
 		m := textPetModel(t)
 		// Enough conversation to fill the screen, so the answer's last line
 		// sits at the bottom of the transcript, right above the footer.
-		for index := 0; index < 30; index++ {
+		for index := range 30 {
 			m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowUser, text: fmt.Sprintf("question %d", index)})
 		}
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowAssistant, text: answer})
@@ -2023,7 +2023,7 @@ func TestComposerClicksAndArrowsFollowTheRowsBesideACompanion(t *testing.T) {
 	m := textPetModel(t)
 	m.width = 80
 	words := make([]string, 0, 50)
-	for index := 0; index < 50; index++ {
+	for index := range 50 {
 		words = append(words, fmt.Sprintf("w%02d", index))
 	}
 	text := strings.Join(words, " ")

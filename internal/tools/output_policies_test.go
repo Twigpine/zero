@@ -243,7 +243,7 @@ func TestWorkerOutputPolicyKeepsStatusErrorsAndConclusion(t *testing.T) {
 func TestSemanticPoliciesAreDeterministic(t *testing.T) {
 	input := "start\n" + strings.Repeat("tick\n", 500) + "ERROR: boom\nend"
 	want := budgetSemanticOutput(input, outputCategoryProcess, semanticTestBudget())
-	for iteration := 0; iteration < 20; iteration++ {
+	for iteration := range 20 {
 		if got := budgetSemanticOutput(input, outputCategoryProcess, semanticTestBudget()); got != want {
 			t.Fatalf("iteration %d differs:\n got %#v\nwant %#v", iteration, got, want)
 		}

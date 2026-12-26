@@ -28,7 +28,7 @@ func TestAppendEventUnlessExistsIsAtomic(t *testing.T) {
 	var wg sync.WaitGroup
 	var appended int32
 	start := make(chan struct{})
-	for i := 0; i < goroutines; i++ {
+	for range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

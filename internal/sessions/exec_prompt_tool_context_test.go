@@ -103,7 +103,7 @@ func TestToolEventsNeverEvictConversation(t *testing.T) {
 	next := func() int { seq++; return seq }
 	// An early message that must survive, then a flood of tool work.
 	events = append(events, Event{Sequence: next(), Type: EventMessage, Payload: toolContextPayload(t, map[string]any{"role": "user", "content": "EARLIEST-REQUEST-MARKER"})})
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		arguments := fmt.Sprintf(`{"path":"noise/%03d.go"}`, i)
 		events = append(events, Event{Sequence: next(), Type: EventToolCall, Payload: toolContextPayload(t, map[string]any{"name": "read_file", "arguments": arguments})})
 		events = append(events, Event{Sequence: next(), Type: EventToolResult, Payload: toolContextPayload(t, map[string]any{"name": "read_file", "content": "noise"})})

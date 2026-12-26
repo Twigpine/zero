@@ -334,7 +334,7 @@ func TestSuggestionOverlayStaysVisibleWhenTranscriptScrolled(t *testing.T) {
 	m.width, m.height = 96, 32
 	m.altScreen = true
 	m.headerPrinted = true
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		m.transcript = appendRow(m.transcript, rowAssistant, "message "+string(rune('A'+i)))
 	}
 	m.chatScrollOffset = 12
@@ -948,7 +948,7 @@ func TestFileSuggestionsBoundCountsDirectories(t *testing.T) {
 	root := t.TempDir()
 	// Many empty directories sort before "zzz" lexically, so the walk visits them
 	// first and exhausts the budget before reaching the matching file.
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		if err := os.MkdirAll(filepath.Join(root, "dir"+string(rune('a'+i%26))+string(rune('0'+i/26))), 0o755); err != nil {
 			t.Fatal(err)
 		}

@@ -29,7 +29,7 @@ func TestConfiguredRPMBlocksNPlusOneBeforeHTTP(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			for i := 0; i < 3; i++ {
+			for i := range 3 {
 				if i == 2 {
 					profile.Model = "gpt-4.1"
 				}

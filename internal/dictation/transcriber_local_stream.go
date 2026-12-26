@@ -157,7 +157,7 @@ func parseSherpaStreamResult(data []byte) (text string, segment int, final bool,
 func pcm16ToFloat32LE(pcm []byte) []byte {
 	n := len(pcm) / 2
 	out := make([]byte, n*4)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		s := int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8)
 		bits := math.Float32bits(float32(s) / 32768.0)
 		binary.LittleEndian.PutUint32(out[4*i:], bits)

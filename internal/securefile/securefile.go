@@ -146,7 +146,7 @@ func createSecretFile(path, publicationDir string) ([]byte, error) {
 	lockPath := path + ".lock"
 	token := fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), secureLockSeq.Add(1))
 	var lastErr error
-	for attempt := 0; attempt < secretRetryAttempts; attempt++ {
+	for range secretRetryAttempts {
 		lock, err := openSecretLockFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			if _, werr := lock.WriteString(token); werr != nil {
@@ -296,7 +296,7 @@ func writeNewSecretFile(path, publicationDir string) ([]byte, error) {
 
 func readSecretFileRetry(path string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt < secretRetryAttempts; attempt++ {
+	for range secretRetryAttempts {
 		data, err := readSecretFile(path)
 		if !isTransientSecretAccessError(err) {
 			return data, err

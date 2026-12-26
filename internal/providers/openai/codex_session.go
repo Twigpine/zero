@@ -388,7 +388,7 @@ func (provider *CodexProvider) dialResponsesWebSocket(ctx context.Context) (*web
 	if err != nil {
 		return nil, err
 	}
-	for authTry := 0; authTry < 2; authTry++ {
+	for authTry := range 2 {
 		headers, err := provider.responsesWebSocketHeaders(ctx, authTry == 1)
 		if err != nil {
 			return nil, err

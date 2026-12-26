@@ -688,7 +688,7 @@ func (b keyringBlob) corruptError(detail string) error {
 
 func (b keyringBlob) read() ([]byte, bool, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if attempt > 0 {
 			time.Sleep(10 * time.Millisecond)
 		}

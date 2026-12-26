@@ -43,11 +43,11 @@ func (m model) workingStatusIndicator() string {
 	levels := workingDriveLevels(m.spinnerPhase)
 	var out strings.Builder
 	out.Grow(32)
-	for group := 0; group < 2; group++ {
+	for group := range 2 {
 		bits := 0
 		level := workingDriveIdle
-		for row := 0; row < workingDriveGridHeight; row++ {
-			for localColumn := 0; localColumn < 2; localColumn++ {
+		for row := range workingDriveGridHeight {
+			for localColumn := range 2 {
 				column := group*2 + localColumn
 				if column >= workingDriveGridWidth {
 					continue

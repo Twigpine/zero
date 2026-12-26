@@ -227,7 +227,7 @@ func TestSessionManagerAdmissionBound(t *testing.T) {
 	}()
 	var wg sync.WaitGroup
 	var accepted atomic.Int32
-	for i := 0; i < 300; i++ {
+	for i := range 300 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

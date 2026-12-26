@@ -453,7 +453,7 @@ func TestManagedProcessCollectRespectsDeadlineUnderContinuousOutput(t *testing.T
 	process := &managedProcess{output: newProcessOutputBuffer(), done: make(chan struct{})}
 	stop := make(chan struct{})
 	var writers sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		writers.Add(1)
 		go func() {
 			defer writers.Done()
@@ -482,7 +482,7 @@ func TestManagedProcessCollectCapsCumulativeOutput(t *testing.T) {
 	process := &managedProcess{output: newProcessOutputBuffer(), done: make(chan struct{})}
 	chunk := []byte(strings.Repeat("x", maxPendingOutputBytes/2))
 	go func() {
-		for i := 0; i < 5; i++ {
+		for range 5 {
 			_, _ = process.output.Write(chunk)
 			for {
 				process.output.mu.Lock()
@@ -526,7 +526,7 @@ func TestProcessPruningDoesNotRaceTouch(t *testing.T) {
 			}
 		}
 	}()
-	for i := 0; i < 2000; i++ {
+	for range 2000 {
 		manager.mu.Lock()
 		_ = manager.processToPruneLocked()
 		manager.mu.Unlock()

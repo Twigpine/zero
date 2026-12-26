@@ -135,7 +135,7 @@ func (s *Store) reserveID() (string, func(), error) {
 		return "", nil, fmt.Errorf("create cron store root: %w", err)
 	}
 	base := s.now().UTC().Format("20060102-150405")
-	for n := 0; n < 100; n++ {
+	for n := range 100 {
 		id := base
 		if n > 0 {
 			id = fmt.Sprintf("%s-%d", base, n)

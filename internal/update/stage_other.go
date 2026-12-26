@@ -70,7 +70,7 @@ func createStagedBinary(targetPath string) (*stagedBinary, error) {
 // so openAndVerifyStagingDirectory additionally verifies that the entry still
 // names this object and is a private directory owned by this effective user.
 func createStagingDirectory(parent *os.File) (string, unix.Stat_t, error) {
-	for attempt := 0; attempt < stagingDirectoryCreateAttempts; attempt++ {
+	for range stagingDirectoryCreateAttempts {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return "", unix.Stat_t{}, err

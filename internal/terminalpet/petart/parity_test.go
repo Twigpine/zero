@@ -141,7 +141,7 @@ func TestImagesMatchReferenceEngine(t *testing.T) {
 		pixelDiffs, worst := 0, 0
 		for offset := 0; offset < len(want); offset += 4 {
 			differs := false
-			for channel := 0; channel < 4; channel++ {
+			for channel := range 4 {
 				delta := int(got.Pix[offset+channel]) - int(want[offset+channel])
 				if delta < 0 {
 					delta = -delta
