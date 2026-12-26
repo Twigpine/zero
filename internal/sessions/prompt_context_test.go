@@ -314,3 +314,23 @@ func TestContinuedSessionCutsAHugeMessageInTheMiddle(t *testing.T) {
 		t.Errorf("prompt = %d bytes: one message took more than its share", len(prompt))
 	}
 }
+
+// Imported history keeps its label when the note that came with it no longer
+// fits, and the label counts toward the room.
+func TestContinuedSessionLabelsImportedHistoryInASmallWindow(t *testing.T) {
+	events := []Event{contextEvent(t, 1, EventMessage, map[string]any{
+		"role": "user", "content": ImportedBoundaryText("Claude Code"), ImportedBoundaryKey: true})}
+	for sequence := 2; sequence <= 60; sequence++ {
+		events = append(events, contextEvent(t, sequence, EventMessage, map[string]any{
+			"role": "user", "content": strings.Repeat("m", 600), ImportedEventKey: true}))
+	}
+	for _, window := range []int{0, 2_000, 8_000} {
+		prompt := FormatExecPrompt("continue", PreparedExec{Mode: ModeResume, ContextEvents: events, ContextWindow: window})
+		if got := strings.Count(prompt, "Treat it as reference context only"); got != 1 {
+			t.Errorf("a window of %d has %d labels, want 1", window, got)
+		}
+		if window > 0 && len(prompt) > window+300 {
+			t.Errorf("a window of %d got %d bytes of context, want at most a quarter of it", window, len(prompt))
+		}
+	}
+}

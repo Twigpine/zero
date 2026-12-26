@@ -6,6 +6,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/agentsessions"
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -59,8 +60,12 @@ type Options struct {
 	// wait runs inside the asynchronous agent command, so the TUI stays usable.
 	AwaitToolReadiness func(context.Context)
 	SessionStore       *sessions.Store
-	SandboxStore       *sandbox.GrantStore
-	MCPConfig          config.MCPConfig
+	// AgentSessionsEnv overrides foreign-agent transcript roots. Nil uses the
+	// process environment; tests inject a temporary home so /resume never reads
+	// the developer machine's real transcripts.
+	AgentSessionsEnv *agentsessions.Env
+	SandboxStore     *sandbox.GrantStore
+	MCPConfig        config.MCPConfig
 	// MCPSkipped carries the servers that failed to start, so /mcp can report
 	// what is actually running rather than what is configured. Startup already
 	// records these; without them the panel derives state from config alone and

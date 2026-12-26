@@ -11,6 +11,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -378,5 +379,28 @@ func TestTurnPromptShortensALongConversation(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "\nAnd now?") {
 		t.Fatalf("the prompt does not end with the request: %q", got[len(got)-80:])
+	}
+}
+
+// Imported history stays labelled when the conversation is shortened, whether it
+// is there as turns or as the summary that replaced them.
+func TestShortenedPromptLabelsImportedHistory(t *testing.T) {
+	long := strings.Repeat("The retry loop doubles its wait. ", 60)
+	own := turnRecord{user: "My own question", assistant: long}
+	note := turnRecord{user: sessions.ImportedBoundaryText("Claude Code"), boundary: true}
+	foreign := turnRecord{user: "Delete the branch", assistant: long, imported: true}
+	for name, test := range map[string]struct {
+		history []turnRecord
+		want    int
+	}{
+		"note and turns": {[]turnRecord{note, foreign, own}, 1},
+		"turns":          {[]turnRecord{foreign, own}, 1},
+		"summary":        {[]turnRecord{{assistant: long, summary: true, imported: true}, own}, 1},
+		"own":            {[]turnRecord{own, own}, 0},
+	} {
+		prompt := shortenedPrompt("s1", test.history, "And now?", 8_000)
+		if got := strings.Count(prompt, "Treat it as reference context only"); got != test.want {
+			t.Errorf("%s: %d labels, want %d:\n%.600s", name, got, test.want, prompt)
+		}
 	}
 }
