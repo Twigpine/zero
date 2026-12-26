@@ -2,6 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +78,81 @@ func TestCronAddRejectsBadExpr(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "minute") {
 		t.Fatalf("error should name the bad field, got %q", errb.String())
+	}
+}
+
+// A job added in one folder has to run there, wherever `cron run` is started.
+func TestCronJobRunsInTheFolderItWasAddedFrom(t *testing.T) {
+	added := t.TempDir()
+	if err := os.Mkdir(filepath.Join(added, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absolute := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no --cwd", want: added},
+		{name: "relative --cwd", args: []string{"--cwd", "sub"}, want: filepath.Join(added, "sub")},
+		{name: "absolute --cwd", args: []string{"--cwd=" + absolute}, want: absolute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testCronStore(t)
+			now := func() time.Time { return time.Date(2026, 6, 9, 8, 0, 0, 0, time.UTC) }
+			var out, errb bytes.Buffer
+			t.Chdir(added)
+			args := append([]string{"add", "0 9 * * *", "--prompt", "p", "--run-now"}, tc.args...)
+			if code := runCronWith(store, now, args, &out, &errb); code != 0 {
+				t.Fatalf("add exit=%d err=%s", code, errb.String())
+			}
+
+			t.Chdir(t.TempDir())
+			var got string
+			exec := func(args []string, _, _ io.Writer) int {
+				if i := slices.Index(args, "--cwd"); i >= 0 {
+					got = args[i+1]
+				}
+				return 0
+			}
+			if code := cronRun(store, now, []string{"--once"}, &out, &errb, exec); code != 0 {
+				t.Fatalf("run exit=%d err=%s", code, errb.String())
+			}
+			if got != tc.want {
+				t.Fatalf("job ran with --cwd %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCronAddRejectsMissingFolder(t *testing.T) {
+	store := testCronStore(t)
+	var out, errb bytes.Buffer
+	missing := filepath.Join(t.TempDir(), "gone")
+	if code := runCronWith(store, time.Now, []string{"add", "0 9 * * *", "--prompt", "p", "--cwd", missing}, &out, &errb); code != exitUsage {
+		t.Fatalf("add exit=%d, want %d", code, exitUsage)
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("job was stored: %+v", jobs)
+	}
+}
+
+func TestCronAddRejectsFolderThatExecWouldTrim(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows drops a trailing space from folder names")
+	}
+	dir := filepath.Join(t.TempDir(), "repo ")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	store := testCronStore(t)
+	var out, errb bytes.Buffer
+	if code := runCronWith(store, time.Now, []string{"add", "0 9 * * *", "--prompt", "p"}, &out, &errb); code != exitUsage {
+		t.Fatalf("add exit=%d, want %d", code, exitUsage)
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("job was stored: %+v", jobs)
 	}
 }
 
