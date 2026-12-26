@@ -154,3 +154,38 @@ func TestCronResumeRejectsImpossibleSchedule(t *testing.T) {
 		t.Fatalf("job must remain paused after a rejected resume, got %q", j.Status)
 	}
 }
+
+func TestCronSubcommandsShowHelp(t *testing.T) {
+	store := testCronStore(t)
+	run := func(args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		code := runCronWith(store, time.Now, args, &out, &errb)
+		return code, out.String(), errb.String()
+	}
+	for _, args := range [][]string{
+		{"add"}, {"add", "0 9 * * *", "--prompt", "p"}, {"list"}, {"rm"}, {"pause"}, {"resume"}, {"run"}, {"run", "--once"},
+	} {
+		for _, flag := range []string{"--help", "-h"} {
+			code, stdout, stderr := run(append(args[:len(args):len(args)], flag)...)
+			if code != exitSuccess || !strings.Contains(stdout, "zero cron add <cron-expr>") || stderr != "" {
+				t.Errorf("cron %v %s: exit=%d stdout=%q stderr=%q", args, flag, code, stdout, stderr)
+			}
+		}
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("asking for help stored a job: %+v", jobs)
+	}
+
+	// In a prompt it is only text.
+	for _, prompt := range []string{"help", "--help"} {
+		if code, _, stderr := run("add", "0 9 * * *", "--prompt="+prompt); code != exitSuccess {
+			t.Fatalf("add exit=%d err=%s", code, stderr)
+		}
+	}
+	if code, stdout, stderr := run("add", "0 9 * * *", "--prompt", "help"); code != exitSuccess || !strings.Contains(stdout, "Added cron job") {
+		t.Fatalf("add exit=%d out=%s err=%s", code, stdout, stderr)
+	}
+	if jobs, _ := store.List(); len(jobs) != 3 {
+		t.Fatalf("stored %d jobs, want 3", len(jobs))
+	}
+}
