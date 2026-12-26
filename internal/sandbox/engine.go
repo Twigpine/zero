@@ -18,6 +18,10 @@ type EngineOptions struct {
 	// SensitiveEnvKeys adds config-derived credential variable names to the
 	// catalog and namespace secrets scrubbed from sandboxed commands.
 	SensitiveEnvKeys []string
+	// MissingSettings is called with the write roots of a command before it runs, if the
+	// sandbox cannot refuse to make a .zero that is missing in them. If it returns an error,
+	// the command does not run.
+	MissingSettings func(roots []string) error
 }
 
 type Engine struct {
@@ -27,6 +31,7 @@ type Engine struct {
 	backend          Backend
 	scope            *Scope
 	sensitiveEnvKeys []string
+	missingSettings  func(roots []string) error
 	sessionGrants    *memoryGrantSet
 	sessionProfiles  *permissionProfileGrantSet
 	turnProfiles     *permissionProfileGrantSet
@@ -60,6 +65,7 @@ func NewEngine(options EngineOptions) *Engine {
 		backend:          options.Backend,
 		scope:            scope,
 		sensitiveEnvKeys: normalizeSensitiveEnvKeys(options.SensitiveEnvKeys),
+		missingSettings:  options.MissingSettings,
 		sessionGrants:    newMemoryGrantSet(),
 		sessionProfiles:  newPermissionProfileGrantSet(),
 		turnProfiles:     newPermissionProfileGrantSet(),

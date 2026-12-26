@@ -181,6 +181,15 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 			return CommandPlan{}, err
 		}
 	}
+	if preference != SandboxPreferenceForbid && engine.missingSettings != nil && backend.Name == BackendWindowsRestrictedToken {
+		roots := make([]string, len(profile.FileSystem.WriteRoots))
+		for i, root := range profile.FileSystem.WriteRoots {
+			roots[i] = root.Root
+		}
+		if err := engine.missingSettings(roots); err != nil {
+			return CommandPlan{}, err
+		}
+	}
 	var runtimeCleanup func()
 	if preference != SandboxPreferenceForbid {
 		runtimeState, cleanup, runtimeErr := prepareSandboxRuntime(workspaceRoot)

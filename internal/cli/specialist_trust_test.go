@@ -155,8 +155,8 @@ func flagValue(args []string, flag string) string {
 	return ""
 }
 
-// TestSpecialistChildChecksTrustRoot runs the child side: the provider comes
-// from the project only when the directory named by --trust-root is trusted.
+// TestSpecialistChildChecksTrustRoot runs the child side: the provider comes from the
+// project in the directory named by --trust-root, and only when that is trusted.
 func TestSpecialistChildChecksTrustRoot(t *testing.T) {
 	root := setTrustConfigRoot(t)
 	clearProviderEnv(t)
@@ -165,7 +165,8 @@ func TestSpecialistChildChecksTrustRoot(t *testing.T) {
 		return fmt.Sprintf(`{"activeProvider":%q,"providers":[{"name":%q,"provider":"openai-compatible","baseURL":"http://127.0.0.1:1/v1","model":"m"}]}`, name, name)
 	}
 	writeMCPCommandRawConfig(t, filepath.Join(root, "zero", "config.json"), provider("home"))
-	writeMCPCommandRawConfig(t, filepath.Join(checkout, ".zero", "config.json"), provider("team"))
+	writeMCPCommandRawConfig(t, filepath.Join(source, ".zero", "config.json"), provider("team"))
+	writeMCPCommandRawConfig(t, filepath.Join(checkout, ".zero", "config.json"), provider("copy"))
 
 	check := func(want string, extra ...string) {
 		t.Helper()

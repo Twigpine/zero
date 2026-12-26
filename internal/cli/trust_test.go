@@ -7,13 +7,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
 // trustDeps builds a test appDeps whose getwd returns a fixed directory, so the
 // trust command can be exercised without touching the real cwd.
 func trustDeps(cwd string) appDeps {
-	return appDeps{getwd: func() (string, error) { return cwd, nil }}
+	return appDeps{
+		getwd:                func() (string, error) { return cwd, nil },
+		selectSandboxBackend: func(sandbox.BackendOptions) sandbox.Backend { return sandbox.Backend{} },
+	}
 }
 
 // TestRunTrustAddThenList proves `trust` trusts the cwd and `trust list` shows it.

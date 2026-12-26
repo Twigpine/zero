@@ -31,6 +31,7 @@ import (
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/usage"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 	"github.com/Twigpine/zero/internal/worktrees"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -1028,6 +1029,7 @@ func buildExecSandboxEngine(workspaceRoot string, resolved config.ResolvedConfig
 		Backend:          backend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
+		MissingSettings:  workspacetrust.EndWithoutSettings,
 	}), nil
 }
 

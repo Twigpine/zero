@@ -295,16 +295,16 @@ func runExecTrust(t *testing.T, extraArgs []string, launchDir, worktreeDir strin
 }
 
 // TestExecWorktreeInheritsTrustEndToEnd closes gap #1 for the exec path: trust is
-// keyed on the ORIGINAL launch dir, not the generated worktree path. The worktree
-// checkout carries the committed .zero/hooks.json; the gate must load it only when
-// the SOURCE repo (launch dir) is trusted, proving exec.go captures trustRoot
-// before the --worktree reassignment and threads it into the chokepoint.
+// keyed on the ORIGINAL launch dir, not the generated worktree path, and the hooks are
+// the ones in there. The gate must load them only when that dir is trusted, proving
+// exec.go captures trustRoot before the --worktree reassignment and threads it into
+// the chokepoint.
 func TestExecWorktreeInheritsTrustEndToEnd(t *testing.T) {
 	setTrustConfigRoot(t)
 	repo := t.TempDir()     // original launch dir -- the trust key
 	worktree := t.TempDir() // simulated worktree checkout (workspaceRoot after reassignment)
 	marker := filepath.Join(t.TempDir(), "marker")
-	writeMarkerHook(t, worktree, marker) // the checkout carries the committed hook
+	writeMarkerHook(t, repo, marker)
 
 	// Untrusted source repo: worktree hooks must NOT run.
 	_ = os.Remove(marker)
@@ -336,7 +336,7 @@ func TestExecSpecWorktreeInheritsTrustEndToEnd(t *testing.T) {
 	repo := t.TempDir()
 	worktree := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "marker")
-	writeMarkerHook(t, worktree, marker)
+	writeMarkerHook(t, repo, marker)
 
 	// The spec-draft flow itself exits non-zero here (the fake provider does not
 	// submit a real spec), which is orthogonal to trust: the hook dispatcher is
