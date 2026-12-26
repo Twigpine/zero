@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -929,41 +928,6 @@ func trackedStoreEntries(repo, dir string) ([]string, error) {
 		}
 	}
 	return entries, nil
-}
-
-// gitDiscoveryEnv drops the variables that would point git at an index other
-// than the one belonging to the checkout the store sits in.
-//
-// A hook, a rebase, or any `git` wrapper exports GIT_DIR and GIT_INDEX_FILE into
-// the environment its children inherit, and zero inherits them like anything
-// else. Left in place they answer this question about a different index — during
-// a rebase, one holding none of the worktree's paths — and the answer is
-// "nothing is tracked", which is precisely the fail-open being closed here. The
-// repository was located from the filesystem at the store, so the index is
-// looked up the same way.
-func gitDiscoveryEnv(environ []string) []string {
-	redirects := []string{"GIT_DIR=", "GIT_COMMON_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE="}
-	filtered := make([]string, 0, len(environ))
-	for _, entry := range environ {
-		redirected := false
-		comparison := entry
-		if runtime.GOOS == "windows" {
-			comparison = strings.ToUpper(comparison)
-		}
-		for _, prefix := range redirects {
-			if strings.HasPrefix(comparison, prefix) {
-				redirected = true
-				break
-			}
-		}
-		if strings.HasPrefix(comparison, "GIT_LITERAL_PATHSPECS=") {
-			redirected = true
-		}
-		if !redirected {
-			filtered = append(filtered, entry)
-		}
-	}
-	return filtered
 }
 
 // namedEntries spells out at most maxTrackedNamed of them and counts the rest.

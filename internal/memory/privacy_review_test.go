@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 )
 
@@ -53,19 +52,5 @@ func TestMixedCaseGitIndexRedirectCannotHideLocalNote(t *testing.T) {
 				t.Fatalf("%s bypass: %v", key, err)
 			}
 		})
-	}
-}
-
-func TestGitDiscoveryEnvironmentUsesPlatformKeySemantics(t *testing.T) {
-	input := []string{"GIT_DIR=elsewhere", "git_index_file=empty", "Git_Work_Tree=other", "UNCHANGED=value"}
-	got := strings.Join(gitDiscoveryEnv(input), "\n")
-	if strings.Contains(got, "GIT_DIR=") {
-		t.Fatal("uppercase redirect kept")
-	}
-	if runtime.GOOS == "windows" && strings.Contains(strings.ToUpper(got), "GIT_") {
-		t.Fatalf("Windows redirect kept: %s", got)
-	}
-	if runtime.GOOS != "windows" && !strings.Contains(got, "git_index_file=empty") {
-		t.Fatal("case-sensitive environment key removed")
 	}
 }
