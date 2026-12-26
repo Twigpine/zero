@@ -528,7 +528,12 @@ func TestPathsThatLeaveTheWorkspaceMatchTheirFullPath(t *testing.T) {
 	policy.DenyRead = []string{filepath.Join(parent, "lib", "secret")}
 	policy.DenyWrite = policy.DenyRead
 	policy.AllowWrite = []string{filepath.Join(parent, "allowed")}
-	for _, root := range []string{workspace, alias} {
+	roots := []string{workspace, alias}
+	if runtime.GOOS == "windows" {
+		// There ".." goes by the name: beside a junction, not beside its target.
+		roots = roots[:1]
+	}
+	for _, root := range roots {
 		scope, err := NewScope(root, []string{filepath.Join(parent, "lib")})
 		if err != nil {
 			t.Fatal(err)
