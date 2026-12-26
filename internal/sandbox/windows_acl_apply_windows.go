@@ -284,7 +284,7 @@ func windowsAllowsUser(dacl *windows.ACL, user *windows.SID, right windows.ACCES
 		}
 		switch ace.Header.AceType {
 		case windows.ACCESS_DENIED_ACE_TYPE:
-			if ace.Mask&right == right && ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 && sid.Equals(user) {
+			if ace.Mask&right == right && ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 && windowsRefusalCounts(sid) {
 				return false
 			}
 		case windows.ACCESS_ALLOWED_ACE_TYPE:
@@ -303,6 +303,22 @@ func windowsAllowsUser(dacl *windows.ACL, user *windows.SID, right windows.ACCES
 var windowsUserIsIn = func(sid *windows.SID) bool {
 	member, err := windows.Token(0).IsMember(sid)
 	return err == nil && member
+}
+
+// windowsRefusalCounts reports whether an entry that refuses something to sid also refuses
+// it to the user. A program that does not run as administrator has that group only for this.
+func windowsRefusalCounts(sid *windows.SID) bool {
+	if windowsUserIsIn(sid) {
+		return true
+	}
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
+		return false
+	}
+	defer runtime.KeepAlive(groups)
+	return slices.ContainsFunc(groups.AllGroups(), func(group windows.SIDAndAttributes) bool {
+		return group.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY != 0 && group.Sid.Equals(sid)
+	})
 }
 
 // windowsWriters returns the identities made by Zero that an entry of dacl lets write but

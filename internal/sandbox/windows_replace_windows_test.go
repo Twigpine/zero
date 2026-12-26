@@ -507,38 +507,76 @@ func TestTheNextCommandFinishesASetupThatWasStopped(t *testing.T) {
 // A file that was moved into .git keeps what it took over from its last folder, because
 // only the list of .git itself is written.
 func TestAFileMovedIntoGitCanStillBeDeleted(t *testing.T) {
-	root := fullControlProject(t)
-	plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+	for name, list := range map[string]string{
+		"not allowed":         "(A;ID;0x1e01ff;;;U)",
+		"refused for a group": "(D;ID;SD;;;AU)(A;ID;FA;;;U)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := fullControlProject(t)
+			plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := applyMissingWindowsACLs(plan); err != nil {
+				t.Fatal(err)
+			}
+			git, moved := filepath.Join(root, ".git"), filepath.Join(root, ".git", "index")
+			setOnlyThisWindowsDescriptor(t, moved, mustDescriptor(t, "D:AI"+strings.ReplaceAll(list, ";U)", ";"+testUserSID(t)+")")))
+			t.Cleanup(func() { writeWindowsACLGroup = applyWindowsACLPathGroup })
+			writeWindowsACLGroup = func(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
+				snapshot, applied, err := applyWindowsACLPathGroup(group)
+				if strings.EqualFold(group.Path, git) {
+					panic("stopped")
+				}
+				return snapshot, applied, err
+			}
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Error("the setup was not stopped")
+					}
+				}()
+				_ = protectWindowsPaths(plan)
+			}()
+			writeWindowsACLGroup = applyWindowsACLPathGroup
+			if err := protectWindowsPaths(plan); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(moved); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// Administrators is in the token of an administrator also when the program does not run as
+// one, but then only for what the group is refused.
+func TestRefusalsForGroupsCountForTheUser(t *testing.T) {
+	user, err := windows.StringToSid(testUserSID(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := applyMissingWindowsACLs(plan); err != nil {
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
 		t.Fatal(err)
 	}
-	git, moved := filepath.Join(root, ".git"), filepath.Join(root, ".git", "index")
-	setOnlyThisWindowsDescriptor(t, moved, mustDescriptor(t, "D:AI(A;ID;0x1e01ff;;;"+testUserSID(t)+")"))
-	t.Cleanup(func() { writeWindowsACLGroup = applyWindowsACLPathGroup })
-	writeWindowsACLGroup = func(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
-		snapshot, applied, err := applyWindowsACLPathGroup(group)
-		if strings.EqualFold(group.Path, git) {
-			panic("stopped")
+	administrator := slices.ContainsFunc(groups.AllGroups(), func(group windows.SIDAndAttributes) bool {
+		return group.Sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+	})
+	for list, want := range map[string]bool{
+		"(D;;SD;;;AU)":   false,
+		"(D;;SD;;;U)":    false,
+		"(D;;SD;;;BA)":   !administrator,
+		"(D;;SD;;;BG)":   true, // guests
+		"(D;IO;SD;;;AU)": true, // only for what is below
+	} {
+		dacl, _, err := mustDescriptor(t, "D:"+strings.ReplaceAll(list+"(A;;FA;;;U)", ";U)", ";"+user.String()+")")).DACL()
+		if err != nil {
+			t.Fatal(err)
 		}
-		return snapshot, applied, err
-	}
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("the setup was not stopped")
-			}
-		}()
-		_ = protectWindowsPaths(plan)
-	}()
-	writeWindowsACLGroup = applyWindowsACLPathGroup
-	if err := protectWindowsPaths(plan); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(moved); err != nil {
-		t.Error(err)
+		if got := windowsUserMayDelete(dacl, user); got != want {
+			t.Errorf("with %s the user may delete: %v, want %v", list, got, want)
+		}
 	}
 }
 
