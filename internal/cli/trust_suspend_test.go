@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/sandbox"
@@ -321,23 +322,110 @@ func TestCommandsFromTheSettingsFindTheirFilesThere(t *testing.T) {
 		t.Errorf("the hooks read %q (%s: %s)", got, outcome.BlockedBy, outcome.Reason)
 	}
 
+	server := config.MCPServerConfig{Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "--log=.zero/log", "--level=a", "--rules", ".zero", "src"}}
 	deps := defaultAppDeps()
 	deps.newMCPStore = func() (*mcp.PermissionStore, error) { return nil, nil }
 	deps.resolveMCPConfig = func(string, bool) (config.MCPConfig, error) {
-		return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "--log=.zero/log", "--level=a", "--rules", ".zero", "src"}}}}, nil
+		return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": server}}, nil
 	}
-	for root, want := range map[string]config.MCPServerConfig{
-		tree:       {Command: filepath.Join(repository, ".zero", "server"), Args: []string{"--config", filepath.Join(repository, ".zero", "s.json"), "--log=" + filepath.Join(repository, ".zero", "log"), "--level=a", "--rules", filepath.Join(repository, ".zero"), "src"}},
-		repository: {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "--log=.zero/log", "--level=a", "--rules", ".zero", "src"}},
-	} {
-		deps.registerMCPTools = func(_ context.Context, _ *tools.Registry, servers config.MCPConfig, _ mcp.RegisterOptions) (mcpToolRuntime, error) {
-			if got := servers.Servers["s"]; got.Command != want.Command || !slices.Equal(got.Args, want.Args) {
-				t.Errorf("the server is started with %s %q, want %s %q", got.Command, got.Args, want.Command, want.Args)
-			}
-			return noopMCPRuntime{}, nil
+	register := deps.registerMCPTools
+	deps.registerMCPTools = func(ctx context.Context, registry *tools.Registry, servers config.MCPConfig, options mcp.RegisterOptions) (mcpToolRuntime, error) {
+		// The user approved the tools of the server that is configured.
+		if got := servers.Servers["s"]; got.Command != server.Command || !slices.Equal(got.Args, server.Args) {
+			t.Errorf("the approvals are looked up for %s %q", got.Command, got.Args)
 		}
-		if _, _, err := registerMCPToolsForWorkspace(context.Background(), root, tools.NewRegistry(), deps, mcp.AutonomyLow, repository); err != nil {
+		return register(ctx, registry, servers, options)
+	}
+	settings := filepath.Join(repository, ".zero")
+	for root, want := range map[string]execution.Command{
+		tree:       {Name: filepath.Join(settings, "server"), Args: []string{"--config", filepath.Join(settings, "s.json"), "--log=" + filepath.Join(settings, "log"), "--level=a", "--rules", settings, "src"}},
+		repository: {Name: server.Command, Args: server.Args},
+	} {
+		started := &plannedCommand{}
+		if _, _, err := registerMCPToolsForWorkspace(context.Background(), root, tools.NewRegistry(), deps, mcp.AutonomyLow, repository, execution.NewRunner(started)); err != nil {
 			t.Fatal(err)
+		}
+		if started.Name != want.Name || !slices.Equal(started.Args, want.Args) {
+			t.Errorf("the server is started with %s %q, want %s %q", started.Name, started.Args, want.Name, want.Args)
+		}
+		started.wantSettingsDir(t, settings)
+	}
+}
+
+// plannedCommand takes the place of the sandbox. It keeps the command and does not run it.
+type plannedCommand struct{ execution.Command }
+
+func (planned *plannedCommand) PrepareExecution(_ context.Context, request execution.Request) (execution.PreparedCommand, error) {
+	planned.Command = request.Command
+	return execution.PreparedCommand{}, errors.New("not started")
+}
+
+func (planned *plannedCommand) wantSettingsDir(t *testing.T, want string) {
+	t.Helper()
+	got := "not set"
+	for _, entry := range planned.Env {
+		if value, found := strings.CutPrefix(entry, settingsDirEnv+"="); found {
+			got = value
+		}
+	}
+	if got != want {
+		t.Errorf("the server gets %q as the folder with the settings, want %q", got, want)
+	}
+}
+
+// Zero does not look for paths in a longer text, like the one of sh -c. Such a hook has to
+// use the variable.
+func TestHooksAndServersKnowTheSettingsFolder(t *testing.T) {
+	configRoot := setTrustConfigRoot(t)
+	t.Setenv("XDG_CONFIG_HOME", configRoot)
+	t.Setenv(settingsDirEnv, "of another project")
+	trusted, tree, stranger := trustedFolder(t), realTempDir(t), realTempDir(t)
+	hook := hooks.Definition{ID: "h", Event: hooks.EventBeforeTool, Command: "git", Args: []string{"-c", `alias.where=!printf "<%s>" "$ZERO_SETTINGS_DIR"`, "where"}, Enabled: true}
+	writeUserHooks(t, configRoot, true, hook)
+	for _, tc := range []struct{ name, root, trustRoot, want string }{
+		{"trusted", trusted, trusted, filepath.Join(trusted, ".zero")},
+		{"linked working tree", tree, trusted, filepath.Join(trusted, ".zero")},
+		{"not trusted", stranger, stranger, ""},
+	} {
+		t.Run("hook, "+tc.name, func(t *testing.T) {
+			dispatcher, _ := newHookDispatcher(tc.root, tc.trustRoot)
+			outcome := dispatchBeforeTool(dispatcher)
+			if got := strings.Join(outcome.Messages, " "); got != "<"+tc.want+">" {
+				t.Errorf("the hook gets %s, want %q (%s)", got, tc.want, outcome.Reason)
+			}
+		})
+		if tc.root != tc.trustRoot {
+			continue
+		}
+		for name, args := range map[string][]string{"session": nil, "zero mcp check": {"mcp", "check", "s"}} {
+			t.Run(name+", "+tc.name, func(t *testing.T) {
+				deps := depsWithSandbox(t, sandbox.BackendWindowsRestrictedToken)
+				deps.getwd = func() (string, error) { return tc.root, nil }
+				deps.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) {
+					return config.ResolvedConfig{MaxTurns: 3}, nil
+				}
+				// A server that ends at once, and writes the folder to stderr before.
+				server := config.MCPServerConfig{Command: "git", Args: []string{"-c", `alias.where=!printf "<%s>" "$ZERO_SETTINGS_DIR" >&2`, "where"}, Env: map[string]string{"OTHER": "1"}}
+				deps.resolveMCPConfig = func(string, bool) (config.MCPConfig, error) {
+					return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": server}}, nil
+				}
+				started, register := &plannedCommand{}, deps.registerMCPTools
+				deps.registerMCPTools = func(ctx context.Context, registry *tools.Registry, servers config.MCPConfig, options mcp.RegisterOptions) (mcpToolRuntime, error) {
+					options.Execution.SetPreparer(started)
+					return register(ctx, registry, servers, options)
+				}
+				deps.runTUI = func(context.Context, tui.Options) int { return 0 }
+				var stdout, stderr bytes.Buffer
+				code := runWithDeps(args, &stdout, &stderr, deps)
+				if args == nil {
+					started.wantSettingsDir(t, tc.want)
+					if !slices.Contains(started.Env, "OTHER=1") {
+						t.Error("the server does not get its own variables")
+					}
+				} else if !strings.Contains(stderr.String(), "<"+tc.want+">") {
+					t.Errorf("the server gets another folder than %q (exit code %d): %s", tc.want, code, stderr.String())
+				}
+			})
 		}
 	}
 }

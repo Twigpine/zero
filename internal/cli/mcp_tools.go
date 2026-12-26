@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"sort"
@@ -52,10 +54,6 @@ func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot 
 	if err != nil {
 		return nil, skip, err
 	}
-	for name, server := range cfg.Servers {
-		server.Command, server.Args = commandFromSettings(project, workspaceRoot, server.Command, server.Args)
-		cfg.Servers[name] = server
-	}
 	if len(cfg.Servers) == 0 {
 		return noopMCPRuntime{}, skip, nil
 	}
@@ -66,8 +64,22 @@ func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot 
 	options.PermissionStore = store
 	options.Autonomy = autonomy
 	options.WorkspaceRoot = workspaceRoot
+	options.ClientFactory = mcpClientFactory(project, excludeProject, options)
 	runtime, err := deps.registerMCPTools(ctx, registry, cfg, options)
 	return runtime, skip, err
+}
+
+// mcpClientFactory starts MCP servers so that they find the settings in project. It changes
+// them only here, because the approvals of the user belong to a server as it is configured.
+func mcpClientFactory(project string, excludeProject bool, options mcp.RegisterOptions) func(context.Context, mcp.Server) (mcp.ToolClient, error) {
+	return func(ctx context.Context, server mcp.Server) (mcp.ToolClient, error) {
+		server.Command, server.Args = commandFromSettings(project, cmp.Or(options.WorkspaceRoot, project), server.Command, server.Args)
+		env := map[string]string{}
+		maps.Copy(env, server.Env)
+		env[settingsDirEnv] = settingsDir(project, excludeProject)
+		server.Env = env
+		return mcp.ConnectWithOptions(ctx, server, mcp.ConnectOptions{Execution: options.Execution, WorkspaceRoot: options.WorkspaceRoot})
+	}
 }
 
 // skipDefaultMCPServer answers mcp.RegisterOptions.SkipDefault for a headless

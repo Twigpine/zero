@@ -87,6 +87,19 @@ func isInSettings(path string) bool {
 	return folder == ".zero"
 }
 
+// settingsDirEnv names the variable with the full path of .zero that every hook and MCP
+// server gets. With it they find their files from a linked working tree as well.
+const settingsDirEnv = "ZERO_SETTINGS_DIR"
+
+// settingsDir returns the value of settingsDirEnv. It is empty in a project that is not
+// trusted, so that a hook of the user does not run what a stranger put there.
+func settingsDir(project string, excludeProject bool) string {
+	if excludeProject {
+		return ""
+	}
+	return filepath.Join(project, ".zero")
+}
+
 // newHookDispatcher builds the per-session hooks dispatcher for a workspace,
 // merging user + project hooks.json and wiring the audit store. It fails OPEN:
 // any load or setup error yields a nil dispatcher, which Dispatch treats as a
@@ -159,6 +172,7 @@ func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, 
 		Config:    config,
 		Audit:     audit,
 		Cwd:       workspaceRoot,
+		Env:       []string{settingsDirEnv + "=" + settingsDir(project, excludeProject)},
 		Execution: runner,
 	}), skip
 }

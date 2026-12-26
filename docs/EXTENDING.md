@@ -181,7 +181,7 @@ Concurrent `zero hooks` commands serialize on a lock file so no update is lost. 
 }
 ```
 
-The `args` array (when present) is passed verbatim to `exec.CommandContext`. The actual hook payload — event name, matcher, tool call id, tool name, tool input, tool output, status — is delivered to the command as **JSON on stdin**, not via `${...}` substitution. A typical handler reads stdin and decides what to do:
+The `args` array (when present) is passed verbatim to `exec.CommandContext`. The actual hook payload — event name, matcher, tool call id, tool name, tool input, tool output, status — is delivered to the command as **JSON on stdin**, not via `${...}` substitution. A typical handler reads stdin and decides what to do. If it needs files from `.zero`, it finds the folder in `ZERO_SETTINGS_DIR` (see section 7).
 
 ```bash
 #!/usr/bin/env bash
@@ -401,6 +401,8 @@ Review `.zero/config.json` before running `zero trust` in the workspace. Only a 
 Trust is for the settings you have seen. On Windows a sandboxed command can make `.zero` in a project that has none, so there you can only trust a project that has one. The trust ends when Zero runs a command while `.zero` is missing, for example on another branch. Run `zero trust` again when it is back.
 
 A session with `--worktree` uses `.zero` from the folder you started Zero in, not the copy in the new working tree. Hooks and MCP servers still run in the new working tree, but a command or an argument that is a path into `.zero` is taken from the folder you started Zero in.
+
+Zero does not look for such paths inside a longer text, like the one after `sh -c`. Every hook and MCP server gets the full path of `.zero` in the environment variable `ZERO_SETTINGS_DIR`, so write `sh "$ZERO_SETTINGS_DIR/check.sh"` there. With `sh .zero/check.sh` the shell looks in the new working tree. If git ignores `.zero`, the script is not there, and a `beforeTool` hook that fails blocks every tool call of the session. The variable is empty in a project that you have not trusted.
 
 The sandbox `additionalWriteRoots` key is **ignored in project config** by design — a checked-out repo cannot widen its own sandbox. Set it in the user config or pass `--add-dir` per-invocation.
 

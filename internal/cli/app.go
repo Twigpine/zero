@@ -871,15 +871,17 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		return writeAppError(stderr, err.Error(), 1)
 	}
 	criticalMCPConfig, optionalMCPConfig := splitMCPStartupConfig(mcpConfig)
+	mcpOptions := mcp.RegisterOptions{
+		PermissionStore: mcpPermissionStore,
+		Autonomy:        mcp.AutonomyLow,
+		Execution:       executionRunner,
+		WorkspaceRoot:   workspaceRoot,
+		SecretValues:    mcpTokenStore.CredentialMaterial,
+	}
+	mcpOptions.ClientFactory = mcpClientFactory(workspaceRoot, mcpExcludeProject, mcpOptions)
 	mcpRuntime := mcpToolRuntime(noopMCPRuntime{})
 	if len(criticalMCPConfig.Servers) > 0 {
-		runtime, registerErr := deps.registerMCPTools(context.Background(), registry, criticalMCPConfig, mcp.RegisterOptions{
-			PermissionStore: mcpPermissionStore,
-			Autonomy:        mcp.AutonomyLow,
-			Execution:       executionRunner,
-			WorkspaceRoot:   workspaceRoot,
-			SecretValues:    mcpTokenStore.CredentialMaterial,
-		})
+		runtime, registerErr := deps.registerMCPTools(context.Background(), registry, criticalMCPConfig, mcpOptions)
 		if registerErr != nil {
 			closeMCPRuntime(stderr, runtime)
 			return writeAppError(stderr, redaction.ErrorMessage(registerErr, redaction.Options{}), 1)
@@ -954,13 +956,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			context.Background(),
 			registry,
 			optionalMCPConfig,
-			mcp.RegisterOptions{
-				PermissionStore: mcpPermissionStore,
-				Autonomy:        mcp.AutonomyLow,
-				Execution:       executionRunner,
-				WorkspaceRoot:   workspaceRoot,
-				SecretValues:    mcpTokenStore.CredentialMaterial,
-			},
+			mcpOptions,
 			deps.registerMCPTools,
 			func() {
 				registerToolSearchIfEligible(registry, resolved.Tools.DeferThreshold, permissionMode, nil, nil)
