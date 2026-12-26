@@ -513,13 +513,13 @@ func TestRecordSpecialistStopHookClaimRunIDEquivalence(t *testing.T) {
 	}
 }
 
-// The in-process fallback (swarm members have no parent session) applies the
-// same run-ID equivalence, so a later observation carrying a runId cannot
+// The in-process fallback (used without a parent session) applies the same
+// run-ID equivalence to a background run, so a later observation carrying a runId cannot
 // re-fire a stop that was already claimed without one.
 func TestRecordSpecialistStopInProcessClaimRunIDEquivalence(t *testing.T) {
 	var stops atomic.Int32
 	executor := Executor{LifecycleHooks: stopCounterHooks(&stops)}
-	input := specialistAccountingInput{ChildSessionID: "member_child", SpecialistName: "subagent", Mode: "foreground"}
+	input := specialistAccountingInput{ChildSessionID: "child_task", SpecialistName: "subagent", Mode: "background", Background: true}
 	executor.recordSpecialistStop(input, StreamResult{}, "success", 0, nil, false)
 	executor.recordSpecialistStop(input, StreamResult{RunID: "run_later"}, "success", 0, nil, false)
 	if got := stops.Load(); got != 1 {
@@ -1155,4 +1155,144 @@ func mustGetBackgroundTask(t *testing.T, manager *background.Manager, taskID str
 		t.Fatalf("background task %q not found", taskID)
 	}
 	return task
+}
+
+// Each foreground run reports its own end once, so a run that ended before it
+// got a run ID must not count as a repeat of another run, nor hide a later one.
+func TestExecutorRecordsEveryRunOfAResumedSpecialist(t *testing.T) {
+	good := func(runID string) func() (ChildRunResult, error) {
+		return func() (ChildRunResult, error) {
+			zero := 0
+			return ChildRunResult{Started: true, Events: []streamjson.Event{
+				{Type: streamjson.EventRunStart, RunID: runID, SessionID: "child_task"},
+				{Type: streamjson.EventUsage, RunID: runID, PromptTokens: ptrInt(12), CompletionTokens: ptrInt(5), TotalTokens: ptrInt(17)},
+				{Type: streamjson.EventRunEnd, RunID: runID, Status: "success", ExitCode: &zero},
+			}}, nil
+		}
+	}
+	notStarted := func() (ChildRunResult, error) { return ChildRunResult{}, errors.New("exec: no such file or directory") }
+	killedEarly := func() (ChildRunResult, error) {
+		return ChildRunResult{Started: true, ExitCode: 137}, errors.New("signal: killed")
+	}
+	for _, tc := range []struct {
+		name      string
+		runs      []func() (ChildRunResult, error)
+		wantStops []string
+		wantUsage int
+		wantHooks int
+	}{
+		{"failed launch between two runs", []func() (ChildRunResult, error){good("run_1"), notStarted, good("run_3")}, []string{"run_1", "", "run_3"}, 2, 2},
+		{"early end before two runs", []func() (ChildRunResult, error){killedEarly, good("run_2"), good("run_3")}, []string{"", "run_2", "run_3"}, 2, 3},
+		{"two early ends", []func() (ChildRunResult, error){killedEarly, killedEarly}, []string{"", ""}, 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir()})
+			parent, err := store.Create(sessions.CreateInput{SessionID: "parent_session"})
+			if err != nil {
+				t.Fatalf("Create parent returned error: %v", err)
+			}
+			if _, err := store.Create(sessions.CreateInput{
+				SessionID: "child_task", SessionKind: sessions.SessionKindChild, Tag: sessionTagSpecialist,
+				ParentSessionID: parent.SessionID, AgentName: "worker",
+			}); err != nil {
+				t.Fatalf("Create child returned error: %v", err)
+			}
+			run := 0
+			hooks := map[string]int{}
+			executor := Executor{
+				BinaryPath:   "/usr/local/bin/zero",
+				SessionStore: store,
+				NewSessionID: func() (string, error) { return "child_task", nil },
+				LifecycleHooks: &LifecycleHooks{
+					Dispatch: func(_ context.Context, event string, _ string, _ map[string]any) { hooks[event]++ },
+				},
+				Load: func(LoadOptions) (LoadResult, error) {
+					return LoadResult{Specialists: []Manifest{{
+						Metadata:      Metadata{Name: "worker", Description: "Does focused work"},
+						SystemPrompt:  "Work carefully.",
+						ResolvedTools: []string{"read_file"},
+					}}}, nil
+				},
+				RunChild: func(context.Context, string, []string, func(streamjson.Event)) (ChildRunResult, error) {
+					run++
+					return tc.runs[run-1]()
+				},
+			}
+			for i := range tc.runs {
+				params := TaskParameters{Name: "worker", Prompt: "inspect auth"}
+				if i > 0 {
+					params.Resume = "child_task"
+				}
+				_, _ = executor.Run(context.Background(), params, TaskRunOptions{ParentSessionID: parent.SessionID})
+			}
+			if run != len(tc.runs) {
+				t.Fatalf("child runs = %d, want %d", run, len(tc.runs))
+			}
+
+			events, err := store.ReadEvents(parent.SessionID)
+			if err != nil {
+				t.Fatalf("ReadEvents returned error: %v", err)
+			}
+			if starts := eventsOfType(events, sessions.EventSpecialistStart); len(starts) != len(tc.runs) {
+				t.Fatalf("start events = %d, want %d", len(starts), len(tc.runs))
+			}
+			gotStops := []string{}
+			for _, event := range eventsOfType(events, sessions.EventSpecialistStop) {
+				runID, _ := eventPayload(t, event)["runId"].(string)
+				gotStops = append(gotStops, runID)
+			}
+			if !reflect.DeepEqual(gotStops, tc.wantStops) {
+				t.Errorf("run IDs of the stop events = %q, want %q", gotStops, tc.wantStops)
+			}
+			if usage := eventsOfType(events, sessions.EventUsage); len(usage) != tc.wantUsage {
+				t.Errorf("usage events = %d, want %d", len(usage), tc.wantUsage)
+			}
+			if hooks["specialistStart"] != tc.wantHooks || hooks["specialistStop"] != tc.wantHooks {
+				t.Errorf("hooks = %v, want %d starts and stops", hooks, tc.wantHooks)
+			}
+		})
+	}
+}
+
+// A background run can be reported by several finishers, with or without its run
+// ID. That stays one stop, also when the specialist was resumed in between.
+func TestRecordSpecialistStopKeepsBackgroundRunApartFromResume(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		parentSessionID  string
+		firstID, laterID string
+	}{
+		{"stop without an ID first", "parent_session", "", "run_1"},
+		{"stop without an ID later", "parent_session", "run_1", ""},
+		{"no parent session", "", "", "run_1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir()})
+			if _, err := store.Create(sessions.CreateInput{SessionID: "parent_session"}); err != nil {
+				t.Fatalf("Create parent returned error: %v", err)
+			}
+			var hooks atomic.Int32
+			executor := Executor{SessionStore: store, LifecycleHooks: stopCounterHooks(&hooks)}
+			input := specialistAccountingInput{ParentSessionID: tc.parentSessionID, ChildSessionID: "child_task", SpecialistName: "worker", Mode: "background", Background: true}
+			resumed := input
+			resumed.Mode, resumed.Background = "resume", false
+
+			executor.recordSpecialistStop(input, StreamResult{RunID: tc.firstID}, "error", 1, nil, false)
+			executor.recordSpecialistStop(resumed, StreamResult{RunID: "run_2"}, "success", 0, nil, false)
+			executor.recordSpecialistStop(input, StreamResult{RunID: tc.laterID}, "error", 1, nil, false)
+			if got := hooks.Load(); got != 2 {
+				t.Errorf("stop hooks = %d, want 2", got)
+			}
+			if tc.parentSessionID == "" {
+				return
+			}
+			events, err := store.ReadEvents(tc.parentSessionID)
+			if err != nil {
+				t.Fatalf("ReadEvents returned error: %v", err)
+			}
+			if stops := eventsOfType(events, sessions.EventSpecialistStop); len(stops) != 2 {
+				t.Errorf("stop events = %d, want 2", len(stops))
+			}
+		})
+	}
 }
