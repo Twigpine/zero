@@ -74,7 +74,7 @@ func (tool readMinifiedFileTool) run(args map[string]any, options RunOptions, di
 		return errorResult("Error reading file " + requestedPath + ": " + err.Error())
 	}
 
-	content, err := os.ReadFile(absolutePath)
+	content, err := readFile(absolutePath)
 	if err != nil {
 		return errorResult("Error reading file " + relativePath + ": " + err.Error())
 	}
