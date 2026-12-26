@@ -77,3 +77,24 @@ func TestRunHooksListReportsInvalidConfigAsIncomplete(t *testing.T) {
 		t.Fatalf("stdout missing diagnostic: %q", stdout.String())
 	}
 }
+
+// A session in a linked working tree takes its hooks from the folder it was started in,
+// so only a broken file there blocks the tools.
+func TestBrokenHooksCountInTheFolderOfTheSettings(t *testing.T) {
+	setTrustConfigRoot(t)
+	repository, tree := trustedFolder(t), realTempDir(t)
+	for _, tc := range []struct {
+		broken  string
+		blocked bool
+	}{{repository, true}, {tree, false}} {
+		file := filepath.Join(tc.broken, ".zero", "hooks.json")
+		writeSettings(t, file, "{")
+		dispatcher, _ := newHookDispatcher(tree, repository)
+		if outcome := dispatchBeforeTool(dispatcher); outcome.Blocked != tc.blocked {
+			t.Errorf("with a broken %s the tool is blocked: %v, want %v", file, outcome.Blocked, tc.blocked)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
