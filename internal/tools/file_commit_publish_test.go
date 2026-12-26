@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -280,6 +281,145 @@ func TestCreateHardLinkFallbackStillRefusesAnExistingName(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "existing.txt" {
 		t.Fatalf("root holds %d entries; a refused create must remove its staging file", len(entries))
+	}
+}
+
+// installFilesystemWithoutHardLinks makes creates behave as on FAT and exFAT.
+func installFilesystemWithoutHardLinks(t *testing.T, linkErr error) {
+	t.Helper()
+	installFileWriteNoReplaceRename(t, func(*os.Root, string, string) error { return errors.ErrUnsupported })
+	prior := fileWriteLink
+	fileWriteLink = func(_ *os.Root, oldName, newName string) error {
+		return &os.LinkError{Op: "linkat", Old: oldName, New: newName, Err: linkErr}
+	}
+	t.Cleanup(func() { fileWriteLink = prior })
+}
+
+func createWithoutHardLinks(t *testing.T, root string) Result {
+	t.Helper()
+	return NewScopedWriteFileTool(root, nil).Run(context.Background(), map[string]any{
+		"path": "created.txt", "content": "zero\n",
+	})
+}
+
+func assertOnlyFile(t *testing.T, root, name, content string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != name {
+		t.Fatalf("root holds %v, want only %s", entries, name)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(got) != content {
+		t.Fatalf("%s = %q, err=%v, want %q", name, got, err, content)
+	}
+}
+
+// FAT AND EXFAT HAVE NO HARD LINKS, and macOS has no no-replace rename there.
+// A create must still work, with the mode it has everywhere else.
+func TestCreateWorksWithoutHardLinks(t *testing.T) {
+	for _, linkErr := range []error{syscall.ENOTSUP, syscall.EPERM} {
+		t.Run(linkErr.Error(), func(t *testing.T) {
+			plain := t.TempDir()
+			if result := createWithoutHardLinks(t, plain); result.Status != StatusOK {
+				t.Fatalf("plain create = %s: %s", result.Status, result.Output)
+			}
+			installFilesystemWithoutHardLinks(t, linkErr)
+			root := t.TempDir()
+			if result := createWithoutHardLinks(t, root); result.Status != StatusOK {
+				t.Fatalf("create = %s: %s", result.Status, result.Output)
+			}
+			assertOnlyFile(t, root, "created.txt", "zero\n")
+			want, err := os.Stat(filepath.Join(plain, "created.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.Stat(filepath.Join(root, "created.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Mode() != want.Mode() {
+				t.Fatalf("mode = %v, want %v", got.Mode(), want.Mode())
+			}
+		})
+	}
+}
+
+func TestCreateWithoutHardLinksRefusesAnExistingName(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "existing.txt")
+	if err := os.WriteFile(target, []byte("other writer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	installFilesystemWithoutHardLinks(t, syscall.ENOTSUP)
+	workspace, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	if err := commitRootedFileContents(workspace, target, "existing.txt", nil, nil, "zero\n"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("create over an existing name = %v, want os.ErrExist", err)
+	}
+	assertOnlyFile(t, root, "existing.txt", "other writer\n")
+}
+
+// Between taking the name and the rename, another process can write to the
+// empty file or replace it. Its content must stay.
+func TestCreateWithoutHardLinksKeepsAnotherWritersContent(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		replace       bool
+	}{
+		{name: "written", content: "other writer\n"},
+		{name: "replaced", content: "other writer\n", replace: true},
+		{name: "replaced by an empty file", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			installFilesystemWithoutHardLinks(t, syscall.ENOTSUP)
+			installFileWriteBeforePublish(t, func(path string) {
+				name := path
+				if tc.replace {
+					name += ".other"
+				}
+				if err := os.WriteFile(name, []byte(tc.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(name, path); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if result := createWithoutHardLinks(t, root); result.Status != StatusError || !strings.Contains(result.Output, errFileChangedDuringWrite.Error()) {
+				t.Fatalf("create = %s: %s", result.Status, result.Output)
+			}
+			assertOnlyFile(t, root, "created.txt", tc.content)
+		})
+	}
+}
+
+func TestCreateWithoutHardLinksLeavesNothingWhenTheRenameFails(t *testing.T) {
+	root := t.TempDir()
+	installFilesystemWithoutHardLinks(t, syscall.ENOTSUP)
+	installFileWriteRename(t, func(*os.Root, string, string) error { return errors.New("injected rename failure") })
+	if result := createWithoutHardLinks(t, root); result.Status != StatusError || !strings.Contains(result.Output, "injected rename failure") {
+		t.Fatalf("create = %s: %s", result.Status, result.Output)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("root holds %v, err=%v, want nothing", entries, err)
+	}
+}
+
+// A link that fails for another reason is still an error.
+func TestCreateReportsOtherHardLinkFailures(t *testing.T) {
+	root := t.TempDir()
+	installFilesystemWithoutHardLinks(t, syscall.ENOSPC)
+	if result := createWithoutHardLinks(t, root); result.Status != StatusError || !strings.Contains(result.Output, "linkat") {
+		t.Fatalf("create = %s: %s", result.Status, result.Output)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("root holds %v, err=%v, want nothing", entries, err)
 	}
 }
 

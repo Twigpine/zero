@@ -68,6 +68,12 @@ var fileWriteApplyAttributes = applyFileAttributes
 // without a no-replace rename use.
 var fileWriteNoReplaceRename = publishRootedNoReplace
 
+// fileWriteLink is the hard-link fallback. Tests replace it to stand in for a
+// filesystem without hard links, such as FAT and exFAT.
+var fileWriteLink = func(root *os.Root, oldName, newName string) error {
+	return root.Link(oldName, newName)
+}
+
 // fileWriteRemove removes a staging name. Tests inject cleanup failures after
 // publication to distinguish a committed create from a failed write.
 var fileWriteRemove = func(root *os.Root, name string) error {
@@ -205,9 +211,10 @@ func commitRootedFileCreate(root *os.Root, relativePath, content string) error {
 
 // publishRootedCreate hands the staged side file to a name that must not
 // already exist. RenameNoReplace is the primary primitive; a hard link is the
-// no-replace fallback for filesystems whose rename cannot promise it. Neither
-// fallback copies into a visible target, so a reader sees only the absent name
-// or the complete file.
+// no-replace fallback for filesystems whose rename cannot promise it, and
+// publishRootedCreateOverClaim the one for filesystems without hard links
+// either. None of them copies into a visible target, so a reader never sees a
+// part of the content.
 func publishRootedCreate(root *os.Root, tempName, relativePath string) error {
 	renameErr := fileWriteNoReplaceRename(root, tempName, relativePath)
 	if renameErr == nil {
@@ -219,7 +226,10 @@ func publishRootedCreate(root *os.Root, tempName, relativePath string) error {
 	if !renameNoReplaceUnsupported(renameErr) {
 		return fmt.Errorf("creating %s: %w", relativePath, renameErr)
 	}
-	if linkErr := root.Link(tempName, relativePath); linkErr != nil {
+	if linkErr := fileWriteLink(root, tempName, relativePath); linkErr != nil {
+		if hardLinkUnsupported(linkErr) {
+			return publishRootedCreateOverClaim(root, tempName, relativePath)
+		}
 		return fmt.Errorf("creating %s: %w", relativePath, errors.Join(renameErr, linkErr))
 	}
 	// The staging name now shares the published inode. Remove only the name,
@@ -228,6 +238,55 @@ func publishRootedCreate(root *os.Root, tempName, relativePath string) error {
 		return fmt.Errorf("creating %s: %w: %w", relativePath, errFilePublishedWithCleanupFailure, cleanupErr)
 	}
 	return nil
+}
+
+// publishRootedCreateOverClaim publishes a create where the filesystem has
+// neither a no-replace rename nor hard links. An exclusive open takes the name,
+// which refuses one that already exists, and the staged file is then renamed
+// over that empty file. A reader can see the empty file for a moment.
+func publishRootedCreateOverClaim(root *os.Root, tempName, relativePath string) error {
+	claim, err := root.OpenFile(relativePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", relativePath, err)
+	}
+	claimInfo, statErr := claim.Stat()
+	if err := errors.Join(statErr, claim.Close()); err != nil {
+		return fmt.Errorf("creating %s: %w", relativePath, err)
+	}
+	if fileWriteBeforePublish != nil {
+		fileWriteBeforePublish(filepath.Join(root.Name(), relativePath))
+	}
+	if err := verifyRootedClaim(root, relativePath, claimInfo); err != nil {
+		return fmt.Errorf("creating %s: %w", relativePath, err)
+	}
+	if err := fileWriteRename(root, tempName, relativePath); err != nil {
+		err = fmt.Errorf("creating %s: %w", relativePath, err)
+		// Remove the empty file, unless someone else has used it by now.
+		if verifyRootedClaim(root, relativePath, claimInfo) == nil {
+			err = errors.Join(err, root.Remove(relativePath))
+		}
+		return err
+	}
+	return nil
+}
+
+// verifyRootedClaim refuses a claimed name that another writer has replaced or
+// written to.
+func verifyRootedClaim(root *os.Root, relativePath string, claimInfo os.FileInfo) error {
+	if err := verifyRootedPublishTarget(root, relativePath, claimInfo); err != nil {
+		return err
+	}
+	info, err := root.Lstat(relativePath)
+	if err != nil || info.Size() != 0 {
+		return fmt.Errorf("%w: another process wrote to it", errFileChangedDuringWrite)
+	}
+	return nil
+}
+
+// hardLinkUnsupported reports whether a link failed because the filesystem has
+// no hard links. macOS answers ENOTSUP and Linux EPERM.
+func hardLinkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EPERM)
 }
 
 // publishRootedNoReplace performs the no-replace rename through a root handle
