@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/installtxn"
 	"github.com/Twigpine/zero/internal/pathjail"
 )
@@ -331,6 +332,10 @@ func cleanLockEntry(plugin LoadedPlugin, dir *os.Root) (map[string]LockEntry, Lo
 // enabled. A missing or null value counts as enabled, matching the loader's
 // optionalBool fallback. changed reports whether the result differs from raw.
 func toggleEnabledManifest(raw []byte, enabled bool) (out []byte, changed bool, err error) {
+	if text, ok := bytes.CutPrefix(raw, []byte(fsutil.ByteOrderMark)); ok {
+		out, changed, err := toggleEnabledManifest(text, enabled)
+		return append([]byte(fsutil.ByteOrderMark), out...), changed, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	openTok, err := dec.Token()
 	if err != nil {
