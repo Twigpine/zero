@@ -1370,6 +1370,8 @@ func TestStructuredPatchCreateOnlyFallsBackWhenHardLinksUnsupported(t *testing.T
 		"source.tmp",
 		"target.txt",
 		0o444,
+		nil,
+		nil,
 		func(string, string) error { return errors.New("hard links unsupported") },
 	)
 	if err != nil || !committed {
@@ -1399,6 +1401,8 @@ func TestStructuredPatchCopyFailureReportsSurvivingPartialTarget(t *testing.T) {
 		"source.tmp",
 		"target.txt",
 		0o644,
+		nil,
+		nil,
 		func(destination io.Writer, _ io.Reader) (int64, error) {
 			written, writeErr := io.WriteString(destination, "partial")
 			if writeErr != nil {

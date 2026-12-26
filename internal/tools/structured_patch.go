@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
-	"github.com/Twigpine/zero/internal/pathjail"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -907,14 +907,18 @@ func applyStructuredPatchChange(root *os.Root, change structuredPatchChange) (st
 		if change.kind == structuredPatchCopy {
 			beforePublish = structuredPatchPrePublishGuard(root, change)
 		}
-		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, true, beforePublish)
+		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, nil, nil, true, beforePublish)
 		if err != nil {
 			return incompleteStructuredPatchWrite(root, change, published), err
 		}
 		return structuredPatchChangeOutcome{completed: []structuredPatchChange{change}}, nil
 	case structuredPatchUpdate:
 		moving := change.from.absolute != change.to.absolute
-		published, err := writeStructuredPatchFile(root, change.to, change.after, change.mode, moving, structuredPatchPrePublishGuard(root, change))
+		mode, security, attributes, err := captureStructuredPatchMetadata(root, change)
+		if err != nil {
+			return structuredPatchChangeOutcome{}, fmt.Errorf("writing %s: %w", change.to.relative, err)
+		}
+		published, err := writeStructuredPatchFile(root, change.to, change.after, mode, security, attributes, moving, structuredPatchPrePublishGuard(root, change))
 		if err != nil {
 			return incompleteStructuredPatchWrite(root, change, published), err
 		}
@@ -948,34 +952,48 @@ func structuredPatchPrePublishGuard(root *os.Root, change structuredPatchChange)
 	}
 }
 
-func writeStructuredPatchFile(root *os.Root, target structuredPatchTarget, content string, mode os.FileMode, createOnly bool, beforePublish func() error) (bool, error) {
+// captureStructuredPatchMetadata reads what an updated or moved file keeps
+// besides its content, as write_file and edit_file do. The mode is read again
+// too, because the one from planning can be older than a chmod.
+func captureStructuredPatchMetadata(root *os.Root, change structuredPatchChange) (os.FileMode, *fileSecurity, *uint32, error) {
+	file, err := root.Open(change.from.relative)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if change.beforeInfo != nil && !os.SameFile(change.beforeInfo, info) {
+		return 0, nil, nil, errFileChangedDuringWrite
+	}
+	security, err := fileWriteCaptureSecurity(file)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return info.Mode(), security, carriedFileAttributes(info), nil
+}
+
+func writeStructuredPatchFile(root *os.Root, target structuredPatchTarget, content string, mode os.FileMode, security *fileSecurity, attributes *uint32, createOnly bool, beforePublish func() error) (bool, error) {
 	parent := filepath.Dir(target.relative)
 	if err := root.MkdirAll(parent, 0o755); err != nil {
 		return false, fmt.Errorf("creating parent directory for %s: %w", target.relative, err)
 	}
-	temp, tempName, err := pathjail.CreateTemp(root, parent, "zero-patch", ".tmp")
+	tempName, err := writeRootedSideFile(root, target.relative, mode, false, security, attributes, content)
 	if err != nil {
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
+		return false, err
 	}
 	defer func() { _ = removeStructuredPatchTemp(root, tempName) }()
-	if _, err := temp.WriteString(content); err != nil {
-		_ = temp.Close()
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
-	}
-	if err := temp.Chmod(mode.Perm()); err != nil {
-		_ = temp.Close()
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
-	}
-	if err := temp.Close(); err != nil {
-		return false, fmt.Errorf("writing %s: %w", target.relative, err)
-	}
+	// The publisher sets the bits once more, so it gets those of the staged file.
+	mode = carriedPermissions(mode.Perm(), security)
 	if beforePublish != nil {
 		if err := beforePublish(); err != nil {
 			return false, err
 		}
 	}
 	if createOnly {
-		return structuredPatchPublishNoReplace(root, tempName, target.relative, mode)
+		return structuredPatchPublishNoReplace(root, tempName, target.relative, mode, security, attributes)
 	}
 	if err := root.Rename(tempName, target.relative); err != nil {
 		return false, fmt.Errorf("writing %s: %w", target.relative, err)
@@ -983,8 +1001,8 @@ func writeStructuredPatchFile(root *os.Root, target structuredPatchTarget, conte
 	return true, nil
 }
 
-func publishStructuredPatchNoReplace(root *os.Root, source, target string, mode os.FileMode) (bool, error) {
-	return publishStructuredPatchNoReplaceWith(root, source, target, mode, root.Link)
+func publishStructuredPatchNoReplace(root *os.Root, source, target string, mode os.FileMode, security *fileSecurity, attributes *uint32) (bool, error) {
+	return publishStructuredPatchNoReplaceWith(root, source, target, mode, security, attributes, root.Link)
 }
 
 // structuredPatchPublishNoReplace is a deterministic test seam for failures
@@ -992,7 +1010,7 @@ func publishStructuredPatchNoReplace(root *os.Root, source, target string, mode 
 // no-replace publisher above.
 var structuredPatchPublishNoReplace = publishStructuredPatchNoReplace
 
-func publishStructuredPatchNoReplaceWith(root *os.Root, source, target string, mode os.FileMode, link func(string, string) error) (bool, error) {
+func publishStructuredPatchNoReplaceWith(root *os.Root, source, target string, mode os.FileMode, security *fileSecurity, attributes *uint32, link func(string, string) error) (bool, error) {
 	if linkErr := link(source, target); linkErr == nil {
 		cleanupErr := removeStructuredPatchTemp(root, source)
 		chmodErr := root.Chmod(target, mode.Perm())
@@ -1002,8 +1020,15 @@ func publishStructuredPatchNoReplaceWith(root *os.Root, source, target string, m
 		return true, nil
 	} else if errors.Is(linkErr, os.ErrExist) {
 		return false, fmt.Errorf("creating %s: %w", target, linkErr)
+	} else if renameErr := fileWriteNoReplaceRename(root, source, target); renameErr == nil {
+		return true, nil
+	} else if errors.Is(renameErr, os.ErrExist) || runtime.GOOS == "windows" {
+		// Windows always has this rename, so there the reason is another one. A
+		// second file would also have the directory's access control at first.
+		return false, fmt.Errorf("creating %s: %w", target, errors.Join(linkErr, renameErr))
 	} else {
-		committed, copyErr := copyStructuredPatchNoReplace(root, source, target, mode)
+		// Only where neither works is a second file written.
+		committed, copyErr := copyStructuredPatchNoReplace(root, source, target, mode, security, attributes)
 		if copyErr != nil {
 			return committed, fmt.Errorf("creating %s without overwrite: hard link failed: %w; exclusive-copy fallback failed: %w", target, linkErr, copyErr)
 		}
@@ -1011,14 +1036,16 @@ func publishStructuredPatchNoReplaceWith(root *os.Root, source, target string, m
 	}
 }
 
-func copyStructuredPatchNoReplace(root *os.Root, source, target string, mode os.FileMode) (bool, error) {
-	return copyStructuredPatchNoReplaceWith(root, source, target, mode, io.Copy, removeStructuredPatchTemp)
+func copyStructuredPatchNoReplace(root *os.Root, source, target string, mode os.FileMode, security *fileSecurity, attributes *uint32) (bool, error) {
+	return copyStructuredPatchNoReplaceWith(root, source, target, mode, security, attributes, io.Copy, removeStructuredPatchTemp)
 }
 
 func copyStructuredPatchNoReplaceWith(
 	root *os.Root,
 	source, target string,
 	mode os.FileMode,
+	security *fileSecurity,
+	attributes *uint32,
 	copyFile func(io.Writer, io.Reader) (int64, error),
 	cleanup func(*os.Root, string) error,
 ) (bool, error) {
@@ -1045,7 +1072,15 @@ func copyStructuredPatchNoReplaceWith(
 			return committed, errors.Join(cause, fmt.Errorf("cleaning partial target: %w", cleanupErr))
 		}
 	}
+	// This is a second new file, so it is given what the staged one was, and the
+	// access control again before any byte.
+	if err := fileWriteApplySecurity(targetFile, security); err != nil {
+		return cleanupTarget(err)
+	}
 	if _, err := copyFile(targetFile, sourceFile); err != nil {
+		return cleanupTarget(err)
+	}
+	if err := fileWriteApplyAttributes(targetFile, attributes); err != nil {
 		return cleanupTarget(err)
 	}
 	if err := sourceFile.Close(); err != nil {
@@ -1053,7 +1088,7 @@ func copyStructuredPatchNoReplaceWith(
 		return cleanupTarget(err)
 	}
 	sourceClosed = true
-	if err := targetFile.Chmod(mode.Perm()); err != nil {
+	if err := targetFile.Chmod(carriedPermissions(mode.Perm(), security)); err != nil {
 		return cleanupTarget(err)
 	}
 	if err := targetFile.Close(); err != nil {

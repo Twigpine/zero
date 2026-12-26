@@ -96,6 +96,11 @@ func TestOverwriteKeepsTheReplacedFilesAttributes(t *testing.T) {
 						"path": "kept.txt", "old_string": "observed", "new_string": "replacement",
 					})
 				}},
+				{name: "apply_patch", run: func(root string) Result {
+					return NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{
+						"patch": "*** Begin Patch\n*** Update File: kept.txt\n@@\n-observed\n+replacement\n*** End Patch\n",
+					})
+				}},
 			} {
 				t.Run(layout.name+"/"+volume.name+"/"+tool.name, func(t *testing.T) {
 					if !volume.keepsACL {

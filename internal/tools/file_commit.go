@@ -378,7 +378,7 @@ func writeRootedSideFile(root *os.Root, relativePath string, mode os.FileMode, u
 		if err := fileWriteApplyAttributes(temp, attributes); err != nil {
 			return err
 		}
-		return temp.Chmod(granted.Perm())
+		return temp.Chmod(carriedPermissions(granted.Perm(), security))
 	}()
 	closeErr := temp.Close()
 	if writeErr != nil || closeErr != nil {

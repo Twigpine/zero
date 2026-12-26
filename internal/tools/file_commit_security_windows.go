@@ -236,3 +236,7 @@ func reopenFileForSecurity(file *os.File, access uint32) (windows.Handle, error)
 	}
 	return handle, nil
 }
+
+// carriedPermissions returns the permission bits to publish with. The owner and
+// group are part of the list here, so the bits need no adjustment.
+func carriedPermissions(mode os.FileMode, _ *fileSecurity) os.FileMode { return mode }
