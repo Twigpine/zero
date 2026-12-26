@@ -30,6 +30,9 @@ var scopeArgKeys = []struct {
 }{
 	{"path", ScopeFile},
 	{"file", ScopeFile},
+	{"file_path", ScopeFile},
+	{"filepath", ScopeFile},
+	{"filename", ScopeFile},
 	{"directory", ScopeDir},
 	{"dir", ScopeDir},
 	{"cwd", ScopeDir},

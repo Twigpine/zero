@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -577,6 +578,81 @@ func TestPathsThatLeaveTheWorkspaceMatchTheirFullPath(t *testing.T) {
 		request := Request{ToolName: "write_file", SideEffect: SideEffectWrite, WorkspaceRoot: root, Args: map[string]any{"path": "../lib/a.txt"}}
 		if risk := classifyWithScope(request, scope); HasRiskCategory(risk, "out_of_workspace") {
 			t.Errorf("an added folder counts as outside the workspace in %s: %v", root, risk.Categories)
+		}
+	}
+}
+
+// On Windows ".." is taken from the name of a junction, so "../lib" is the folder
+// beside the junction. Its full path has to get the same answer.
+func TestPathsThatLeaveAJunctionMatchTheirFullPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("elsewhere .. follows the link")
+	}
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, beside := filepath.Join(base, "parent", "work"), filepath.Join(base, "elsewhere", "lib")
+	for _, dir := range []string{workspace, beside, filepath.Join(base, "parent", "lib")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	junction := filepath.Join(base, "elsewhere", "alias")
+	linkFolder(t, workspace, junction)
+	for _, added := range []bool{true, false} {
+		var extras []string
+		if added {
+			extras = []string{beside}
+		}
+		scope, err := NewScope(junction, extras)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{"../lib/a.txt", filepath.Join(beside, "a.txt")} {
+			if block := validatePathWithPolicy(scope, DefaultPolicy(), SideEffectWrite, true, junction, path); (block == nil) != added {
+				t.Errorf("folder added: %v, write to %s: %+v", added, path, block)
+			}
+		}
+	}
+	if got, want := resolveScopeAbs("../lib/a.txt", junction), filepath.Join(beside, "a.txt"); got != want {
+		t.Errorf("a saved decision is for %s, want %s", got, want)
+	}
+}
+
+// A tool takes its file under several names, and a saved "never" holds for all.
+func TestSavedDenyHoldsForEveryNameOfTheFileArgument(t *testing.T) {
+	base := tempDirOutsideDefaultTemp(t)
+	workspace, lib := filepath.Join(base, "work"), filepath.Join(base, "lib")
+	for _, dir := range []string{workspace, filepath.Join(lib, "closed")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scope, err := NewScope(workspace, []string{lib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewGrantStore(StoreOptions{FilePath: filepath.Join(t.TempDir(), "grants.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewEngine(EngineOptions{WorkspaceRoot: workspace, Policy: DefaultPolicy(), Scope: scope, Store: store})
+	for tool, sideEffect := range map[string]SideEffect{"read_file": SideEffectRead, "write_file": SideEffectWrite, "edit_file": SideEffectWrite} {
+		if _, err := engine.Grant(GrantInput{ToolName: tool, Decision: GrantDeny, Scope: filepath.Join(lib, "closed"), ScopeKind: ScopeDir}); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"path", "file", "file_path", "filepath", "filename"} {
+			for path, want := range map[string]Action{
+				"../lib/closed/a.txt":                 ActionDeny,
+				filepath.Join(lib, "closed", "a.txt"): ActionDeny,
+				"../lib/a.txt":                        ActionAllow,
+			} {
+				request := Request{ToolName: tool, SideEffect: sideEffect, Permission: PermissionPrompt, Args: map[string]any{key: path}}
+				if sideEffect == SideEffectRead {
+					request.Permission = PermissionAllow
+				}
+				if got := engine.Evaluate(context.Background(), request); got.Action != want {
+					t.Errorf("%s %s=%s: %s (%s), want %s", tool, key, path, got.Action, got.Reason, want)
+				}
+			}
 		}
 	}
 }
