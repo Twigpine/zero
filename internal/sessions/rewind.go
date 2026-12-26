@@ -61,7 +61,23 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 			// caller asked for. Corruption is a hard error.
 			return report, fmt.Errorf("decode checkpoint payload seq %d: %w", ev.Sequence, err)
 		}
+		otherFolder := payload.WorkspaceRoot != "" && !sameFolder(payload.WorkspaceRoot, workspaceRoot)
 		for _, f := range payload.Files {
+			if otherFolder {
+				// The same relative path here is a different file, which the session
+				// may never have touched. The file it did change can only be
+				// restored if it is inside this workspace too.
+				changed := filepath.Join(payload.WorkspaceRoot, f.Path)
+				inside, ok := pathInside(workspaceRoot, changed)
+				if !ok {
+					if !restored[changed] {
+						restored[changed] = true
+						report.Skipped = append(report.Skipped, changed)
+					}
+					continue
+				}
+				f.Path = inside
+			}
 			// Resolve/confine the target FIRST so the dedupe key below is the
 			// canonical workspace path. Defense in depth: never write/delete outside
 			// the workspace, even if a checkpoint event was tampered with (path
@@ -124,6 +140,24 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 		}
 	}
 	return report, nil
+}
+
+// pathInside returns path relative to root, and false when it is not below root.
+func pathInside(root, path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	relative, err := filepath.Rel(resolved, path)
+	return relative, err == nil && filepath.IsLocal(relative)
+}
+
+// sameFolder compares the folders themselves, because one folder can have
+// several paths: through a symlink, or in another letter case.
+func sameFolder(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 // resolveWithinWorkspace joins rel to root and confirms the result stays inside

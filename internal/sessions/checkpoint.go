@@ -29,8 +29,11 @@ type CheckpointFile struct {
 // CheckpointPayload is the payload of an EventSessionCheckpoint event. It indexes
 // the before-state blobs captured for one mutating tool call.
 type CheckpointPayload struct {
-	Tool  string           `json:"tool"`
-	Files []CheckpointFile `json:"files"`
+	Tool string `json:"tool"`
+	// WorkspaceRoot is the folder Files are relative to. A session can be resumed
+	// in another folder than the one it started in. Empty in older checkpoints.
+	WorkspaceRoot string           `json:"workspaceRoot,omitempty"`
+	Files         []CheckpointFile `json:"files"`
 }
 
 // CheckpointsEnabled reports whether checkpoint capture is enabled (default on;
@@ -169,7 +172,14 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if len(files) == 0 {
 		return CheckpointPayload{}, false
 	}
-	return CheckpointPayload{Tool: tool, Files: files}, true
+	root := workspaceRoot
+	if absolute, err := filepath.Abs(root); err == nil {
+		root = absolute
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	return CheckpointPayload{Tool: tool, WorkspaceRoot: root, Files: files}, true
 }
 
 // writeBlob stores content under its sha256 (content-addressed, deduplicated) and

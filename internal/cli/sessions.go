@@ -3,7 +3,9 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sessions"
@@ -421,6 +423,20 @@ func runSessionsRewind(store *sessions.Store, sessionID string, options sessionC
 	if _, err := fmt.Fprintf(stdout, "Rewound %s to sequence %d: %d file(s) restored, %d deleted, %d skipped.\n",
 		redact(sessionID), keepThrough, report.FilesRestored, report.FilesDeleted, len(report.Skipped)); err != nil {
 		return exitCrash
+	}
+	if len(report.Skipped) > 0 {
+		skipped := make([]string, len(report.Skipped))
+		for i, file := range report.Skipped {
+			// Redact first: quoting can hide the start of a secret.
+			skipped[i] = redact(file)
+			// A file name may hold line breaks or terminal control characters.
+			if strings.ContainsFunc(skipped[i], func(r rune) bool { return !unicode.IsPrint(r) }) {
+				skipped[i] = strconv.Quote(skipped[i])
+			}
+		}
+		if _, err := fmt.Fprintf(stdout, "Skipped (not recoverable): %s\n", strings.Join(skipped, ", ")); err != nil {
+			return exitCrash
+		}
 	}
 	return exitSuccess
 }
