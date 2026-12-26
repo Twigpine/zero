@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
 // Skill is a single discovered skill. Name and Description come from the
@@ -333,6 +335,7 @@ func load(dir string) ([]Skill, []DuplicateName, error) {
 // dependency). Without frontmatter, Name defaults to the directory name and
 // Description is empty.
 func parseSkill(dirName string, path string, raw string) Skill {
+	raw = strings.TrimPrefix(raw, fsutil.ByteOrderMark)
 	body := raw
 	name := dirName
 	description := ""

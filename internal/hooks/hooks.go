@@ -793,7 +793,7 @@ func readLayer(source ConfigSource, path string, diagnostics *[]Diagnostic) (hoo
 	if err == nil {
 		path = resolved
 	}
-	data, err := os.ReadFile(path)
+	data, err := fsutil.ReadTextFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return hookLayer{}, false
