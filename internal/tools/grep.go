@@ -47,7 +47,7 @@ func NewScopedGrepTool(workspaceRoot string, scope PathScope) Tool {
 				Properties: map[string]PropertySchema{
 					"pattern":          {Type: "string", Description: "Regular expression pattern to search for."},
 					"path":             {Type: "string", Description: "Directory or file to search. Relative paths stay in the workspace; use an absolute path to search a granted extra root. Defaults to workspace root.", Default: "."},
-					"glob":             {Type: "string", Description: `Optional glob filter, for example "**/*.{ts,tsx}".`},
+					"glob":             {Type: "string", Description: `Optional glob filter, for example "*.{ts,tsx}" or "src/**/*.go". Without a slash it is compared with file names in every folder.`},
 					"output_mode":      {Type: "string", Description: "Output mode.", Enum: []string{"content", "files_with_matches", "count"}, Default: "content"},
 					"case_insensitive": {Type: "boolean", Description: "Case insensitive search.", Default: false},
 					"head_limit":       {Type: "integer", Description: "Maximum content results to return.", Default: 50, Minimum: intPtr(1)},
@@ -160,6 +160,11 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		globMatcher, leftOut, err = compileSearchGlob(folder, globPattern, exclude)
 		if err != nil {
 			return errorResult("Error running grep: " + err.Error())
+		}
+		// As in ripgrep, "*.go" finds Go files in every folder below the searched one,
+		// and only a pattern with a slash starts at that folder.
+		if !strings.Contains(filepath.ToSlash(globPattern), "/") {
+			globMatcher = regexp.MustCompile("(?:^|/)" + strings.TrimPrefix(globMatcher.String(), "^"))
 		}
 	}
 
@@ -333,8 +338,7 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 			return nil
 		}
 		// Match the glob against the path relative to the SEARCH directory, not the
-		// workspace root, so "*.go" with path="subdir" matches subdir/a.go (as
-		// "a.go") — matching ripgrep's --glob semantics.
+		// workspace root, so "api/*.go" with path="subdir" matches subdir/api/a.go.
 		if globMatcher != nil {
 			globPath, err := filepath.Rel(target, path)
 			if err != nil {

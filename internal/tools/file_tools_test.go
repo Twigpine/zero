@@ -415,9 +415,8 @@ func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 }
 
 // A glob is matched relative to the search directory, not the workspace root, so
-// `path=subdir glob=*.go` finds subdir/a.go (as "a.go"). Previously the glob was
-// matched against the workspace-relative "subdir/a.go", so a non-recursive "*.go"
-// found nothing.
+// `path=subdir glob=./*.go` finds subdir/a.go (as "a.go"). Previously the glob was
+// matched against the workspace-relative "subdir/a.go", so it found nothing.
 func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "subdir", "a.go"), "package sub\nfunc target() {}\n")
@@ -427,7 +426,7 @@ func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	result := NewScopedGrepTool(root, nil).Run(context.Background(), map[string]any{
 		"pattern": "func target",
 		"path":    "subdir",
-		"glob":    "*.go",
+		"glob":    "./*.go",
 	})
 
 	if result.Status != StatusOK {

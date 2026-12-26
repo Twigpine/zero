@@ -131,7 +131,7 @@ func TestSearchGlobNamesChoicesItLeavesOut(t *testing.T) {
 		{"[cr]/{a,b}.go", "c/a.go", "[left out of the results, with 1 more of the choices: the pattern [cr]/a.go asks for files below [cr], which is a link, and"},
 		{"{..,src}/*.go", "src/a.go", "[left out of the results: the pattern ../*.go contains \"..\", which never matches."},
 		{"{" + filepath.ToSlash(workspace) + "/src,/elsewhere}/*.go", "src/a.go", "[left out of the results: the pattern /elsewhere/*.go is an absolute path outside "},
-		{"*.{png,go}", none, "[left out of the results: *.png was not searched, because the search leaves out files with this name or extension]"},
+		{"./*.{png,go}", none, "[left out of the results: ./*.png was not searched, because the search leaves out files with this name or extension]"},
 		// The files of a denied folder stay out, however the pattern gets to them.
 		{"{secret,src}/*.go", "src/a.go", "[left out of the results: the pattern secret/*.go asks for files below secret, which is excluded by the sandbox DenyRead policy]"},
 		{"{part,secre}{ly,t}/c.go", none, "[left out of the results: the pattern secret/c.go asks for files below secret, which is excluded by the sandbox DenyRead policy]"},
