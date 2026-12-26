@@ -17,6 +17,9 @@ func TestGrepGlobWithoutSlashMatchesInEveryFolder(t *testing.T) {
 		{".", "[ab].go", "src/a.go src/api/b.go"},
 		{".", "*", "app/[id]/page.tsx main.go notes.md src/a.go src/api/b.go src/api/page.ts src/api/page.tsx"},
 		{"src", "*.go", "src/a.go src/api/b.go"},
+		// "**" does not reach into a folder here: only the file name is compared.
+		{".", "src**.go", ""},
+		{".", "**.go", "main.go src/a.go src/api/b.go"},
 		{"src/api/b.go", "*.go", "src/api/b.go"},
 		// With a slash the pattern starts at the searched folder.
 		{".", "./*.go", "main.go"},
