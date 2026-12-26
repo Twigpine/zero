@@ -220,10 +220,14 @@ func EndWithoutSettings(roots []string) error {
 		ended, err = withoutSettings(s.Trusted, roots)
 	}
 	if err == nil && len(ended) > 0 || errors.Is(err, errDamaged) {
+		var lookErr error
 		err = changeStore(func(s *store) bool {
+			// The user can have made .zero and trusted it in the meantime.
+			ended, lookErr = withoutSettings(s.Trusted, roots)
 			s.Trusted = slices.DeleteFunc(s.Trusted, func(entry string) bool { return slices.Contains(ended, entry) })
-			return true
+			return lookErr == nil
 		})
+		err = errors.Join(lookErr, err)
 	}
 	if err != nil {
 		return fmt.Errorf("end the trust in projects without .zero: %w", err)

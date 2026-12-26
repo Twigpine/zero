@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/execution"
@@ -66,11 +67,24 @@ func commandFromSettings(project, workspaceRoot, command string, args []string) 
 	}
 	words := append([]string{command}, args...)
 	for i, word := range words {
-		if path := filepath.Clean(word); strings.HasPrefix(path, ".zero"+string(filepath.Separator)) {
-			words[i] = filepath.Join(project, path)
+		// The value can be in the same word, as in --config=.zero/check.json.
+		option, value, found := strings.Cut(word, "=")
+		if isInSettings(word) {
+			words[i] = filepath.Join(project, word)
+		} else if found && isInSettings(value) {
+			words[i] = option + "=" + filepath.Join(project, value)
 		}
 	}
 	return words[0], words[1:]
+}
+
+// isInSettings reports whether a relative path leads to .zero or something in it.
+func isInSettings(path string) bool {
+	folder, _, _ := strings.Cut(filepath.Clean(path), string(filepath.Separator))
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		folder = strings.ToLower(folder)
+	}
+	return folder == ".zero"
 }
 
 // newHookDispatcher builds the per-session hooks dispatcher for a workspace,

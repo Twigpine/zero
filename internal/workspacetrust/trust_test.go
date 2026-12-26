@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/config"
 )
 
 // setUserConfigRoot redirects config.UserConfigDir() (via os.UserConfigDir) to a
@@ -372,6 +374,44 @@ func TestEndWithoutSettings(t *testing.T) {
 	}
 	end(t, in("work"))
 	wantTrust(t, in("work"), true)
+}
+
+// The user makes .zero and trusts it while a command waits to change the store.
+func TestTrustGivenInTheMeantimeStays(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(root string) error
+		fails  bool
+	}{
+		"trusted again": {change: func(root string) error { return os.Mkdir(filepath.Join(root, ".zero"), 0o755) }},
+		// No system takes such a name.
+		"cannot tell": {fails: true, change: func(root string) error {
+			return saveStore(store{Trusted: []string{root, filepath.Join(root, "a\x00b")}})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setUserConfigRoot(t)
+			root, err := normalize(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Trust(root); err != nil {
+				t.Fatal(err)
+			}
+			unlock, err := config.LockFile(storePath(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error)
+			go func() { done <- EndWithoutSettings([]string{root}) }()
+			// By now it has seen that there is no .zero.
+			time.Sleep(200 * time.Millisecond)
+			changeErr := errors.Join(tc.change(root), unlock())
+			if err := <-done; changeErr != nil || (err != nil) != tc.fails {
+				t.Fatalf("change: %v, end: %v", changeErr, err)
+			}
+			wantTrust(t, root, true)
+		})
+	}
 }
 
 // The command does not run if Zero cannot tell whether the trust ended.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -307,21 +308,27 @@ func TestCommandsFromTheSettingsFindTheirFilesThere(t *testing.T) {
 	read := func(id, path string) hooks.Definition {
 		return hooks.Definition{ID: id, Event: hooks.EventBeforeTool, Command: "git", Args: []string{"config", "--file", path, "from.name"}, Enabled: true}
 	}
-	writeProjectHooks(t, repository, true, read("1", ".zero/names"), read("2", "./.zero/names"), read("3", ".zero/../names"))
+	inOneWord := read("4", "")
+	inOneWord.Args = []string{"config", "--file=.zero/names", "from.name"}
+	all, want := []hooks.Definition{read("1", ".zero/names"), read("2", "./.zero/names"), read("3", ".zero/../names"), inOneWord}, "settings settings work settings"
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		all, want = append(all, read("5", ".ZERO/names")), want+" settings"
+	}
+	writeProjectHooks(t, repository, true, all...)
 	dispatcher, _ := newHookDispatcher(tree, repository)
 	outcome := dispatchBeforeTool(dispatcher)
-	if got := strings.Join(outcome.Messages, " "); got != "settings settings work" {
+	if got := strings.Join(outcome.Messages, " "); got != want {
 		t.Errorf("the hooks read %q (%s: %s)", got, outcome.BlockedBy, outcome.Reason)
 	}
 
 	deps := defaultAppDeps()
 	deps.newMCPStore = func() (*mcp.PermissionStore, error) { return nil, nil }
 	deps.resolveMCPConfig = func(string, bool) (config.MCPConfig, error) {
-		return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "src"}}}}, nil
+		return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "--log=.zero/log", "--level=a", "--rules", ".zero", "src"}}}}, nil
 	}
 	for root, want := range map[string]config.MCPServerConfig{
-		tree:       {Command: filepath.Join(repository, ".zero", "server"), Args: []string{"--config", filepath.Join(repository, ".zero", "s.json"), "src"}},
-		repository: {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "src"}},
+		tree:       {Command: filepath.Join(repository, ".zero", "server"), Args: []string{"--config", filepath.Join(repository, ".zero", "s.json"), "--log=" + filepath.Join(repository, ".zero", "log"), "--level=a", "--rules", filepath.Join(repository, ".zero"), "src"}},
+		repository: {Command: ".zero/server", Args: []string{"--config", "./.zero/s.json", "--log=.zero/log", "--level=a", "--rules", ".zero", "src"}},
 	} {
 		deps.registerMCPTools = func(_ context.Context, _ *tools.Registry, servers config.MCPConfig, _ mcp.RegisterOptions) (mcpToolRuntime, error) {
 			if got := servers.Servers["s"]; got.Command != want.Command || !slices.Equal(got.Args, want.Args) {
