@@ -47,7 +47,7 @@ func NewScopedGrepTool(workspaceRoot string, scope PathScope) Tool {
 				Properties: map[string]PropertySchema{
 					"pattern":          {Type: "string", Description: "Regular expression pattern to search for."},
 					"path":             {Type: "string", Description: "Directory or file to search. Relative paths stay in the workspace; use an absolute path to search a granted extra root. Defaults to workspace root.", Default: "."},
-					"glob":             {Type: "string", Description: `Optional glob filter, for example "**/*.{ts,tsx}".`},
+					"glob":             {Type: "string", Description: `Optional glob filter, for example "*.{ts,tsx}" or "src/**/*.go". Without a slash it is compared with file names in every folder.`},
 					"output_mode":      {Type: "string", Description: "Output mode.", Enum: []string{"content", "files_with_matches", "count"}, Default: "content"},
 					"case_insensitive": {Type: "boolean", Description: "Case insensitive search.", Default: false},
 					"head_limit":       {Type: "integer", Description: "Maximum content results to return.", Default: 50, Minimum: intPtr(1)},
@@ -146,7 +146,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		return errorResult("Error running grep: " + err.Error())
 	}
 
-	var globMatcher *regexp.Regexp
+	var matchesGlob func(string) bool
 	var leftOut string
 	if globPattern != "" {
 		if shouldSkipWorkspaceFile(globPattern) {
@@ -157,9 +157,16 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		if info, err := os.Stat(target); err == nil && !info.IsDir() {
 			folder = filepath.Dir(target)
 		}
+		var globMatcher *regexp.Regexp
 		globMatcher, leftOut, err = compileSearchGlob(folder, globPattern, exclude)
 		if err != nil {
 			return errorResult("Error running grep: " + err.Error())
+		}
+		// As in ripgrep, "*.go" finds Go files in every folder below the searched one,
+		// and only a pattern with a slash starts at that folder.
+		matchesGlob = globMatcher.MatchString
+		if !strings.Contains(filepath.ToSlash(globPattern), "/") {
+			matchesGlob = func(relative string) bool { return globMatcher.MatchString(filepath.Base(relative)) }
 		}
 	}
 
@@ -167,7 +174,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 	switch outputMode {
 	case "count":
 		collector := &grepCountCollector{}
-		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, exactGrepLineMatcher(compiled), collector.collect); err != nil {
+		if err := scanGrepMatches(ctx, resolvedRoot, target, matchesGlob, exclude, absolutePaths, exactGrepLineMatcher(compiled), collector.collect); err != nil {
 			if res, ok := searchCancelledResult("grep", err); ok {
 				return res
 			}
@@ -176,7 +183,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern to continue")
 	case "files_with_matches":
 		collector := &grepFileListCollector{}
-		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
+		if err := scanGrepMatches(ctx, resolvedRoot, target, matchesGlob, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
 			if res, ok := searchCancelledResult("grep", err); ok {
 				return res
 			}
@@ -185,7 +192,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern to continue")
 	default:
 		collector := &grepContentCollector{headLimit: headLimit}
-		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
+		if err := scanGrepMatches(ctx, resolvedRoot, target, matchesGlob, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
 			if res, ok := searchCancelledResult("grep", err); ok {
 				return res
 			}
@@ -260,7 +267,7 @@ func confineGrepFile(resolvedRoot string, path string) (string, string, bool) {
 // visit that the walk listed the path as a regular file; links and special files
 // report false. Below a folder the paths are NOT confined yet: openGrepFile does
 // that when it opens them.
-func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, globMatcher *regexp.Regexp, exclude readExcluder, visit func(path string, regular bool) error) error {
+func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, matchesGlob func(string) bool, exclude readExcluder, visit func(path string, regular bool) error) error {
 	info, err := os.Stat(target)
 	if err != nil {
 		return err
@@ -289,7 +296,7 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 		}
 		// A single explicit file is matched by its base name so a pattern like
 		// "*.go" applies regardless of how deep the file sits under the workspace.
-		if globMatcher == nil || globMatcher.MatchString(filepath.Base(target)) {
+		if matchesGlob == nil || matchesGlob(filepath.Base(target)) {
 			return visit(target, false)
 		}
 		return fmt.Errorf("%s was not searched, because its name does not match the glob", relative)
@@ -333,14 +340,13 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 			return nil
 		}
 		// Match the glob against the path relative to the SEARCH directory, not the
-		// workspace root, so "*.go" with path="subdir" matches subdir/a.go (as
-		// "a.go") — matching ripgrep's --glob semantics.
-		if globMatcher != nil {
+		// workspace root, so "api/*.go" with path="subdir" matches subdir/api/a.go.
+		if matchesGlob != nil {
 			globPath, err := filepath.Rel(target, path)
 			if err != nil {
 				return err
 			}
-			if !globMatcher.MatchString(filepath.ToSlash(globPath)) {
+			if !matchesGlob(filepath.ToSlash(globPath)) {
 				return nil
 			}
 		}
@@ -369,10 +375,10 @@ func exactGrepLineMatcher(compiled *regexp.Regexp) grepLineMatcher {
 	}
 }
 
-func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, globMatcher *regexp.Regexp, exclude readExcluder, absolutePaths bool, matcher grepLineMatcher, emit func(grepMatch) bool) error {
+func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, matchesGlob func(string) bool, exclude readExcluder, absolutePaths bool, matcher grepLineMatcher, emit func(grepMatch) bool) error {
 	folders := newGrepFolders(resolvedRoot)
 	defer folders.close()
-	err := walkGrepFiles(ctx, resolvedRoot, target, globMatcher, exclude, func(file string, regular bool) error {
+	err := walkGrepFiles(ctx, resolvedRoot, target, matchesGlob, exclude, func(file string, regular bool) error {
 		opener := folders
 		if !regular {
 			opener = nil
