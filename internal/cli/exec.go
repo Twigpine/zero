@@ -355,6 +355,8 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 				return writeExecFormatUsageError(stdout, stderr, options.outputFormat, promptErr.Error())
 			}
 		}
+		// The provider can be one that only the project has.
+		emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot))
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", err.Error())
 	}
 	resolved.MaxTurns = execTurnBudget(resolved)
@@ -699,7 +701,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if hookDispatcher.HasHooks() {
 		workspaceWork.filesMayChange()
 	}
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot), hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
 	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
 	preparedSession.ContextWindow = contextWindow
