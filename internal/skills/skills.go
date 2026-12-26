@@ -415,6 +415,9 @@ func FrontmatterValue(frontmatter string, key string) string {
 			}
 			words = append(words, strings.Fields(next)...)
 		}
+		if !block && len(words) > 1 && strings.HasPrefix(value, "#") {
+			words = words[1:] // a comment on the line of the key, with the value below it
+		}
 		value = strings.TrimSpace(strings.Join(words, " "))
 		if block {
 			// Quotes in a block are part of the text.
