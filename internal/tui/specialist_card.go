@@ -36,7 +36,7 @@ type specialistInfo struct {
 	status         specialistStatus
 	startedAt      time.Time
 	completedAt    time.Time
-	exitCode       int
+	exitCode       int // 0 or less when there is none, e.g. the child did not start
 	errorMsg       string
 	toolCount      int // number of tool calls made by this specialist
 	tokenCount     int // total tokens consumed
@@ -286,7 +286,7 @@ func (m model) renderSpecialistCard(info specialistInfo, width int) string {
 	// Body line: "  status · N tool calls · M,NNN tokens".
 	toolLabel := "tool calls"
 	statusLabel := specialistStatusString(info.status)
-	if info.status == specialistError {
+	if info.status == specialistError && info.exitCode > 0 {
 		statusLabel = fmt.Sprintf("error (exit code %d)", info.exitCode)
 	}
 	// The token total is only populated when usage was bridged from the child; omit

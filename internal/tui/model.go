@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -840,6 +841,7 @@ type specialistCompleteMsg struct {
 	toolCallID     string
 	childSessionID string
 	status         specialistStatus
+	exitCode       int
 	errorMsg       string
 }
 
@@ -3212,7 +3214,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Reconcile: complete by the tool call ID, then rewrite the tracker
 		// entry's childSessionID to the real session ID so subchat.enter can
 		// find the child session's events in the store.
-		m.specialists.complete(msg.toolCallID, msg.status, 0, msg.errorMsg, m.now())
+		m.specialists.complete(msg.toolCallID, msg.status, msg.exitCode, msg.errorMsg, m.now())
 		// Read the entry first: a resumed specialist has the session ID of its
 		// earlier run, which has an entry of its own.
 		info, ok := m.specialists.getBySessionID(msg.toolCallID)
@@ -6562,12 +6564,14 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 				if sid, ok := result.Meta["session_id"]; ok && sid != "" {
 					childSessionID = sid
 				}
+				exitCode, _ := strconv.Atoi(result.Meta["exit_code"])
 				if m.runtimeMessageSink != nil {
 					m.runtimeMessageSink(specialistCompleteMsg{
 						runID:          runID,
 						toolCallID:     result.ToolCallID,
 						childSessionID: childSessionID,
 						status:         status,
+						exitCode:       exitCode,
 						errorMsg:       result.Output,
 					})
 				}
