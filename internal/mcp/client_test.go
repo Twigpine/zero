@@ -22,6 +22,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 type mcpExecutionPreparer struct {
@@ -52,12 +53,17 @@ func TestStdioClientScrubsInheritedCredentials(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for _, runner := range []*execution.Runner{nil, execution.NewRunner(&mcpExecutionPreparer{})} {
+	// The engine filters the environment too. Without a sandbox this runs everywhere.
+	workspace := t.TempDir()
+	policy := sandbox.DefaultPolicy()
+	policy.Mode = sandbox.ModeDisabled
+	engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: policy, SensitiveEnvKeys: []string{"DOCS_TOKEN"}})
+	for _, runner := range []*execution.Runner{nil, execution.NewRunner(&mcpExecutionPreparer{}), execution.NewRunner(engine)} {
 		var client ToolClient
 		if runner == nil {
 			client, err = Connect(ctx, server)
 		} else {
-			client, err = ConnectWithOptions(ctx, server, ConnectOptions{Execution: runner, WorkspaceRoot: t.TempDir()})
+			client, err = ConnectWithOptions(ctx, server, ConnectOptions{Execution: runner, WorkspaceRoot: workspace})
 		}
 		if err != nil {
 			t.Errorf("stdio environment check (runner=%v): %v", runner != nil, err)

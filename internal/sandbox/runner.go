@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -33,6 +34,9 @@ type CommandSpec struct {
 	Args []string
 	Dir  string
 	Env  []string
+	// ConfiguredEnv holds entries that are set after Env is filtered. See
+	// execution.Command.
+	ConfiguredEnv []string
 	// sensitiveEnvKeys is populated by Engine from config-derived credential
 	// variable names and carried through SandboxManager to the platform plan.
 	sensitiveEnvKeys []string
@@ -126,6 +130,8 @@ func (engine *Engine) PrepareExecution(ctx context.Context, request execution.Re
 		Args: append([]string(nil), request.Command.Args...),
 		Dir:  request.WorkingDirectory,
 		Env:  append([]string(nil), request.Command.Env...),
+
+		ConfiguredEnv: append([]string(nil), request.Command.ConfiguredEnv...),
 	})
 	if err != nil {
 		return execution.PreparedCommand{}, err
@@ -271,7 +277,7 @@ func linuxSandboxHelperCommandPlan(execRequest SandboxExecutionRequest, policy P
 	if err != nil {
 		return CommandPlan{}, err
 	}
-	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendLinuxBwrap, "", spec.sensitiveEnvKeys)
+	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendLinuxBwrap, "", spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	env = sandboxRuntimeEnvironment(env, execRequest.PermissionProfile.Runtime)
 	planDir := spec.Dir
 	if helper.Dir != "" {
@@ -348,7 +354,30 @@ func directCommandEnv(spec CommandSpec) []string {
 		// nil through to exec.Cmd, which would skip scrubbing entirely.
 		env = os.Environ()
 	}
-	return scrubSensitiveEnv(env, spec.sensitiveEnvKeys...)
+	return withConfiguredEnv(scrubSensitiveEnv(env, spec.sensitiveEnvKeys...), spec.ConfiguredEnv)
+}
+
+// withConfiguredEnv sets the configured entries in a filtered environment. It
+// takes values and not names, so an inherited value never comes back with them.
+func withConfiguredEnv(env []string, configured []string) []string {
+	if len(configured) == 0 {
+		return env
+	}
+	sameKey := func(a, b string) bool { return a == b }
+	if runtime.GOOS == "windows" {
+		sameKey = strings.EqualFold
+	}
+	out := make([]string, 0, len(env)+len(configured))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if !slices.ContainsFunc(configured, func(set string) bool {
+			setKey, _, _ := strings.Cut(set, "=")
+			return sameKey(key, setKey)
+		}) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, configured...)
 }
 
 func (engine *Engine) resolveCommandDir(dir string, policy Policy) (string, string, error) {
@@ -412,7 +441,7 @@ func seatbeltCommandPlanWithProfile(spec CommandSpec, workspaceRoot string, prof
 	if envBackend == "" {
 		envBackend = BackendMacOSSeatbelt
 	}
-	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, envBackend, "", spec.sensitiveEnvKeys)
+	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, envBackend, "", spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	env = sandboxRuntimeEnvironment(env, profile.Runtime)
 	plan := CommandPlan{
 		Backend:           backend,
@@ -435,10 +464,10 @@ func seatbeltCommandPlanWithProfile(spec CommandSpec, workspaceRoot string, prof
 }
 
 func sandboxEnvironmentForCommand(specEnv []string, policy Policy, backend BackendName, workspaceRoot string) []string {
-	return sandboxEnvironmentForCommandWithSensitiveEnv(specEnv, policy, backend, workspaceRoot, nil)
+	return sandboxEnvironmentForCommandWithSensitiveEnv(specEnv, policy, backend, workspaceRoot, nil, nil)
 }
 
-func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Policy, backend BackendName, workspaceRoot string, sensitiveEnvKeys []string) []string {
+func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Policy, backend BackendName, workspaceRoot string, sensitiveEnvKeys []string, configured []string) []string {
 	env := cloneStrings(specEnv)
 	if specEnv == nil {
 		// Preserve the caller environment for sandboxed commands. The sandbox
@@ -446,7 +475,7 @@ func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Polic
 		// command env values still replace inherited values below.
 		env = os.Environ()
 	}
-	env = scrubSensitiveEnv(env, sensitiveEnvKeys...)
+	env = withConfiguredEnv(scrubSensitiveEnv(env, sensitiveEnvKeys...), configured)
 	pathValue := envListValue(env, "PATH", defaultPath())
 	if runtime.GOOS == "darwin" {
 		// Preserve standard user tool locations so a bare `python3`/`node`
