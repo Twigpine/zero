@@ -2000,3 +2000,77 @@ func TestUpstreamRemoteAndMergeBranch(t *testing.T) {
 		t.Fatalf("UpstreamRemoteAndMergeBranch = (%q, %q), want (%q, %q)", remote, merge, "team/upstream", "main")
 	}
 }
+
+// Commit stages with `git add -A`, which marks conflicts as resolved, so without
+// a check of its own it commits the conflict markers that `git commit` refuses.
+func TestCommitRefusesUnresolvedConflicts(t *testing.T) {
+	root := initGitRepo(t, true)
+	runGitCommand(t, root, "config", "user.name", "Zero")
+	runGitCommand(t, root, "config", "user.email", "zero@example.invalid")
+	readme, both := filepath.Join(root, "README.md"), filepath.Join(root, "both.txt")
+	runGitCommand(t, root, "checkout", "-q", "-b", "other")
+	writeTestFile(t, readme, "theirs\n")
+	writeTestFile(t, both, "theirs\n")
+	runGitCommand(t, root, "add", "-A")
+	runGitCommand(t, root, "commit", "-q", "-m", "theirs")
+	runGitCommand(t, root, "checkout", "-q", "-b", "mine", "HEAD~1")
+	writeTestFile(t, readme, "ours\n")
+	writeTestFile(t, both, "ours\n")
+	runGitCommand(t, root, "add", "-A")
+	runGitCommand(t, root, "commit", "-q", "-m", "ours")
+	merge := exec.Command("git", "merge", "other")
+	merge.Dir = root
+	if output, err := merge.CombinedOutput(); err == nil {
+		t.Fatalf("merge should conflict:\n%s", output)
+	}
+
+	head := runGitCommand(t, root, "rev-parse", "HEAD")
+	before := runGitCommand(t, root, "status", "--porcelain")
+	refuse := func(dryRun bool, names ...string) {
+		t.Helper()
+		result, err := Commit(context.Background(), CommitOptions{Cwd: root, Message: "Merge other", DryRun: dryRun})
+		if err == nil || result.Committed || !strings.Contains(err.Error(), "unresolved merge conflicts") {
+			t.Fatalf("Commit(dryRun=%t) = %+v, %v; want a conflict error", dryRun, result, err)
+		}
+		for _, name := range names {
+			if !strings.Contains(err.Error(), name) {
+				t.Fatalf("error %q does not name %s", err, name)
+			}
+		}
+	}
+	// README.md is changed on both sides (UU), both.txt is added on both (AA).
+	refuse(true, "README.md", "both.txt")
+	refuse(false, "README.md", "both.txt")
+	if after := runGitCommand(t, root, "status", "--porcelain"); after != before {
+		t.Fatalf("refused commit changed the index:\n%s\nwas:\n%s", after, before)
+	}
+
+	writeTestFile(t, readme, "merged\n")
+	runGitCommand(t, root, "add", "README.md")
+	refuse(false, "both.txt")
+	if got := runGitCommand(t, root, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("HEAD moved from %s to %s", head, got)
+	}
+
+	writeTestFile(t, both, "merged\n")
+	runGitCommand(t, root, "add", "both.txt")
+	if result, err := Commit(context.Background(), CommitOptions{Cwd: root, Message: "Merge other"}); err != nil || !result.Committed {
+		t.Fatalf("Commit after resolving = %+v, %v", result, err)
+	}
+	if parents := strings.Fields(runGitCommand(t, root, "log", "-1", "--format=%P")); len(parents) != 2 {
+		t.Fatalf("merge commit has %d parents, want 2", len(parents))
+	}
+}
+
+func TestStatusNameReportsEveryUnmergedState(t *testing.T) {
+	for _, code := range []string{"DD", "AU", "UD", "UA", "DU", "AA", "UU"} {
+		if got := statusName(code); got != "conflicted" {
+			t.Errorf("statusName(%q) = %q, want conflicted", code, got)
+		}
+	}
+	for code, want := range map[string]string{"A ": "added", "AM": "added", "AD": "added", " D": "deleted", "D ": "deleted", "MD": "deleted"} {
+		if got := statusName(code); got != want {
+			t.Errorf("statusName(%q) = %q, want %q", code, got, want)
+		}
+	}
+}

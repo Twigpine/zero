@@ -157,6 +157,9 @@ func Commit(ctx context.Context, options CommitOptions) (CommitResult, error) {
 	if summary.Clean {
 		return CommitResult{}, fmt.Errorf("no changes to commit")
 	}
+	if err := summary.ConflictError(); err != nil {
+		return CommitResult{}, err
+	}
 	message := strings.TrimSpace(options.Message)
 	if message == "" {
 		message = GenerateMessage(summary)
@@ -189,6 +192,29 @@ func Commit(ctx context.Context, options CommitOptions) (CommitResult, error) {
 	result.Committed = true
 	result.CommitHash = redactText(hash)
 	return result, nil
+}
+
+// ConflictError returns an error naming the files that still have a merge
+// conflict, or nil when there are none. Git refuses to commit in that state, but
+// Commit stages everything first, which marks the conflicts as resolved and would
+// commit the conflict markers.
+func (summary ChangeSummary) ConflictError() error {
+	const maxListed = 5
+	paths := []string{}
+	for _, file := range summary.Files {
+		if file.Status == "conflicted" {
+			// Quoted, so that a name cannot write control characters to the terminal.
+			paths = append(paths, strconv.Quote(file.Path))
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	listed := strings.Join(paths, ", ")
+	if len(paths) > maxListed {
+		listed = fmt.Sprintf("%s and %d more", strings.Join(paths[:maxListed], ", "), len(paths)-maxListed)
+	}
+	return fmt.Errorf("unresolved merge conflicts in %s; resolve them and run `git add` on each file, then commit again", listed)
 }
 
 func GenerateMessage(summary ChangeSummary) string {
@@ -314,7 +340,8 @@ func statusName(code string) string {
 	if code == "??" {
 		return "untracked"
 	}
-	if strings.Contains(code, "U") {
+	// AA and DD are the two unmerged states without a U.
+	if strings.Contains(code, "U") || code == "AA" || code == "DD" {
 		return "conflicted"
 	}
 	if code[0] == 'A' || code[1] == 'A' {
