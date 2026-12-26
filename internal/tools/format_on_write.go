@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -157,7 +158,10 @@ var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, argum
 	// sandbox strips from shell commands while preserving PATH, HOME, and the
 	// platform variables a formatter needs to start.
 	formatter.Env = sandbox.ScrubSensitiveEnv(os.Environ())
-	return formatter.Run()
+	// The binary may be a wrapper that runs the formatter as a child (npm's
+	// prettier.cmd does). Killing the wrapper alone leaves the child to rewrite
+	// the file after the caller has restored it and reported its content.
+	return execution.RunCommand(ctx, formatter)
 }
 
 var readFormattedFile = readRootedFile
