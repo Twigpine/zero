@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -167,6 +168,31 @@ func TestRunSessionsRewindIsReachableAndHonorsExcludeTarget(t *testing.T) {
 	excludeTarget := remainingAfterRewind("--exclude-target") // keep through seq 1
 	if excludeTarget >= keepTarget {
 		t.Fatalf("--exclude-target should keep fewer events than keep-target: keep=%d exclude=%d", keepTarget, excludeTarget)
+	}
+}
+
+func TestRunSessionsRewindNamesTheSkippedFiles(t *testing.T) {
+	store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir()})
+	if _, err := store.Create(sessions.CreateInput{SessionID: "rw", Cwd: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	event, err := store.CaptureToolCheckpoint("rw", other, "write_file", []string{"odd\x1b[2J.txt", "other.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	args := []string{"sessions", "rewind", "rw", "--exclude-target", "--event", event.ID}
+	if code := runWithDeps(args, &stdout, &stderr, appDeps{
+		newSessionStore: func() *sessions.Store { return store },
+	}); code != exitSuccess {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+	}
+	if want := filepath.Join(filepath.Base(other), "other.txt") + "\n"; !strings.Contains(stdout.String(), "Skipped (not recoverable): ") || !strings.HasSuffix(stdout.String(), want) {
+		t.Fatalf("stdout = %q, want the skipped file named", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "\x1b") {
+		t.Fatalf("stdout = %q, want no raw control characters", stdout.String())
 	}
 }
 

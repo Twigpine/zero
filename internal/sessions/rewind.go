@@ -61,6 +61,18 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 			// caller asked for. Corruption is a hard error.
 			return report, fmt.Errorf("decode checkpoint payload seq %d: %w", ev.Sequence, err)
 		}
+		if payload.WorkspaceRoot != "" && !sameFolder(payload.WorkspaceRoot, workspaceRoot) {
+			// These files were changed in another folder. The same relative paths
+			// here are different files, which the session may never have touched.
+			for _, f := range payload.Files {
+				other := filepath.Join(payload.WorkspaceRoot, f.Path)
+				if !restored[other] {
+					restored[other] = true
+					report.Skipped = append(report.Skipped, other)
+				}
+			}
+			continue
+		}
 		for _, f := range payload.Files {
 			// Resolve/confine the target FIRST so the dedupe key below is the
 			// canonical workspace path. Defense in depth: never write/delete outside
@@ -124,6 +136,14 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 		}
 	}
 	return report, nil
+}
+
+// sameFolder compares the folders themselves, because one folder can have
+// several paths: through a symlink, or in another letter case.
+func sameFolder(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 // resolveWithinWorkspace joins rel to root and confirms the result stays inside
