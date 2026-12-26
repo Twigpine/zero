@@ -399,7 +399,8 @@ func FrontmatterValue(frontmatter string, key string) string {
 		}
 		value := strings.TrimSpace(trimmed[len(prefix):])
 		block := isBlockMarker(value)
-		quoted := strings.HasPrefix(value, `"`) || strings.HasPrefix(value, "'")
+		openQuote := value != "" && strings.ContainsRune(`"'`, rune(value[0])) &&
+			(len(value) == 1 || value[len(value)-1] != value[0])
 		// Text on the line of the key stays as it is written.
 		words := []string{value}
 		if block {
@@ -409,7 +410,7 @@ func FrontmatterValue(frontmatter string, key string) string {
 			if strings.TrimSpace(next) != "" && indentation(next) <= top {
 				break
 			}
-			if !block && !quoted && strings.HasPrefix(strings.TrimSpace(next), "#") {
+			if !block && !openQuote && strings.HasPrefix(strings.TrimSpace(next), "#") {
 				continue // a comment; in a block or in quotes it is text
 			}
 			words = append(words, strings.Fields(next)...)
