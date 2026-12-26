@@ -43,6 +43,13 @@ Leave `ZERO_OAUTH_STORAGE` unset for automatic migration. Set it to
 or `file` to explicitly store plaintext. Changing backends does not copy
 logins between the keyring and disk or decrypt an existing file into plaintext.
 
+Provider OAuth login validates the persisted user configuration before opening
+authorization and revalidates it immediately before replacing a stored token.
+This applies to CLI login, the TUI/setup wizard, and device-code completion. If
+the configuration is invalid at either check, Zero aborts without overwriting
+the previous OAuth credential. If the error identifies one legacy unnamed
+provider profile, repair it with `zero providers repair-config`.
+
 ### In the setup wizard (`/provider`)
 
 Running `/provider` opens a **"How do you want to connect?"** chooser:
