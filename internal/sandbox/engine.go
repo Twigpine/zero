@@ -239,7 +239,7 @@ func newScopeBestEffort(workspaceRoot string) *Scope {
 	if err == nil {
 		return scope
 	}
-	return &Scope{workspaceRoot: normalizeWorkspaceRootBestEffort(workspaceRoot)}
+	return newWorkspaceScope(workspaceRoot)
 }
 
 // shellSandboxActive reports whether to rely on native wrapping for shell
