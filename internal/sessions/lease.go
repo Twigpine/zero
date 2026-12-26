@@ -40,7 +40,7 @@ func (store *Store) Hold(sessionID string) {
 // ErrPruning is matched, through errors.Is, by the error a process gets when it
 // tries to continue a session, or to create a session under it, while zero
 // sessions prune holds that session or once it has removed it.
-var ErrPruning = errors.New("locked by zero sessions prune")
+var ErrPruning = errors.New("locked by zero sessions prune or delete")
 
 // pruneRefusal is an error matching ErrPruning whose message says which of the
 // two it was.
@@ -51,7 +51,7 @@ func (refusal pruneRefusal) Error() string { return refusal.message }
 func (refusal pruneRefusal) Is(target error) bool { return target == ErrPruning }
 
 func pruneBusy(sessionID string) error {
-	return pruneRefusal{"zero session " + sessionID + " is locked by zero sessions prune; try again"}
+	return pruneRefusal{"zero session " + sessionID + " is locked by zero sessions prune or delete; try again"}
 }
 
 func pruneRemoved(sessionID string) error {

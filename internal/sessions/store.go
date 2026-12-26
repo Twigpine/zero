@@ -1052,6 +1052,10 @@ func (store *Store) readMetadata(sessionID string) (Metadata, error) {
 	if err != nil {
 		return Metadata{}, err
 	}
+	return decodeMetadata(sessionID, data)
+}
+
+func decodeMetadata(sessionID string, data []byte) (Metadata, error) {
 	var session Metadata
 	if err := json.Unmarshal(data, &session); err != nil {
 		return Metadata{}, fmt.Errorf("invalid zero session metadata %s: %w", sessionID, err)

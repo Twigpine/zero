@@ -51,8 +51,8 @@ type PruneReport struct {
 	// Kept are sessions Prune left for a reason other than being recent.
 	Kept []PruneEntry `json:"kept"`
 	// Failed are sessions whose removal went wrong, or in a dry run could not be
-	// checked; Reason says how. A failure after the metadata was removed leaves
-	// a directory List no longer shows.
+	// checked; Reason says how. What a failed removal leaves is no longer shown
+	// by List, and the next Prune or Delete goes on with it.
 	Failed []PruneEntry `json:"failed"`
 }
 
@@ -64,7 +64,14 @@ const (
 	PruneKeptUndated = "its last update time could not be read"
 )
 
-// pruneRemoveSeam runs after Prune holds a session's lease and write lock and
+// removedMetadataFile is what metadata.json is renamed to when a removal starts, and
+// the last file to go. A directory that still has it, and no metadata.json, is the
+// rest of a removal that failed.
+const removedMetadataFile = "metadata.removed.json"
+
+var errSessionDisappeared = errors.New("the session disappeared while it was being removed")
+
+// pruneRemoveSeam runs after Prune or Delete holds a session's lease and write lock and
 // before it re-reads the metadata. Nil in production.
 var pruneRemoveSeam func(sessionID string)
 
@@ -109,6 +116,14 @@ func (store *Store) Prune(options PruneOptions) (PruneReport, error) {
 	byID := make(map[string]Metadata, len(all))
 	for _, session := range all {
 		byID[session.SessionID] = session
+	}
+	// What an earlier removal could not finish goes by the same age. A newer one is
+	// not a kept session: its ancestors do not have to stay for it.
+	for _, session := range store.unfinishedRemovals(byID) {
+		if updated, err := time.Parse(time.RFC3339, session.UpdatedAt); err == nil && updated.Before(cutoff) {
+			all = append(all, session)
+			byID[session.SessionID] = session
+		}
 	}
 
 	candidates := map[string]bool{}
@@ -175,7 +190,16 @@ func (store *Store) Prune(options PruneOptions) (PruneReport, error) {
 			continue
 		}
 		entry := store.pruneEntry(session, "")
-		removed, keptReason, err := store.pruneSession(session.SessionID, cutoff, byID, options.DryRun)
+		removed, keptReason, err := store.removeSession(session.SessionID, byID, options.DryRun, func(current Metadata) string {
+			updated, err := time.Parse(time.RFC3339, current.UpdatedAt)
+			if err != nil {
+				return PruneKeptUndated
+			}
+			if !updated.Before(cutoff) {
+				return PruneKeptUpdated
+			}
+			return ""
+		})
 		switch {
 		case err != nil:
 			entry.Reason = err.Error()
@@ -193,6 +217,37 @@ func (store *Store) Prune(options PruneOptions) (PruneReport, error) {
 		}
 	}
 	return report, nil
+}
+
+// unfinishedRemovals lists the sessions whose removal failed part way, by the
+// metadata they had. listed are the ones that are still there.
+func (store *Store) unfinishedRemovals(listed map[string]Metadata) []Metadata {
+	entries, err := os.ReadDir(store.RootDir)
+	if err != nil {
+		return nil
+	}
+	var unfinished []Metadata
+	for _, entry := range entries {
+		id := entry.Name()
+		if _, ok := listed[id]; ok || !entry.IsDir() || !ValidSessionID(id) {
+			continue
+		}
+		if _, err := store.readMetadata(id); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if session, err := store.readRemovedMetadata(id); err == nil {
+			unfinished = append(unfinished, session)
+		}
+	}
+	return unfinished
+}
+
+func (store *Store) readRemovedMetadata(sessionID string) (Metadata, error) {
+	data, err := os.ReadFile(filepath.Join(store.sessionPath(sessionID), removedMetadataFile))
+	if err != nil {
+		return Metadata{}, err
+	}
+	return decodeMetadata(sessionID, data)
 }
 
 // pruneAncestors lists a session's ancestors, nearest first, stopping at a
@@ -263,14 +318,15 @@ func (store *Store) childCreatedAfterPlan(sessionID string, planned map[string]M
 	return false, nil
 }
 
-// pruneSession removes one session that planning chose. It reports removed
+// removeSession removes one session, for Prune and Delete. It reports removed
 // once the metadata is gone, even when leftovers could not be deleted (err says
-// what), and a keptReason when the session turned out to be open, was written
-// since the plan, or has a child the plan did not know about. planned is every
-// session the plan saw. A dry run makes every one of those checks under the
+// what), and a keptReason when the session turned out to be open, keep gave a
+// reason, or it has a child that planned does not hold. planned is every session
+// the caller has already looked at. keep, when set, is asked about the metadata
+// as it is under the locks. A dry run makes every one of those checks under the
 // same locks and stops before removing anything; removed then says a real run
 // would have gone on to remove the session.
-func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map[string]Metadata, dryRun bool) (removed bool, keptReason string, err error) {
+func (store *Store) removeSession(sessionID string, planned map[string]Metadata, dryRun bool, keep func(Metadata) string) (removed bool, keptReason string, err error) {
 	releaseLease, locked, err := store.HoldExclusive(sessionID)
 	if err != nil {
 		return false, "", fmt.Errorf("check the session's lease: %w", err)
@@ -298,19 +354,38 @@ func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map
 		pruneRemoveSeam(sessionID)
 	}
 
-	session, err := store.readMetadata(sessionID)
+	// From here on the session is reached through this handle and not by its path,
+	// so nothing outside it is removed if a link takes its place meanwhile.
+	storeDir, dir, err := store.openSessionDir(sessionID)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, "", fmt.Errorf("the session disappeared while pruning")
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, "", errSessionDisappeared
+		}
+		return false, "", fmt.Errorf("open the session directory: %w", err)
+	}
+	defer storeDir.Close()
+	defer dir.Close()
+
+	data, err := dir.ReadFile(MetadataFile)
+	unfinished := false
+	if errors.Is(err, fs.ErrNotExist) {
+		data, err = dir.ReadFile(removedMetadataFile)
+		unfinished = err == nil
+	}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, "", errSessionDisappeared
 		}
 		return false, "", err
 	}
-	updated, err := time.Parse(time.RFC3339, session.UpdatedAt)
+	session, err := decodeMetadata(sessionID, data)
 	if err != nil {
-		return false, PruneKeptUndated, nil
+		return false, "", err
 	}
-	if !updated.Before(cutoff) {
-		return false, PruneKeptUpdated, nil
+	if keep != nil {
+		if reason := keep(session); reason != "" {
+			return false, reason, nil
+		}
 	}
 	// A session forked or given a child after the plan was made, by a process that
 	// has exited since, is not in the plan, and nothing else would stop its parent
@@ -329,21 +404,24 @@ func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map
 	}
 
 	// THE METADATA FIRST. From here the session no longer exists to List or Get.
-	if err := os.Remove(store.metadataPath(sessionID)); err != nil {
-		return false, "", fmt.Errorf("remove the session metadata: %w", err)
+	// It keeps its content under another name until everything else is gone, so that a
+	// removal that fails here can be finished later.
+	if !unfinished {
+		if err := dir.Rename(MetadataFile, removedMetadataFile); err != nil {
+			return false, "", fmt.Errorf("remove the session metadata: %w", err)
+		}
 	}
-	dir := store.sessionPath(sessionID)
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return true, "", fmt.Errorf("list what is left of the session: %w", err)
 	}
 	for _, entry := range entries {
 		// session.lock is held right here; it goes after the release below. The
 		// lease file is held too, but it was opened for deletion (openLeaseFile).
-		if entry.Name() == filepath.Base(store.lockPath(sessionID)) {
+		if entry.Name() == filepath.Base(store.lockPath(sessionID)) || entry.Name() == removedMetadataFile {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+		if err := dir.RemoveAll(entry.Name()); err != nil {
 			return true, "", fmt.Errorf("remove %s: %w", entry.Name(), err)
 		}
 	}
@@ -351,7 +429,7 @@ func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map
 	released = true
 	// A writer that takes session.lock in the gap only keeps an empty directory
 	// alive, and its own write then fails: the metadata is already gone.
-	if err := os.Remove(store.lockPath(sessionID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := dir.Remove(filepath.Base(store.lockPath(sessionID))); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return true, "", fmt.Errorf("remove the session lock: %w", err)
 	}
 	// Let go of the lease before the directory. lease.lock went with the rest, but
@@ -359,11 +437,54 @@ func (store *Store) pruneSession(sessionID string, cutoff time.Time, planned map
 	// POSIX delete semantics: older builds, or FAT and exFAT volumes), this handle
 	// would keep the directory from being empty.
 	letLeaseGo()
+	if err := dir.Remove(removedMetadataFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return true, "", fmt.Errorf("remove the session metadata: %w", err)
+	}
+	_ = dir.Close()
 	if pruneRemoveDirSeam != nil {
 		pruneRemoveDirSeam(sessionID, leaseHeld)
 	}
-	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := storeDir.Remove(sessionID); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return true, "", fmt.Errorf("remove the session directory: %w", err)
 	}
 	return true, "", nil
+}
+
+// openSessionDir opens the store and a session's directory in it. A link in the
+// place of the directory counts as not found, as it does for List.
+func (store *Store) openSessionDir(sessionID string) (storeDir, dir *os.Root, err error) {
+	storeDir, err = os.OpenRoot(store.RootDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	dir, err = openRealDir(storeDir, sessionID)
+	if err != nil {
+		_ = storeDir.Close()
+		return nil, nil, err
+	}
+	return storeDir, dir, nil
+}
+
+func openRealDir(parent *os.Root, name string) (*os.Root, error) {
+	named, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !named.IsDir() {
+		return nil, fs.ErrNotExist
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	// OpenRoot follows a link that stays inside parent, here to another session.
+	opened, err := dir.Stat(".")
+	if err == nil && !os.SameFile(named, opened) {
+		err = fs.ErrNotExist
+	}
+	if err != nil {
+		_ = dir.Close()
+		return nil, err
+	}
+	return dir, nil
 }

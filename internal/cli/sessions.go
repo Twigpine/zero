@@ -79,6 +79,11 @@ func runSessions(args []string, stdout io.Writer, stderr io.Writer, deps appDeps
 			return writeExecUsageError(stderr, "sessions prune does not accept positional arguments")
 		}
 		return runSessionsPrune(store, options, stdout, stderr, deps)
+	case "delete":
+		if len(remaining) != 1 {
+			return writeExecUsageError(stderr, "sessions delete requires one session id")
+		}
+		return runSessionsDelete(store, remaining[0], options, stdout, stderr)
 	default:
 		return writeExecUsageError(stderr, fmt.Sprintf("unknown sessions command %q", command))
 	}
@@ -249,7 +254,7 @@ func parseSessionKindFlag(value string) (sessions.SessionKind, error) {
 
 func isSessionsCommand(command string) bool {
 	switch command {
-	case "list", "children", "lineage", "tree", "rewind-plan", "rewind", "compact-plan", "prune":
+	case "list", "children", "lineage", "tree", "rewind-plan", "rewind", "compact-plan", "prune", "delete":
 		return true
 	default:
 		return false
@@ -268,8 +273,11 @@ func validateSessionCommandFlags(command string, options sessionCommandOptions) 
 	if hasCompactionFlag && command != "compact-plan" {
 		return execUsageError{"--preserve-last and --max-prompt-chars are only valid for sessions compact-plan"}
 	}
-	if (options.olderThan != "" || options.dryRun) && command != "prune" {
-		return execUsageError{"--older-than and --dry-run are only valid for sessions prune"}
+	if options.olderThan != "" && command != "prune" {
+		return execUsageError{"--older-than is only valid for sessions prune"}
+	}
+	if options.dryRun && command != "prune" && command != "delete" {
+		return execUsageError{"--dry-run is only valid for sessions prune and delete"}
 	}
 	return nil
 }
@@ -450,7 +458,9 @@ func writeSessionCommandError(stderr io.Writer, err error) int {
 	if message != err.Error() {
 		message = "Zero session" + message
 	}
-	if strings.Contains(message, "not found") || strings.Contains(message, "invalid zero session id") {
+	usage := strings.Contains(message, "not found") || strings.Contains(message, "invalid zero session id")
+	message = redact(message)
+	if usage {
 		return writeExecUsageError(stderr, message)
 	}
 	return writeAppError(stderr, message, exitCrash)
@@ -560,6 +570,7 @@ Commands:
   rewind <id>           Restore workspace files and truncate the log to a checkpoint
   compact-plan <id>     Preview events compacted and preserved by compaction
   prune                 Remove sessions last updated before a cutoff
+  delete <id>           Remove one session, however recent
 
 Flags:
       --json            Print JSON output
@@ -571,11 +582,13 @@ Flags:
       --max-prompt-chars <n> Limit compact-plan summary prompt
       --older-than <age>  Prune cutoff, as days (30d) or a duration (720h); at least 1d.
                         Without it, prune uses sessions.retentionDays from your user config.
-      --dry-run         List what prune would remove, and why it keeps the rest
+      --dry-run         Show what prune or delete would remove, and what it would keep
   -h, --help            Show this help
 
 prune only runs when you run it. It never removes a session another Zero process
 has open, or an ancestor of a session it keeps, and --dry-run shows why.
+delete follows the same rules: close the session first, and delete the sessions
+created from it before it. A deleted session cannot be brought back.
 `)
 	return err
 }
