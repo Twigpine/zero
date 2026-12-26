@@ -112,6 +112,8 @@ func TestFrontmatterValueKeepsOneLineText(t *testing.T) {
 		`description: "Say hi"`:                  "Say hi",
 		"description: > 5 files, use this":       "> 5 files, use this",
 		`description: "two  spaces"`:             "two  spaces",
+		"description: Fix it\n  # a note\n  now": "Fix it now",
+		"description: |\n  # Title\n  text":      "# Title text",
 		"description: |pipe| first":              "|pipe| first",
 		"description: >-\n  \"Fix it\" requests": `"Fix it" requests`,
 		"description: >-":                        "",
