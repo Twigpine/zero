@@ -45,12 +45,13 @@ type pluginActivation struct {
 // emit one combined notice; the notice itself is NOT emitted here.
 func activatePlugins(workspaceRoot string, registry *tools.Registry, deps appDeps, stderr io.Writer, trustRoot string, runners ...*execution.Runner) pluginActivation {
 	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	project := settingsRoot(workspaceRoot, trustRoot)
 	skip := trustSkip{
-		excludedProjectConfig: excludeProject && projectPluginsDirExists(workspaceRoot),
+		excludedProjectConfig: excludeProject && projectPluginsDirExists(project),
 		trustCheckErrored:     trustCheckErrored,
 	}
 
-	loaded, err := deps.loadPlugins(plugins.LoadOptions{Cwd: workspaceRoot, ExcludeProject: excludeProject})
+	loaded, err := deps.loadPlugins(plugins.LoadOptions{Cwd: project, ExcludeProject: excludeProject})
 	if err != nil {
 		writePluginActivationWarning(stderr, "failed to load plugins: "+err.Error())
 		// Still overlay multi-root discovery (primary + agents) so a plugin load
@@ -66,11 +67,25 @@ func activatePlugins(workspaceRoot string, registry *tools.Registry, deps appDep
 		writePluginActivationWarning(stderr, formatLoadDiagnostic(diagnostic))
 	}
 
+	// A relative command is in the folder of the plugin, but an argument is not.
+	for _, plugin := range loaded.Plugins {
+		for i, hook := range plugin.Hooks {
+			_, plugin.Hooks[i].Args = commandFromSettings(project, workspaceRoot, hook.Command, hook.Args)
+		}
+		for i, tool := range plugin.Tools {
+			_, plugin.Tools[i].Args = commandFromSettings(project, workspaceRoot, tool.Command, tool.Args)
+		}
+	}
+
 	var runner *execution.Runner
 	if len(runners) > 0 {
 		runner = runners[0]
 	}
-	result := plugins.Activate(registry, loaded.Plugins, plugins.ActivateOptions{Cwd: workspaceRoot, Execution: runner})
+	result := plugins.Activate(registry, loaded.Plugins, plugins.ActivateOptions{
+		Cwd:       workspaceRoot,
+		Env:       append(os.Environ(), settingsDirEnv+"="+settingsDir(project, excludeProject)),
+		Execution: runner,
+	})
 	for _, warning := range result.Warnings {
 		writePluginActivationWarning(stderr, warning)
 	}

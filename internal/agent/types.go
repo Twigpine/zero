@@ -65,6 +65,9 @@ type StopReason string
 
 const (
 	StopReasonSpecReviewRequired StopReason = "spec_review_required"
+	// StopReasonMaxTurns means the run used all its turns. There can still be a
+	// final answer: the model is asked for a closing one without tools.
+	StopReasonMaxTurns StopReason = "max_turns"
 )
 
 const (

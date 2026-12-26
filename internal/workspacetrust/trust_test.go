@@ -1,10 +1,17 @@
 package workspacetrust
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/Twigpine/zero/internal/config"
 )
 
 // setUserConfigRoot redirects config.UserConfigDir() (via os.UserConfigDir) to a
@@ -121,8 +128,8 @@ func TestUntrust(t *testing.T) {
 	if err := Trust(dir); err != nil {
 		t.Fatalf("Trust() error = %v", err)
 	}
-	if err := Untrust(dir); err != nil {
-		t.Fatalf("Untrust() error = %v", err)
+	if removed, err := Untrust(dir); err != nil || !removed {
+		t.Fatalf("Untrust() = %v, %v, want true", removed, err)
 	}
 
 	trusted, err := IsTrusted(dir)
@@ -139,8 +146,8 @@ func TestUntrustAbsentIsNoOp(t *testing.T) {
 	dir := t.TempDir()
 
 	// Untrust on an absent path (empty store) must not error.
-	if err := Untrust(dir); err != nil {
-		t.Fatalf("Untrust() on absent path error = %v, want nil", err)
+	if removed, err := Untrust(dir); err != nil || removed {
+		t.Fatalf("Untrust() on absent path = %v, %v, want false", removed, err)
 	}
 
 	// And also when the store exists but does not contain the path.
@@ -148,8 +155,8 @@ func TestUntrustAbsentIsNoOp(t *testing.T) {
 	if err := Trust(other); err != nil {
 		t.Fatalf("Trust() error = %v", err)
 	}
-	if err := Untrust(dir); err != nil {
-		t.Fatalf("Untrust() on absent-but-nonempty store error = %v, want nil", err)
+	if removed, err := Untrust(dir); err != nil || removed {
+		t.Fatalf("Untrust() on absent-but-nonempty store = %v, %v, want false", removed, err)
 	}
 }
 
@@ -304,5 +311,275 @@ func TestIsTrustedSymlinkRetargetNotTrusted(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("SECURITY: a trusted path replaced by a symlink to other content is still trusted (false positive)")
+	}
+}
+
+func wantTrust(t *testing.T, workspaceRoot string, want bool) {
+	t.Helper()
+	if got, err := IsTrusted(workspaceRoot); err != nil || got != want {
+		t.Errorf("IsTrusted(%q) = %v, %v, want %v", filepath.Base(workspaceRoot), got, err, want)
+	}
+}
+
+// end is what happens before a command that can write in the roots.
+func end(t *testing.T, roots ...string) {
+	t.Helper()
+	if err := EndWithoutSettings(roots); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEndWithoutSettings(t *testing.T) {
+	setUserConfigRoot(t)
+	parent := t.TempDir()
+	in := func(names ...string) string { return filepath.Join(append([]string{parent}, names...)...) }
+	for _, dir := range []string{in("work", "nested"), in("work", "kept", ".zero"), in("work", "gone"), in("work", "..name"), in("work-2")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Nothing to end. Nothing is written then, and no command waits for the lock.
+	end(t, in("work"))
+	if _, err := os.Stat(filepath.Dir(storePath(t))); !os.IsNotExist(err) {
+		t.Errorf("the folder of the store was made: %v", err)
+	}
+
+	trusted := map[string]bool{
+		in("work"):           false,
+		in("work", "nested"): false,
+		in("work", "..name"): false,
+		in("work", "gone"):   false, // a command can make it again
+		in("work", "kept"):   true,
+		in("work-2"):         true,
+		parent:               true, // the command cannot write there
+	}
+	for root := range trusted {
+		if err := Trust(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(in("work", "gone")); err != nil {
+		t.Fatal(err)
+	}
+	// The sandbox has its own spelling of the path.
+	end(t, in("other"), parent+string(filepath.Separator)+"."+string(filepath.Separator)+"work")
+	for root, want := range trusted {
+		wantTrust(t, root, want)
+	}
+
+	// The user looks at the new settings and trusts them.
+	if err := errors.Join(os.Mkdir(in("work", ".zero"), 0o755), Trust(in("work"))); err != nil {
+		t.Fatal(err)
+	}
+	end(t, in("work"))
+	wantTrust(t, in("work"), true)
+}
+
+// The user makes .zero and trusts it while a command waits to change the store.
+func TestTrustGivenInTheMeantimeStays(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(root string) error
+		fails  bool
+	}{
+		"trusted again": {change: func(root string) error { return os.Mkdir(filepath.Join(root, ".zero"), 0o755) }},
+		// No system takes such a name.
+		"cannot tell": {fails: true, change: func(root string) error {
+			return saveStore(store{Trusted: []string{root, filepath.Join(root, "a\x00b")}})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setUserConfigRoot(t)
+			root, err := normalize(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Trust(root); err != nil {
+				t.Fatal(err)
+			}
+			// When it asks for the lock it has seen that there is no .zero.
+			t.Cleanup(func() { lockStore = config.LockFile })
+			lockStore = func(path string) (func() error, error) {
+				if err := tc.change(root); err != nil {
+					t.Error(err)
+				}
+				return config.LockFile(path)
+			}
+			if err := EndWithoutSettings([]string{root}); (err != nil) != tc.fails {
+				t.Errorf("error = %v", err)
+			}
+			lockStore = config.LockFile
+			wantTrust(t, root, true)
+		})
+	}
+}
+
+// The command does not run if Zero cannot tell whether the trust ended.
+func TestEndWithoutSettingsReportsErrors(t *testing.T) {
+	setUserConfigRoot(t)
+	root := t.TempDir()
+	stored, err := normalize(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No system takes such a name.
+	if err := saveStore(store{Trusted: []string{filepath.Join(stored, "a\x00b")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EndWithoutSettings([]string{root}); err == nil {
+		t.Error("no error for a folder that cannot be looked at")
+	}
+	if err := errors.Join(os.Remove(storePath(t)), os.Mkdir(storePath(t), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if err := EndWithoutSettings([]string{root}); err == nil || !strings.Contains(err.Error(), "end the trust in projects without .zero") {
+		t.Errorf("error for a store that cannot be read = %v", err)
+	}
+}
+
+// A damaged store stops neither commands nor a new trust, and what was in it is not
+// trusted again.
+func TestDamagedStoreIsSetAside(t *testing.T) {
+	for name, content := range map[string]string{"empty": "", "zeros": "\x00\x00\x00", "half": "{\"trusted\": ["} {
+		t.Run(name, func(t *testing.T) {
+			setUserConfigRoot(t)
+			path, err := storeFilePath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			for _, change := range []func() error{
+				func() error { return EndWithoutSettings([]string{root}) },
+				func() error { return Trust(root) },
+			} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if trusted, err := IsTrusted(root); err == nil || trusted {
+					t.Errorf("IsTrusted() = %v, %v, want an error", trusted, err)
+				}
+				if err := change(); err != nil {
+					t.Error(err)
+				}
+				if got, err := os.ReadFile(path + ".damaged"); err != nil || string(got) != content {
+					t.Errorf("the damaged store is now %q, %v", got, err)
+				}
+				if _, err := loadStore(); err != nil {
+					t.Error(err)
+				}
+			}
+			wantTrust(t, root, true)
+		})
+	}
+}
+
+// A folder has one trust, no matter which junction leads to it.
+func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("there are only junctions on Windows")
+	}
+	setUserConfigRoot(t)
+	parent := t.TempDir()
+	folder, other, link := filepath.Join(parent, "folder"), filepath.Join(parent, "other"), filepath.Join(parent, "link")
+	lead := func(to string) {
+		t.Helper()
+		_ = os.Remove(link)
+		if err := os.MkdirAll(to, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", link, to).CombinedOutput(); err != nil {
+			t.Fatalf("mklink: %v\n%s", err, output)
+		}
+	}
+	lead(folder)
+	for _, used := range []string{folder, link} {
+		if err := Trust(link); err != nil {
+			t.Fatal(err)
+		}
+		wantTrust(t, link, true)
+		wantTrust(t, folder, true)
+		end(t, used)
+		wantTrust(t, link, false)
+		wantTrust(t, folder, false)
+	}
+	// The user can still remove a project whose folder is gone.
+	gone := filepath.Join(link, "gone")
+	if err := errors.Join(os.Mkdir(gone, 0o755), Trust(gone), os.Remove(gone)); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := Untrust(gone); err != nil || !removed {
+		t.Error("removed a project that is gone: ", removed, err)
+	}
+	if err := Trust(link); err != nil {
+		t.Fatal(err)
+	}
+	lead(other)
+	wantTrust(t, link, false)
+
+	// An entry of an older version does not count, and can be removed.
+	if err := saveStore(store{Trusted: []string{link}}); err != nil {
+		t.Fatal(err)
+	}
+	wantTrust(t, link, false)
+	if removed, err := Untrust(link); err != nil || !removed {
+		t.Fatal(removed, err)
+	}
+	if list, err := List(); err != nil || len(list) != 0 {
+		t.Errorf("List() = %q, %v", list, err)
+	}
+}
+
+// Each session changes the store by itself, and none may undo what another one did.
+func TestTrustEndsInManySessionsAtOnce(t *testing.T) {
+	setUserConfigRoot(t)
+	roots := make([]string, 8)
+	for i := range roots {
+		roots[i] = t.TempDir()
+		if err := Trust(roots[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Every command in another project reads the store meanwhile. Windows cannot replace a
+	// file that is open, so there has to be some time between the commands.
+	other, done := t.TempDir(), make(chan struct{})
+	var readers sync.WaitGroup
+	for range 3 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if err := EndWithoutSettings([]string{other}); err != nil {
+					t.Error("in another project: ", err)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+	errs := make(chan error, len(roots))
+	for _, root := range roots {
+		go func() {
+			err := EndWithoutSettings([]string{root})
+			for range 4 {
+				err = errors.Join(err, Trust(root), EndWithoutSettings([]string{root}))
+			}
+			errs <- err
+		}()
+	}
+	for range roots {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	close(done)
+	readers.Wait()
+	for _, root := range roots {
+		wantTrust(t, root, false)
 	}
 }

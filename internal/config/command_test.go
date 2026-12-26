@@ -241,10 +241,8 @@ func assertProcessTerminatedAfterMissing(t *testing.T, pidFile string, onMissing
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("read sleeper pid file: %v", err)
-		}
-		if !missingObserved {
+		// Windows refuses to open the file in the moment it is renamed into place.
+		if errors.Is(err, os.ErrNotExist) && !missingObserved {
 			missingObserved = true
 			if onMissing != nil {
 				onMissing()

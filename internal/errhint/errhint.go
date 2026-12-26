@@ -76,6 +76,16 @@ var contextLimitTexts = []string{
 	"must be smaller than max_model_seq_len",
 }
 
+// NotAStream begins the error about an answer that is not an event stream. What the
+// server sent follows it.
+const NotAStream = "the server did not answer with an event stream"
+
+// IsNotAStream reports whether a provider error quotes such an answer. That can be a
+// web page about anything, so its words must not decide what happens next.
+func IsNotAStream(message string) bool {
+	return strings.Contains(message, NotAStream)
+}
+
 var (
 	// "status code: 429", "HTTP/1.1 429", "(429)"
 	namedStatus429 = regexp.MustCompile(`(status|code|error|http(/\d(\.\d)?)?)\W{0,4}429\b|\(429\)`)
@@ -91,7 +101,7 @@ var (
 // again."
 func IsContextLimit(message string) bool {
 	m := strings.ToLower(message)
-	if containsAny(m, authTexts...) || containsAny(m, throttleTexts...) || strings.Contains(m, "please wait") {
+	if IsNotAStream(m) || containsAny(m, authTexts...) || containsAny(m, throttleTexts...) || strings.Contains(m, "please wait") {
 		return false
 	}
 	if containsAny(m, contextLimitTexts...) {
@@ -128,7 +138,7 @@ func Classify(err error) Category {
 		return Unknown
 	}
 	m := strings.ToLower(err.Error())
-	if !containsAny(m, providerMarkers...) {
+	if !containsAny(m, providerMarkers...) || IsNotAStream(m) {
 		return Unknown
 	}
 	switch {

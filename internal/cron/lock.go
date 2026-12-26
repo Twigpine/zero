@@ -13,10 +13,9 @@ import (
 // Cross-process lock tuning. The lock is held only for a single metadata
 // read-modify-write (milliseconds), never across a job's exec, so the timeout
 // is generous relative to any real hold.
-const (
-	cronLockTimeout    = 10 * time.Second
-	cronLockRetryDelay = 20 * time.Millisecond
-)
+var cronLockTimeout = 10 * time.Second
+
+const cronLockRetryDelay = 20 * time.Millisecond
 
 // lockJob takes a cross-process advisory lock for one job on a stable sibling
 // "<id>.lock" file next to the job directory. It serializes the read-modify-write

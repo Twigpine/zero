@@ -2,10 +2,12 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -917,5 +919,47 @@ func TestEngineScrubsConfiguredSensitiveEnvKeys(t *testing.T) {
 	}
 	if got := envListValue(plan.Env, "SAFE_VAR", ""); got != "hello" {
 		t.Fatalf("SAFE_VAR = %q, want hello", got)
+	}
+}
+
+func TestOnlyWindowsCommandsCanMakeMissingSettings(t *testing.T) {
+	root, extra := t.TempDir(), t.TempDir()
+	scope, err := NewScope(root, []string{extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refuse := errors.New("not now")
+	for _, test := range []struct {
+		backend  BackendName
+		platform string
+		mode     PolicyMode
+		want     bool
+	}{
+		{BackendWindowsRestrictedToken, "windows", ModeEnforce, true},
+		{BackendWindowsRestrictedToken, "windows", ModeDisabled, false},
+		{BackendMacOSSeatbelt, "darwin", ModeEnforce, false},
+	} {
+		var got []string
+		policy := DefaultPolicy()
+		policy.Mode = test.mode
+		engine := NewEngine(EngineOptions{
+			WorkspaceRoot:   root,
+			Policy:          policy,
+			Scope:           scope,
+			Backend:         Backend{Name: test.backend, Available: true, Executable: "sandbox", Platform: test.platform},
+			MissingSettings: func(roots []string) error { got = roots; return refuse },
+		})
+		plan, err := engine.BuildCommandPlan(CommandSpec{Name: "command", Dir: root})
+		if err == nil {
+			plan.Cleanup()
+		}
+		if errors.Is(err, refuse) != test.want || !test.want && err != nil {
+			t.Errorf("%s, %s: error = %v", test.platform, test.mode, err)
+		}
+		for _, want := range []string{resolvedTestPath(t, root), resolvedTestPath(t, extra)} {
+			if slices.Contains(got, want) != test.want {
+				t.Errorf("%s, %s: roots = %q, with %q: %v", test.platform, test.mode, got, want, test.want)
+			}
+		}
 	}
 }

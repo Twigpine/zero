@@ -655,6 +655,9 @@ func (m model) suggestionOverlay(width int) string {
 		title = "Files"
 		query = fileSuggestionQuery(m.input.Value())
 		footer = "↑/↓ move   Enter insert   Esc close"
+		if len(m.suggestions) == 0 {
+			footer = "Enter send   Esc close"
+		}
 		noMatch = "no matching files"
 		if m.fileListTruncated {
 			noMatch = fmt.Sprintf("no matching files, the list stops after %d entries", maxFileWalk)

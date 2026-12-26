@@ -478,8 +478,8 @@ type ResolveOptions struct {
 }
 
 type Overrides struct {
-	// WorktreeSource is the original launch directory for --worktree. Trust
-	// follows that directory even though the config is read from the worktree.
+	// WorktreeSource is the original launch directory for --worktree. The project
+	// config is read from there, not from the worktree.
 	WorktreeSource      string
 	ActiveProvider      string
 	Providers           []ProviderProfile

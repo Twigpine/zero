@@ -80,7 +80,7 @@ type NetworkPolicy struct {
 }
 
 // protectedMetadataNames marks control-plane directories where the app-level
-// auto-allow gate (see relativePathTouchesProtectedMetadata in engine.go)
+// auto-allow gate (see pathTouchesProtectedMetadata in protected_metadata.go)
 // always requires a prompt for direct file-tool writes (write_file, edit_file,
 // apply_patch): hand-editing git's objects/refs/index or Zero's own state
 // bypasses git's and Zero's own consistency checks, regardless of subpath.
@@ -186,7 +186,7 @@ func (profile PermissionProfile) RequiresPlatformSandbox() bool {
 
 func permissionProfileRoots(workspaceRoot string, scope *Scope) []string {
 	if scope != nil {
-		return scope.Roots()
+		return scope.commandRoots()
 	}
 	var roots []string
 	if root := normalizeProfilePath(workspaceRoot); root != "" {

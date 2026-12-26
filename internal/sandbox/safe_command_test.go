@@ -155,6 +155,21 @@ func TestDetectInteractiveCommandAllowsProgramsWithInput(t *testing.T) {
 	}
 }
 
+// The input of every program is found with one pass over the command, so four
+// times as many calls take about four times the work, not sixteen times.
+func TestDetectInteractiveCommandWorkGrowsWithTheCommand(t *testing.T) {
+	work := func(calls int) float64 {
+		command := strings.Repeat("python3 - <<'EOF'\nprint(1)\nEOF\n", calls)
+		if got := DetectInteractiveCommand(command, "linux"); got.Interactive {
+			t.Fatalf("%d calls with a script = interactive (%q), want allowed", calls, got.Command)
+		}
+		return testing.AllocsPerRun(1, func() { DetectInteractiveCommand(command, "linux") })
+	}
+	if few, many := work(100), work(400); many > 6*few {
+		t.Errorf("100 calls take %.0f allocations and 400 calls take %.0f, want about four times as many", few, many)
+	}
+}
+
 func TestDetectInteractiveCommandStillBlocksWithoutInput(t *testing.T) {
 	for _, tc := range []struct{ command, wantCmd string }{
 		{"python3 -", "python3"},

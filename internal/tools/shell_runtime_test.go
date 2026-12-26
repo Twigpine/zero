@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,6 +250,82 @@ func TestPowerShellArgumentsDisableProfilesAndRequestUTF8(t *testing.T) {
 	}
 }
 
+func TestPowerShellBlockForRedirectedErrors(t *testing.T) {
+	const legacy = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	for _, test := range []struct {
+		executable, command string
+		block               bool
+	}{
+		{legacy, "go build ./... 2>&1", true},
+		{legacy, "git fetch 2>$null", true},
+		{legacy, "go vet ./... *>&1 | Select-Object -Last 20", true},
+		{legacy, "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; go build ./... 2>&1", true},
+		{legacy, "git fetch 2>$null; if ($LASTEXITCODE -eq 0) { git merge }", true},
+		{legacy, "# Let's test the trap\ngo test ./internal/trap 2>&1", true},
+		{legacy, "Write-Output \"$(go version 2>&1)\"", true},
+		{legacy, "powershell -NoProfile -File .\\build.ps1 2>&1", true},
+		{legacy, "powershell -file 'C:\\my app\\build.ps1' 2>&1; .\\test.ps1", false},
+		{legacy, "go build ./...", false},
+		{legacy, "go list ./... > packages.txt", false},
+		{legacy, "'<h2>Title</h2>' | Set-Content index.html", false},
+		{legacy, "go list ./pkg2>packages.txt", false},
+		{legacy, "$erroractionpreference = 'Continue'; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues = @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues += @{'*:Encoding' = 'utf8'}; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues.Add('*:Encoding', 'utf8'); go build ./... 2>&1", false},
+		{legacy, "trap { continue }; go build ./... 2>&1", false},
+		{legacy, "trap [System.IO.IOException] { continue }; go build ./... 2>&1", false},
+		{legacy, "git fetch 2>$null; if ($?) { git merge }", false},
+		{legacy, "git fetch 2>&1; Write-Output \"fetched: $?\"", false},
+		{legacy, "git fetch 2>$null; if (${?}) { git merge }", false},
+		{legacy, "& 'C:\\my app\\build.ps1' 2>&1", false},
+		{legacy, "Import-Module .\\tools.psd1; go build ./... 2>&1", true},
+		{legacy, "$PSDefaultParameterValues['Disabled'] = $true; go build ./... 2>&1", false},
+		{legacy, "${PSDefaultParameterValues}[\"Get-Item:ErrorAction\"] = 'Ignore'; go build ./... 2>&1", false},
+		{legacy, "Set-Variable -Name PSDefaultParameterValues -Value @{}; go build ./... 2>&1", false},
+		{legacy, "$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $PSDefaultParameterValues.Clear(); go build ./... 2>&1", false},
+		{legacy, "$WhatIfPreference = $true; go build ./... 2>&1", false},
+		{legacy, "$global:WarningPreference = 'Stop'; go build ./... 2>&1", false},
+		{legacy, "Set-Variable VerbosePreference Continue; go build ./... 2>&1", false},
+		{legacy, "$ProgressPreference = 'SilentlyContinue'; go build ./... 2>&1", true},
+		{legacy, "npm test -- UserPreference 2>&1", true},
+		{legacy, "go build ./... 2>&1; $LASTEXITCODE = 0", false},
+		{legacy, "go build ./... 2>&1; $LASTEXITCODE--", false},
+		{legacy, "go build ./... 2>&1; ++$global:LASTEXITCODE", false},
+		{legacy, "go build ./... 2>&1; Set-Variable LASTEXITCODE 0", false},
+		{legacy, "go build ./... 2>&1; Set-Item variable:LASTEXITCODE 0", false},
+		{legacy, "powershell -File .\\build.ps1; go build ./... 2>&1", true},
+		{legacy, "$ok = $true; function Test-It { go vet ./... 2>&1; $global:ok = $? }; Test-It", false},
+		{legacy, "function Step($c) { & $c 2>&1; if ($LASTEXITCODE) { ${script:failed}++ } }; Step { go vet ./... }", false},
+		{legacy, "function Step($c) { & $c 2>&1; Set-Item variable:script:code $LASTEXITCODE }; Step { go vet ./... }", false},
+		{legacy, "go build ./... 2>&1; Set-Variable failed 1 -Scope Script", false},
+		{legacy, "go build ./... 2>&1; Set-Variable failed 1 -Scope:'Global'", false},
+		{legacy, "$FormatEnumerationLimit = -1; go build ./... 2>&1", false},
+		{legacy, "$ErrorView = 'CategoryView'; go build ./... 2>&1", false},
+		{legacy, "Register-ObjectEvent $timer Elapsed -Action { Write-Output $name }; go build ./... 2>&1", false},
+		{legacy, "$m = New-Module { $limit }; go build ./... 2>&1", false},
+		{legacy, "Install-Module Pester -Scope CurrentUser; go build ./... 2>&1", true},
+		{legacy, "npm run script:build 2>&1", true},
+		{legacy, "$global:ProgressPreference = 'SilentlyContinue'; go build ./... 2>&1", true},
+		{legacy, "powershell -File .\\build.ps1;.\\test.ps1 2>&1", false},
+		{legacy, "powershell -File 'a;b.ps1' 2>&1", true},
+		{legacy, "powershell -File \"$dir\\build.ps1\" 2>&1", true},
+		{legacy, "powershell -File \"$($PSDefaultParameterValues.Clear())\" 2>&1", false},
+		{`C:\Program Files\PowerShell\7\pwsh.exe`, "go build ./... 2>&1", false},
+	} {
+		shell := shellRuntime{GOOS: "windows", Executable: test.executable, Syntax: "PowerShell", Kind: shellKindPowerShell}
+		args := shell.arguments(test.command)
+		want := test.command
+		if test.block {
+			want = "$PSDefaultParameterValues['*:ErrorAction'] = 'Stop'\n& {\n$ErrorActionPreference = 'Continue'\ntrap { break }\n" + want + "\n}"
+		}
+		want = windowsPowerShellUTF8Prefix + windowsPowerShellFailurePrefix + want + windowsPowerShellExitSuffix
+		if got := args[len(args)-1]; got != want {
+			t.Errorf("%s: script = %q, want %q", test.executable, got, want)
+		}
+	}
+}
+
 func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows PowerShell integration test")
@@ -288,6 +365,79 @@ func TestWindowsPowerShellArgumentsPropagateFailures(t *testing.T) {
 			t.Fatalf("script continued after cmdlet failure: %q", output)
 		}
 	})
+
+	dir := t.TempDir()
+	const module = "function Invoke-Simple { Get-Item no-such-item; Write-Output done }\nfunction Invoke-Warn { Write-Warning careful; Write-Output done }\n"
+	if err := os.MkdirAll(filepath.Join(dir, "modules", "Auto"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"modules/Auto/Auto.psm1": module,
+		"silent.ps1":             "$ErrorActionPreference = 'SilentlyContinue'\nGet-Item no-such-item\nWrite-Output done\n",
+		"stderr.ps1":             "cmd /c 'echo one>&2& echo two>&2'\n",
+		"tools.psm1":             module,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		name, command string
+		exitCode      int
+		want          string
+		continues     bool
+	}{
+		{"native stderr with success", "cmd /c 'echo one>&2& echo two>&2' 2>&1; Write-Output after", 0, "two", true},
+		{"discarded native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>$null; Write-Output after", 0, "after", true},
+		{"native stderr with failure", "cmd /c 'echo one>&2& echo two>&2& exit 5' 2>&1; Write-Output after", 5, "two", true},
+		{"exit code after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; if ($LASTEXITCODE -eq 0) { Write-Output after }", 0, "two", true},
+		{"status after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; if ($?) { Write-Output after }", 1, "NativeCommandError", false},
+		{"script file in another process", "powershell -NoProfile -File .\\stderr.ps1 2>&1; Write-Output after", 0, "two", true},
+		{"script file with its own preference", ".\\silent.ps1 2>&1; Write-Output after", 0, "done", true},
+		{"redirected cmdlet error with disabled defaults", "$PSDefaultParameterValues['Disabled'] = $true; Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"redirected cmdlet error with new defaults", "Set-Variable -Name PSDefaultParameterValues -Value @{}; Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"exit code set by the command", "cmd /c exit 5 2>&1; $LASTEXITCODE = 0; Write-Output after", 0, "after", true},
+		{"failures counted in a function", "$failed = 0; function Step($c) { & $c 2>&1; if ($LASTEXITCODE -ne 0) { $script:failed++ } }; Step { cmd /c exit 3 }; Step { cmd /c exit 0 }; Write-Output \"failed=$failed\"; Write-Output after; exit $failed", 1, "failed=1", true},
+		{"result set in a function", "$ok = $true; function Step($c) { & $c 2>&1; if ($LASTEXITCODE -ne 0) { $global:ok = $false } }; Step { cmd /c exit 3 }; Write-Output \"ok=$ok\"; Write-Output after; exit 1", 1, "ok=False", true},
+		{"variable set by its scope", "$n = 1; function Set-N { Set-Variable n 5 -Scope Script }; Set-N; cmd /c exit 0 2>&1; Write-Output \"n=$n\"; Write-Output after", 0, "n=5", true},
+		{"variable set on its drive", "$n = 1; function Set-N { Set-Item variable:script:n 5 }; Set-N; cmd /c exit 0 2>&1; Write-Output \"n=$n\"; Write-Output after", 0, "n=5", true},
+		{"display of a long list", "$FormatEnumerationLimit = -1; cmd /c exit 0 2>&1; [pscustomobject]@{ A = 1..9 } | Format-List; Write-Output after", 0, "A : {1, 2, 3, 4, 5, 6, 7, 8, 9}", true},
+		{"variable in the action of an event", "$name = 'zero'; $job = Register-EngineEvent ping -Action { \"got $name\" }; $null = New-Event ping; for ($i = 0; $i -lt 500 -and -not $job.HasMoreData; $i++) { Start-Sleep -Milliseconds 20 }; cmd /c exit 0 2>&1; Receive-Job $job; Write-Output after", 0, "got zero", true},
+		{"variable in a new module", "$name = 'zero'; $null = New-Module { function Get-Name { \"got $name\" } }; cmd /c exit 0 2>&1; Get-Name; Write-Output after", 0, "got zero", true},
+		{"redirected cmdlet error in a module that loads by itself", "Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"warning in a module that has to stop", "$WarningPreference = 'Stop'; Invoke-Warn 2>&1; Write-Output after", 1, "ActionPreferenceStop", false},
+		{"return after native stderr", "cmd /c 'echo one>&2& echo two>&2' 2>&1; Write-Output after; return", 0, "two", true},
+		{"redirected cmdlet error in a module", "Import-Module .\\tools.psm1; Invoke-Simple 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"redirected cmdlet error", "Get-Item no-such-item 2>&1; Write-Output after", 1, "PathNotFound", false},
+		{"redirected unknown command", "no-such-command 2>&1; Write-Output after", 1, "CommandNotFoundException", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := exec.Command(executable, shell.arguments(test.command)...)
+			command.Dir = dir
+			// CI starts the tests from PowerShell 7, whose module path hides modules
+			// of Windows PowerShell.
+			command.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+				name, _, _ := strings.Cut(entry, "=")
+				return strings.EqualFold(name, "PSModulePath")
+			})
+			modules := filepath.Join(dir, "modules") + ";" + filepath.Join(filepath.Dir(executable), "Modules")
+			// Windows does not run script files by default.
+			command.Env = append(command.Env, "PSModulePath="+modules, "PSExecutionPolicyPreference=Bypass")
+			output, _ := command.CombinedOutput()
+			if got := command.ProcessState.ExitCode(); got != test.exitCode {
+				t.Errorf("exit code = %d, want %d", got, test.exitCode)
+			}
+			// PowerShell repeats the command in its error text, so what a program
+			// printed has to be a line of its own.
+			lines := strings.Split(strings.ReplaceAll(string(output), "\r\n", "\n"), "\n")
+			if test.continues && !slices.Contains(lines, test.want) || !strings.Contains(string(output), test.want) {
+				t.Errorf("output has no %q: %s", test.want, output)
+			}
+			if got := slices.Contains(lines, "after"); got != test.continues {
+				t.Errorf("ran the next statement = %t, want %t: %s", got, test.continues, output)
+			}
+		})
+	}
 }
 
 func TestWindowsPowerShellGuidanceAvoidsUnsupportedChainOperators(t *testing.T) {
@@ -301,7 +451,7 @@ func TestWindowsPowerShellGuidanceAvoidsUnsupportedChainOperators(t *testing.T) 
 		shellGuidanceForRuntime(shell),
 		hostShellEnvironmentGuidanceForRuntime(shell),
 	} {
-		for _, want := range []string{"Windows PowerShell 5.1", "&&", "||", "if ($?)"} {
+		for _, want := range []string{"Windows PowerShell 5.1", "&&", "||", "if ($?)", "2>&1 is not needed", "$LASTEXITCODE -eq 0"} {
 			if !strings.Contains(guidance, want) {
 				t.Fatalf("legacy PowerShell guidance missing %q: %q", want, guidance)
 			}
@@ -489,6 +639,56 @@ func TestShellIssueBlockResultMsysCommand(t *testing.T) {
 	}
 	if result.Meta["shell_issue"] != "windows_msys_sandbox" {
 		t.Fatalf("meta shell_issue = %q", result.Meta["shell_issue"])
+	}
+}
+
+func TestCmdRefusesCommandsWithSeveralLines(t *testing.T) {
+	shell := shellRuntime{GOOS: "windows", Executable: "cmd.exe", Syntax: "Windows cmd.exe", Kind: shellKindCmd}
+	for _, command := range []string{
+		"echo one> a.txt\necho two> b.txt",
+		"echo one> a.txt\r\necho two> b.txt",
+		"echo one> a.txt& echo \"title\n\nbody\"",
+		"echo one> a.txt& echo two ^\n> b.txt",
+		"echo one> a.txt| cat\necho two> b.txt",
+	} {
+		root := t.TempDir()
+		for _, tool := range []Tool{NewExecCommandTool(root, nil), NewScopedBashTool(root, nil)} {
+			result := tool.(interface {
+				withShell(func() shellRuntime) Tool
+			}).withShell(func() shellRuntime { return shell }).Run(context.Background(), map[string]any{"cmd": command})
+			if result.Status != StatusError || result.Meta["shell_issue"] != "windows_shell_syntax" {
+				t.Errorf("%s ran %q: status %s, output %q", tool.Name(), command, result.Status, result.Output)
+				continue
+			}
+			for _, want := range []string{"Nothing was run", "&&", "git commit -F message.txt"} {
+				if !strings.Contains(result.Output, want) {
+					t.Errorf("%s: the hint for %q has no %q: %q", tool.Name(), command, want, result.Output)
+				}
+			}
+		}
+		if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+			t.Errorf("%q left files: %v %v", command, files, err)
+		}
+	}
+	if guidance := shellGuidanceForRuntime(shell); !strings.Contains(guidance, "only one line") {
+		t.Errorf("the guidance does not say that a command has one line: %q", guidance)
+	}
+}
+
+func TestDetectShellCommandIssueAllowsLineBreaks(t *testing.T) {
+	const lines = "echo one\r\necho two\necho three"
+	for _, test := range []struct {
+		command string
+		shell   shellRuntime
+	}{
+		{"\r\n\necho one& echo two\r\n", shellRuntime{GOOS: "windows", Executable: "cmd.exe", Kind: shellKindCmd}},
+		{lines, shellRuntime{GOOS: "windows", Executable: "powershell.exe", Kind: shellKindPowerShell}},
+		{lines, shellRuntime{GOOS: "windows", Executable: "pwsh.exe", Kind: shellKindPowerShell}},
+		{lines, shellRuntime{GOOS: "linux", Executable: "/bin/sh", Kind: shellKindPOSIX}},
+	} {
+		if issue := detectShellCommandIssueForRuntime(test.command, test.shell); issue != nil {
+			t.Errorf("%s: %q was refused: %#v", test.shell.Executable, test.command, issue)
+		}
 	}
 }
 
