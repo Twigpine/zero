@@ -87,8 +87,8 @@ func isInSettings(path string) bool {
 	return folder == ".zero"
 }
 
-// settingsDirEnv names the variable with the full path of .zero that every hook and MCP
-// server gets. With it they find their files from a linked working tree as well.
+// settingsDirEnv names the variable with the full path of .zero that every hook, MCP server
+// and plugin tool gets. With it they find their files from a linked working tree as well.
 const settingsDirEnv = "ZERO_SETTINGS_DIR"
 
 // settingsDir returns the value of settingsDirEnv. It is empty in a project that is not

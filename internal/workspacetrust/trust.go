@@ -158,6 +158,9 @@ func saveStore(s store) error {
 	return nil
 }
 
+// lockStore is replaced in a test.
+var lockStore = config.LockFile
+
 // changeStore applies change to the store. Several sessions can do that at once, so the
 // store stays locked from reading to writing. Nothing is written if change returns false.
 // Nobody can use the trust in a damaged store, so it is set aside for an empty one.
@@ -166,7 +169,7 @@ func changeStore(change func(s *store) bool) (err error) {
 	if err != nil {
 		return err
 	}
-	unlock, err := config.LockFile(path)
+	unlock, err := lockStore(path)
 	if err != nil {
 		return fmt.Errorf("lock trust store: %w", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -76,6 +77,10 @@ func mcpClientFactory(project string, excludeProject bool, options mcp.RegisterO
 		server.Command, server.Args = commandFromSettings(project, cmp.Or(options.WorkspaceRoot, project), server.Command, server.Args)
 		env := map[string]string{}
 		maps.Copy(env, server.Env)
+		// Windows does not see a difference between names in upper and lower case.
+		maps.DeleteFunc(env, func(name, _ string) bool {
+			return runtime.GOOS == "windows" && strings.EqualFold(name, settingsDirEnv)
+		})
 		env[settingsDirEnv] = settingsDir(project, excludeProject)
 		server.Env = env
 		return mcp.ConnectWithOptions(ctx, server, mcp.ConnectOptions{Execution: options.Execution, WorkspaceRoot: options.WorkspaceRoot})

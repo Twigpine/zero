@@ -364,6 +364,36 @@ func TestCommandsFromTheSettingsFindTheirFilesThere(t *testing.T) {
 	}
 }
 
+func TestPluginsFindTheFilesOfTheSettingsThere(t *testing.T) {
+	setTrustConfigRoot(t)
+	repository, tree := trustedFolder(t), realTempDir(t)
+	for root, name := range map[string]string{repository: "settings", tree: "tree"} {
+		writeSettings(t, filepath.Join(root, ".zero", "names"), "[from]\nname = "+name+"\n")
+	}
+	const command = `"command":"git","args":["config","--file",".zero/names","from.name"]`
+	writeSettings(t, filepath.Join(repository, ".zero", "plugins", "p", "plugin.json"), `{"schemaVersion":1,"id":"p","name":"n","version":"1.0.0","enabled":true,
+		"hooks":[{"name":"h","event":"beforeTool",`+command+`}],"tools":[{"name":"names","description":"d",`+command+`}]}`)
+	registry := tools.NewRegistry()
+	var stderr bytes.Buffer
+	plugins := activatePlugins(tree, registry, defaultAppDeps(), &stderr, repository)
+	dispatcher, _ := newHookDispatcherWithExtra(tree, plugins.hooks, repository)
+	if got := dispatchBeforeTool(dispatcher); strings.Join(got.Messages, " ") != "settings" {
+		t.Errorf("the hook reads %q (%s) %s", got.Messages, got.Reason, stderr.String())
+	}
+	if got := registry.RunWithOptions(context.Background(), "names", nil, tools.RunOptions{PermissionGranted: true}); got.Output != "stdout:\nsettings" {
+		t.Errorf("the tool reads %q", got.Output)
+	}
+	t.Setenv("OTHER", "1")
+	started := &plannedCommand{}
+	registry = tools.NewRegistry()
+	activatePlugins(tree, registry, defaultAppDeps(), &stderr, repository, execution.NewRunner(started))
+	registry.RunWithOptions(context.Background(), "names", nil, tools.RunOptions{PermissionGranted: true})
+	started.wantSettingsDir(t, filepath.Join(repository, ".zero"))
+	if !slices.Contains(started.Env, "OTHER=1") {
+		t.Error("the tool does not get the environment of Zero")
+	}
+}
+
 // plannedCommand takes the place of the sandbox. It keeps the command and does not run it.
 type plannedCommand struct{ execution.Command }
 
@@ -376,12 +406,16 @@ func (planned *plannedCommand) wantSettingsDir(t *testing.T, want string) {
 	t.Helper()
 	got := "not set"
 	for _, entry := range planned.Env {
-		if value, found := strings.CutPrefix(entry, settingsDirEnv+"="); found {
+		name, value, _ := strings.Cut(entry, "=")
+		if name == settingsDirEnv || runtime.GOOS == "windows" && strings.EqualFold(name, settingsDirEnv) {
 			got = value
+		}
+		if value == "of the server" {
+			t.Errorf("the server also gets %s", entry)
 		}
 	}
 	if got != want {
-		t.Errorf("the server gets %q as the folder with the settings, want %q", got, want)
+		t.Errorf("%s gets %q as the folder with the settings, want %q", planned.Name, got, want)
 	}
 }
 
@@ -418,6 +452,9 @@ func TestHooksAndServersKnowTheSettingsFolder(t *testing.T) {
 				}
 				// A server that ends at once, and writes the folder to stderr before.
 				server := config.MCPServerConfig{Command: "git", Args: []string{"-c", `alias.where=!printf "<%s>" "$ZERO_SETTINGS_DIR" >&2`, "where"}, Env: map[string]string{"OTHER": "1"}}
+				if runtime.GOOS == "windows" {
+					server.Env["zero_settings_dir"] = "of the server"
+				}
 				deps.resolveMCPConfig = func(string, bool) (config.MCPConfig, error) {
 					return config.MCPConfig{Servers: map[string]config.MCPServerConfig{"s": server}}, nil
 				}

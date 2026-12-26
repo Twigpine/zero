@@ -397,18 +397,18 @@ func TestTrustGivenInTheMeantimeStays(t *testing.T) {
 			if err := Trust(root); err != nil {
 				t.Fatal(err)
 			}
-			unlock, err := config.LockFile(storePath(t))
-			if err != nil {
-				t.Fatal(err)
+			// When it asks for the lock it has seen that there is no .zero.
+			t.Cleanup(func() { lockStore = config.LockFile })
+			lockStore = func(path string) (func() error, error) {
+				if err := tc.change(root); err != nil {
+					t.Error(err)
+				}
+				return config.LockFile(path)
 			}
-			done := make(chan error)
-			go func() { done <- EndWithoutSettings([]string{root}) }()
-			// By now it has seen that there is no .zero.
-			time.Sleep(200 * time.Millisecond)
-			changeErr := errors.Join(tc.change(root), unlock())
-			if err := <-done; changeErr != nil || (err != nil) != tc.fails {
-				t.Fatalf("change: %v, end: %v", changeErr, err)
+			if err := EndWithoutSettings([]string{root}); (err != nil) != tc.fails {
+				t.Errorf("error = %v", err)
 			}
+			lockStore = config.LockFile
 			wantTrust(t, root, true)
 		})
 	}
@@ -558,7 +558,7 @@ func TestTrustEndsInManySessionsAtOnce(t *testing.T) {
 					t.Error("in another project: ", err)
 					return
 				}
-				time.Sleep(time.Millisecond)
+				time.Sleep(10 * time.Millisecond)
 			}
 		})
 	}

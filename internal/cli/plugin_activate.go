@@ -67,11 +67,25 @@ func activatePlugins(workspaceRoot string, registry *tools.Registry, deps appDep
 		writePluginActivationWarning(stderr, formatLoadDiagnostic(diagnostic))
 	}
 
+	// A relative command is in the folder of the plugin, but an argument is not.
+	for _, plugin := range loaded.Plugins {
+		for i, hook := range plugin.Hooks {
+			_, plugin.Hooks[i].Args = commandFromSettings(project, workspaceRoot, hook.Command, hook.Args)
+		}
+		for i, tool := range plugin.Tools {
+			_, plugin.Tools[i].Args = commandFromSettings(project, workspaceRoot, tool.Command, tool.Args)
+		}
+	}
+
 	var runner *execution.Runner
 	if len(runners) > 0 {
 		runner = runners[0]
 	}
-	result := plugins.Activate(registry, loaded.Plugins, plugins.ActivateOptions{Cwd: workspaceRoot, Execution: runner})
+	result := plugins.Activate(registry, loaded.Plugins, plugins.ActivateOptions{
+		Cwd:       workspaceRoot,
+		Env:       append(os.Environ(), settingsDirEnv+"="+settingsDir(project, excludeProject)),
+		Execution: runner,
+	})
 	for _, warning := range result.Warnings {
 		writePluginActivationWarning(stderr, warning)
 	}
