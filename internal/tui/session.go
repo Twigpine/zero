@@ -722,11 +722,14 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 				// childSessionID instead of appending a duplicate. On resume
 				// this prevents two cards per specialist (running + completed).
 				// A specialist that was resumed has one Start row for each run,
-				// so take the latest one that has no Stop yet.
+				// so take the latest one that has no Stop yet. Only the first run
+				// can be in the background, and it can still run when the specialist
+				// is resumed.
 				found := false
 				for i := len(rows) - 1; i >= 0; i-- {
 					if rows[i].kind == rowSpecialist && rows[i].specialistInfo != nil &&
 						rows[i].specialistInfo.childSessionID == info.childSessionID &&
+						rows[i].specialistInfo.background == info.background &&
 						rows[i].specialistInfo.completedAt.IsZero() {
 						info.startedAt = rows[i].specialistInfo.startedAt
 						rows[i].specialistInfo = info
@@ -991,6 +994,7 @@ func specialistInfoFromPayload(payload map[string]any) *specialistInfo {
 		name:           payloadString(payload, "specialist"),
 		description:    payloadString(payload, "description"),
 		childSessionID: childSessionID,
+		background:     payloadBool(payload, "background"),
 	}
 	statusStr := payloadString(payload, "status")
 	switch statusStr {
