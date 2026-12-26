@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/testutil"
 )
 
 // Runs that start in the same second each get a worktree of their own, also when the
@@ -15,6 +17,7 @@ func TestRunsInTheSameSecondDoNotShareAWorktree(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
+	testutil.ClearGitLocation(t)
 	repository := t.TempDir()
 	for _, args := range [][]string{
 		{"init", "--quiet"},
