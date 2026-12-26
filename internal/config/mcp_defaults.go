@@ -23,11 +23,34 @@ import (
 // marked as explicitly set so the lower-trust project layer cannot lift it
 // (see mergeMCPServer); only the user and CLI-override scopes can. The key is
 // attached per request by the MCP client and is never part of this config.
+//
+// memlawb ships DISABLED too, because it cannot run without a
+// passphrase and a service key, which only the user can supply. Its two secrets
+// are credential references (EnvFrom), so `zero mcp secret set` puts the values
+// in the credential store and config.json only ever names them:
+//
+//	zero mcp secret set memlawb-passphrase
+//	zero mcp enable memlawb
 func DefaultMCPServers() map[string]MCPServerConfig {
 	return map[string]MCPServerConfig{
 		"exa": {
 			Type: "http",
 			URL:  "https://mcp.exa.ai/mcp",
+		},
+		"memlawb": {
+			Type:    "stdio",
+			Command: "memlawb",
+			Args:    []string{"mcp"},
+			Env: map[string]string{
+				"MEMLAWB_URL":       "https://memory.gitlawb.com",
+				"MEMLAWB_NAMESPACE": "user:me",
+			},
+			EnvFrom: map[string]string{
+				"MEMLAWB_PASSPHRASE": MemlawbPassphraseCredential,
+				"MEMLAWB_API_KEY":    MemlawbAPIKeyCredential,
+			},
+			Disabled:    true,
+			disabledSet: true,
 		},
 		"aimlapi": {
 			Type:        "http",
@@ -37,6 +60,22 @@ func DefaultMCPServers() map[string]MCPServerConfig {
 		},
 	}
 }
+
+const (
+	// MemlawbPassphraseCredential and MemlawbAPIKeyCredential are the credential
+	// store names the seeded memlawb entry points at. They are names, never
+	// values.
+	MemlawbPassphraseCredential = "memlawb-passphrase"
+	MemlawbAPIKeyCredential     = "memlawb-api-key"
+
+	// MemlawbMinimumVersion is the oldest memlawb release whose `memlawb mcp`
+	// reads MEMLAWB_PASSPHRASE from its environment. `zero mcp enable memlawb`
+	// prints it because the failure mode is otherwise unreadable: an older zero
+	// binary drops the unknown envFrom field when it reads config.json and
+	// preserves it when it rewrites the file, so the child dies on its
+	// missing-passphrase check with nothing pointing at the stale binary.
+	MemlawbMinimumVersion = "0.1.0"
+)
 
 // IsDefaultMCPServerDisabled reports whether name is a built-in default that
 // ships disabled, so enabling it has to be written out as `"disabled": false`
