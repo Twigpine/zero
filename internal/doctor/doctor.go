@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/oauth"
 	"github.com/Twigpine/zero/internal/providerhealth"
@@ -387,7 +388,7 @@ func configValidationCheck(userPath string, projectPath string) Check {
 	issueCount := 0
 	details := map[string]any{}
 	for _, path := range paths {
-		data, readErr := os.ReadFile(path)
+		data, readErr := fsutil.ReadTextFile(path)
 		if readErr != nil {
 			// A genuinely-missing path is configFilesCheck's job to report, and a
 			// "missing" path must stay a skip — so a not-exist read error is ignored

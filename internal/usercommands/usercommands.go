@@ -118,6 +118,7 @@ func validCommandName(name string) bool {
 
 func parseCommand(name, path string, project bool, raw string) Command {
 	cmd := Command{Name: name, Path: path, Project: project}
+	raw = strings.TrimPrefix(raw, "\xEF\xBB\xBF") // a byte order mark is not part of the text
 	body := strings.ReplaceAll(raw, "\r\n", "\n")
 	if fm, remainder, ok := splitFrontmatter(body); ok {
 		body = remainder

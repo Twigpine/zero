@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
 type Source string
@@ -251,7 +253,7 @@ func Load(options LoadOptions) (LoadResult, error) {
 			}
 			pluginDir := filepath.Join(rootPath, entry.Name())
 			manifestPath := filepath.Join(pluginDir, "plugin.json")
-			data, err := os.ReadFile(manifestPath)
+			data, err := fsutil.ReadTextFile(manifestPath)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					continue

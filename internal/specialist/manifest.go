@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/modelregistry"
 )
 
@@ -241,7 +242,7 @@ func Summaries(manifests []Manifest) []Summary {
 }
 
 func ParseMarkdown(content string) (Manifest, error) {
-	frontmatter, body, err := splitFrontmatter(content)
+	frontmatter, body, err := splitFrontmatter(strings.TrimPrefix(content, fsutil.ByteOrderMark))
 	if err != nil {
 		return Manifest{}, err
 	}
