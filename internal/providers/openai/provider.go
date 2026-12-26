@@ -404,6 +404,10 @@ func (provider *Provider) emitChunk(
 		}
 	}
 
+	if m := zeroruntime.SanitizeResolvedModel(string(chunk.Model)); m != "" {
+		state.resolvedModel = m
+	}
+
 	if chunk.Usage != nil {
 		sendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type: zeroruntime.StreamEventUsage,
@@ -413,6 +417,8 @@ func (provider *Provider) emitChunk(
 				CachedInputTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
 				CacheWriteTokens:  chunk.Usage.PromptTokensDetails.CacheWriteTokens,
 				ReasoningTokens:   chunk.Usage.CompletionTokensDetails.ReasoningTokens,
+				ResolvedModel:     zeroruntime.ResolvedModelAttribution(provider.model, state.resolvedModel),
+				ModelReported:     state.resolvedModel != "",
 			},
 		})
 	}
