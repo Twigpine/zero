@@ -162,6 +162,23 @@ func ImportedAgent(tag string) string {
 	return strings.TrimSpace(agent)
 }
 
+// ModelIsForeign reports whether a session with this tag may have recorded the
+// model of another agent. It includes the older "imported:<agent>" spellings when
+// they name an agent this build reads, so a human tag such as "imported:archive"
+// keeps its own model. It decides about the model only and gives no import authority.
+func ModelIsForeign(tag string) bool {
+	if _, _, ok := ParseImportTag(tag); ok {
+		return true
+	}
+	agent := ImportedAgent(tag)
+	for _, name := range AdapterNames(Env{}) {
+		if strings.EqualFold(agent, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // ImportResult reports what an import produced.
 type ImportResult struct {
 	Session sessions.Metadata

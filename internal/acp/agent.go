@@ -356,7 +356,7 @@ func (a *Agent) activatePersistedSession(ctx context.Context, p LoadSessionParam
 		return nil, RPCError(codeInternalError, "config: "+err.Error())
 	}
 	persistedModel := strings.TrimSpace(meta.ModelID)
-	imported := sessions.IsImportedSession(*meta)
+	imported := agentsessions.ModelIsForeign(meta.Tag)
 	locallySelected := !imported || meta.ModelSelectedLocally
 	if persistedModel != "" && locallySelected && (!restrictModels || modelChoiceExists(models, persistedModel)) {
 		model = persistedModel
@@ -1430,10 +1430,17 @@ func buildPrompt(history []turnRecord, userText string) string {
 	var b strings.Builder
 	b.WriteString("Conversation so far:\n")
 	importedLabeled := false
+	boundaryText := sessions.ImportedBoundaryText("")
 	for _, t := range history {
+		// The stored note names the agent and is its own label. A label is only
+		// added where imported turns stand without it.
+		if t.boundary {
+			boundaryText = t.user
+			importedLabeled = true
+		}
 		if t.imported && !importedLabeled {
 			b.WriteString("Context boundary: ")
-			b.WriteString(sessions.ImportedBoundaryText("another agent's"))
+			b.WriteString(boundaryText)
 			b.WriteString("\n")
 			importedLabeled = true
 		}
@@ -1445,9 +1452,7 @@ func buildPrompt(history []turnRecord, userText string) string {
 			b.WriteString(t.assistant)
 			b.WriteString("\n")
 		}
-		if t.boundary {
-			importedLabeled = true
-		} else if !t.imported {
+		if !t.boundary && !t.imported {
 			importedLabeled = false
 		}
 	}

@@ -311,6 +311,28 @@ func TestForeignImportRoutesRefuseWhileARunIsActive(t *testing.T) {
 		}
 	})
 
+	t.Run("idle picker foreign row through choosePicker", func(t *testing.T) {
+		m, store, source := foreignTranscriptModel(t)
+		items := []pickerItem{{Label: "port the parser", Value: "claude-code:abc", ForeignSource: &source}}
+		m.picker = &commandPicker{kind: pickerSession, items: items, allItems: items}
+		updated, cmd := m.choosePicker()
+		next := updated.(model)
+		if cmd == nil || !next.sessionImportInFlight {
+			t.Fatalf("the picker did not start the import: cmd=%v inFlight=%v", cmd != nil, next.sessionImportInFlight)
+		}
+		msg, ok := cmd().(foreignSessionImportedMsg)
+		if !ok || msg.err != nil {
+			t.Fatalf("picker import failed: %#v", msg)
+		}
+		done, text := next.finishForeignSessionImport(msg)
+		if text != "" || done.sessionImportInFlight || done.activeSession.SessionID != msg.result.Session.SessionID {
+			t.Fatalf("the import was not resumed: text=%q inFlight=%v active=%q", text, done.sessionImportInFlight, done.activeSession.SessionID)
+		}
+		if got := storedSessionCount(t, store); got != 1 {
+			t.Fatalf("stored sessions = %d, want the imported one", got)
+		}
+	})
+
 	t.Run("idle picker foreign row still imports", func(t *testing.T) {
 		m, store, source := foreignTranscriptModel(t)
 		next, text, cmd := m.startForeignSessionImport(source)

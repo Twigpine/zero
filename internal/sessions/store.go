@@ -1048,7 +1048,8 @@ func (store *Store) UpdateModel(sessionID string, modelID string) (Metadata, err
 		return Metadata{}, err
 	}
 	selectedLocally := session.ModelSelectedLocally
-	if IsImportedSession(session) {
+	// The older import tags count too: the choice was made here either way.
+	if strings.HasPrefix(strings.TrimSpace(session.Tag), importedTagNamespace) {
 		selectedLocally = modelID != ""
 	}
 	if session.ModelID == modelID && session.ModelSelectedLocally == selectedLocally {

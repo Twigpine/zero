@@ -5119,7 +5119,10 @@ func (m model) choosePicker() (tea.Model, tea.Cmd) {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: text})
 		}
 		if text == "" {
-			m, cmd = m.refreshFileViewMarkers()
+			// For a foreign row cmd is the import itself, so it must stay.
+			var refresh tea.Cmd
+			m, refresh = m.refreshFileViewMarkers()
+			cmd = tea.Batch(cmd, refresh)
 		}
 	case pickerSkill:
 		// Fill the composer with "/name " so the user adds their request before

@@ -618,6 +618,47 @@ func TestACPLoadImportedSessionRestoresLaterLocalModelSelection(t *testing.T) {
 	}
 }
 
+// Builds before the versioned tag wrote "imported:<agent>[:id]" and stored the
+// foreign model as the session's own. A model picked here afterwards still counts.
+func TestACPLoadOlderImportTagsDoNotRestoreTheForeignModel(t *testing.T) {
+	for _, tag := range []string{"imported:claude-code:foreign-id", "imported:codex"} {
+		t.Run(tag, func(t *testing.T) {
+			deps := testDeps(t)
+			deps.ResolveConfig = func(_ string, _ config.Overrides) (config.ResolvedConfig, error) {
+				return config.ResolvedConfig{Provider: config.ProviderProfile{
+					Name: "Custom", CatalogID: "custom-openai-compatible", Model: "workspace-model",
+				}}, nil
+			}
+			workspace := t.TempDir()
+			meta, err := deps.Store.Create(sessions.CreateInput{Cwd: workspace, ModelID: "foreign-expensive-model", Tag: tag})
+			if err != nil {
+				t.Fatal(err)
+			}
+			load := func() SessionConfigOption {
+				t.Helper()
+				h := newHarness(t, deps)
+				defer h.stop()
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				var loaded LoadSessionResult
+				if err := h.client.Call(ctx, MethodSessionLoad, LoadSessionParams{SessionID: meta.SessionID, Cwd: workspace}, &loaded); err != nil {
+					t.Fatalf("session/load: %v", err)
+				}
+				return loaded.ConfigOptions[0]
+			}
+			if option := load(); option.CurrentValue != "workspace-model" || modelChoiceExists(option.Options, "foreign-expensive-model") {
+				t.Fatalf("the foreign model came back: %+v", option)
+			}
+			if _, err := deps.Store.UpdateModel(meta.SessionID, "local-choice"); err != nil {
+				t.Fatal(err)
+			}
+			if option := load(); option.CurrentValue != "local-choice" {
+				t.Fatalf("the model picked here was dropped: %+v", option)
+			}
+		})
+	}
+}
+
 func TestACPLoadNativeImportedPrefixTagRestoresItsModel(t *testing.T) {
 	deps := testDeps(t)
 	deps.ResolveConfig = func(_ string, _ config.Overrides) (config.ResolvedConfig, error) {

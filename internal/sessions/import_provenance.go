@@ -5,7 +5,10 @@ import (
 	"strings"
 )
 
-const importedSessionTagPrefix = "imported:v1:"
+const (
+	importedTagNamespace     = "imported:"
+	importedSessionTagPrefix = importedTagNamespace + "v1:"
+)
 
 // ImportedSessionTag returns the versioned provenance stamp used for a session
 // copied from another agent. Operational consumers must validate this complete
