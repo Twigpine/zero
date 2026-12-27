@@ -90,6 +90,8 @@ type commandPicker struct {
 	// every picker but /resume.
 	tabs      []string
 	activeTab int
+	// sessionRequest is the discovery request that a /resume picker shows.
+	sessionRequest *sessionPickerRequest
 }
 
 const pickerTabAll = "All"

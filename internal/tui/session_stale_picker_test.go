@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,6 +107,46 @@ func TestAPickerResultForAnotherSessionOrRequestIsDiscarded(t *testing.T) {
 			t.Fatal("the current request's result was not installed")
 		}
 	})
+	t.Run("newer request closes the open list", func(t *testing.T) {
+		m, _ := twoResumableSessions(t)
+		m, cmd := m.sessionPickerCmd()
+		updated, _ := m.updateModel(cmd())
+		m = updated.(model)
+		if m.picker == nil {
+			t.Fatal("the first list was not opened")
+		}
+		if m, _ = m.sessionPickerCmd(); m.picker != nil {
+			t.Fatal("the list of the superseded request stayed open")
+		}
+	})
+	for name, change := range map[string]func(*model){
+		"newer request":   func(m *model) { m.sessionPickerGeneration++ },
+		"another session": func(m *model) { m.activeSession.SessionID = "c" },
+	} {
+		for _, foreign := range []bool{false, true} {
+			t.Run(fmt.Sprintf("choosing from an open list after %s, foreign=%v", name, foreign), func(t *testing.T) {
+				m, store, source := foreignTranscriptModel(t)
+				m, cmd := m.sessionPickerCmd()
+				request := cmd().(sessionPickerLoadedMsg).sessionPickerRequest
+				item := pickerItem{Value: "b"}
+				if foreign {
+					item = pickerItem{Value: "claude-code:abc", ForeignSource: &source}
+				}
+				items := []pickerItem{item}
+				m.picker = &commandPicker{kind: pickerSession, items: items, allItems: items, sessionRequest: &request}
+				change(&m)
+				active := m.activeSession.SessionID
+				updated, cmd := m.choosePicker()
+				next := updated.(model)
+				if cmd != nil || next.sessionImportInFlight || next.activeSession.SessionID != active || storedSessionCount(t, store) != 0 {
+					t.Fatalf("a row of an out of date list was used: cmd=%v inFlight=%v active=%q", cmd != nil, next.sessionImportInFlight, next.activeSession.SessionID)
+				}
+				if !transcriptContains(next.transcript, "out of date") {
+					t.Fatalf("the refusal was not explained: %+v", next.transcript)
+				}
+			})
+		}
+	}
 	t.Run("idle selection still works", func(t *testing.T) {
 		m, _ := twoResumableSessions(t)
 		m, cmd := m.sessionPickerCmd()

@@ -178,8 +178,9 @@ func formatDiscoveredSessions(found []agentsessions.ForeignSession, cwd string) 
 }
 
 // runSessionsImport copies one foreign session into Zero's own store, after
-// which every existing session verb — resume, fork, rewind, compact — works on
-// it unchanged.
+// which resume, fork and compact work on it as on any other session. Rewind
+// restores files only from checkpoints that Zero captured itself, with their
+// workspace recorded; it refuses the others for an imported session.
 func runSessionsImport(store *sessions.Store, ref string, options sessionCommandOptions, stdout io.Writer, stderr io.Writer) int {
 	env := agentsessions.OSEnv()
 	adapter, id, err := agentsessions.ParseRef(env, ref)

@@ -234,6 +234,11 @@ type sessionPickerLoadedMsg struct {
 	// and installing the picker anyway let a late result switch sessions
 	// mid-run (see updateModel). The completion path for foreign imports has
 	// carried originSession for the same reason; the local picker did not.
+	sessionPickerRequest
+}
+
+// sessionPickerRequest is what a session list was made for.
+type sessionPickerRequest struct {
 	originSession string
 	generation    uint64
 }
@@ -247,8 +252,11 @@ type sessionPickerLoadedMsg struct {
 // result will have to match.
 func (m model) sessionPickerCmd() (model, tea.Cmd) {
 	m.sessionPickerGeneration++
-	generation := m.sessionPickerGeneration
-	originSession := m.activeSession.SessionID
+	// A list from an earlier request must not stay open to be chosen from.
+	if m.picker != nil && m.picker.kind == pickerSession {
+		m.picker = nil
+	}
+	request := sessionPickerRequest{originSession: m.activeSession.SessionID, generation: m.sessionPickerGeneration}
 	snapshot := model{
 		sessionStore:     m.sessionStore,
 		agentSessionsEnv: m.agentSessionsEnv,
@@ -258,8 +266,9 @@ func (m model) sessionPickerCmd() (model, tea.Cmd) {
 	return m, func() tea.Msg {
 		picker, foreignProblems, localErr := snapshot.buildSessionPicker()
 		warning := sessionPickerWarning(localErr, foreignProblems)
-		msg := sessionPickerLoadedMsg{originSession: originSession, generation: generation}
+		msg := sessionPickerLoadedMsg{sessionPickerRequest: request}
 		if picker != nil {
+			picker.sessionRequest = &request
 			msg.picker, msg.text = picker, warning
 			return msg
 		}
@@ -299,9 +308,15 @@ func sessionPickerWarning(localErr error, foreignProblems []error) string {
 // session is active, and no newer /resume has replaced it.
 func (m model) sessionPickerResultIsCurrent(msg sessionPickerLoadedMsg) bool {
 	return !m.pending && !m.sessionImportInFlight &&
-		msg.generation == m.sessionPickerGeneration &&
-		msg.originSession == m.activeSession.SessionID
+		m.sessionPickerRequestIsCurrent(msg.sessionPickerRequest)
 }
+
+func (m model) sessionPickerRequestIsCurrent(request sessionPickerRequest) bool {
+	return request.generation == m.sessionPickerGeneration &&
+		request.originSession == m.activeSession.SessionID
+}
+
+const sessionPickerOutOfDateText = "Sessions\nThe session list is out of date because a run started or the session changed; run /resume again."
 
 // startResumeCommand keeps foreign transcript I/O off Bubble Tea's Update
 // loop. Local Zero resumes stay synchronous; a foreign reference returns a

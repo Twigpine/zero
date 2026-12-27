@@ -1601,7 +1601,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.sessionPickerResultIsCurrent(msg) {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{
 				kind: actionAppendSystem,
-				text: "Sessions\nThe session list is out of date because a run started or the session changed; run /resume again.",
+				text: sessionPickerOutOfDateText,
 			})
 			return m, nil
 		}
@@ -5110,7 +5110,9 @@ func (m model) choosePicker() (tea.Model, tea.Cmd) {
 		// item.Value is the chosen session id; handleResumeCommand hydrates it and
 		// rebuilds the transcript (returning "" on success, an error note on failure).
 		text := ""
-		if item.ForeignSource != nil {
+		if picker.sessionRequest != nil && !m.sessionPickerRequestIsCurrent(*picker.sessionRequest) {
+			text = sessionPickerOutOfDateText
+		} else if item.ForeignSource != nil {
 			m, text, cmd = m.startForeignSessionImport(*item.ForeignSource)
 		} else {
 			m, text, cmd = m.startResumeCommand(item.Value)
