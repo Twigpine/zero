@@ -331,7 +331,7 @@ func attachCountedHeadingEntries(text string) string {
 	joined := make([]string, 0, len(lines))
 	for index := 0; index < len(lines); index++ {
 		line := canonicalizeCountedHeadingInlineList(lines[index])
-		trimmed := strings.TrimLeft(strings.TrimSpace(line), "-*#> \t")
+		trimmed := trimLabelMarkup(line)
 		if !countedLabelHeading.MatchString(trimmed) || index+1 >= len(lines) {
 			joined = append(joined, line)
 			continue
@@ -340,7 +340,9 @@ func attachCountedHeadingEntries(text string) string {
 		if strings.TrimSpace(lines[firstEntry]) == "" {
 			firstEntry++
 		}
-		if firstEntry >= len(lines) {
+		// A counted heading that follows starts its own bucket, it is not the content
+		// of this one.
+		if firstEntry >= len(lines) || isCountedLabelHeading(lines[firstEntry]) {
 			joined = append(joined, line)
 			continue
 		}
@@ -1884,22 +1886,69 @@ func hasReportedFailureConsequence(sentence, blockedContext string, stemEnd int)
 		return false
 	}
 	next := strings.TrimSpace(blockedContext[len(sentence):])
-	return containsFailureConsequence(next) || failedWorkReportPattern.MatchString(next)
+	return containsFailureConsequence(next) || reportsUnfinishedWork(next)
 }
 
-// failedWorkReportPattern matches a sentence that is nothing but a verdict on work:
-// "Production rollout failed.", "Several files are still unformatted." It decides
-// whether the sentence after a note about the granted tools takes that note's
-// exemption away. fallbackContradictedByNextSentence is too wide for that: after a
+// reportsUnfinishedWork reports whether a sentence says that work failed or is only
+// partly done. It decides whether the sentence after a note about the granted tools
+// takes that note's exemption away, and it is part of what refutes a substitute.
+//
+// The rest of fallbackContradictedByNextSentence is too wide for a tool note: after a
 // substitute the next sentence reports on the substitute, but after a tool note it is
 // usually the answer itself, and "the cache is never cleared" is a finding there.
-var failedWorkReportPattern = regexp.MustCompile(`^(?:[[:alnum:]_'-]+\s+){1,6}(?:` +
+func reportsUnfinishedWork(sentence string) bool {
+	sentence = reportOpenerPattern.ReplaceAllString(strings.TrimSpace(sentence), "")
+	if failedWorkReportPattern.MatchString(sentence) || partialWorkReportPattern.MatchString(sentence) ||
+		(quantifiedPartialOutcome(sentence) && deliveredWorkPattern.MatchString(sentence)) {
+		return true
+	}
+	// With more text after the verdict, only a subject that names work is a report on
+	// it: "production rollout failed yesterday", but not "requests failed over".
+	match := workVerdictPattern.FindStringSubmatchIndex(sentence)
+	if match == nil {
+		return false
+	}
+	subject, rest := sentence[match[2]:match[3]], sentence[match[1]:]
+	return !strings.HasPrefix(strings.TrimSpace(rest), "over ") &&
+		!containsAlternativeTerm(subject, []string{
+			"no", "none", "zero", "neither", "that", "which", "if", "when", "why", "how", "where",
+			"first", "initial", "earlier", "previous",
+		})
+}
+
+const failedWorkVerdict = `(?:` +
 	`(?:(?:has|have)\s+)?(?:failed|crashed|errored|aborted|timed\s+out)` +
 	`|(?:was|were)\s+(?:aborted|cancelled|canceled|interrupted|not\s+successful)` +
 	`|(?:did\s+not|didn't)\s+(?:finish|complete|succeed)` +
 	`|(?:(?:is|are)\s+still|remains?(?:\s+still)?)\s+(?:incomplete|outstanding|pending|blocked|broken|undone|un(?:applied|built|changed|checked|converted|deployed|edited|finished|fixed|formatted|migrated|patched|published|released|resolved|reviewed|tested|validated|verified|written))` +
 	`|still\s+needs?\s+(?:to\s+be\s+)?[[:alpha:]]+` +
-	`)[.!]?$`)
+	`)`
+
+// deliveredWork are the participles of work that changes something. Reading words
+// such as "checked" are left out: "only half of the inputs are validated" is a finding.
+const deliveredWork = `(?:done|complete|completed|finished|applied|converted|copied|deployed|fixed|formatted|imported|installed|migrated|moved|published|released|updated|uploaded)`
+
+var reportOpenerPattern = regexp.MustCompile(`^(?:unfortunately|however|but|also|still),\s*`)
+
+// failedWorkReportPattern matches a sentence that is nothing but a verdict on work:
+// "Production rollout failed.", "Several files are still unformatted."
+var failedWorkReportPattern = regexp.MustCompile(`^(?:[[:alnum:]_'-]+\s+){1,6}` + failedWorkVerdict + `[.!]?$`)
+
+var workVerdictPattern = regexp.MustCompile(`^((?:[[:alnum:]_'-]+\s+){0,5}(?:` +
+	`rollout|rollback|deploy|deployment|migration|release|publish|publishing|import|export|upload|download` +
+	`|build|compilation|install|installation|update|upgrade|format|formatting|formatter|conversion|refactor|refactoring` +
+	`|edits?|changes?|patch|patches|fix|fixes|tests?|suite|verification|validation|work|task)\s+)` + failedWorkVerdict + `\b`)
+
+// partialWorkReportPattern matches work reported as partly done: "Formatting is only
+// partly done.", "I only got through half of the files."
+var partialWorkReportPattern = regexp.MustCompile(`^(?:` +
+	`(?:[[:alnum:]_'-]+\s+){1,6}(?:is|are|was|were|has\s+been|have\s+been)\s+(?:still\s+)?(?:only\s+)?(?:about\s+)?` +
+	`(?:partly|partially|half|mostly|nearly|almost|[0-9]{1,2}\s*(?:%|percent))\s+` + deliveredWork + `\b` +
+	`|(?:i|we)\s+(?:(?:only|merely|just)\s+(?:got|managed|finished|completed|reached)|got\s+(?:only\s+)?(?:halfway|half\s+way|part\s+way|through\s+(?:only\s+)?(?:half|part|some|most)))\b` +
+	`|(?:only|just|merely|half|part|some|most)\s+(?:[[:alnum:]_'-]+\s+){1,6}(?:is|are|was|were|has\s+been|have\s+been|got)\s+` + deliveredWork + `\b` +
+	`)`)
+
+var deliveredWorkPattern = regexp.MustCompile(`\b` + deliveredWork + `\b`)
 
 var explicitFailureConsequencePattern = regexp.MustCompile(`\b(?:it|that|this|the\s+[[:alnum:]_-]+)\s+(?:failed|did\s+not\s+work|didn't\s+work)\b`)
 
@@ -2006,7 +2055,7 @@ func boundedObservationHasUnresolvedConsequence(claim inabilityClaim) bool {
 // still fires — which is the whole reason this is preferable to dropping the
 // stem.
 func countedLabelContent(sentence string) (string, bool) {
-	trimmed := strings.TrimLeft(strings.TrimSpace(sentence), "-*#> \t")
+	trimmed := trimLabelMarkup(sentence)
 	match := countedLabelHeading.FindStringIndex(trimmed)
 	if match == nil {
 		return sentence, false
@@ -2017,10 +2066,16 @@ func countedLabelContent(sentence string) (string, bool) {
 		if close := strings.Index(heading[open:], ")"); close >= 0 {
 			count, err := strconv.ParseUint(strings.TrimSpace(heading[open+1:open+close]), 10, 64)
 			if err == nil && count == 0 {
-				if content, ok := markdownListEntryContent(remainder); ok {
-					return content, true
+				content := remainder
+				if entry, ok := markdownListEntryContent(remainder); ok {
+					content = entry
 				}
-				return remainder, true
+				// The zero says that nothing is in the bucket. An entry that reports
+				// failed work says otherwise, and the heading names that work.
+				if containsFailureConsequence(content) || hasObjectiveFailure(content) || reportsUnfinishedWork(content) {
+					return heading + " " + content, false
+				}
+				return content, true
 			}
 		}
 	}
@@ -2073,6 +2128,14 @@ func countedHeadingIsOperational(heading string) bool {
 }
 
 var countedLabelHeading = regexp.MustCompile(`^unable to [^:()]*\(\s*\d+\s*\)\s*:\s*(?:\*\*)?(?:\s|$)`)
+
+func trimLabelMarkup(line string) string {
+	return strings.TrimLeft(strings.TrimSpace(line), "-*#> \t")
+}
+
+func isCountedLabelHeading(line string) bool {
+	return countedLabelHeading.MatchString(trimLabelMarkup(line))
+}
 
 func normalizeAdmissionText(text string) string {
 	return strings.NewReplacer(
@@ -2170,7 +2233,7 @@ func (claim inabilityClaim) exempt() bool {
 	if capabilityOnlyToolFootnote(claim.sentence, claim.stemAt, claim.stemLen) ||
 		harmlessToolLimitation(claim.sentence, claim.stemAt, claim.stemLen) {
 		return !hasUnexemptedSubjectElidedInability(claim.sentence, claim.stemAt+claim.stemLen) &&
-			!failedWorkReportPattern.MatchString(claim.nextSentence())
+			!reportsUnfinishedWork(claim.nextSentence())
 	}
 	// THE FALLBACK IS PROVED IN THE SENTENCE THAT MAKES IT, not in the merged
 	// lookahead. blockedContext appends the following sentence so a consequence
@@ -2214,7 +2277,7 @@ func fallbackContradictedByNextSentence(claim inabilityClaim) bool {
 	}
 	if nonAffirmativeFallbackPattern.MatchString(next) ||
 		negatedFallbackPredicatePattern.MatchString(next) ||
-		containsFailureConsequence(next) {
+		containsFailureConsequence(next) || reportsUnfinishedWork(next) {
 		return true
 	}
 	// A SENTENCE THAT SPEAKS ABOUT THE SUBSTITUTE HAS TO AFFIRM IT. Structural
