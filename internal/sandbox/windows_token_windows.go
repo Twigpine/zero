@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -183,6 +184,8 @@ func createWindowsRestrictedTokenFromBase(base windows.Token, capabilitySIDs []w
 	return restricted, nil
 }
 
+var windowsUnknownAccounts sync.Map
+
 // windowsMayBeInCommandToken reports whether sid can be one of the identities above. Only
 // what they are allowed lets a command write: Windows checks every write a second time with
 // this list alone, and there the user and the groups of the user do not count.
@@ -190,8 +193,14 @@ func windowsMayBeInCommandToken(sid *windows.SID) bool {
 	text := sid.String()
 	if strings.HasPrefix(text, "S-1-5-21-") {
 		// Those that Zero makes look like accounts, but Windows knows no account for them.
-		_, _, _, err := sid.LookupAccount("")
-		return err != nil
+		// In a domain it can take long to find that out.
+		unknown, looked := windowsUnknownAccounts.Load(text)
+		if !looked {
+			_, _, _, err := sid.LookupAccount("")
+			unknown = err != nil
+			windowsUnknownAccounts.Store(text, unknown)
+		}
+		return unknown.(bool)
 	}
 	return text == "S-1-1-0" || strings.HasPrefix(text, "S-1-5-5-")
 }

@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/hooks"
@@ -48,6 +51,55 @@ func resolveTrust(trustRoot string) (excludeProject bool, trustCheckErrored bool
 	return !trusted, false
 }
 
+// settingsRoot returns the folder whose .zero a session uses. It is the one that Zero was
+// started in, because that is the one the user has trusted. The .zero in a linked working
+// tree is from a commit, and commands in the tree or in another session can have changed it.
+func settingsRoot(workspaceRoot, trustRoot string) string {
+	return cmp.Or(trustRoot, workspaceRoot)
+}
+
+// commandFromSettings returns a command from the settings in project as it has to run in
+// workspaceRoot. What it names in .zero belongs to the settings as well. In a linked working
+// tree that can be missing, or be something else.
+func commandFromSettings(project, workspaceRoot, command string, args []string) (string, []string) {
+	if project == workspaceRoot {
+		return command, args
+	}
+	words := append([]string{command}, args...)
+	for i, word := range words {
+		// The value can be in the same word, as in --config=.zero/check.json.
+		option, value, found := strings.Cut(word, "=")
+		if isInSettings(word) {
+			words[i] = filepath.Join(project, word)
+		} else if found && isInSettings(value) {
+			words[i] = option + "=" + filepath.Join(project, value)
+		}
+	}
+	return words[0], words[1:]
+}
+
+// isInSettings reports whether a relative path leads to .zero or something in it.
+func isInSettings(path string) bool {
+	folder, _, _ := strings.Cut(filepath.Clean(path), string(filepath.Separator))
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		folder = strings.ToLower(folder)
+	}
+	return folder == ".zero"
+}
+
+// settingsDirEnv names the variable with the full path of .zero that every hook, MCP server
+// and plugin tool gets. With it they find their files from a linked working tree as well.
+const settingsDirEnv = "ZERO_SETTINGS_DIR"
+
+// settingsDir returns the value of settingsDirEnv. It is empty in a project that is not
+// trusted, so that a hook of the user does not run what a stranger put there.
+func settingsDir(project string, excludeProject bool) string {
+	if excludeProject {
+		return ""
+	}
+	return filepath.Join(project, ".zero")
+}
+
 // newHookDispatcher builds the per-session hooks dispatcher for a workspace,
 // merging user + project hooks.json and wiring the audit store. It fails OPEN:
 // any load or setup error yields a nil dispatcher, which Dispatch treats as a
@@ -75,12 +127,13 @@ func newHookDispatcher(workspaceRoot string, trustRoot string, runners ...*execu
 // is NOT emitted here.
 func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, trustRoot string, runners ...*execution.Runner) (*hooks.Dispatcher, trustSkip) {
 	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	project := settingsRoot(workspaceRoot, trustRoot)
 	skip := trustSkip{
-		excludedProjectConfig: excludeProject && projectHooksFileExists(workspaceRoot),
+		excludedProjectConfig: excludeProject && projectHooksFileExists(project),
 		trustCheckErrored:     trustCheckErrored,
 	}
 
-	loaded, err := hooks.LoadConfig(hooks.LoadOptions{Cwd: workspaceRoot, ExcludeProject: excludeProject})
+	loaded, err := hooks.LoadConfig(hooks.LoadOptions{Cwd: project, ExcludeProject: excludeProject})
 	if err != nil {
 		return nil, skip
 	}
@@ -89,6 +142,10 @@ func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, 
 		audit = store
 	}
 	config := loaded.Config
+	for i := range config.Hooks {
+		hook := &config.Hooks[i]
+		hook.Command, hook.Args = commandFromSettings(project, workspaceRoot, hook.Command, hook.Args)
+	}
 	if len(extra) > 0 {
 		// Plugin hooks only run when hooks are enabled overall; an explicit
 		// `enabled:false` in hooks.json still disables the whole hook surface.
@@ -115,6 +172,7 @@ func newHookDispatcherWithExtra(workspaceRoot string, extra []hooks.Definition, 
 		Config:    config,
 		Audit:     audit,
 		Cwd:       workspaceRoot,
+		Env:       []string{settingsDirEnv + "=" + settingsDir(project, excludeProject)},
 		Execution: runner,
 	}), skip
 }

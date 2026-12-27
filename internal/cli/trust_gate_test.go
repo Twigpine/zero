@@ -62,9 +62,10 @@ func TestProviderConfigWorkspaceTrust(t *testing.T) {
 		"providers":[{"name":"home","model":"override"},
 			{"name":"team","provider":"openai-compatible","baseURL":"https://team.example/v1","model":"team-model"}]
 	}`)
-	check := func(source, active, homeModel string, profiles, turns, team int) {
+	worktree := t.TempDir()
+	check := func(workspace, source, active, homeModel string, profiles, turns, team int) {
 		t.Helper()
-		got, err := defaultAppDeps().resolveConfig(repo, config.Overrides{WorktreeSource: source})
+		got, err := defaultAppDeps().resolveConfig(workspace, config.Overrides{WorktreeSource: source})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,21 +76,18 @@ func TestProviderConfigWorkspaceTrust(t *testing.T) {
 			t.Errorf("active=%q home model=%q turns=%d team=%d", got.ActiveProvider, got.Providers[0].Model, got.MaxTurns, got.Swarm.MaxTeamSize)
 		}
 	}
-	check("", "home", "user-model", 1, 9, 3)
-	source := t.TempDir()
-	if err := workspacetrust.Trust(source); err != nil {
-		t.Fatal(err)
-	}
-	check(source, "team", "override", 2, 12, 6)
+	check(repo, "", "home", "user-model", 1, 9, 3)
+	check(worktree, repo, "home", "user-model", 1, 9, 3)
 	if err := workspacetrust.Trust(repo); err != nil {
 		t.Fatal(err)
 	}
-	check("", "team", "override", 2, 12, 6)
-	check(t.TempDir(), "home", "user-model", 1, 9, 3)
+	check(repo, "", "team", "override", 2, 12, 6)
+	check(worktree, repo, "team", "override", 2, 12, 6)
+	check(repo, t.TempDir(), "home", "user-model", 1, 9, 3)
 	if err := os.WriteFile(filepath.Join(root, "zero", "trust.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check("", "home", "user-model", 1, 9, 3)
+	check(repo, "", "home", "user-model", 1, 9, 3)
 }
 
 // writeMarkerHookScript writes an executable script that creates markerPath when
@@ -307,16 +305,15 @@ func TestHookGateUserHookStillRunsWhenProjectExcluded(t *testing.T) {
 
 // TestHookGateWorktreeInheritsTrust proves the worktree case: with repo trusted,
 // calling the chokepoint with a different workspaceRoot (the worktree path) but
-// trustRoot=repo loads the project hooks, so trust keys on trustRoot not
-// workspaceRoot.
+// trustRoot=repo loads the hooks of the repo, so both the trust and the config come
+// from trustRoot, not workspaceRoot.
 func TestHookGateWorktreeInheritsTrust(t *testing.T) {
 	setTrustConfigRoot(t)
 	repo := t.TempDir()
 	worktree := t.TempDir() // a distinct, never-trusted path
 	marker := filepath.Join(t.TempDir(), "ran")
 	script := writeMarkerHookScript(t, marker)
-	// The project hooks live under the worktree (that is where config is read from).
-	writeProjectHooks(t, worktree, true, hooks.Definition{
+	writeProjectHooks(t, repo, true, hooks.Definition{
 		ID: "proj.mark", Event: hooks.EventBeforeTool, Command: script, Enabled: true,
 	})
 

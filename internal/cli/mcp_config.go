@@ -388,6 +388,7 @@ func runMCPCheck(ctx context.Context, args []string, stdout io.Writer, stderr io
 	mcpRuntime, err := deps.registerMCPTools(ctx, registry, scoped, mcp.RegisterOptions{
 		PermissionStore: store,
 		Autonomy:        mcp.AutonomyLow,
+		ClientFactory:   mcpClientFactory(cwd, mcpExcludeProject, mcp.RegisterOptions{}),
 	})
 	if err != nil {
 		closeMCPRuntime(stderr, mcpRuntime)

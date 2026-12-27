@@ -17,8 +17,10 @@ import (
 type Scope struct {
 	mu            sync.RWMutex
 	workspaceRoot string
-	readRoots     []string
-	extraRoots    []string
+	// workspaceTarget is set if workspaceRoot is a Windows junction, see commandRoots.
+	workspaceTarget string
+	readRoots       []string
+	extraRoots      []string
 	// tempReads / tempWrites count how many LIVE temporary grants depend on a
 	// root, so one holder's cleanup cannot revoke another's access.
 	//
@@ -37,7 +39,7 @@ type Scope struct {
 // extra root must normalize strictly via Add and an invalid one fails the
 // whole construction so a bad --add-dir/config entry surfaces at startup.
 func NewScope(workspaceRoot string, extras []string) (*Scope, error) {
-	scope := &Scope{workspaceRoot: normalizeWorkspaceRootBestEffort(workspaceRoot)}
+	scope := newWorkspaceScope(workspaceRoot)
 	for _, extra := range extras {
 		if _, err := scope.Add(extra); err != nil {
 			return nil, fmt.Errorf("write root %q: %w", extra, err)
@@ -49,6 +51,16 @@ func NewScope(workspaceRoot string, extras []string) (*Scope, error) {
 		}
 	}
 	return scope, nil
+}
+
+func newWorkspaceScope(workspaceRoot string) *Scope {
+	scope := &Scope{workspaceRoot: normalizeWorkspaceRootBestEffort(workspaceRoot)}
+	if info, err := os.Lstat(scope.workspaceRoot); err == nil && info.Mode()&os.ModeIrregular != 0 {
+		if target, err := PhysicalPath(scope.workspaceRoot); err == nil {
+			scope.workspaceTarget = target
+		}
+	}
+	return scope
 }
 
 // WorkspaceRoot returns the resolved workspace root. It is safe to call
@@ -66,6 +78,19 @@ func (s *Scope) Roots() []string {
 	roots = append(roots, s.workspaceRoot)
 	roots = append(roots, s.extraRoots...)
 	return roots
+}
+
+// commandRoots is Roots for the sandbox of a command. The file tools keep the name of a
+// workspace that is a junction, but Zero sets no permissions through a link. So a
+// command gets the folder the junction led to when the session started. It is not looked
+// up again, because by then a command could have changed where the junction leads.
+func (s *Scope) commandRoots() []string {
+	roots := s.Roots()
+	if s.workspaceTarget == "" {
+		return roots
+	}
+	roots[0] = s.workspaceTarget
+	return dedupeScopeRoots(roots)
 }
 
 // ReadRoots returns the workspace root, write roots, and read-only roots as a

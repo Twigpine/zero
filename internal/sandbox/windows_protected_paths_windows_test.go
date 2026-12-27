@@ -19,7 +19,7 @@ func setUpAsAdministrator(t *testing.T, config *WindowsSandboxCommandConfig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := applyWindowsACLPlan(plan); err != nil {
+	if _, err := applyWindowsSetupPlan(plan); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := WriteWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(*config)); err != nil {
@@ -196,7 +196,7 @@ func TestAFolderTheUserCannotChangeDoesNotStopTheOthers(t *testing.T) {
 	if code, output := runSandboxed(t, config); code != 0 {
 		t.Fatalf("exit code %d: %s", code, output)
 	}
-	if after := testWindowsDescriptor(t, root).String(); after != before {
+	if after := testWindowsDescriptor(t, root).String(); strings.Replace(after, "D:AI", "D:", 1) != strings.Replace(before, "D:AI", "D:", 1) {
 		t.Errorf("the list of the project is %s, want %s", after, before)
 	}
 	plan, err := BuildWindowsACLPlan(config)
@@ -255,7 +255,9 @@ func TestTheEntryOfAProtectedPathCounts(t *testing.T) {
 			refused(".git\\hooks\\new")
 			refused(".git\\config")
 			after := testWindowsDescriptor(t, hooks).String()
-			if test.keep && after != before {
+			// The one that takes the right to delete everything in the folder is new.
+			kept := strings.NewReplacer("D:PAI", "D:P", asWindowsPrints(t, "(D;CI;DT;;;"+testUserSID(t)+")"), "").Replace(after)
+			if test.keep && kept != before {
 				t.Errorf("the list changed from %s to %s", before, after)
 			}
 			makeFolder(t, hooks, "a/b")
