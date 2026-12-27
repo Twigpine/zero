@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -84,6 +85,12 @@ func makeLink(t *testing.T, link, target string) {
 	if output, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, output)
 	}
+	t.Cleanup(func() {
+		// What kept it in place for a command can still have it open for a moment.
+		for deadline := time.Now().Add(20 * time.Second); errors.Is(os.Remove(link), windows.ERROR_SHARING_VIOLATION) && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
 }
 
 // testGuard returns a guard that knows the workspaces of a sandbox home.
@@ -1289,6 +1296,11 @@ func TestTokenHasEveryoneOnlyWithTheSharedFolderIdentity(t *testing.T) {
 		}
 		got := restrictedSIDs(t, token)
 		_ = token.Close()
+		for _, sid := range got {
+			if parsed, err := windows.StringToSid(sid); err != nil || !windowsMayBeInCommandToken(parsed) {
+				t.Errorf("%s of the token is not known to windowsMayBeInCommandToken", sid)
+			}
+		}
 		// The fourth one is the logon session.
 		rest := slices.DeleteFunc(slices.Clone(got), func(sid string) bool { return strings.HasPrefix(sid, "S-1-5-5-") })
 		if want := []string{capability, guard.everyone.String(), guard.deny.String()}; len(got) != 4 || !slices.Equal(rest, want) {

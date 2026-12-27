@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,7 +117,7 @@ func TestHeldPathsStayUsable(t *testing.T) {
 	}
 	// Two commands at the same time hold the same paths.
 	for range 2 {
-		job, err := newWindowsCommandJob(plan)
+		job, err := newWindowsCommandJob(plan, func() error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -147,7 +148,7 @@ func TestAHeldFileCanBeChangedButNotReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := newWindowsCommandJob(plan)
+	job, err := newWindowsCommandJob(plan, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,6 +160,48 @@ func TestAHeldFileCanBeChangedButNotReplaced(t *testing.T) {
 	}
 	job.close()
 	waitFor(t, "replace the file after the command", func() bool { return os.Rename(saved, file) == nil })
+}
+
+// Another program can make a protected folder while the permissions are looked at. It has
+// to be in place before that, like one that was there.
+func TestAPathMadeDuringTheSetupIsHeldToo(t *testing.T) {
+	root := makeFolder(t, filepath.Dir(fullControlProject(t)), "empty")
+	plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setups := 0
+	job, err := newWindowsCommandJob(plan, func() error {
+		if setups++; setups == 1 {
+			writeFiles(t, root, ".git/config")
+		} else if mayMove(filepath.Join(root, ".git")) {
+			t.Error("the setup looks at a folder that is not in place")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer job.close()
+	if setups != 2 || job.holder == nil {
+		t.Errorf("%d setups, holder %v; want 2 and one that keeps the folder in place", setups, job.holder)
+	}
+}
+
+// If the permissions are not there, the command must not start.
+func TestAFailedSetupEndsTheJob(t *testing.T) {
+	root := fullControlProject(t)
+	plan, err := BuildWindowsACLPlan(projectCommand(root, t.TempDir(), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("no permission")
+	if _, err := newWindowsCommandJob(plan, func() error { return want }); !errors.Is(err, want) {
+		t.Errorf("error = %v, want %v", err, want)
+	}
+	if !mayMove(filepath.Join(root, ".git")) {
+		t.Error("the folder is still held")
+	}
 }
 
 // startRunner starts the runner in a process of its own.
@@ -241,7 +284,7 @@ func TestCommandEndsWithTheHolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := newWindowsCommandJob(plan)
+	job, err := newWindowsCommandJob(plan, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}

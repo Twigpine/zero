@@ -43,16 +43,20 @@ const (
 // windowsCommandJob holds the programs of a command and the protected paths that have to
 // stay in place while one of them runs.
 type windowsCommandJob struct {
-	job    windows.Handle
-	held   []windows.Handle
-	holder *exec.Cmd
+	job       windows.Handle
+	held      []windows.Handle
+	heldPaths map[string]bool
+	holder    *exec.Cmd
 	// ended tells the holder that the command has ended. If it closes without that, the
 	// runner was killed, and the holder ends what is left of the command.
 	ended *os.File
 }
 
-func newWindowsCommandJob(plan WindowsACLPlan) (_ *windowsCommandJob, err error) {
-	job := &windowsCommandJob{}
+// newWindowsCommandJob keeps the protected paths of plan in place and then runs setup,
+// which looks at their permissions. In this order the permissions are those of what stays
+// in place. If another process makes one of the paths meanwhile, both are done again.
+func newWindowsCommandJob(plan WindowsACLPlan, setup func() error) (_ *windowsCommandJob, err error) {
+	job := &windowsCommandJob{heldPaths: map[string]bool{}}
 	if job.job, err = windows.CreateJobObject(nil, nil); err != nil {
 		return nil, fmt.Errorf("create the job of the command: %w", err)
 	}
@@ -61,8 +65,17 @@ func newWindowsCommandJob(plan WindowsACLPlan) (_ *windowsCommandJob, err error)
 			job.close()
 		}
 	}()
-	if err := job.hold(plan); err != nil {
-		return nil, err
+	for ready := false; ; ready = true {
+		before := len(job.held)
+		if err := job.hold(plan); err != nil {
+			return nil, err
+		}
+		if ready && len(job.held) == before {
+			break
+		}
+		if err := setup(); err != nil {
+			return nil, err
+		}
 	}
 	if len(job.held) > 0 {
 		if err := job.startHolder(); err != nil {
@@ -95,22 +108,22 @@ func (job *windowsCommandJob) close() {
 	}
 }
 
+// hold opens the protected paths that are there and not open yet.
 func (job *windowsCommandJob) hold(plan WindowsACLPlan) error {
-	seen := map[string]bool{}
 	for _, entry := range plan.Entries {
 		if entry.Action != WindowsACLDenyWrite {
 			continue
 		}
 		path := windowsPathToHold(entry.Path)
-		if key := windowsCapabilityPathKey(path); seen[key] {
+		key := windowsCapabilityPathKey(path)
+		if job.heldPaths[key] {
 			continue
-		} else {
-			seen[key] = true
 		}
 		handle, err := holdWindowsPath(path)
 		switch {
 		case err == nil:
 			job.held = append(job.held, handle)
+			job.heldPaths[key] = true
 		case errors.Is(err, os.ErrNotExist):
 		case entry.Anchor == "" && errors.Is(err, windows.ERROR_ACCESS_DENIED):
 			// Named by the user, anywhere on the computer.

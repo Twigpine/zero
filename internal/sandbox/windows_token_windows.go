@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -115,7 +117,8 @@ func createWindowsRestrictedTokenFromBase(base windows.Token, capabilitySIDs []w
 	// pipes and events it creates for itself.
 	//
 	// Anything added here needs the same scrutiny. Authenticated Users, Users,
-	// INTERACTIVE and BATCH would open far more folders than Everyone does.
+	// INTERACTIVE and BATCH would open far more folders than Everyone does. It also
+	// has to be known to windowsMayBeInCommandToken.
 	worldSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
 	if err != nil {
 		return 0, fmt.Errorf("create world SID: %w", err)
@@ -179,6 +182,27 @@ func createWindowsRestrictedTokenFromBase(base windows.Token, capabilitySIDs []w
 	}
 	runtime.KeepAlive(logonSID)
 	return restricted, nil
+}
+
+var windowsUnknownAccounts sync.Map
+
+// windowsMayBeInCommandToken reports whether sid can be one of the identities above. Only
+// what they are allowed lets a command write: Windows checks every write a second time with
+// this list alone, and there the user and the groups of the user do not count.
+func windowsMayBeInCommandToken(sid *windows.SID) bool {
+	text := sid.String()
+	if strings.HasPrefix(text, "S-1-5-21-") {
+		// Those that Zero makes look like accounts, but Windows knows no account for them.
+		// In a domain it can take long to find that out.
+		unknown, looked := windowsUnknownAccounts.Load(text)
+		if !looked {
+			_, _, _, err := sid.LookupAccount("")
+			unknown = err != nil
+			windowsUnknownAccounts.Store(text, unknown)
+		}
+		return unknown.(bool)
+	}
+	return text == "S-1-1-0" || strings.HasPrefix(text, "S-1-5-5-")
 }
 
 // broadenWindowsRestrictedTokenDefaultDacl adds the token's own logon SID to
