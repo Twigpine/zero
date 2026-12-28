@@ -38,6 +38,8 @@ import (
 const (
 	suspendedHelperModeEnv    = "ZERO_TEST_SUSPENDED_CHILD_MODE"
 	suspendedHelperPIDFileEnv = "ZERO_TEST_SUSPENDED_CHILD_PIDFILE"
+	// The folder that suspendedHelperModeRunner uses as its workspace.
+	suspendedHelperWorkspaceEnv = "ZERO_TEST_SUSPENDED_CHILD_WORKSPACE"
 
 	// suspendedHelperModeJob is the production shape: own the children before
 	// creating any. suspendedHelperModeNoJob is the same helper WITHOUT that
@@ -82,10 +84,21 @@ func TestWindowsSuspendedChildHelperProcess(t *testing.T) {
 		}
 	}
 	if mode == suspendedHelperModeRunner {
-		// The production entry point, refused at its own earliest return so the
-		// exit code below is the one runWindowsSandboxCommand chose and nothing
-		// else has run. An unsupported level is the cheapest such refusal.
-		os.Exit(runWindowsSandboxCommand(WindowsSandboxCommandConfig{SandboxLevel: "not-a-level"}, os.Stderr))
+		// The production entry point, refused before it starts a command, so the
+		// exit code below is the one runWindowsSandboxCommand chose. TestMain
+		// turns the join off, and here it is what the test is about.
+		windowsJoinChildKillJob = joinWindowsChildKillJob
+		workspace := os.Getenv(suspendedHelperWorkspaceEnv)
+		os.Exit(runWindowsSandboxCommand(WindowsSandboxCommandConfig{
+			SandboxHome:    filepath.Join(workspace, "home"),
+			CommandCWD:     workspace,
+			WorkspaceRoots: []string{workspace},
+			SandboxLevel:   "not-a-level",
+			PermissionProfile: PermissionProfile{FileSystem: FileSystemPolicy{
+				Kind:       FileSystemRestricted,
+				WriteRoots: []WritableRoot{{Root: workspace}},
+			}},
+		}, os.Stderr))
 	}
 	child := exec.Command(comspec(), "/c", "ver")
 	child.Stdout = os.Stdout
@@ -417,7 +430,7 @@ func windowsProcessAlive(pid uint32) (bool, error) {
 // coming back rather than a command that happened to succeed.
 func TestOwningTheChildrenKeepsTheCommandRunnersExitCode(t *testing.T) {
 	command := exec.Command(os.Args[0], "-test.run=TestWindowsSuspendedChildHelperProcess")
-	command.Env = append(os.Environ(), suspendedHelperModeEnv+"="+suspendedHelperModeRunner)
+	command.Env = append(os.Environ(), suspendedHelperModeEnv+"="+suspendedHelperModeRunner, suspendedHelperWorkspaceEnv+"="+t.TempDir())
 	output, err := command.CombinedOutput()
 
 	code := 0

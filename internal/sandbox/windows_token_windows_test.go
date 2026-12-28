@@ -61,37 +61,38 @@ func containsSID(values []string, want string) bool {
 	return false
 }
 
-// THE REGRESSION GUARD FOR #865. The World SID (Everyone) must not be a
-// restricting SID on the WRITE_RESTRICTED token.
+// Everyone is a restricting SID on purpose: without it git, Python and PowerShell do
+// not start (#1305). It lets the token write to any folder that every account may write
+// to, so the SID that guardWindowsSharedFolders denies there has to come with it. A token
+// with only one of the two is either open or broken.
 //
-// Every principal carries Everyone, so if it is on this list the second check
-// passes for free on any path whose DACL grants Everyone write, and confinement
-// silently falls back to the user's own permissions. No privilege, no symlink and
-// no race is needed; an Everyone-writable directory is enough.
-//
-// This is a unit test on purpose. The existing coverage
-// (TestWindowsRestrictedTokenDeniesWritesToEveryoneWritablePaths) sits behind
-// ZERO_SANDBOX_REAL_SMOKE=1, which no workflow sets, so until now a refactor that
-// restored the unconditional World SID went green in CI. CreateRestrictedToken
-// works unelevated against the caller's own token, so there is no reason this
-// invariant cannot be checked on every run.
-func TestWriteRestrictedTokenExcludesTheWorldSID(t *testing.T) {
-	values := restrictedSIDStrings(t, restrictedTokenForTest(t, true))
-	if len(values) == 0 {
-		t.Fatal("write-restricted token has no restricting SIDs at all, so there is no write jail to speak of")
+// This is a unit test because the check of the real writes,
+// TestWindowsRestrictedTokenDeniesWritesToEveryoneWritablePaths, only runs with
+// ZERO_SANDBOX_REAL_SMOKE=1, and CI does not set it.
+func TestRestrictedTokenCarriesEveryoneTogetherWithItsGuard(t *testing.T) {
+	user, err := windows.StringToSid(currentUserSIDForTest(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if containsSID(values, "S-1-1-0") {
-		t.Fatalf("the World SID is a restricting SID on the write-restricted token, which collapses the write jail: %v", values)
+	guard, err := windowsSharedFolderSID(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, writeRestricted := range []bool{true, false} {
+		values := restrictedSIDStrings(t, restrictedTokenForTest(t, writeRestricted))
+		if !containsSID(values, "S-1-1-0") || !containsSID(values, guard.String()) {
+			t.Errorf("writeRestricted=%v: restricting SIDs = %v, want both Everyone (S-1-1-0) and its guard %s", writeRestricted, values, guard)
+		}
 	}
 }
 
-// No universal group belongs on this list, for the same reason Everyone does not.
+// No other universal group belongs on this list.
 // #869 calls these out by name as the ones that would reopen the gap, and the
 // runner's own comment already states the rule, so this pins it rather than
 // trusting the next reader to remember.
 //
-// Checked on BOTH token shapes: the non-WRITE_RESTRICTED one still must not gain
-// any of these beyond the World SID it is documented to carry.
+// Checked on BOTH token shapes: neither may gain any of these beyond Everyone,
+// which the test above covers.
 func TestRestrictedSIDListNeverCarriesABroadGroup(t *testing.T) {
 	forbidden := map[string]string{
 		"S-1-5-32-545": `BUILTIN\Users`,
