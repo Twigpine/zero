@@ -70,3 +70,18 @@ func joinWindowsChildKillJob() (windows.Handle, error) {
 	}
 	return job, nil
 }
+
+// releaseWindowsChildKillJob lets the members of the job outlive this process. If it
+// fails they end with it, as they do when this process is killed.
+func releaseWindowsChildKillJob(job windows.Handle) {
+	if job == 0 {
+		return
+	}
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	_, _ = windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)),
+		uint32(unsafe.Sizeof(limits)),
+	)
+}

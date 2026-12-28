@@ -21,9 +21,13 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 	// the last handle terminates it where it stands. A deferred close therefore
 	// killed this helper during its own return, before the exit code below could
 	// be handed back, and every sandboxed command reported 0 however it really
-	// ended. Process exit releases the handle, which is exactly the event the
-	// guarantee is built on.
-	_, _ = windowsJoinChildKillJob()
+	// ended.
+	//
+	// An ordinary return takes the kill off the job instead. The holder of the
+	// protected paths and the programs that a command leaves running are in the
+	// job too, and they have to outlive this process.
+	childJob, _ := windowsJoinChildKillJob()
+	defer releaseWindowsChildKillJob(childJob)
 	// Fully restricted DenyRead tokens cannot load ordinary Users-granted
 	// system binaries without SID broadening; broadening is permanently off
 	// because it admits write grants outside WriteRoots. Reject on both the
