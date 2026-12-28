@@ -431,6 +431,13 @@ func IsResumableKind(kind SessionKind) bool {
 	}
 }
 
+// IsResumableByID reports whether a user can continue a session by naming its id.
+// That also covers the implementation of an approved spec: `zero spec approve`
+// tells the user to resume it. It stays out of the picker and of "latest".
+func IsResumableByID(kind SessionKind) bool {
+	return IsResumableKind(kind) || kind == SessionKindSpecImpl
+}
+
 // ListResumable returns only the sessions a user can resume as standalone
 // conversations (see IsResumableKind), newest-first like List.
 func (store *Store) ListResumable() ([]Metadata, error) {
