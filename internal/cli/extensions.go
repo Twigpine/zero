@@ -235,7 +235,7 @@ func runHooks(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) i
 		case err != nil:
 			output += "\nHook policy is incomplete: " + redaction.ErrorMessage(err, redaction.Options{})
 		case incomplete:
-			output += "\nHook policy is incomplete, but hooks are turned off, so no tool is blocked."
+			output += "\nHook policy is incomplete."
 		}
 		if _, err := fmt.Fprintln(stdout, output); err != nil {
 			return exitCrash

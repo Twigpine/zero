@@ -59,7 +59,7 @@ func TestBrokenHookIsReportedWhileHooksAreOff(t *testing.T) {
 	if code := runHooks([]string{"list"}, &stdout, &stderr, deps); code != exitSuccess {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
-	for _, want := range []string{"Zero Hooks: disabled", "hooks.0.command: Expected a non-empty string.", "Hook policy is incomplete"} {
+	for _, want := range []string{"Zero Hooks: disabled", user + ": hooks.0.command: Expected a non-empty string.", "Hook policy is incomplete."} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Errorf("hooks list lacks %q:\n%s", want, stdout.String())
 		}

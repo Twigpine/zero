@@ -633,7 +633,11 @@ func FormatList(config Config, diagnostics []Diagnostic) string {
 	if len(diagnostics) > 0 {
 		lines = append(lines, "Hook diagnostics:")
 		for _, diagnostic := range diagnostics {
-			lines = append(lines, fmt.Sprintf("  [%s] %s", diagnostic.Kind, diagnostic.text()))
+			text := diagnostic.text()
+			if diagnostic.Path != "" {
+				text = diagnostic.Path + ": " + text
+			}
+			lines = append(lines, fmt.Sprintf("  [%s] %s", diagnostic.Kind, text))
 		}
 	}
 	return strings.Join(lines, "\n")
