@@ -54,6 +54,9 @@ type ProcessStart struct {
 	RelativeCwd string
 	TTY         bool
 	Metadata    map[string]string
+	// OnlyReads says that the command is certain to change no file, so the
+	// workspace is not compared before and after it.
+	OnlyReads bool
 	// AfterWait may append adapter diagnostics collected by a platform monitor.
 	AfterWait func() []byte
 }
@@ -138,8 +141,12 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 	command := input.Prepared.Command
 	buffer := newProcessOutputBuffer()
 	request := input.Request
-	observer := NewChangeObserver(request.WorkspaceRoots[0])
-	stdin, tty, transportCleanup, err := manager.startTransport(command, buffer, input.TTY)
+	// A nil observer reports no changes.
+	var observer *ChangeObserver
+	if !input.OnlyReads {
+		observer = NewChangeObserver(request.WorkspaceRoots[0])
+	}
+	transport, err := manager.startTransport(command, buffer, input.TTY)
 	if err != nil {
 		manager.mu.Lock()
 		manager.starting--
@@ -149,7 +156,7 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		}
 		return ProcessResult{}, err
 	}
-	if tty {
+	if transport.tty {
 		request.Mode = ModeInteractive
 	} else {
 		request.Mode = ModeCaptured
@@ -162,18 +169,18 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 		relativeCwd: input.RelativeCwd,
 		startedAt:   now,
 		lastUsedAt:  now,
-		tty:         tty,
+		tty:         transport.tty,
 		command:     command,
 		request:     request,
 		enforcement: input.Prepared.Enforcement,
 		ownedLaunch: input.Prepared.ChildLaunchOwnedByAdapter,
 		report:      input.Prepared.Report,
 		cleanup:     input.Prepared.Cleanup,
-		stdin:       stdin,
+		stdin:       transport.stdin,
 		output:      buffer,
 		reaped:      make(chan struct{}),
 		done:        make(chan struct{}),
-		kill:        KillProcessTree,
+		kill:        transport.kill,
 		metadata:    cloneStringMap(input.Metadata),
 	}
 	manager.store(process)
@@ -186,8 +193,8 @@ func (manager *ProcessManager) Start(ctx context.Context, input ProcessStart, wa
 				_, _ = buffer.Write(diagnostic)
 			}
 		}
-		if transportCleanup != nil {
-			transportCleanup()
+		if transport.cleanup != nil {
+			transport.cleanup()
 		}
 		// Before the cleanup, which removes the report file.
 		adapterReport, reportErr := process.finalReport()

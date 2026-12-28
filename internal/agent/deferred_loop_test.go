@@ -486,7 +486,7 @@ func TestRunReactiveRetryKeepsLoadedDeferredToolAndDiscovery(t *testing.T) {
 	// A large user prompt so the elided middle is big enough that reactive
 	// compaction actually shrinks the history (recover only retries when it can
 	// shrink). ContextWindow is set high enough that PROACTIVE compaction (which
-	// fires at 0.8 * window at the top of a turn) does NOT trigger first — so the
+	// fires at 0.7 * window at the top of a turn) does NOT trigger first — so the
 	// only summarize call is the reactive one, keeping the request sequence
 	// predictable: turn1, errored turn2, summarize, retry.
 	bigPrompt := strings.Repeat("work on this task. ", 2000)

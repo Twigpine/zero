@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/providers/providerio"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -171,7 +172,9 @@ func (p *CodexProvider) StreamCompletion(ctx context.Context, request zeroruntim
 	events := make(chan zeroruntime.StreamEvent, 16)
 	go func() {
 		defer close(events)
-		p.streamResponses(ctx, body, events)
+		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
+			return p.streamResponses(ctx, body, events)
+		})
 	}()
 	return events, nil
 }

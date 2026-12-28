@@ -199,3 +199,19 @@ func TestStreamCompletionDoesNotDropValidFunctionCall(t *testing.T) {
 		t.Fatalf("valid functionCall did not start a read_file tool call; events: %+v", events)
 	}
 }
+
+// The API leaves out a call that it could not use, so the reason has to count as a
+// dropped call. The reason itself still reaches the run.
+func TestStreamCompletionReportsAnUnusableCallAsDropped(t *testing.T) {
+	t.Parallel()
+	for reason, want := range map[string]int{
+		"MALFORMED_FUNCTION_CALL": 1,
+		"UNEXPECTED_TOOL_CALL":    1,
+		"OTHER":                   0,
+	} {
+		collected, _ := streamTurns(t, []string{textPart, `{"candidates":[{"finishReason":"` + reason + `"}]}`})
+		if collected.DroppedToolCalls != want || collected.FinishReason != reason || collected.Text != "answer" {
+			t.Errorf("%s: dropped calls = %d, want %d; reason %q, text %q", reason, collected.DroppedToolCalls, want, collected.FinishReason, collected.Text)
+		}
+	}
+}

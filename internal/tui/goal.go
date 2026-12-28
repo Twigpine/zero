@@ -351,7 +351,7 @@ func (m model) reconcileGoalAfterRun(usageEvents []zeroruntime.Usage, runErr err
 		m.transcript = appendTranscriptRow(m.transcript, transcriptRow{kind: rowSystem, text: message})
 	}
 	m.activeSession = *loaded
-	if events, readErr := m.sessionStore.ReadEvents(loaded.SessionID); readErr == nil {
+	if events, readErr := m.resumeEvents(loaded.SessionID); readErr == nil {
 		m.sessionEvents = events
 	}
 	return m

@@ -4,9 +4,13 @@ package sandbox
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"unsafe"
@@ -36,9 +40,13 @@ type windowsACLPathGroup struct {
 }
 
 type windowsACLSnapshot struct {
-	Path         string
+	Path string
+	// Anchor is the one of the group, because the path is opened again to take it back.
+	Anchor       string
 	Descriptor   *windows.SECURITY_DESCRIPTOR
 	Materialized bool
+	// MayBeLink is set for a target that is only kept in place.
+	MayBeLink bool
 }
 
 func applyWindowsACLPlan(plan WindowsACLPlan) (func() error, error) {
@@ -53,8 +61,9 @@ func applyWindowsACLPlan(plan WindowsACLPlan) (func() error, error) {
 // for a rewrite that changed nothing.
 //
 // A target whose own DACL is right needs no write, because Windows updates the
-// files below first and the target itself last. An apply that was killed part
-// way leaves the target without its entry, so the next one starts over.
+// files below first and the target itself last, and applyWindowsACLPathGroups does
+// the same with what Windows leaves out. An apply that was killed part way leaves
+// the target without its entry, so the next one starts over.
 func applyMissingWindowsACLs(plan WindowsACLPlan) error {
 	groups := groupWindowsACLPlanByPath(plan)
 	for i := range groups {
@@ -64,19 +73,339 @@ func applyMissingWindowsACLs(plan WindowsACLPlan) error {
 	return err
 }
 
+// windowsACLsApplied reports whether applyMissingWindowsACLs has nothing to write.
+func windowsACLsApplied(plan WindowsACLPlan) bool {
+	for _, group := range groupWindowsACLPlanByPath(plan) {
+		if !windowsACLGroupSettled(group) {
+			return false
+		}
+	}
+	return true
+}
+
+// windowsACLGroupSettled reports whether there is nothing to write for the group. The
+// entries that only keep a folder in place may be missing where the user cannot add them:
+// an earlier version left them out when the account that did the setup deletes through the
+// folder above. While a command runs the holder keeps these folders in place too.
+func windowsACLGroupSettled(group windowsACLPathGroup) bool {
+	if windowsACLGroupApplied(group) {
+		return true
+	}
+	all := len(group.Entries)
+	group.Entries = windowsACLEntriesWithoutDelete(group.Entries)
+	if len(group.Entries) == all || len(group.Entries) > 0 && !windowsACLGroupApplied(group) {
+		return false
+	}
+	handle, _, err := openWindowsACLObject(group.Path, windows.READ_CONTROL|windows.WRITE_DAC, len(group.Entries) == 0)
+	if err == nil {
+		windows.CloseHandle(handle)
+	}
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+// windowsACLGroupApplied reports whether the target holds every entry of the group. It
+// asks only for the right to read the list: after a setup made as administrator the
+// folder can belong to somebody else, and then the user may not change it.
+func windowsACLGroupApplied(group windowsACLPathGroup) bool {
+	mayBeLink := len(windowsACLEntriesWithoutDelete(group.Entries)) == 0
+	handle, isDir, err := openWindowsACLObject(group.Path, windows.READ_CONTROL, mayBeLink)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) && !group.Materialize && !windowsACLGroupRequiresExistingTarget(group)
+	}
+	defer windows.CloseHandle(handle)
+	if err := verifyWindowsACLHandleUnderAnchor(handle, group.Anchor, group.Path); err != nil {
+		return mayBeLink && errors.As(err, &windowsACLContainmentError{})
+	}
+	_, oldDACL, nextDACL, err := nextWindowsDACL(handle, isDir, group)
+	return err == nil && sameWindowsDACL(oldDACL, nextDACL)
+}
+
+// windowsProtectedPathEntries returns the entries of a plan that refuse something. An
+// entry is only applied to a path that is there. A folder like .zero or .git/hooks can
+// be made after the setup, and git replaces .git/config with a new file each time it
+// changes it, so these are looked at before every command.
+func windowsProtectedPathEntries(plan WindowsACLPlan) WindowsACLPlan {
+	var out WindowsACLPlan
+	for _, entry := range plan.Entries {
+		if entry.Action == WindowsACLDenyWrite || entry.Action == WindowsACLDenyDelete {
+			out.Entries = append(out.Entries, entry)
+		}
+	}
+	return out
+}
+
+// windowsDeleteInsideEntries returns the entries that make those of the protected files
+// count where the user has full control. There the user may delete everything in a folder
+// through the folder (FILE_DELETE_CHILD), and Windows does not ask the restricting
+// identities of the token about that right. Without it Windows asks for the right to
+// delete the file itself. The user has that too, or gets it here. A command does not have
+// it for a protected file.
+//
+// They depend on what is there and on who asks, so they are not part of the plan that is
+// recorded as done.
+func windowsDeleteInsideEntries(plan WindowsACLPlan) ([]WindowsACLEntry, error) {
+	var out []WindowsACLEntry
+	seen := map[string]bool{}
+	for _, entry := range plan.Entries {
+		if entry.Action != WindowsACLDenyWrite {
+			continue
+		}
+		folder := windowsPathToHold(entry.Path)
+		if key := windowsCapabilityPathKey(folder); seen[key] {
+			continue
+		} else {
+			seen[key] = true
+		}
+		handle, isDir, err := openWindowsACLObject(folder, uint32(windows.READ_CONTROL|windowsFileDeleteChild), false)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.As(err, &windowsACLLinkError{}) {
+			// There is no such folder, or the user does not have the right in it. A link is
+			// refused where its own entry is applied.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		dacl, err := windowsHandleDACL(handle)
+		_ = windows.CloseHandle(handle)
+		if err != nil {
+			return nil, fmt.Errorf("read windows ACL for %s: %w", folder, err)
+		}
+		if !isDir {
+			continue
+		}
+		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			return nil, err
+		}
+		// In .git only the files directly in it need this, and it can hold very many.
+		onlyHere := folder != entry.Path
+		out = append(out, WindowsACLEntry{
+			Action: WindowsACLDenyDeleteInside, Path: folder, Capability: user.User.Sid.String(), NoInherit: onlyHere, Anchor: entry.Anchor,
+		})
+		allow := WindowsACLEntry{Action: WindowsACLAllowDelete, Path: folder, Capability: user.User.Sid.String(), Anchor: entry.Anchor}
+		if !windowsPassesOnDeleteToUser(dacl, user.User.Sid) {
+			out = append(out, allow)
+		}
+		// Set up by a version that relied on the user's right. The project can be in the
+		// workspace of other commands as well, and those lose it too.
+		for _, writer := range windowsWriters(dacl) {
+			if !windowsPassesOnDelete(dacl, writer) && !windowsRefusesWrites(dacl, writer) {
+				out = append(out, WindowsACLEntry{Action: WindowsACLAllowWrite, Path: folder, Capability: writer, Anchor: entry.Anchor})
+			}
+		}
+	}
+	return out, nil
+}
+
+// protectWindowsPaths applies what is missing of plan, and then the entries that make
+// those of the protected files count.
+func protectWindowsPaths(plan WindowsACLPlan) error {
+	if err := applyMissingWindowsACLs(plan); err != nil {
+		return err
+	}
+	inside, err := windowsDeleteInsideEntries(plan)
+	if err != nil {
+		return err
+	}
+	return applyMissingWindowsACLs(WindowsACLPlan{Entries: inside})
+}
+
+// applyWindowsSetupPlan does the same for a setup, which writes every entry of plan and
+// takes all of it back if something fails.
+func applyWindowsSetupPlan(plan WindowsACLPlan) (func() error, error) {
+	undoPlan, err := applyWindowsACLPlan(plan)
+	if err != nil {
+		return nil, err
+	}
+	inside, err := windowsDeleteInsideEntries(plan)
+	if err == nil {
+		var undoInside func() error
+		if undoInside, err = applyWindowsACLPlan(WindowsACLPlan{Entries: inside}); err == nil {
+			return func() error { return errors.Join(undoInside(), undoPlan()) }, nil
+		}
+	}
+	if undoErr := undoPlan(); undoErr != nil {
+		return nil, fmt.Errorf("%w; rollback failed: %v", err, undoErr)
+	}
+	return nil, err
+}
+
+// windowsPathsProtected reports whether protectWindowsPaths has nothing to do.
+func windowsPathsProtected(plan WindowsACLPlan) (bool, error) {
+	inside, err := windowsDeleteInsideEntries(plan)
+	return err == nil && len(inside) == 0 && windowsACLsApplied(plan), err
+}
+
+func windowsHandleDACL(handle windows.Handle) (*windows.ACL, error) {
+	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, err
+	}
+	dacl, _, err := descriptor.DACL()
+	return dacl, err
+}
+
+// windowsPassesOnDelete reports whether everything new in a folder with this list may be
+// deleted by capability.
+func windowsPassesOnDelete(dacl *windows.ACL, capability string) bool {
+	return slices.ContainsFunc(windowsACEs(dacl), func(ace *windows.ACCESS_ALLOWED_ACE) bool {
+		const everything = windows.CONTAINER_INHERIT_ACE | windows.OBJECT_INHERIT_ACE
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask&windows.DELETE == 0 ||
+			ace.Header.AceFlags&(everything|windows.NO_PROPAGATE_INHERIT_ACE) != everything {
+			return false
+		}
+		sid, ok := windowsAceSID(ace)
+		return ok && sid.String() == capability
+	})
+}
+
+// windowsPassesOnDeleteToUser reports whether the user may delete what is made in a folder
+// with this list by the right to that file or folder itself.
+func windowsPassesOnDeleteToUser(dacl *windows.ACL, user *windows.SID) bool {
+	const everything = windows.CONTAINER_INHERIT_ACE | windows.OBJECT_INHERIT_ACE
+	return windowsAllowsUser(dacl, user, windows.DELETE, func(flags uint8) bool {
+		return flags&(everything|windows.NO_PROPAGATE_INHERIT_ACE) == everything
+	})
+}
+
+// windowsUserMayDelete reports whether the user may delete a file or folder with this list
+// by the right to it, and not only through the folder above.
+func windowsUserMayDelete(dacl *windows.ACL, user *windows.SID) bool {
+	return windowsAllowsUser(dacl, user, windows.DELETE, func(flags uint8) bool { return flags&windows.INHERIT_ONLY_ACE == 0 })
+}
+
+// windowsAllowsUser reports whether an entry of dacl allows right to the user, and none
+// that Windows reads before refuses it to them.
+func windowsAllowsUser(dacl *windows.ACL, user *windows.SID, right windows.ACCESS_MASK, counts func(flags uint8) bool) bool {
+	for _, ace := range windowsACEs(dacl) {
+		sid, ok := windowsAceSID(ace)
+		if !ok || !counts(ace.Header.AceFlags) {
+			continue
+		}
+		switch ace.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE:
+			if ace.Mask&right == right && ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 && windowsRefusalCounts(sid) {
+				return false
+			}
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+			// Administrators count only in a setup that was started as administrator. The
+			// programs of the user do not have what this group is allowed.
+			if ace.Mask&(right|windows.GENERIC_ALL) != 0 && !sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) && windowsUserIsIn(sid) {
+				return true
+			}
+		}
+	}
+	return dacl == nil
+}
+
+// windowsUserIsIn reports whether sid is the user or a group of the user that is active in
+// this process. It is replaced in a test.
+var windowsUserIsIn = func(sid *windows.SID) bool {
+	member, err := windows.Token(0).IsMember(sid)
+	return err == nil && member
+}
+
+// windowsRefusalCounts reports whether an entry that refuses something to sid also refuses
+// it to the user. A program that does not run as administrator has that group only for this.
+func windowsRefusalCounts(sid *windows.SID) bool {
+	if windowsUserIsIn(sid) {
+		return true
+	}
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
+		return false
+	}
+	defer runtime.KeepAlive(groups)
+	return slices.ContainsFunc(groups.AllGroups(), func(group windows.SIDAndAttributes) bool {
+		return group.Attributes&windows.SE_GROUP_USE_FOR_DENY_ONLY != 0 && group.Sid.Equals(sid)
+	})
+}
+
+// windowsWriters returns the identities made by Zero that an entry of dacl lets write but
+// not delete. Such an identity looks like an account that Windows cannot find now, so only
+// the rights that Zero gave until 0.15.1 count.
+func windowsWriters(dacl *windows.ACL) []string {
+	const rights, inheritance = windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE, windows.CONTAINER_INHERIT_ACE | windows.OBJECT_INHERIT_ACE
+	var out []string
+	for _, ace := range windowsACEs(dacl) {
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask != rights || ace.Header.AceFlags&^windows.INHERITED_ACE != inheritance {
+			continue
+		}
+		if sid, ok := windowsAceSID(ace); ok && !slices.Contains(out, sid.String()) &&
+			strings.HasPrefix(sid.String(), "S-1-5-21-") && windowsMayBeInCommandToken(sid) {
+			out = append(out, sid.String())
+		}
+	}
+	return out
+}
+
+// windowsRefusesWrites reports whether an entry of dacl refuses writes to capability. One
+// more that allows them could come before it.
+func windowsRefusesWrites(dacl *windows.ACL, capability string) bool {
+	return slices.ContainsFunc(windowsACEs(dacl), func(ace *windows.ACCESS_ALLOWED_ACE) bool {
+		sid, ok := windowsAceSID(ace)
+		return ok && ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE && ace.Mask&windows.FILE_WRITE_DATA != 0 && sid.String() == capability
+	})
+}
+
+func windowsACEs(dacl *windows.ACL) []*windows.ACCESS_ALLOWED_ACE {
+	if dacl == nil {
+		return nil
+	}
+	aces := make([]*windows.ACCESS_ALLOWED_ACE, 0, dacl.AceCount)
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if windows.GetAce(dacl, i, &ace) == nil {
+			aces = append(aces, ace)
+		}
+	}
+	return aces
+}
+
+// writeWindowsACLGroup is replaced in a test that stops a setup part way.
+var writeWindowsACLGroup = applyWindowsACLPathGroup
+
+// applyWindowsACLPathGroups writes what is below a folder before the folder itself, so
+// that the entries of a folder say that everything below it is done. Until they are there
+// a command can add more, so it looks once more afterwards.
 func applyWindowsACLPathGroups(groups []windowsACLPathGroup) (func() error, error) {
 	snapshots := make([]windowsACLSnapshot, 0, len(groups))
+	write := func(group windowsACLPathGroup) (bool, error) {
+		snapshot, applied, err := writeWindowsACLGroup(group)
+		if applied {
+			snapshots = append(snapshots, snapshot)
+		}
+		return applied, err
+	}
+	writeBelow := func(group windowsACLPathGroup, before bool) error {
+		below, err := windowsGroupsBelow(group, before)
+		for i := 0; i < len(below) && err == nil; i++ {
+			_, err = write(below[i])
+			onlyForUser := !slices.ContainsFunc(below[i].Entries, func(entry WindowsACLEntry) bool { return entry.Action != WindowsACLAllowDelete })
+			if onlyForUser && errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				// The user may not change this file, and no command gets a right to it.
+				err = nil
+			}
+		}
+		return err
+	}
 	for _, group := range groups {
-		snapshot, applied, err := applyWindowsACLPathGroup(group)
+		if group.SkipUnchanged && windowsACLGroupSettled(group) {
+			continue
+		}
+		applied, err := false, writeBelow(group, true)
+		if err == nil {
+			applied, err = write(group)
+		}
+		if err == nil && applied {
+			err = writeBelow(group, false)
+		}
 		if err != nil {
 			rollbackErr := rollbackWindowsACLSnapshots(snapshots)
 			if rollbackErr != nil {
 				return nil, fmt.Errorf("%w; rollback failed: %v", err, rollbackErr)
 			}
 			return nil, err
-		}
-		if applied {
-			snapshots = append(snapshots, snapshot)
 		}
 	}
 	return func() error {
@@ -93,7 +422,7 @@ func groupWindowsACLPlanByPath(plan WindowsACLPlan) []windowsACLPathGroup {
 		}
 		group := byPath[key]
 		if group == nil {
-			group = &windowsACLPathGroup{Path: entry.Path}
+			group = &windowsACLPathGroup{Path: strings.TrimSpace(entry.Path)}
 			byPath[key] = group
 		}
 		group.Entries = append(group.Entries, entry)
@@ -115,6 +444,201 @@ func groupWindowsACLPlanByPath(plan WindowsACLPlan) []windowsACLPathGroup {
 	return out
 }
 
+// windowsGroupsBelow returns what else has to be written so that the entries of group hold
+// for everything in its folder. Files and folders there take them over, but Windows reads
+// their own entries first. A command can make a hook with such a list before the hooks are
+// protected, and copying permissions leaves entries of the user on every folder.
+//
+// With before set the group is not written yet. Then what a file or folder takes over from
+// the folder above does not count, because the group changes that.
+func windowsGroupsBelow(group windowsACLPathGroup, before bool) ([]windowsACLPathGroup, error) {
+	passedOn := slices.DeleteFunc(slices.Clone(group.Entries), func(entry WindowsACLEntry) bool {
+		return entry.NoInherit || entry.Action != WindowsACLDenyWrite && entry.Action != WindowsACLDenyDeleteInside
+	})
+	takes := func(entries []WindowsACLEntry) bool {
+		return slices.ContainsFunc(entries, func(entry WindowsACLEntry) bool { return entry.Action == WindowsACLDenyDeleteInside })
+	}
+	takenAbove := takes(group.Entries)
+	// In .git the user loses the right only in the folder itself.
+	onlyHere := takenAbove && !takes(passedOn)
+	if len(passedOn) == 0 && !onlyHere {
+		return nil, nil
+	}
+	deletes, err := windowsUserDeletesInside(group.Path)
+	if errors.Is(err, os.ErrNotExist) || errors.As(err, &windowsACLLinkError{}) {
+		// Nothing is below, or it is refused when the group is written.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	deletes = deletes && !takenAbove
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	// Otherwise only the list of the folder itself is written.
+	passesOn := slices.ContainsFunc(group.Entries, func(entry WindowsACLEntry) bool { return !entry.NoInherit })
+	// A command can put a link in place of something below, also where the group itself has
+	// no anchor because the user named the folder.
+	anchor := cmp.Or(group.Anchor, group.Path)
+	var out []windowsACLPathGroup
+	// The last folder in which the user loses the right by an entry of its own.
+	closed := ""
+	look := func(path string) error {
+		handle, isDir, err := openWindowsACLObject(path, windows.READ_CONTROL, false)
+		if err != nil {
+			return err
+		}
+		descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		_ = windows.CloseHandle(handle)
+		if err != nil {
+			return fmt.Errorf("read windows ACL for %s: %w", path, err)
+		}
+		dacl, _, err := descriptor.DACL()
+		if err != nil {
+			return fmt.Errorf("read windows ACL for %s: %w", path, err)
+		}
+		control, _, err := descriptor.Control()
+		if err != nil {
+			return fmt.Errorf("read windows ACL for %s: %w", path, err)
+		}
+		takesOver := before && passesOn && dacl != nil && control&windows.SE_DACL_PROTECTED == 0
+		stays := func(flags uint8) bool { return !takesOver || flags&windows.INHERITED_ACE == 0 }
+		counts := func(flags uint8) bool { return flags&windows.INHERIT_ONLY_ACE == 0 && stays(flags) }
+		// What is made in a folder later gets its entries in the same order.
+		forFolders := func(flags uint8) bool { return isDir && flags&windows.CONTAINER_INHERIT_ACE != 0 && stays(flags) }
+		forFiles := func(flags uint8) bool { return isDir && flags&windows.OBJECT_INHERIT_ACE != 0 && stays(flags) }
+		mayWrite := func(capability string) bool {
+			return windowsCommandMayWrite(dacl, capability, counts) || windowsCommandMayWrite(dacl, capability, forFolders) || windowsCommandMayWrite(dacl, capability, forFiles)
+		}
+		takenAway := takenAbove || closed != "" && strings.HasPrefix(path, closed+string(filepath.Separator))
+		below := windowsACLPathGroup{Path: path, Anchor: anchor}
+		for _, entry := range passedOn {
+			if entry.Action == WindowsACLDenyWrite && mayWrite(entry.Capability) {
+				entry.Path, entry.Anchor = path, anchor
+				below.Entries = append(below.Entries, entry)
+			}
+		}
+		lost := takenAway && !takesOver && !windowsUserMayDelete(dacl, user.User.Sid)
+		if isDir && !deletes && !onlyHere {
+			more, err := windowsUserDeletesInside(path)
+			if err != nil {
+				return err
+			}
+			if more && (!takesOver || windowsAllowsUser(dacl, user.User.Sid, windowsFileDeleteChild, counts)) ||
+				windowsAllowsUser(dacl, user.User.Sid, windowsFileDeleteChild, forFolders) {
+				// The user may not do it in the folder above, so this is by an entry of its own.
+				below.Entries = append(below.Entries, WindowsACLEntry{
+					Action: WindowsACLDenyDeleteInside, Path: path, Capability: user.User.Sid.String(), Anchor: anchor,
+				})
+				lost = lost || (!takenAway || !takesOver) && !windowsPassesOnDeleteToUser(dacl, user.User.Sid)
+				if !takenAway {
+					closed = path
+				}
+			}
+		}
+		if lost {
+			below.Entries = append(below.Entries, WindowsACLEntry{
+				Action: WindowsACLAllowDelete, Path: path, Capability: user.User.Sid.String(), NoInherit: onlyHere, Anchor: anchor,
+			})
+		}
+		if len(below.Entries) > 0 {
+			out = append(out, below)
+		}
+		return nil
+	}
+	protects := slices.ContainsFunc(passedOn, func(entry WindowsACLEntry) bool { return entry.Action == WindowsACLDenyWrite })
+	err = filepath.WalkDir(group.Path, func(path string, found os.DirEntry, err error) error {
+		if err == nil && path != group.Path {
+			err = look(path)
+			if err == nil && onlyHere && found.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		// What a link points to is not protected, and a file can be gone by now.
+		if errors.Is(err, os.ErrNotExist) || errors.As(err, &windowsACLLinkError{}) {
+			return nil
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// A command has no right that the user does not have.
+			if !protects || !windowsUserMayWrite(path) {
+				return nil
+			}
+			return fmt.Errorf("%w. Zero may not see who else can change this file, and it is in a folder that commands must not change. Take the ownership of it or remove it", err)
+		}
+		return err
+	})
+	// If Zero is stopped here, the next command finds what is missing by the folder above.
+	slices.Reverse(out)
+	return out, err
+}
+
+// windowsUserMayWrite reports whether the user has one of the rights that are needed to
+// change a file or folder. The one to delete it can still come from the folder above here.
+// CreateFile also asks for SYNCHRONIZE, which a file can refuse and a command does not need.
+func windowsUserMayWrite(path string) bool {
+	name, err := windows.NewNTUnicodeString(`\??\` + path)
+	if err != nil {
+		return true
+	}
+	attributes := windows.OBJECT_ATTRIBUTES{ObjectName: name, Attributes: windows.OBJ_CASE_INSENSITIVE}
+	attributes.Length = uint32(unsafe.Sizeof(attributes))
+	for _, right := range []uint32{windows.FILE_WRITE_DATA, windows.FILE_APPEND_DATA, windows.WRITE_DAC, windows.WRITE_OWNER} {
+		var handle windows.Handle
+		var status windows.IO_STATUS_BLOCK
+		err := windows.NtCreateFile(&handle, right, &attributes, &status, nil, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			windows.FILE_OPEN, windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT, 0, 0)
+		switch err {
+		case windows.STATUS_ACCESS_DENIED:
+			continue
+		case windows.STATUS_DELETE_PENDING, windows.STATUS_OBJECT_NAME_NOT_FOUND, windows.STATUS_OBJECT_PATH_NOT_FOUND:
+			return false
+		case nil:
+			_ = windows.CloseHandle(handle)
+		}
+		return true
+	}
+	return false
+}
+
+// windowsUserDeletesInside reports whether the user may delete everything in a folder.
+func windowsUserDeletesInside(folder string) (bool, error) {
+	handle, isDir, err := openWindowsACLObject(folder, uint32(windowsFileDeleteChild), false)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return isDir, windows.CloseHandle(handle)
+}
+
+// windowsCommandMayWrite reports whether a command with this capability can change a file
+// or folder with this list, its permissions included. Unlike windowsDenyWriteCounts it also
+// counts an entry from the folder above that refuses it.
+func windowsCommandMayWrite(dacl *windows.ACL, capability string, counts func(flags uint8) bool) bool {
+	_, everything, err := windowsACLAccess(WindowsACLDenyWrite)
+	if err != nil || dacl == nil {
+		return true
+	}
+	for _, ace := range windowsACEs(dacl) {
+		if !counts(ace.Header.AceFlags) ||
+			ace.Mask&(windows.GENERIC_ALL|windows.GENERIC_WRITE) == 0 && !windowsHasWriteDenyBits(ace.Mask) {
+			continue
+		}
+		sid, ok := windowsAceSID(ace)
+		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
+			if ok && ace.Mask&everything == everything && ace.Header.AceFlags&windows.NO_PROPAGATE_INHERIT_ACE == 0 && sid.String() == capability {
+				return false
+			}
+		} else if !ok || windowsMayBeInCommandToken(sid) {
+			return true
+		}
+	}
+	return false
+}
+
 func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bool, error) {
 	path := strings.TrimSpace(group.Path)
 	if path == "" || len(group.Entries) == 0 {
@@ -128,7 +652,9 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 	// symlink/junction between operations and redirect the ACL change onto a
 	// system object it never validated (issue #728, a TOCTOU privilege boundary).
 	materialized := false
-	handle, isDir, err := openWindowsACLTarget(path)
+	// A link that is only kept in place gets the entry itself. Nothing follows it.
+	mayBeLink := len(windowsACLEntriesWithoutDelete(group.Entries)) == 0
+	handle, isDir, err := openWindowsACLObject(path, windows.READ_CONTROL|windows.WRITE_DAC, mayBeLink)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return windowsACLSnapshot{}, false, err
@@ -172,34 +698,32 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 	// redirects the handle out of the sandbox with nothing about the final
 	// object looking wrong.
 	if err := verifyWindowsACLHandleUnderAnchor(handle, group.Anchor, path); err != nil {
-		return fail(err)
-	}
-	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		return fail(fmt.Errorf("read windows ACL for %s: %w", path, err))
-	}
-	oldDACL, _, err := descriptor.DACL()
-	if err != nil {
-		return fail(fmt.Errorf("read windows DACL for %s: %w", path, err))
-	}
-	baseDACL, accessEntries, err := prepareWindowsACLPathGroupEntries(group.Entries, isDir, oldDACL)
-	if err != nil {
-		return fail(err)
-	}
-	var nextDACL *windows.ACL
-	if len(accessEntries) > 0 {
-		nextDACL, err = windows.ACLFromEntries(accessEntries, baseDACL)
-		if err != nil {
-			return fail(fmt.Errorf("build windows ACL for %s: %w", path, err))
+		if elsewhere := (windowsACLContainmentError{}); mayBeLink && errors.As(err, &elsewhere) {
+			// There is a link above. It is kept in place itself, and the folder behind it
+			// is outside this write root.
+			_ = windows.CloseHandle(handle)
+			return windowsACLSnapshot{}, false, nil
 		}
+		return fail(err)
+	}
+	descriptor, oldDACL, nextDACL, err := nextWindowsDACL(handle, isDir, group)
+	if err != nil {
+		return fail(err)
+	}
+	information := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
+	if oldDACL == nil {
+		// Without a list nothing came from the folder above. Now its entries would, also
+		// for the private files in this folder.
+		information |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+	}
+	// A setup also repairs what is in the folder, a command only adds what is missing.
+	onlyHere := group.SkipUnchanged || !slices.ContainsFunc(group.Entries, func(entry WindowsACLEntry) bool { return !entry.NoInherit })
+	if onlyHere && windowsPassesOnTheSame(oldDACL, nextDACL) && windowsAllowsAll(oldDACL, group.Entries) {
+		err = setWindowsDACLOnlyHere(handle, descriptor, nextDACL)
 	} else {
-		nextDACL = baseDACL
+		err = windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, information, nil, nil, nextDACL, nil)
 	}
-	if group.SkipUnchanged && !materialized && sameWindowsDACL(oldDACL, nextDACL) {
-		_ = windows.CloseHandle(handle)
-		return windowsACLSnapshot{}, false, nil
-	}
-	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, nextDACL, nil); err != nil {
+	if err != nil {
 		return fail(fmt.Errorf("apply windows ACL for %s: %w", path, err))
 	}
 	// The apply is committed; the retained descriptor is the rollback baseline.
@@ -207,7 +731,202 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 	// closed now — rollback re-opens no-follow rather than holding a handle for
 	// the whole sandbox lifetime, since one caller discards the rollback closure.
 	_ = windows.CloseHandle(handle)
-	return windowsACLSnapshot{Path: path, Descriptor: descriptor, Materialized: materialized}, true, nil
+	return windowsACLSnapshot{Path: path, Anchor: group.Anchor, Descriptor: descriptor, Materialized: materialized, MayBeLink: mayBeLink}, true, nil
+}
+
+// windowsPassesOnTheSame reports whether the files and folders below get the same entries
+// from both lists.
+func windowsPassesOnTheSame(before, after *windows.ACL) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	passedOn := func(dacl *windows.ACL) []*windows.ACCESS_ALLOWED_ACE {
+		return slices.DeleteFunc(windowsACEs(dacl), func(ace *windows.ACCESS_ALLOWED_ACE) bool {
+			return ace.Header.AceFlags&(windows.CONTAINER_INHERIT_ACE|windows.OBJECT_INHERIT_ACE) == 0
+		})
+	}
+	return slices.EqualFunc(passedOn(before), passedOn(after), sameWindowsACE)
+}
+
+// windowsAllowsAll reports whether each write root of the entries is allowed something in
+// this list. If not, the list may not be from here: a folder that was moved keeps the
+// entries of the folder it was in. Writing it with SetSecurityInfo replaces them. The user
+// can have their rights through a group, so an entry for the user says nothing about that.
+func windowsAllowsAll(dacl *windows.ACL, entries []WindowsACLEntry) bool {
+	allowed := map[string]bool{}
+	for _, ace := range windowsACEs(dacl) {
+		if sid, ok := windowsAceSID(ace); ok && ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE {
+			allowed[sid.String()] = true
+		}
+	}
+	return !slices.ContainsFunc(entries, func(entry WindowsACLEntry) bool {
+		return entry.Action != WindowsACLDenyDeleteInside && entry.Action != WindowsACLAllowDelete && !allowed[entry.Capability]
+	})
+}
+
+// setWindowsDACLOnlyHere writes the list of one folder. windows.SetSecurityInfo would go
+// through everything below it as well, which takes long in a large .git folder.
+func setWindowsDACLOnlyHere(handle windows.Handle, before *windows.SECURITY_DESCRIPTOR, dacl *windows.ACL) error {
+	descriptor, err := windows.NewSecurityDescriptor()
+	if err != nil {
+		return err
+	}
+	if err := descriptor.SetDACL(dacl, true, false); err != nil {
+		return err
+	}
+	control, _, err := before.Control()
+	if err != nil {
+		return err
+	}
+	keep := control & (windows.SE_DACL_PROTECTED | windows.SE_DACL_AUTO_INHERITED)
+	if keep&windows.SE_DACL_AUTO_INHERITED != 0 {
+		// Windows keeps the one only together with the other.
+		keep |= windows.SE_DACL_AUTO_INHERIT_REQ
+	}
+	const all = windows.SE_DACL_PROTECTED | windows.SE_DACL_AUTO_INHERITED | windows.SE_DACL_AUTO_INHERIT_REQ
+	if err := descriptor.SetControl(all, keep); err != nil {
+		return err
+	}
+	return windows.SetKernelObjectSecurity(handle, windows.DACL_SECURITY_INFORMATION, descriptor)
+}
+
+// nextWindowsDACL returns the list of an open target as it is and with the entries of
+// the group.
+func nextWindowsDACL(handle windows.Handle, isDir bool, group windowsACLPathGroup) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, *windows.ACL, error) {
+	path := group.Path
+	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read windows ACL for %s: %w", path, err)
+	}
+	oldDACL, _, err := descriptor.DACL()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read windows DACL for %s: %w", path, err)
+	}
+	// The entries name each identity only by its address. Nothing else would keep it in
+	// memory until the list is made.
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	knownDACL := oldDACL
+	if knownDACL == nil {
+		// Without a list everyone may do everything. A new list with only our
+		// entries would lock out everybody else.
+		if knownDACL, err = windowsMissingDACL(isDir); err != nil {
+			return nil, nil, nil, fmt.Errorf("build windows ACL for %s: %w", path, err)
+		}
+	}
+	nextDACL, accessEntries, err := prepareWindowsACLPathGroupEntries(group.Entries, isDir, knownDACL, &pinner)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(accessEntries) > 0 {
+		if nextDACL, err = windows.ACLFromEntries(accessEntries, nextDACL); err != nil {
+			return nil, nil, nil, fmt.Errorf("build windows ACL for %s: %w", path, err)
+		}
+	}
+	return descriptor, oldDACL, nextDACL, nil
+}
+
+// windowsUserDeletesThroughFolder reports whether the list of a folder gives the user
+// the right to delete everything in it and in the folders below (FILE_DELETE_CHILD).
+// Deleting and renaming works there without our entries for it. They are left out where
+// the list would be written only for them: for a temp directory with 300,000 files that
+// takes a minute.
+func windowsUserDeletesThroughFolder(dacl *windows.ACL) bool {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil || dacl == nil {
+		return false
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return false
+		}
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 || ace.Mask&windowsFileDeleteChild == 0 {
+			continue
+		}
+		if sid, ok := windowsAceSID(ace); !ok || !sid.Equals(user.User.Sid) {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return false
+		}
+		if ace.Header.AceFlags&(windows.CONTAINER_INHERIT_ACE|windows.NO_PROPAGATE_INHERIT_ACE) == windows.CONTAINER_INHERIT_ACE {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsHasExplicitGrant reports whether dacl has an entry of its own, not one from the
+// folder above, that allows sid something.
+func windowsHasExplicitGrant(dacl *windows.ACL, sid *windows.SID) bool {
+	if dacl == nil {
+		return false
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return false
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
+			continue
+		}
+		if granted, ok := windowsAceSID(ace); ok && granted.Equals(sid) {
+			return true
+		}
+	}
+	return false
+}
+
+func windowsACLEntriesWithoutDelete(entries []WindowsACLEntry) []WindowsACLEntry {
+	out := make([]WindowsACLEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Action != WindowsACLDenyDelete {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// windowsMissingDACL is the list that says what a missing one means: everyone may do
+// everything with the folder or file itself. A missing list says nothing about what
+// is in a folder, where files are private to who makes them, SYSTEM and
+// administrators, so the list must not open them to everyone.
+func windowsMissingDACL(isDir bool) (*windows.ACL, error) {
+	inside := uint32(windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+	grants := []struct {
+		sid         windows.WELL_KNOWN_SID_TYPE
+		inheritance uint32
+	}{
+		{windows.WinWorldSid, windows.NO_INHERITANCE},
+		{windows.WinCreatorOwnerSid, inside | windows.INHERIT_ONLY},
+		{windows.WinLocalSystemSid, inside | windows.INHERIT_ONLY},
+		{windows.WinBuiltinAdministratorsSid, inside | windows.INHERIT_ONLY},
+	}
+	if !isDir {
+		grants = grants[:1]
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	entries := make([]windows.EXPLICIT_ACCESS, 0, len(grants))
+	for _, grant := range grants {
+		sid, err := windows.CreateWellKnownSid(grant.sid)
+		if err != nil {
+			return nil, err
+		}
+		pinner.Pin(sid)
+		entries = append(entries, windows.EXPLICIT_ACCESS{
+			AccessPermissions: windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff, // FILE_ALL_ACCESS
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       grant.inheritance,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+				TrusteeValue: windows.TrusteeValueFromSID(sid),
+			},
+		})
+	}
+	return windows.ACLFromEntries(entries, nil)
 }
 
 // sameWindowsDACL reports whether both lists hold the same entries in the same
@@ -220,17 +939,18 @@ func sameWindowsDACL(a, b *windows.ACL) bool {
 	}
 	for i := uint32(0); i < uint32(a.AceCount); i++ {
 		var aceA, aceB *windows.ACCESS_ALLOWED_ACE
-		if windows.GetAce(a, i, &aceA) != nil || windows.GetAce(b, i, &aceB) != nil {
-			return false
-		}
-		if !bytes.Equal(
-			unsafe.Slice((*byte)(unsafe.Pointer(aceA)), aceA.Header.AceSize),
-			unsafe.Slice((*byte)(unsafe.Pointer(aceB)), aceB.Header.AceSize),
-		) {
+		if windows.GetAce(a, i, &aceA) != nil || windows.GetAce(b, i, &aceB) != nil || !sameWindowsACE(aceA, aceB) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameWindowsACE(a, b *windows.ACCESS_ALLOWED_ACE) bool {
+	return bytes.Equal(
+		unsafe.Slice((*byte)(unsafe.Pointer(a)), a.Header.AceSize),
+		unsafe.Slice((*byte)(unsafe.Pointer(b)), b.Header.AceSize),
+	)
 }
 
 // openWindowsACLTarget opens path for reading and rewriting its DACL without
@@ -242,13 +962,19 @@ func sameWindowsDACL(a, b *windows.ACL) bool {
 // is exactly the redirection this guard exists to prevent. A missing target is
 // surfaced as os.ErrNotExist so the caller's materialize path still fires.
 func openWindowsACLTarget(path string) (windows.Handle, bool, error) {
+	return openWindowsACLObject(path, windows.READ_CONTROL|windows.WRITE_DAC, false)
+}
+
+// openWindowsACLObject is openWindowsACLTarget with the access the caller needs. With
+// mayBeLink it opens a link itself instead of refusing it.
+func openWindowsACLObject(path string, access uint32, mayBeLink bool) (windows.Handle, bool, error) {
 	utf16Path, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, false, fmt.Errorf("encode windows ACL target %s: %w", path, err)
 	}
 	handle, err := windows.CreateFile(
 		utf16Path,
-		windows.READ_CONTROL|windows.WRITE_DAC,
+		access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
@@ -265,9 +991,9 @@ func openWindowsACLTarget(path string) (windows.Handle, bool, error) {
 		_ = windows.CloseHandle(handle)
 		return 0, false, fmt.Errorf("inspect windows ACL target %s: %w", path, err)
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && !mayBeLink {
 		_ = windows.CloseHandle(handle)
-		return 0, false, fmt.Errorf("refusing to apply ACL to reparse-point target %s: possible path swap during elevated setup", path)
+		return 0, false, windowsACLLinkError{Target: path}
 	}
 	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
 	return handle, isDir, nil
@@ -282,9 +1008,12 @@ func windowsACLGroupRequiresExistingTarget(group windowsACLPathGroup) bool {
 	return false
 }
 
-func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, oldDACL *windows.ACL) (*windows.ACL, []windows.EXPLICIT_ACCESS, error) {
+// The caller unpins when it no longer uses the entries.
+func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, oldDACL *windows.ACL, pinner *runtime.Pinner) (*windows.ACL, []windows.EXPLICIT_ACCESS, error) {
 	baseDACL := oldDACL
 	var out []windows.EXPLICIT_ACCESS
+	deletesThroughFolder := windowsUserDeletesThroughFolder(oldDACL) &&
+		!slices.ContainsFunc(entries, func(entry WindowsACLEntry) bool { return entry.Action == WindowsACLDenyDeleteInside })
 	for _, entry := range entries {
 		sid, err := windows.StringToSid(entry.Capability)
 		if err != nil {
@@ -310,22 +1039,42 @@ func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, ol
 			// SID — which would combine the new DenyWrite with any
 			// co-resident DenyRead into a single deny-all ACE.
 			if baseDACL != nil && windowsHasExplicitDenyWriteForSID(baseDACL, sid) {
-				migrated, err := windowsMigrateDenyWriteInDACL(baseDACL, sid, isDir, entry.NoInherit)
+				if windowsDenyWriteCounts(baseDACL, sid) {
+					migrated, err := windowsMigrateDenyWriteInDACL(baseDACL, sid, isDir, entry.NoInherit)
+					if err != nil {
+						return nil, nil, err
+					}
+					baseDACL = migrated
+					continue
+				}
+				// Added again, the entry goes to the front.
+				filtered, err := windowsFilterDACL(baseDACL, sid)
 				if err != nil {
 					return nil, nil, err
 				}
-				baseDACL = migrated
-				continue
+				baseDACL = filtered
 			}
 		}
 		accessMode, permissions, err := windowsACLAccess(entry.Action)
 		if err != nil {
 			return nil, nil, err
 		}
+		if entry.Action == WindowsACLAllowWrite && deletesThroughFolder && windowsHasExplicitGrant(oldDACL, sid) {
+			permissions &^= windows.DELETE
+		}
 		inheritance := uint32(0)
 		if isDir && !entry.NoInherit {
 			inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
+			if entry.Action == WindowsACLDenyDeleteInside {
+				// The same bit means nothing for a file, but who opens it with all rights
+				// would be refused.
+				inheritance = windows.SUB_CONTAINERS_ONLY_INHERIT
+			}
 		}
+		if accessMode == windows.DENY_ACCESS && windowsAlreadyRefuses(baseDACL, sid, permissions, inheritance) {
+			continue
+		}
+		pinner.Pin(sid)
 		out = append(out, windows.EXPLICIT_ACCESS{
 			AccessPermissions: permissions,
 			AccessMode:        accessMode,
@@ -338,6 +1087,23 @@ func prepareWindowsACLPathGroupEntries(entries []WindowsACLEntry, isDir bool, ol
 		})
 	}
 	return baseDACL, out, nil
+}
+
+// windowsAlreadyRefuses reports whether an entry of dacl refuses permissions to sid before
+// anything is allowed. In a list where another entry that refuses something stands after
+// one that allows, Windows does not find it and would add it again with each command.
+func windowsAlreadyRefuses(dacl *windows.ACL, sid *windows.SID, permissions windows.ACCESS_MASK, inheritance uint32) bool {
+	for _, ace := range windowsACEs(dacl) {
+		if ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
+			return false
+		}
+		refused, ok := windowsAceSID(ace)
+		if ok && refused.Equals(sid) && ace.Mask&permissions == permissions && uint32(ace.Header.AceFlags)&inheritance == inheritance &&
+			ace.Header.AceFlags&(windows.INHERITED_ACE|windows.INHERIT_ONLY_ACE|windows.NO_PROPAGATE_INHERIT_ACE) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type windowsACLHeader struct {
@@ -527,6 +1293,36 @@ func windowsHasExplicitDenyWriteForSID(oldDACL *windows.ACL, wantSID *windows.SI
 	return false
 }
 
+// windowsDenyWriteCounts reports whether an entry of dacl itself refuses writes to sid
+// for the target and for everything in it. Windows reads a list from the top, so no entry
+// that allows a command to write may stand before it. An entry can also be only for what
+// is inside, for one level, or for one type of object. Windows tools do not write such a
+// list, but a command can make a folder with one.
+func windowsDenyWriteCounts(dacl *windows.ACL, sid *windows.SID) bool {
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return false
+		}
+		if ace.Mask&(windows.GENERIC_ALL|windows.GENERIC_WRITE) == 0 && !windowsHasWriteDenyBits(ace.Mask) {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
+			if allowed, ok := windowsAceSID(ace); ok && !windowsMayBeInCommandToken(allowed) {
+				continue
+			}
+			return false
+		}
+		if ace.Header.AceFlags&(windows.INHERITED_ACE|windows.INHERIT_ONLY_ACE|windows.NO_PROPAGATE_INHERIT_ACE) != 0 {
+			continue
+		}
+		if refused, ok := windowsAceSID(ace); ok && refused.Equals(sid) {
+			return true
+		}
+	}
+	return false
+}
+
 // windowsPreservedReadDenyAccessEntries returns DENY_ACCESS EXPLICIT_ACCESS
 // entries that re-apply any non-write-related DENY ACEs for wantSID from
 // oldDACL. Write-related DENY ACEs (the experimental shared/descendant
@@ -638,7 +1434,17 @@ func windowsAceSID(ace *windows.ACCESS_ALLOWED_ACE) (sid *windows.SID, ok bool) 
 func windowsACLAccess(action WindowsACLAction) (windows.ACCESS_MODE, windows.ACCESS_MASK, error) {
 	switch action {
 	case WindowsACLAllowWrite:
-		return windows.GRANT_ACCESS, windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE, nil
+		// Without DELETE a command cannot delete or rename its own files. The right to
+		// delete everything in a folder (FILE_DELETE_CHILD) stays out: it would win over
+		// the entries that protect a file or folder in it.
+		return windows.GRANT_ACCESS, windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE | windows.FILE_GENERIC_EXECUTE | windows.DELETE, nil
+	case WindowsACLAllowDelete:
+		return windows.GRANT_ACCESS, windows.DELETE, nil
+	case WindowsACLDenyDelete:
+		// Who may change the list or the owner can take this entry away.
+		return windows.DENY_ACCESS, windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER, nil
+	case WindowsACLDenyDeleteInside:
+		return windows.DENY_ACCESS, windowsFileDeleteChild, nil
 	case WindowsACLDenyRead:
 		return windows.DENY_ACCESS, windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE, nil
 	case WindowsACLDenyWrite:
@@ -671,12 +1477,18 @@ func rollbackWindowsACLSnapshots(snapshots []windowsACLSnapshot) error {
 		// residual window is small because the target is ACL-restricted by now, but
 		// a handle keeps the restore honest. On a materialized-target rollback we
 		// remove it above, so only the restore-existing path opens here.
-		handle, _, err := openWindowsACLTarget(snapshot.Path)
+		handle, _, err := openWindowsACLObject(snapshot.Path, windows.READ_CONTROL|windows.WRITE_DAC, snapshot.MayBeLink)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("re-open windows ACL target %s for rollback: %w", snapshot.Path, err))
 			continue
 		}
-		if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		// The list to restore can be one that a command chose, and a link above can lead
+		// somewhere else by now.
+		err = verifyWindowsACLHandleUnderAnchor(handle, snapshot.Anchor, snapshot.Path)
+		if err == nil {
+			err = windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("rollback windows ACL for %s: %w", snapshot.Path, err))
 		}
 		_ = windows.CloseHandle(handle)

@@ -59,7 +59,7 @@ type execCommandTool struct {
 	workspaceRoot string
 	scope         PathScope
 	manager       *execSessionManager
-	shell         shellRuntime
+	shell         func() shellRuntime
 }
 
 func (execCommandTool) outputCategory(args map[string]any) outputCategory {
@@ -71,6 +71,10 @@ func execCommandArg(args map[string]any) (string, error) {
 	return aliasedStringArg(args, []string{"cmd", "command", "script", "shell"}, "", true, false)
 }
 
+func execWorkdirArg(args map[string]any) (string, error) {
+	return aliasedStringArg(args, []string{"workdir", "cwd", "dir", "directory"}, ".", false, true)
+}
+
 func NewExecCommandTool(workspaceRoot string, manager *execSessionManager) Tool {
 	return NewScopedExecCommandTool(workspaceRoot, nil, manager)
 }
@@ -79,11 +83,9 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 	if manager == nil {
 		manager = defaultExecSessionManager
 	}
-	shell := detectShellRuntime(runtimeGOOS())
 	return execCommandTool{
 		baseTool: baseTool{
-			name:        ExecCommandToolName,
-			description: execCommandDescription(shell),
+			name: ExecCommandToolName,
 			parameters: Schema{
 				Type: "object",
 				Properties: map[string]PropertySchema{
@@ -111,20 +113,35 @@ func NewScopedExecCommandTool(workspaceRoot string, scope PathScope, manager *ex
 				Reason:          "Shell commands can read, write, or execute programs.",
 				AdvertiseInAuto: true,
 			},
-			// PTY/shell session — never concurrent.
+			// PTY/shell session, so not concurrent. See CapabilitiesForArgs for the
+			// commands that only read.
 			capabilities: ToolCapabilities{Effect: EffectInteractive, ThreadSafe: false, ResourceKeys: processResourceKeys},
 		},
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
 		scope:         scope,
 		manager:       manager,
-		shell:         shell,
+		shell:         sandboxShell,
 	}
 }
 
-func (tool execCommandTool) withShell(shell shellRuntime) Tool {
+func (tool execCommandTool) CapabilitiesForArgs(args map[string]any) ToolCapabilities {
+	command, commandErr := execCommandArg(args)
+	workdir, workdirErr := execWorkdirArg(args)
+	tty, ttyErr := boolArg(args, "tty", false)
+	if commandErr != nil || workdirErr != nil || ttyErr != nil || tty {
+		return tool.Capabilities()
+	}
+	return tool.shell().callCapabilities(tool.Capabilities(), command, tool.workspaceRoot, workdir, args)
+}
+
+func (tool execCommandTool) withShell(shell func() shellRuntime) Tool {
 	tool.shell = shell
-	tool.description = execCommandDescription(shell)
 	return tool
+}
+
+// Description names the shell, so it waits until the shell is known.
+func (tool execCommandTool) Description() string {
+	return execCommandDescription(tool.shell())
 }
 
 func (tool execCommandTool) Run(ctx context.Context, args map[string]any) Result {
@@ -168,7 +185,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	if err != nil {
 		return errorResult("Error: Invalid arguments for exec_command: " + err.Error())
 	}
-	workdir, err := aliasedStringArg(args, []string{"workdir", "cwd", "dir", "directory"}, ".", false, true)
+	workdir, err := execWorkdirArg(args)
 	if err != nil {
 		return errorResult("Error: Invalid arguments for exec_command: " + err.Error())
 	}
@@ -193,7 +210,8 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	// unsandboxed) can actually bypass the MSYS guard instead of being
 	// hard-blocked by the same check it was meant to escalate past.
 	commandEngine := commandEngineForSandboxPermissions(engine, sandboxPermissions)
-	if issue := detectShellCommandIssueForRuntime(commandText, tool.shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
+	shell := tool.shell()
+	if issue := detectShellCommandIssueForRuntime(commandText, shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
 		return shellIssueBlockResult(*issue)
 	}
 	// tty:true exists exactly to run prompting commands, so the
@@ -211,7 +229,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 	}
 
 	commandCtx, cancel := context.WithCancel(context.Background())
-	command, plan, err := buildBashCommand(commandCtx, tool.shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
+	command, plan, err := buildBashCommand(commandCtx, shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		cancel()
 		return errorResult("Error starting exec_command: " + err.Error())
@@ -240,6 +258,8 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 		},
 		Request: executionRequest, CommandText: commandText, RelativeCwd: relativeCwd,
 		TTY: ttyRequested, Metadata: meta,
+		// A terminal gives git a pager, which can be any program.
+		OnlyReads: !ttyRequested && shell.onlyReads(commandText, tool.workspaceRoot, absoluteCwd, command.Env),
 		AfterWait: func() []byte {
 			blocks := monitor.Stop()
 			if len(blocks) == 0 {
@@ -261,7 +281,7 @@ func (tool execCommandTool) run(ctx context.Context, args map[string]any, engine
 		childLaunchOwnedByAdapter: processResult.ChildLaunchOwnedByAdapter,
 		sandboxMeta:               processResult.Metadata,
 		maxOutputTokens:           maxOutputTokens,
-		shell:                     tool.shell,
+		shell:                     shell,
 	}, directBudget)
 }
 
@@ -272,10 +292,10 @@ func executionEnforcement(plan zeroSandbox.CommandPlan) execution.Enforcement {
 type writeStdinTool struct {
 	baseTool
 	manager *execSessionManager
-	shell   shellRuntime
+	shell   func() shellRuntime
 }
 
-func (tool writeStdinTool) withShell(shell shellRuntime) Tool {
+func (tool writeStdinTool) withShell(shell func() shellRuntime) Tool {
 	tool.shell = shell
 	return tool
 }
@@ -301,7 +321,7 @@ func NewWriteStdinTool(manager *execSessionManager) Tool {
 		manager = defaultExecSessionManager
 	}
 	return writeStdinTool{
-		shell: detectShellRuntime(runtimeGOOS()),
+		shell: sandboxShell,
 		baseTool: baseTool{
 			name:        WriteStdinToolName,
 			description: "Writes characters to an existing unified exec session and returns recent output.",
@@ -407,7 +427,7 @@ func (tool writeStdinTool) RunWithOptions(ctx context.Context, args map[string]a
 		childLaunchOwnedByAdapter: processResult.ChildLaunchOwnedByAdapter,
 		changes:                   processResult.Changes, sandboxMeta: processResult.Metadata,
 		maxOutputTokens: maxOutputTokens,
-		shell:           tool.shell,
+		shell:           tool.shell(),
 	})
 }
 

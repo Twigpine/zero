@@ -364,7 +364,9 @@ The trigger is intentionally approximate:
 
 - Zero estimates request size using message text, images, tool-call arguments, and
   the tool definitions advertised on that turn.
-- The proactive threshold is roughly **two-thirds of the context window**.
+- The proactive threshold is **70 percent of the longest prompt the model
+  accepts**. That is its context window, or its input limit when the provider
+  sets a smaller one.
 - Provider usage from completed turns is used to calibrate the rough estimate over
   time, so the budget gauge and compaction decision track the provider more
   closely after a few turns.

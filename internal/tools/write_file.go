@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // writePreimageBeforeObserve is a deterministic test hook. Production leaves
@@ -152,6 +153,9 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 		if rerr != nil {
 			return errorResult("Error writing file " + relativePath + ": cannot read the existing file to preserve its line endings and BOM: " + rerr.Error())
 		}
+		if strings.Contains(content, "\uFFFD") && !utf8.Valid(current) {
+			return errorResult("Error writing file " + relativePath + ": not overwritten, because the new content holds U+FFFD. " + notUTF8Note)
+		}
 		// Prefer the identity from the opened object over root.Stat. Both
 		// capture it at observation time; the opened object is the one whose
 		// bytes were just read.
@@ -254,11 +258,7 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 	// Do not pretend an unreadable overwrite was a creation. The write may be
 	// valid, but ACP only receives an exact before/after pair we actually saw.
 	if priorContentKnown && finalContentKnown {
-		if diff, ok := boundedFileDiff(absolutePath, priorContent, content, existed, true); ok {
-			result.FileDiffs = []FileDiff{diff}
-		} else if diffTextRevealsObfuscatedSecret(priorContent) || diffTextRevealsObfuscatedSecret(content) {
-			result.Redacted = true
-		}
+		result.setFileDiff(options, absolutePath, priorContent, content, existed)
 	}
 	// Card-only preview: a real unified diff (all-green for a create, red/green for
 	// an overwrite) on Display.Preview. Output stays the summary, so the model never

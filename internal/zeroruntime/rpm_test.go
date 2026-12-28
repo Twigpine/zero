@@ -126,3 +126,40 @@ func TestRPMDisabled(t *testing.T) {
 		t.Fatal("disabled limit altered provider")
 	}
 }
+
+// The limits can change while the process runs. What was sent under the old ones
+// still counts, and the error says when enough of it has expired.
+func TestRPMWindowsKeepCountingWhenTheLimitChanges(t *testing.T) {
+	windows := NewModelRPMWindows()
+	clock := time.Unix(0, 0)
+	windows.now = func() time.Time { return clock }
+	send := func(limit int) time.Duration {
+		t.Helper()
+		_, err := rpmSessionFor(t, windows.Limiter(map[string]int{"m": limit}), "m", &rpmTransport{}).Stream(context.Background(), CompletionRequest{})
+		var hit *RPMLimitError
+		if err != nil && !errors.As(err, &hit) {
+			t.Fatal(err)
+		}
+		if hit == nil {
+			return 0
+		}
+		return hit.RetryAfter
+	}
+	for range 3 {
+		if wait := send(3); wait != 0 {
+			t.Fatalf("refused below the limit, retry after %s", wait)
+		}
+		clock = clock.Add(10 * time.Second)
+	}
+	// Sent at 0, 10 and 20 seconds, and it is second 30 now.
+	if wait := send(3); wait != 30*time.Second {
+		t.Errorf("retry after %s with the same limit, want 30s", wait)
+	}
+	if wait := send(2); wait != 40*time.Second {
+		t.Errorf("retry after %s with a lower limit, want 40s", wait)
+	}
+	clock = clock.Add(40 * time.Second)
+	if wait := send(2); wait != 0 {
+		t.Errorf("refused when the error said it would go through, retry after %s", wait)
+	}
+}

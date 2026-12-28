@@ -23,7 +23,7 @@ package openai
 //	            event: response.function_call_arguments.delta
 //	            event: response.output_item.done
 //	            event: response.completed
-//	            event: response.error | response.failed
+//	            event: response.failed | response.incomplete | error
 //
 // The previous Codex implementation reused the openai chat-completions transport
 // verbatim and only changed the URL — that sent a chat-completions body to
@@ -38,6 +38,7 @@ package openai
 // to the rest of the openai-compatible surface.
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -47,6 +48,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/oauth"
 	"github.com/Twigpine/zero/internal/providers/providerio"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -67,8 +69,11 @@ const (
 	responsesEventOutputItemDone    = "response.output_item.done"
 	responsesEventCompleted         = "response.completed"
 	responsesEventFailed            = "response.failed"
-	responsesEventError             = "response.error"
 	responsesEventIncomplete        = "response.incomplete"
+	// "error" is the documented name. "response.error" is not documented, but it
+	// was the only one handled here before, so it is still accepted.
+	responsesEventError         = "error"
+	responsesEventResponseError = "response.error"
 )
 
 const applyPatchLarkGrammar = `start: begin_patch hunk+ end_patch
@@ -167,10 +172,47 @@ type responsesEvent struct {
 	Item        *itemPayload `json:"item,omitempty"`
 	// completed / failed / incomplete
 	Response *responsePayload `json:"response,omitempty"`
-	// error
-	Code    string `json:"code,omitempty"`
-	Message string `json:"message,omitempty"`
-	Param   string `json:"param,omitempty"`
+	// error. An HTTP stream has the fields on the event itself. The WebSocket has
+	// them in a nested "error" object, next to the HTTP status. Those two stay raw
+	// because other events may use the same names for something else, and that must
+	// not make them fail to decode. See errorDetail.
+	Code    string          `json:"code,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Param   string          `json:"param,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
+	Status  json.RawMessage `json:"status,omitempty"`
+}
+
+func (event *responsesEvent) isError() bool {
+	return event.Type == responsesEventError || event.Type == responsesEventResponseError
+}
+
+// errorDetail returns what an error event or a failed response reports, and the HTTP
+// status it names (0 when it names none).
+func (event *responsesEvent) errorDetail() (detail errorPayload, status int) {
+	if event.Response != nil && event.Response.Error != nil {
+		return *event.Response.Error, 0
+	}
+	detail = errorPayload{Code: event.Code, Message: event.Message}
+	// A missing field does not decode and leaves the value as it is.
+	_ = json.Unmarshal(event.Error, &detail)
+	_ = json.Unmarshal(event.Status, &status)
+	return detail, status
+}
+
+// finishReason is the runtime's reason for a response that ended early, or ""
+// for any other event. Only a content filter has a reason of its own; everything
+// else that ends a response early counts as cut off.
+func (event *responsesEvent) finishReason() string {
+	if event.Type != responsesEventIncomplete {
+		return ""
+	}
+	if event.Response != nil && event.Response.IncompleteDetails != nil {
+		if reason := mapFinishReason(event.Response.IncompleteDetails.Reason); reason != "" {
+			return reason
+		}
+	}
+	return zeroruntime.FinishReasonLength
 }
 
 type itemPayload struct {
@@ -193,6 +235,12 @@ type responsePayload struct {
 	Status string        `json:"status"`
 	Usage  *usagePayload `json:"usage,omitempty"`
 	Error  *errorPayload `json:"error,omitempty"`
+	// IncompleteDetails says why a response.incomplete ended early.
+	IncompleteDetails *incompleteDetails `json:"incomplete_details,omitempty"`
+}
+
+type incompleteDetails struct {
+	Reason string `json:"reason"`
 }
 
 type usagePayload struct {
@@ -264,7 +312,14 @@ type responsesState struct {
 	responseID   string
 	usage        *usagePayload
 	emitted      bool
-	done         bool
+	// itemDone is set with the first finished output item, also when nothing of it is
+	// shown. The server has worked on the request then.
+	itemDone bool
+	done     bool
+	// refusal is the error of a request that was refused before any output. It is
+	// only kept here, instead of being passed on, when holdRefusal is set.
+	holdRefusal bool
+	refusal     *zeroruntime.StreamEvent
 }
 
 func newResponsesState() *responsesState {
@@ -284,8 +339,10 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 		Stream:            true,
 		ParallelToolCalls: true,
 		MaxOutputTokens:   p.inner.maxTokens,
-		PromptCacheKey:    request.PromptCacheKey,
 		Include:           []string{"reasoning.encrypted_content"},
+	}
+	if !promptCacheKeyDisabled() {
+		req.PromptCacheKey = request.PromptCacheKey
 	}
 	instructions := []string{}
 	customCallIDs := map[string]string{}
@@ -443,12 +500,14 @@ func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
 // uses the shared providerio plumbing for auth (including the 401
 // OAuth-refresh retry), the SSE scanner (with the idle watchdog), and
 // the upstream-unreachable humanizer. Returns when the stream is
-// exhausted, an error event is emitted, or ctx is cancelled.
+// exhausted, an error event is emitted, or ctx is cancelled. The result is the
+// error of a request that the server refused inside the stream, see
+// providerio.RetryRefused.
 func (p *CodexProvider) streamResponses(
 	ctx context.Context,
 	body []byte,
 	events chan<- zeroruntime.StreamEvent,
-) {
+) *zeroruntime.StreamEvent {
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
@@ -480,7 +539,14 @@ func (p *CodexProvider) streamResponses(
 				Type:  zeroruntime.StreamEventError,
 				Error: p.redact("provider stream error: " + ctxErr.Error()),
 			})
-			return
+			return nil
+		}
+		if errors.Is(err, oauth.ErrGrantRefused) || errors.Is(err, oauth.ErrNoRefreshToken) {
+			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+				Type:  zeroruntime.StreamEventError,
+				Error: p.classifiedError(http.StatusUnauthorized, err.Error()),
+			})
+			return nil
 		}
 		if humanized, ok := providerio.UpstreamUnreachable(err.Error()); ok {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
@@ -488,14 +554,14 @@ func (p *CodexProvider) streamResponses(
 				Error:   p.redact(humanized),
 				NotSent: providerio.NotSent(err),
 			})
-			return
+			return nil
 		}
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:    zeroruntime.StreamEventError,
 			Error:   p.redact("provider stream error: " + err.Error()),
 			NotSent: providerio.NotSent(err),
 		})
-		return
+		return nil
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -503,10 +569,11 @@ func (p *CodexProvider) streamResponses(
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		p.emitResponsesHTTPError(ctx, response, events)
-		return
+		return nil
 	}
 
 	state := newResponsesState()
+	state.holdRefusal = true
 	err = providerio.ScanSSEDataWithContext(streamCtx, cancelStream, response.Body, inner.streamIdleTimeout, func(data string) bool {
 		return p.emitResponsesEvent(ctx, data, state, events)
 	})
@@ -515,24 +582,25 @@ func (p *CodexProvider) streamResponses(
 			Type:  zeroruntime.StreamEventError,
 			Error: p.redact("provider stream error: " + providerio.StreamTimeoutMessage(err, inner.streamIdleTimeout)),
 		})
-		return
+		return nil
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
-			Error: p.redact("provider stream error: " + err.Error()),
+			Error: providerio.ScanErrorMessage(err, p.redact),
 		})
-		return
+		return nil
 	}
 	if !state.done {
-		// The Codex backend closed the stream without emitting response.completed
-		// (e.g. it ran out of output tokens or hit an internal limit). Surface a
-		// length-truncation finish so the runtime can react.
+		// The Codex backend closed the stream without any terminal event (e.g. it
+		// hit an internal limit). Surface a length-truncation finish so the
+		// runtime can react.
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:         zeroruntime.StreamEventDone,
 			FinishReason: zeroruntime.FinishReasonLength,
 		})
 	}
+	return state.refusal
 }
 
 // emitResponsesHTTPError maps a non-2xx Codex response into a single
@@ -567,15 +635,55 @@ func (p *CodexProvider) emitResponsesHTTPError(
 	}
 	if humanized, ok := providerio.UpstreamUnreachable(message); ok {
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-			Type:  zeroruntime.StreamEventError,
-			Error: p.redact(humanized),
+			Type:       zeroruntime.StreamEventError,
+			Error:      p.redact(humanized),
+			StatusCode: response.StatusCode,
+			Cause:      p.redact(message),
 		})
 		return
 	}
 	providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-		Type:  zeroruntime.StreamEventError,
-		Error: p.classifiedError(response.StatusCode, message),
+		Type:       zeroruntime.StreamEventError,
+		Error:      p.classifiedError(response.StatusCode, message),
+		StatusCode: response.StatusCode,
+		Cause:      p.redact(message),
 	})
+}
+
+// emitProviderError ends the stream with an error the provider reported inside
+// it, classified like the same error on the chat-completions path. The code stays
+// in the text because context-limit recovery looks for it there. status is the
+// HTTP status the event named, or 0; a status that is only a default for the
+// classification is not reported as one that was seen.
+func (p *CodexProvider) emitProviderError(
+	ctx context.Context,
+	detail errorPayload,
+	status int,
+	state *responsesState,
+	events chan<- zeroruntime.StreamEvent,
+) {
+	message := strings.TrimSpace(detail.Code + " " + detail.Message)
+	if message == "" {
+		message = detail.Type
+	}
+	if message == "" {
+		message = "no error detail"
+	}
+	if status == 0 {
+		status = p.inner.streamErrorStatus(detail.Code, detail.Type)
+	}
+	event := zeroruntime.StreamEvent{
+		Type:       zeroruntime.StreamEventError,
+		Error:      p.classifiedError(cmp.Or(status, http.StatusInternalServerError), message),
+		StatusCode: status,
+		Cause:      p.redact(message),
+	}
+	state.done = true
+	if state.holdRefusal && !state.emitted && !state.itemDone && p.inner.refused(status, detail.Code, detail.Type) {
+		state.refusal = &event
+		return
+	}
+	providerio.SendEvent(ctx, events, event)
 }
 
 // emitResponsesEvent decodes one Responses SSE data payload and converts
@@ -624,11 +732,8 @@ func (p *CodexProvider) emitParsedResponsesEvent(
 	switch event.Type {
 	case responsesEventCreated, responsesEventInProgress,
 		responsesEventContentPartAdded, responsesEventContentPartDone,
-		responsesEventOutputTextDone, responsesEventIncomplete:
-		// Informational or terminal-without-error events we don't surface to
-		// the runtime. response.incomplete is folded into a length finish at
-		// scan-end (state.done stays false so the wrapper emits the
-		// StreamEventDone with FinishReasonLength).
+		responsesEventOutputTextDone:
+		// Informational events we don't surface to the runtime.
 		if event.Response != nil && event.Response.ID != "" {
 			state.responseID = event.Response.ID
 		}
@@ -667,21 +772,11 @@ func (p *CodexProvider) emitParsedResponsesEvent(
 	case responsesEventOutputItemDone:
 		p.handleOutputItemDone(ctx, event, state, events)
 		return true
-	case responsesEventCompleted, responsesEventFailed:
+	case responsesEventCompleted, responsesEventFailed, responsesEventIncomplete:
 		return p.handleTerminalResponse(ctx, event, state, events)
-	case responsesEventError:
-		message := event.Message
-		if event.Code != "" {
-			message = strings.TrimSpace(event.Code + " " + message)
-		}
-		if message == "" {
-			message = "provider error"
-		}
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-			Type:  zeroruntime.StreamEventError,
-			Error: p.redact(message),
-		})
-		state.done = true
+	case responsesEventError, responsesEventResponseError:
+		detail, status := event.errorDetail()
+		p.emitProviderError(ctx, detail, status, state, events)
 		return false
 	default:
 		// Unknown event types are ignored (not errors). The Codex backend
@@ -794,6 +889,7 @@ func (p *CodexProvider) handleOutputItemDone(
 	if event.Item == nil {
 		return
 	}
+	state.itemDone = true
 	switch event.Item.Type {
 	case "function_call", "custom_tool_call":
 	case "reasoning":
@@ -855,8 +951,8 @@ func (p *CodexProvider) handleOutputItemDone(
 }
 
 // handleTerminalResponse emits the final usage + done event for a
-// response.completed / response.failed. response.failed carries an
-// error payload that we surface as a runtime error after the usage
+// response.completed / response.incomplete / response.failed. response.failed
+// carries an error payload that we surface as a runtime error after the usage
 // chunk, so token accounting is preserved even on a failure path.
 func (p *CodexProvider) handleTerminalResponse(
 	ctx context.Context,
@@ -868,14 +964,17 @@ func (p *CodexProvider) handleTerminalResponse(
 		// A terminal event with no Response payload must still emit a terminal
 		// stream event, or the collector returns a clean-looking empty completion
 		// that masks a real failure (M2). A response.failed without a payload is an
-		// error; a response.completed without one is just an empty (but clean) turn.
+		// error; the other two without one are just an empty turn.
 		if event.Type == responsesEventFailed {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 				Type:  zeroruntime.StreamEventError,
 				Error: "codex: response.failed with no error detail",
 			})
 		} else {
-			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone})
+			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
+				Type:         zeroruntime.StreamEventDone,
+				FinishReason: event.finishReason(),
+			})
 		}
 		state.done = true
 		return false
@@ -883,6 +982,7 @@ func (p *CodexProvider) handleTerminalResponse(
 	state.usage = event.Response.Usage
 	state.responseID = event.Response.ID
 	if event.Response.Usage != nil {
+		state.emitted = true
 		usage := zeroruntime.Usage{
 			InputTokens:  event.Response.Usage.InputTokens,
 			OutputTokens: event.Response.Usage.OutputTokens,
@@ -900,11 +1000,7 @@ func (p *CodexProvider) handleTerminalResponse(
 		})
 	}
 	if event.Response.Error != nil {
-		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-			Type:  zeroruntime.StreamEventError,
-			Error: p.redact(event.Response.Error.Message),
-		})
-		state.done = true
+		p.emitProviderError(ctx, *event.Response.Error, 0, state, events)
 		return false
 	}
 	// A response.failed carrying a payload whose `error` object is null/omitted (the
@@ -925,11 +1021,13 @@ func (p *CodexProvider) handleTerminalResponse(
 		state.done = true
 		return false
 	}
-	providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-		Type:            zeroruntime.StreamEventDone,
-		ResponseID:      event.Response.ID,
-		ReasoningBlocks: state.replayBlocks(),
-	})
+	done := zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: event.finishReason()}
+	if done.FinishReason == "" {
+		// Only a whole response is continued or has its reasoning sent back.
+		done.ResponseID = event.Response.ID
+		done.ReasoningBlocks = state.replayBlocks()
+	}
+	providerio.SendEvent(ctx, events, done)
 	state.done = true
 	return false
 }
@@ -973,10 +1071,20 @@ func (p *CodexProvider) redact(message string) string {
 
 // classifiedError wraps a non-2xx body with the same status-code-aware
 // prefix the openai provider uses ("auth error: ", "rate limit error: ",
-// "provider error: ", "provider request error: ").
+// "provider error: ", "provider request error: "). A login is used whenever there is one,
+// and without one only a profile with a credential of its own has something else to
+// check. In every other case a refusal names the command that signs in again.
 func (p *CodexProvider) classifiedError(statusCode int, message string) string {
 	if p.inner == nil {
 		return providerio.ClassifiedError(statusCode, message)
+	}
+	refused := statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
+	if refused && (p.inner.oauthResolver != nil || !providerio.HasCredential(p.inner.apiKey, p.inner.authHeaderValue, p.inner.customHeaders)) {
+		text := "auth error: ChatGPT did not accept your sign-in. Run `zero auth chatgpt` to sign in again, then retry."
+		if detail := p.redact(message); detail != "" {
+			text += " (provider said: " + detail + ")"
+		}
+		return text
 	}
 	return p.inner.classifiedError(statusCode, message)
 }

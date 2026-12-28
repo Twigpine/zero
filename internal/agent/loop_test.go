@@ -971,6 +971,10 @@ func TestResultTruncationNotice(t *testing.T) {
 			if (notice != "") != tc.wantNotice {
 				t.Fatalf("notice = %q, wantNotice = %v", notice, tc.wantNotice)
 			}
+			// Zero has no setting for the output limit.
+			if strings.Contains(notice, "Raise") {
+				t.Fatalf("notice advises something that cannot be done: %q", notice)
+			}
 		})
 	}
 }

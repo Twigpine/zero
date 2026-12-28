@@ -1289,6 +1289,7 @@ func (m model) applyProviderWizard() (model, tea.Cmd) {
 	m.providerProfile = profile
 	m.providerName = profile.Name
 	m.modelName = profile.Model
+	m, _ = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	// Keep the in-memory saved list in sync so the provider manager and /model
 	// picker show the new profile without a restart.
 	m.savedProviders = upsertSavedProviderProfile(m.savedProviders, profile)

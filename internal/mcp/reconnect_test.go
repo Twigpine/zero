@@ -290,7 +290,7 @@ func TestFirstResultOverANewConnectionCarriesTheNote(t *testing.T) {
 		done := make(chan outcome, 1)
 		go func() {
 			result, err := client.CallTool(context.Background(), "x", nil)
-			done <- outcome{noted: len(result.Content) == 2 && result.Content[1].Text == reconnectedNote, err: err}
+			done <- outcome{noted: result.note == reconnectedNote, err: err}
 		}()
 		select {
 		case answer := <-over.arrived:
@@ -321,6 +321,33 @@ func TestFirstResultOverANewConnectionCarriesTheNote(t *testing.T) {
 	next, nextDone := call(third)
 	finish("a late answer over the replaced connection", late, lateDone, nil, false)
 	finish("the first result after it", next, nextDone, nil, true)
+}
+
+func TestNoteOfANewConnectionFollowsWhatTheServerSent(t *testing.T) {
+	const blob = `{"type":"resource","resource":{"uri":"file:///a.zip","blob":"AA=="}}`
+	for _, test := range []struct{ name, result, first, second string }{
+		{"only structured content", `{"content":[],"structuredContent":{"total":3}}`, `{"total":3}` + "\n" + reconnectedNote, `{"total":3}`},
+		{"a text", `{"content":[{"type":"text","text":"3 issues"}],"structuredContent":{"total":3}}`, "3 issues\n" + reconnectedNote, "3 issues"},
+		{"a blob", `{"content":[` + blob + `],"structuredContent":{"total":3}}`,
+			reconnectedNote + "\n\n[zero] this server also returned 1 resource block, which Zero cannot forward yet. Retrying cannot recover this payload.",
+			"[zero] this server returned 1 resource block, which Zero cannot forward yet. Retrying cannot recover this payload."},
+		{"nothing", `{"content":[]}`, reconnectedNote, "(empty MCP tool result)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			lost := &losableClient{}
+			lost.lost.Store(true)
+			client := newReconnectingClient(context.Background(), lost, func(context.Context) (ToolClient, error) {
+				return &wireClient{result: test.result}, nil
+			})
+			defer client.Close()
+			tool := registryTool{client: client, server: Server{Name: "docs"}, remote: RemoteTool{Name: "read"}}
+			for call, want := range []string{test.first, test.second} {
+				if got := tool.Run(context.Background(), map[string]any{}); got.Output != want {
+					t.Errorf("call %d: the model gets %q, want %q", call+1, got.Output, want)
+				}
+			}
+		})
+	}
 }
 
 // The process of a local server is tied to the context it was started with, so

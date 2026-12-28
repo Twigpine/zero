@@ -19,6 +19,8 @@ type Options struct {
 	// files only; negative values use DefaultMaxDepth.
 	MaxDepth            int
 	MaxBytesPerFileName int
+	// Ignored is passed on to workspaceindex.Scan.
+	Ignored *workspaceindex.Ignored
 }
 
 type Snapshot struct {
@@ -55,6 +57,7 @@ func Scan(root string, options Options) (Snapshot, error) {
 		MaxFiles:            options.MaxFiles,
 		MaxDepth:            options.MaxDepth,
 		MaxBytesPerFileName: options.MaxBytesPerFileName,
+		Ignored:             options.Ignored,
 	})
 	files := make([]File, 0, len(summary.Files))
 	for _, file := range summary.Files {

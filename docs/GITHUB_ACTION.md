@@ -27,7 +27,7 @@ jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Twigpine/zero@v1
         with:
           prompt: ${{ inputs.task }}
@@ -100,7 +100,7 @@ jobs:
     if: github.event.label.name == 'zero'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Twigpine/zero@v1
         with:
           prompt: |
@@ -133,7 +133,7 @@ jobs:
   deps:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Twigpine/zero@v1
         id: zero
         with:
@@ -153,7 +153,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Upload ZERO output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zero-output
           path: ${{ steps.zero.outputs.output-file }}

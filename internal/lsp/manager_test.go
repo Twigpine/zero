@@ -202,6 +202,116 @@ func TestManagerCheckConcurrentReusesOneServer(t *testing.T) {
 	}
 }
 
+// hungShutdownServer never answers the shutdown request, so only the context
+// ends its Shutdown.
+type hungShutdownServer struct{ lspServer }
+
+func (hungShutdownServer) Shutdown(ctx context.Context) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The two checks after an edit can both start a server. Getting rid of the
+// spare one must not take longer than the check itself may.
+func TestManagerCheckDoesNotWaitForTheSpareServer(t *testing.T) {
+	base := stubStarter(nil, true)
+	var bothStarted sync.WaitGroup
+	bothStarted.Add(2)
+	m := fastManager(func(ctx context.Context, command []string, root string) (lspServer, error) {
+		bothStarted.Done()
+		bothStarted.Wait()
+		server, err := base(ctx, command, root)
+		return hungShutdownServer{server}, err
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := m.Check(ctx, "main.go", "package main")
+			done <- err
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Check still waits for the spare server to shut down")
+		}
+	}
+}
+
+// The server of a closed client may still run. Getting rid of it must not take longer
+// than the check itself may.
+func TestManagerCheckDoesNotWaitForADeadServer(t *testing.T) {
+	base := stubStarter(nil, true)
+	m := fastManager(func(ctx context.Context, command []string, root string) (lspServer, error) {
+		server, err := base(ctx, command, root)
+		return hungShutdownServer{server}, err
+	})
+	sess, err := m.sessionFor(context.Background(), []string{"gopls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sess.client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := checkInTime(t, m, ctx, "Check still waits for the dead server to shut down"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+}
+
+// Another request can be sending the same file to a server that does not read, with
+// a longer limit than the check has.
+func TestManagerCheckDoesNotWaitForAnotherSyncOfTheFile(t *testing.T) {
+	m := fastManager(func(context.Context, []string, string) (lspServer, error) {
+		clientReader, serverWriter := io.Pipe()
+		_, clientWriter := io.Pipe()
+		return &stubLSPServer{client: NewClient(clientReader, clientWriter), serverWriter: serverWriter, clientWriter: clientWriter}, nil
+	})
+	defer m.Shutdown(context.Background())
+	sess, err := m.sessionFor(context.Background(), []string{"gopls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := m.absPath("main.go")
+	go func() { _ = sess.sync(context.Background(), path, "go", "package main") }()
+	for turn := sess.fileTurn(PathToURI(path)); len(turn) == 0; {
+		time.Sleep(time.Millisecond)
+	}
+	limited, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	if err := checkInTime(t, m, limited, "Check still waits for the other sync after its limit"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Check = %v, want the end of its limit", err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if err := checkInTime(t, m, canceled, "Check still waits for the other sync after a cancel"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Check = %v, want the cancel", err)
+	}
+}
+
+// checkInTime runs a check that must end with ctx, and returns its error.
+func checkInTime(t *testing.T, m *Manager, ctx context.Context, late string) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Check(ctx, "main.go", "package main")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal(late)
+		return nil
+	}
+}
+
 type errShutdownServer struct{}
 
 func (errShutdownServer) Client() *Client { return NewClient(strings.NewReader(""), io.Discard) }
@@ -238,6 +348,47 @@ func TestSessionDropsStaleVersionPublish(t *testing.T) {
 	sess.handleNotification("textDocument/publishDiagnostics", fresh, 2)
 	if d := sess.diagnosticsFor(uri); len(d) != 1 || d[0].Message != "fresh" {
 		t.Fatalf("a current-version publish must apply, got %#v", d)
+	}
+}
+
+// Servers do not echo the URI of a document. They write its path in a spelling of
+// their own, and the publish must still end the wait for that document.
+func TestDiagnosticsAreFoundUnderAForeignURI(t *testing.T) {
+	previous := drivePaths
+	defer func() { drivePaths = previous }()
+	for _, tc := range []struct {
+		name, path, published string
+		windows               bool
+	}{
+		{name: "escaped colon", path: "C:/x/a.ts", published: "file:///c%3A/x/a.ts", windows: true},
+		{name: "lower-case drive", path: "C:/x/a.rs", published: "file:///c:/x/a.rs", windows: true},
+		{name: "workspace with a lower-case drive", path: "c:/x/a.rs", published: "file:///C:/x/a.rs", windows: true},
+		{name: "folder named like a drive", path: "/c:/x/main.go", published: "file:///c:/x/main.go"},
+		{name: "escaped folder named like a drive", path: "/c:/x/main.go", published: "file:///c%3A/x/main.go"},
+		{name: "escaped dollar", path: "/x/routes/$id.tsx", published: "file:///x/routes/%24id.tsx"},
+		{name: "escaped at and plus", path: "/x/@types/+page.ts", published: "file:///x/%40types/%2Bpage.ts"},
+		{name: "same spelling", path: "/x/a b.go", published: "file:///x/a%20b.go"},
+		{name: "not a file", published: "untitled:$id.ts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drivePaths = tc.windows
+			uri := tc.published
+			if tc.path != "" {
+				uri = PathToURI(tc.path)
+			}
+			sess := newSession(errShutdownServer{})
+			params, _ := json.Marshal(PublishDiagnosticsParams{URI: tc.published, Diagnostics: []Diagnostic{{Message: "boom"}}})
+			sess.handleNotification("textDocument/publishDiagnostics", params, 1)
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if !sess.waitForDiagnostics(ctx, uri, 0, 0) {
+				t.Fatalf("a publish for %s did not end the wait for %s", tc.published, uri)
+			}
+			if d := sess.diagnosticsFor(uri); len(d) != 1 || d[0].Message != "boom" {
+				t.Fatalf("diagnostics for %s = %#v", uri, d)
+			}
+		})
 	}
 }
 
@@ -1021,5 +1172,68 @@ func TestSessionForEvictsDeadSession(t *testing.T) {
 	}
 	if sess3 == sess1 {
 		t.Fatal("should return a fresh session, not the dead one")
+	}
+}
+
+// Every edit asks for diagnostics. A server that is not installed is searched on
+// PATH once, not after every edit, and is found when it was installed meanwhile.
+func TestManagerRemembersAMissingServer(t *testing.T) {
+	now := time.Unix(1000, 0)
+	installed := false
+	searches := map[string]int{}
+	stub := stubStarter([][]Diagnostic{{{Severity: SeverityError, Message: "boom"}}}, false)
+	m := fastManager(func(ctx context.Context, command []string, root string) (lspServer, error) {
+		searches[command[0]]++
+		if !installed {
+			return nil, &exec.Error{Name: command[0], Err: exec.ErrNotFound}
+		}
+		return stub(ctx, command, root)
+	})
+	defer m.Shutdown(context.Background())
+	m.missing.now = func() time.Time { return now }
+	check := func(path string, wantSearches, wantDiagnostics int) {
+		t.Helper()
+		diags, err := m.Check(context.Background(), path, "text")
+		command, _ := ServerFor(path)
+		if err != nil || len(diags) != wantDiagnostics || searches[command[0]] != wantSearches {
+			t.Fatalf("Check(%s) = %d diagnostics, %v after %d searches for %s, want %d diagnostics after %d",
+				path, len(diags), err, searches[command[0]], command[0], wantDiagnostics, wantSearches)
+		}
+	}
+
+	if !m.CanCheck("main.go") || m.CanCheck("notes.txt") {
+		t.Fatal("CanCheck must allow a first search, and none for a file type without a server")
+	}
+	check("main.go", 1, 0)
+	installed = true
+	now = now.Add(missingServerMemory - time.Second)
+	check("other.go", 1, 0)
+	if m.CanCheck("main.go") {
+		t.Fatal("CanCheck = true for a server that was missing a moment ago")
+	}
+	check("main.py", 1, 1) // another server is not affected
+	now = now.Add(time.Second)
+	check("main.go", 2, 1)
+
+	// A server that runs is used, whatever another manager found on PATH.
+	m.missing.add("gopls")
+	check("main.go", 2, 1)
+}
+
+// A navigation call is an explicit question, so it always looks for the server.
+func TestManagerNavigateAlwaysSearchesTheServer(t *testing.T) {
+	searches := 0
+	m := fastManager(func(context.Context, []string, string) (lspServer, error) {
+		searches++
+		return nil, exec.ErrNotFound
+	})
+	if _, err := m.Check(context.Background(), "main.go", "package main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := m.Navigate(context.Background(), NavRequest{Op: NavDefinition, Path: "main.go", Line: 1}); ok || err != nil {
+		t.Fatalf("Navigate without a server = %t, %v", ok, err)
+	}
+	if searches != 2 {
+		t.Fatalf("searched %d times, want 2: once for the check and once for the navigation", searches)
 	}
 }

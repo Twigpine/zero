@@ -210,7 +210,10 @@ release carries what its lockfile pinned at build time.
 - Transitive security fix a helper's own range will not take (for example
   tuistory pins `zod` to an exact version): add an entry scoped to that
   helper under `overrides` in the repo `package.json` (`"tuistory": { "zod":
-  "^4.6.6" }`) and refresh the lockfile. `zero-release package` copies
+  "4.6.7" }`) and refresh the lockfile. Use the exact locked version, not a
+  range: npm 10's `npm ci` compares the lockfile with the newest version a
+  range allows, so a range breaks packaging as soon as upstream publishes
+  again. `zero-release package` copies
   `overrides` into the helpers manifest along with the pins, because `npm ci`
   rejects a lockfile resolved under overrides its manifest does not declare.
   Drop the entry once the helper's own range moves past the fix.

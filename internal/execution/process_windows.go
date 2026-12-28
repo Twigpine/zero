@@ -15,6 +15,28 @@ import (
 
 func ConfigureProcessGroup(cmd *exec.Cmd) {}
 
+// startProcessTree starts command in a job object of its own. It returns how to
+// kill everything in that job, and how to release it.
+//
+// taskkill /T finds descendants through their parents, so it misses the ones
+// whose parent has already exited, and all of them once the root has exited.
+func startProcessTree(command *exec.Cmd) (kill func(pid int) error, release func(), err error) {
+	tree, err := prepareCommandTree(command)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := command.Start(); err != nil {
+		_ = tree.attach(nil)
+		return nil, nil, errors.Join(err, tree.close())
+	}
+	if err := tree.attach(command.Process); err != nil {
+		killErr := command.Process.Kill()
+		waitErr := command.Wait()
+		return nil, nil, errors.Join(fmt.Errorf("execution: attach process tree: %w", err), killErr, waitErr, tree.close())
+	}
+	return func(int) error { return tree.cancel() }, func() { _ = tree.close() }, nil
+}
+
 // KillProcessTree asks taskkill /T to kill pid and descendants it can still
 // discover from that live root. If taskkill fails, it falls back to killing pid
 // alone but still returns the tree error because descendants may have survived.

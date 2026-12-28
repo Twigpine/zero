@@ -196,6 +196,7 @@ func TestCompactStatusShowsManualFlowState(t *testing.T) {
 		"status: info",
 		"model: gpt-4.1",
 		"context window: 1M tokens",
+		"auto compaction: model adaptive at ~70% of context window",
 		"estimated transcript:",
 		"compactable: yes",
 	} {

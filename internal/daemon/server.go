@@ -194,7 +194,7 @@ func (s *Server) Serve() error {
 	select {
 	case <-s.done:
 		_ = listener.Close()
-		s.wg.Wait()
+		s.finishShutdown()
 		return nil
 	default:
 	}
@@ -212,7 +212,7 @@ func (s *Server) Serve() error {
 		if err != nil {
 			select {
 			case <-s.done:
-				s.wg.Wait()
+				s.finishShutdown()
 				return nil // clean shutdown
 			default:
 				// Transient accept error during normal operation.
@@ -250,6 +250,13 @@ func (s *Server) untrackConn(c net.Conn) {
 	s.mu.Lock()
 	delete(s.conns, c)
 	s.mu.Unlock()
+}
+
+// finishShutdown waits until the connections and the workers have ended. After a
+// signal Shutdown runs beside Serve, and the process exits when Serve returns.
+func (s *Server) finishShutdown() {
+	s.wg.Wait()
+	s.opts.Pool.Drain() // waits for a drain that has already begun
 }
 
 // Shutdown stops accepting connections, cancels in-flight runs, drains the pool,

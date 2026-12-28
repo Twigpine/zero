@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,7 @@ const (
 	suggestionPaletteMaxWidth   = 76
 	suggestionPaletteMinWidth   = 44
 	pickerOverlayMaxVisible     = 10
+	modelPickerMaxNoticeLines   = 4
 	pickerOverlayMaxWidth       = 92
 	pickerOverlayMinWidth       = 56
 	modelPickerOverlayMaxWidth  = 76
@@ -499,7 +501,7 @@ func (m model) usageCostSegment() string {
 // (green <75% → amber ≥75% → red ≥90%). ok is false until a usage event lands or
 // when the model's window is unknown. Shared by the status-line gauge and the
 // sidebar context chip so they grade identically. This is the "you're at X% of
-// context" reading the compaction trigger already reasons about at ~80%.
+// context" reading the compaction trigger already reasons about at 70%.
 func (m model) contextFillPercent() (pct, used, window int, style lipgloss.Style, ok bool) {
 	if m.usageTracker == nil {
 		return 0, 0, 0, lipgloss.Style{}, false
@@ -647,6 +649,7 @@ func (m model) suggestionOverlay(width int) string {
 	title := "Commands"
 	query := commandSuggestionQuery(m.input.Value())
 	footer := "↑/↓ move   Enter run   Esc close"
+	noMatch := "no matching commands"
 	if m.selectedCommandSuggestionRequiresInput() {
 		footer = "↑/↓ move   Enter insert   Esc close"
 	}
@@ -654,8 +657,15 @@ func (m model) suggestionOverlay(width int) string {
 		title = "Files"
 		query = fileSuggestionQuery(m.input.Value())
 		footer = "↑/↓ move   Enter insert   Esc close"
+		if len(m.suggestions) == 0 {
+			footer = "Enter send   Esc close"
+		}
+		noMatch = "no matching files"
+		if m.fileListTruncated {
+			noMatch = fmt.Sprintf("no matching files, the list stops after %d entries", maxFileWalk)
+		}
 	}
-	return centerRenderedBlock(renderSuggestionPalette(selectableItems(m.suggestions, m.suggestionsAreFiles), m.suggestionIdx, width, title, query, footer), width)
+	return centerRenderedBlock(renderSuggestionPalette(selectableItems(m.suggestions, m.suggestionsAreFiles), m.suggestionIdx, width, title, query, noMatch, footer), width)
 }
 
 func commandSuggestionQuery(value string) string {
@@ -676,7 +686,7 @@ func fileSuggestionQuery(value string) string {
 	return ""
 }
 
-func renderSuggestionPalette(items []selectableListItem, selected, width int, title, query, footer string) string {
+func renderSuggestionPalette(items []selectableListItem, selected, width int, title, query, noMatch, footer string) string {
 	if width <= 0 {
 		width = defaultStartupWidth
 	}
@@ -730,11 +740,9 @@ func renderSuggestionPalette(items []selectableListItem, selected, width int, ti
 		lines = append(lines, fillPaletteLine(line, innerWidth, surface))
 	}
 	if len(visible) == 0 {
-		message := "no matching commands"
-		if strings.EqualFold(strings.TrimSpace(title), "Files") {
-			message = "no matching files"
+		for _, line := range wrapPlainText(noMatch, innerWidth-searchInset) {
+			lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(line), innerWidth, transparentSurface))
 		}
-		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(message), innerWidth, transparentSurface))
 	}
 
 	if footer = strings.TrimSpace(footer); footer != "" {
@@ -1170,8 +1178,8 @@ func (m model) renderModelPickerOverlay(width, start, count int) string {
 	searchInset := lipgloss.Width("❯ ")
 	searchPrefix := transparentSurface(zeroTheme.ink).Render(strings.Repeat(" ", searchInset))
 	lines = append(lines, fillPaletteLine(searchPrefix+renderModelPickerSearchLine(m.picker.query, maxInt(1, innerWidth-searchInset)), innerWidth, transparentSurface))
-	if status := strings.TrimSpace(m.modelPickerLoadError); status != "" {
-		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(status), innerWidth, transparentSurface))
+	for _, line := range m.modelPickerDiscoveryNoticeLines(innerWidth) {
+		lines = append(lines, fillPaletteLine(searchPrefix+zeroTheme.faint.Render(line), innerWidth, transparentSurface))
 	}
 	lines = append(lines, zeroTheme.line.Render(strings.Repeat("─", innerWidth)))
 	lastGroup := ""
@@ -1207,6 +1215,49 @@ func (m model) renderModelPickerOverlay(width, start, count int) string {
 		title = "Choose a model"
 	}
 	return centerRenderedBlock(styledBlockFillTitle(overlayWidth, title, lines, zeroTheme.lineStrong, lipgloss.NewStyle()), width)
+}
+
+// Share wrapped notice rows with mouse hit testing so both agree where models
+// start. Rows are capped so several failing accounts cannot push the model
+// rows and footer out of the overlay. Hidden notices mostly belong to other
+// accounts, and /model list reports only the active profile, so the summary
+// row states what was cut without pointing there. Cutting a notice can remove
+// its own retry text, so the summary row names the retry key itself.
+func (m model) modelPickerDiscoveryNoticeLines(innerWidth int) []string {
+	const retryHint = "Ctrl+R"
+	width := maxInt(1, innerWidth-lipgloss.Width("❯ "))
+	var wrapped [][]string
+	total := 0
+	for _, status := range m.modelPickerDiscoveryNotices(m.modelPickerProviders(), retryHint) {
+		rows := strings.Split(ansi.Wrap(status, width, ""), "\n")
+		wrapped = append(wrapped, rows)
+		total += len(rows)
+	}
+	if total <= modelPickerMaxNoticeLines {
+		return slices.Concat(wrapped...)
+	}
+	// Keep whole notices while a summary row still fits, and at least the start
+	// of the first notice so the leading failure stays visible.
+	var lines []string
+	shown := 0
+	for shown < len(wrapped) && len(lines)+len(wrapped[shown]) < modelPickerMaxNoticeLines {
+		lines = append(lines, wrapped[shown]...)
+		shown++
+	}
+	if shown == 0 {
+		lines = wrapped[0][:modelPickerMaxNoticeLines-1]
+		shown = 1
+	}
+	retry := retryHint + " to retry."
+	more := "… notice truncated. " + retry
+	if hidden := len(wrapped) - shown; hidden > 0 {
+		more = fmt.Sprintf("+%d more notices hidden. %s", hidden, retry)
+	}
+	if lipgloss.Width(more) > width {
+		// Keep the recovery action when a narrow overlay cannot fit the summary.
+		more = retry
+	}
+	return append(lines, ansi.Truncate(more, width, "…"))
 }
 
 func (m model) modelPickerLoadingOverlay(width int) string {

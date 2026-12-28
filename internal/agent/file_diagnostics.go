@@ -30,6 +30,9 @@ func NewFileDiagnostics(manager *lsp.Manager, workspaceRoot string) func(context
 		return nil
 	}
 	return func(ctx context.Context, absPath string) string {
+		if !manager.CanCheck(absPath) {
+			return ""
+		}
 		text, err := os.ReadFile(absPath)
 		if err != nil {
 			return ""

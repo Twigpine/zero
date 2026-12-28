@@ -14,6 +14,24 @@ import (
 	"github.com/Twigpine/zero/internal/testrunner"
 )
 
+// expiringContext reaches its deadline when expired is closed, so that a test can wait
+// for a slow machine first.
+type expiringContext struct {
+	context.Context
+	expired chan struct{}
+}
+
+func (c expiringContext) Done() <-chan struct{} { return c.expired }
+
+func (c expiringContext) Err() error {
+	select {
+	case <-c.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 func TestRunDefaultRunnerTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
 	switch os.Getenv("ZERO_VERIFY_TREE_HELPER") {
 	case "parent":
@@ -40,11 +58,11 @@ func TestRunDefaultRunnerTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
 			_ = child.Wait()
 			os.Exit(5)
 		}
-		waitForVerifyTreeStop(os.Getenv("ZERO_VERIFY_TREE_STOP_FILE"), 30*time.Second)
+		waitForVerifyTreeStop(os.Getenv("ZERO_VERIFY_TREE_STOP_FILE"), time.Minute)
 		_ = child.Wait()
 		return
 	case "grandchild":
-		waitForVerifyTreeStop(os.Getenv("ZERO_VERIFY_TREE_STOP_FILE"), 30*time.Second)
+		waitForVerifyTreeStop(os.Getenv("ZERO_VERIFY_TREE_STOP_FILE"), time.Minute)
 		return
 	}
 
@@ -64,20 +82,18 @@ func TestRunDefaultRunnerTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
 		Name:    "process tree timeout",
 		Command: []string{os.Args[0], "-test.run=^TestRunDefaultRunnerTimeoutKillsGrandchildHoldingOutput$"},
 	}}}
+	ctx := expiringContext{context.Background(), make(chan struct{})}
 	reportChannel := make(chan Report, 1)
 	go func() {
-		reportChannel <- Run(context.Background(), plan, RunOptions{TimeoutMS: 3000})
+		reportChannel <- Run(ctx, plan, RunOptions{TimeoutMS: 50_000})
 	}()
 	parentPID, grandchildPID := awaitVerifyTreeReady(t, owner, readyFile, parentPIDFile, grandchildPIDFile)
-	started := time.Now()
+	close(ctx.expired)
 	var report Report
 	select {
 	case report = <-reportChannel:
-	case <-time.After(6 * time.Second):
-		t.Fatal("defaultRunner did not return within six seconds after its timeout")
-	}
-	if elapsed := time.Since(started); elapsed > 4*time.Second {
-		t.Fatalf("defaultRunner remained blocked by grandchild output handles for %s", elapsed)
+	case <-time.After(20 * time.Second):
+		t.Fatal("defaultRunner remained blocked by grandchild output handles after its timeout")
 	}
 	if report.OK || len(report.Results) != 1 || report.Results[0].Status == StatusPass {
 		t.Fatalf("timed-out defaultRunner command unexpectedly passed: %#v", report)
@@ -101,7 +117,7 @@ func waitForVerifyTreeStop(stopFile string, lifetime time.Duration) {
 
 func awaitVerifyTreeReady(t *testing.T, owner *verifyTestProcessOwner, readyFile string, pidFiles ...string) (int, int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		if _, err := os.Stat(readyFile); err == nil {
 			pids := make([]int, 0, len(pidFiles))

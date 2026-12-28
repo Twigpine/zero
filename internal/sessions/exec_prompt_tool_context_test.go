@@ -117,7 +117,7 @@ func TestToolEventsNeverEvictConversation(t *testing.T) {
 		}
 	}
 
-	selected := promptContextEvents(events)
+	selected, _ := promptContextEvents(events, promptContextBytes)
 	tools := 0
 	for _, event := range selected {
 		if event.Type == EventToolCall || event.Type == EventToolResult {

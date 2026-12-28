@@ -12,6 +12,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/repomap"
 	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/workspaceindex"
 	"github.com/Twigpine/zero/internal/workspaceseed"
 )
 
@@ -107,10 +108,16 @@ func buildSystemPromptParts(options Options) systemPromptParts {
 	if prefixes := approvedCommandPrefixContext(options); prefixes != "" {
 		sections = append(sections, prefixes)
 	}
-	if seed := workspaceSeedContext(options.Cwd); seed != "" {
+	scan := options.WorkspaceScan
+	if !scan.covers(options.Cwd) {
+		scan = StartWorkspaceScan(options.Cwd)
+		defer scan.Stop()
+	}
+	seed, repoMap := scan.sections()
+	if seed != "" {
 		sections = append(sections, seed)
 	}
-	project := workspaceContext(options.Cwd, options.Registry)
+	project := workspaceContext(options.Cwd, repoMap, options.Registry)
 	if project != "" {
 		sections = append(sections, project)
 	}
@@ -303,7 +310,7 @@ func sessionRuntimeContext(options Options) string {
 // directory, git branch, and any project guideline doc, so the model grounds its
 // work in the actual repo. Returns "" when cwd is unset (keeps headless/test
 // runs deterministic).
-func workspaceContext(cwd string, registry *tools.Registry) string {
+func workspaceContext(cwd, repoMap string, registry *tools.Registry) string {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
 		return ""
@@ -319,7 +326,7 @@ func workspaceContext(cwd string, registry *tools.Registry) string {
 	b.WriteString("</environment>")
 
 	b.WriteString(projectGuidelines(cwd, FindProjectGitRoot(cwd)))
-	if repoMap := repoMapContext(cwd); repoMap != "" {
+	if repoMap != "" {
 		b.WriteString("\n\n## Repo map\n\n" + repoMap)
 	}
 	return b.String()
@@ -598,13 +605,10 @@ func HasGitMetadata(dir string) bool {
 	return strings.HasPrefix(strings.TrimSpace(string(data)), "gitdir: ")
 }
 
-func workspaceSeedContext(cwd string) string {
-	cwd = strings.TrimSpace(cwd)
-	if cwd == "" {
-		return ""
-	}
+func workspaceSeedContext(cwd string, ignored *workspaceindex.Ignored) string {
 	seed, err := workspaceseed.BuildFromWorkspace(cwd, workspaceseed.GitInfo{
-		Branch: gitBranchForPrompt(cwd),
+		Branch:  gitBranchForPrompt(cwd),
+		Ignored: ignored,
 	})
 	if err != nil {
 		return ""
@@ -619,13 +623,14 @@ func workspaceSeedContext(cwd string) string {
 	return "<workspace_seed>\n" + rendered + "\n</workspace_seed>"
 }
 
-func repoMapContext(cwd string) string {
+func repoMapContext(cwd string, ignored *workspaceindex.Ignored) string {
 	// repomap.Scan is best-effort supplemental context for the prompt. If it
 	// fails, omit the repo map instead of failing the agent run; successful scans
 	// are still capped by repomap.RenderPrompt and maxRepoMapContextBytes.
 	snapshot, err := repomap.Scan(cwd, repomap.Options{
 		MaxFiles: 300,
 		MaxDepth: 5,
+		Ignored:  ignored,
 	})
 	if err != nil {
 		return ""

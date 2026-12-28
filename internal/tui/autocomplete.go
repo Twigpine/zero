@@ -1,7 +1,7 @@
 package tui
 
 import (
-	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/workspaceindex"
@@ -33,6 +34,8 @@ const fileIndexTTL = 30 * time.Second
 type fileSuggestionIndex struct {
 	files []string
 	dirs  []string
+	// truncated is true when the walk stopped at its limit.
+	truncated bool
 }
 
 type cachedFileSuggestionIndex struct {
@@ -87,7 +90,8 @@ func (m *model) recomputeSuggestions() {
 
 	// File reference: a trailing "@token" (even mid-prompt) drives a workspace
 	// file picker. Checked before the slash path so "@" is handled distinctly.
-	if query := extractPathQuery(value, m.input.Position()); query != nil {
+	// A "!" line gets no picker: the shell would receive the "@" with the path.
+	if query := extractPathQuery(value, m.input.Position()); query != nil && parseCommand(value).kind != commandBash && !m.pathQueryTouchesFoldedPaste() {
 		// A LEADING "@token" (the first word of the message) instead offers the
 		// delegatable specialists, so "@explorer" routes to a sub-agent rather than
 		// a file. Mid-message "@token" stays a file reference.
@@ -105,7 +109,9 @@ func (m *model) recomputeSuggestions() {
 		m.commandPaletteOpen = false
 		m.filePaletteOpen = true
 		m.suggestionsAreFiles = true
-		m.suggestions = fileSuggestions(m.cwd, query.Query)
+		index := cachedFileSuggestionsIndex(m.cwd, maxFileWalk)
+		m.suggestions = rankedFileSuggestions(index, query.Query, maxFileSuggestions)
+		m.fileListTruncated = index.truncated
 		if m.suggestionIdx >= len(m.suggestions) || m.suggestionIdx < 0 {
 			m.suggestionIdx = 0
 		}
@@ -155,7 +161,7 @@ func extractPathQuery(text string, cursorPos int) *pathQuery {
 	cursorPos = clampInt(cursorPos, 0, len(runes))
 	at := -1
 	for i := cursorPos - 1; i >= 0; i-- {
-		if runes[i] == '@' {
+		if runes[i] == '@' && !atSignInsideWord(runes, i) {
 			at = i
 			break
 		}
@@ -182,6 +188,35 @@ func extractPathQuery(text string, cursorPos int) *pathQuery {
 
 func isPathQueryBoundary(r rune) bool {
 	return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+}
+
+// atSignInsideWord reports whether the "@" at index at belongs to the text before
+// it, as in react@19, jane@example.com, src/@types or pkg[extra]@2. Letters without
+// case do not count: scripts such as Chinese are written without a space before a
+// mention.
+func atSignInsideWord(runes []rune, at int) bool {
+	if at == 0 {
+		return false
+	}
+	r := runes[at-1]
+	return unicode.IsLower(r) || unicode.IsUpper(r) || unicode.IsDigit(r) || strings.ContainsRune(`._-+/\)]}>`, r)
+}
+
+// pathQueryTouchesFoldedPaste reports whether the "@" word at the cursor lies in a
+// folded paste, at least in part. Such a paste is edited as one block, so replacing
+// or removing the word would drop the whole paste.
+func (m model) pathQueryTouchesFoldedPaste() bool {
+	state := m.fileSuggestionComposerState()
+	query := extractPathQuery(state.text, state.cursor)
+	if query == nil {
+		return false
+	}
+	for _, preview := range validComposerPastePreviews(state, m.composerPastePreviews) {
+		if composerRangesOverlap(query.StartIndex, query.EndIndex, preview.start, preview.end) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m model) matchCommandSuggestions(token string) []commandSuggestion {
@@ -511,26 +546,14 @@ func completePathQueryWithTrailingSpace(value string, cursorPos int, selectedPat
 // keystroke so a large workspace tree can't stall the TUI.
 const maxFileWalk = 4000
 
-// fileSuggestions lists ranked workspace files and directories for the "@file"
-// picker. The walk skips VCS/dependency directories, is TTL-cached, and is
-// bounded so it stays responsive. Each suggestion's Name is the "@<relpath>"
-// token that completion inserts.
-func fileSuggestions(cwd, partial string) []commandSuggestion {
-	return fileSuggestionsBounded(cwd, partial, maxFileWalk)
-}
-
-// fileSuggestionsBounded is fileSuggestions with an explicit walk budget so the
-// per-keystroke bound is unit-testable without materializing maxFileWalk entries.
-func fileSuggestionsBounded(cwd, partial string, maxVisited int) []commandSuggestion {
+// cachedFileSuggestionsIndex lists the workspace files and directories for the
+// "@file" picker. The walk skips VCS/dependency directories, visits at most
+// maxVisited entries, and is kept for fileIndexTTL.
+func cachedFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
-		return nil
+		return fileSuggestionIndex{}
 	}
-	index := cachedFileSuggestionsIndex(cwd, maxVisited)
-	return rankedFileSuggestions(index, partial, maxFileSuggestions)
-}
-
-func cachedFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex {
 	key := filepath.Clean(cwd) + "\x00" + strconv.Itoa(maxVisited)
 	now := time.Now()
 	fileSuggestionIndexCache.Lock()
@@ -547,46 +570,48 @@ func cachedFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex 
 	return index
 }
 
+// buildFileSuggestionsIndex walks level by level, so that at the limit the
+// deepest files are missing and not everything that sorts after one big folder.
+// Build and cache folders are read after everything else.
 func buildFileSuggestionsIndex(cwd string, maxVisited int) fileSuggestionIndex {
 	index := fileSuggestionIndex{}
 	visited := 0
-	_ = filepath.WalkDir(cwd, func(currentPath string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if visited >= maxVisited {
-			return fs.SkipAll
-		}
-		// Count every entry (directories included) so the walk is bounded even in
-		// directory-heavy trees where few entries are files; otherwise a deep tree
-		// could be traversed in full on each keystroke and stall the TUI.
-		visited++
-		if d.IsDir() {
-			if currentPath != cwd && workspaceindex.ShouldSkipDir(d.Name()) {
-				return fs.SkipDir
+	// Paths are relative to cwd and use "/" on every platform, so the inserted
+	// "@path" token is portable and matchable.
+	queue, last := []string{""}, []string{}
+walk:
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		entries, _ := os.ReadDir(filepath.Join(cwd, dir))
+		for _, entry := range entries {
+			if visited >= maxVisited {
+				index.truncated = true
+				break walk
 			}
-			if currentPath != cwd {
-				rel, relErr := filepath.Rel(cwd, currentPath)
-				if relErr == nil {
-					rel = filepath.ToSlash(rel)
-					index.dirs = append(index.dirs, rel)
+			// Count every entry (directories included) so the walk is bounded even in
+			// directory-heavy trees where few entries are files; otherwise a deep tree
+			// could be traversed in full on each keystroke and stall the TUI.
+			visited++
+			rel := path.Join(dir, entry.Name())
+			switch {
+			case !entry.IsDir(): // also a link to a folder, which is not followed
+				if !workspaceindex.ShouldSkipFile(rel) {
+					index.files = append(index.files, rel)
 				}
+			case workspaceindex.ShouldSkipDir(entry.Name()):
+			case workspaceindex.IsScanOnlySkipDir(entry.Name()):
+				index.dirs = append(index.dirs, rel)
+				last = append(last, rel)
+			default:
+				index.dirs = append(index.dirs, rel)
+				queue = append(queue, rel)
 			}
-			return nil
 		}
-		rel, relErr := filepath.Rel(cwd, currentPath)
-		if relErr != nil {
-			rel = filepath.Base(currentPath)
+		if len(queue) == 0 {
+			queue, last = last, nil
 		}
-		// Emit forward-slash paths on every platform (filepath.Rel uses "\" on
-		// Windows) so the inserted "@path" token is portable and matchable.
-		rel = filepath.ToSlash(rel)
-		if workspaceindex.ShouldSkipFile(rel) {
-			return nil
-		}
-		index.files = append(index.files, rel)
-		return nil
-	})
+	}
 	sort.Strings(index.files)
 	sort.Strings(index.dirs)
 	return index

@@ -130,7 +130,7 @@ func (client *reconnectingClient) CallTool(ctx context.Context, name string, arg
 		return CallToolResult{}, err
 	}
 	if unannounced.CompareAndSwap(true, false) {
-		result.Content = append(result.Content, Content{Type: "text", Text: reconnectedNote})
+		result.note = reconnectedNote
 	}
 	return result, nil
 }

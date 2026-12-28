@@ -11,6 +11,7 @@ type Model struct {
 	ID                     string
 	Description            string
 	ContextWindow          int
+	MaxInputTokens         int // 0 when the source names no separate input limit
 	ToolCall               bool
 	Reasoning              bool
 	ReasoningEfforts       []string

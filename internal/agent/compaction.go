@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Twigpine/zero/internal/errhint"
 	"github.com/Twigpine/zero/internal/trace"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -28,13 +29,13 @@ import (
 // reconstruction default in internal/sessions/replay.go.
 const defaultCompactionPreserveLast = 6
 
-// compactionTriggerRatio is the fraction of the context window at which
+// CompactionTriggerRatio is the fraction of the context window at which
 // proactive compaction kicks in (top of each turn). NOTE: this is speculative
 // tuning — validate against the per-turn latency/compaction metrics (roadmap 5.2)
 // before trusting it. Measured fixed overhead is ~7.4k tokens (not the ~16k the
 // roadmap assumed), so context fills slower; if data shows 0.7 triggers redundant
 // summarization, raise it back toward 0.8.
-const compactionTriggerRatio = 0.7
+const CompactionTriggerRatio = 0.7
 
 // summaryLabel prefixes the injected summary so it is unmistakable in the
 // transcript (and so tests can assert on it).
@@ -121,8 +122,8 @@ func ApproxTextTokens(value string) int {
 }
 
 // estimateTokens is a cheap, dependency-free token estimate (see ApproxTextTokens)
-// across message content plus tool call names/arguments and a flat per-image
-// cost. It deliberately uses no real tokenizer; it only needs to be monotonic
+// across message content plus tool call names/arguments, reasoning text and a flat
+// per-image cost. It deliberately uses no real tokenizer; it only needs to be monotonic
 // and roughly proportional so the loop can decide when to compact.
 func estimateTokens(messages []zeroruntime.Message) int {
 	total := 0
@@ -132,6 +133,9 @@ func estimateTokens(messages []zeroruntime.Message) int {
 			total += ApproxTextTokens(call.Name)
 			total += ApproxTextTokens(call.Arguments)
 			total += 4 // small per-call overhead
+		}
+		for _, block := range message.Reasoning {
+			total += ApproxTextTokens(block.Text)
 		}
 		total += len(message.Images) * imageTokenEstimate
 		total += 4 // per-message overhead
@@ -171,7 +175,7 @@ func compactionThreshold(contextWindow int) int {
 	if contextWindow <= 0 {
 		return 0
 	}
-	return int(float64(contextWindow) * compactionTriggerRatio)
+	return int(float64(contextWindow) * CompactionTriggerRatio)
 }
 
 // Compact summarizes the oldest middle of a conversation, keeping the leading
@@ -326,33 +330,16 @@ func safeSuffixBoundary(messages []zeroruntime.Message, systemEnd int, boundary 
 	return boundary
 }
 
-// isContextLimitError reports whether a provider error string looks like a
-// context-window / prompt-too-long error from a common provider. Matching is
-// substring-based and case-insensitive so it tolerates phrasing differences
-// across OpenAI, Anthropic, and Google providers.
+// IsContextLimitError reports whether a run ended because the provider refused a
+// prompt as too long.
+func IsContextLimitError(err error) bool {
+	return err != nil && isContextLimitError(err.Error())
+}
+
+// isContextLimitError reports whether a provider error string says that the
+// prompt does not fit the model.
 func isContextLimitError(message string) bool {
-	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" {
-		return false
-	}
-	needles := []string{
-		"context length",
-		"context window",
-		"context_length_exceeded",
-		"maximum context",
-		"context limit",
-		"prompt is too long",
-		"too many tokens",
-		"reduce the length of the messages",
-		"exceeds the maximum",
-		"input is too long",
-	}
-	for _, needle := range needles {
-		if strings.Contains(lowered, needle) {
-			return true
-		}
-	}
-	return false
+	return errhint.IsContextLimit(message)
 }
 
 // isStreamTimeoutError reports whether a streamed error is a provider stream
@@ -363,7 +350,7 @@ func isContextLimitError(message string) bool {
 // tolerate the prefixed "provider stream error: …" wrapping.
 func isStreamTimeoutError(message string) bool {
 	lowered := strings.ToLower(strings.TrimSpace(message))
-	if lowered == "" {
+	if lowered == "" || errhint.IsNotAStream(lowered) {
 		return false
 	}
 	for _, needle := range []string{"idle timeout after", "no output for", "stream stalled"} {
@@ -640,6 +627,17 @@ func (state *compactionState) recover(
 	if !isContextLimitError(errorMessage) {
 		return messages, false, nil
 	}
+	toolTokens := estimateToolDefTokens(tools)
+	// The provider accepts less than the assumed window. Compact before this size
+	// is reached again, because a run survives only one such refusal. Two others can
+	// read the same but say nothing about the window: a rate limit ("Too many tokens,
+	// please wait") and a limit in bytes ("Request exceeds the maximum size"), which
+	// images reach with few tokens.
+	refused := state.calibratedTokens(estimateTokens(messages) + toolTokens)
+	lowered := strings.ToLower(errorMessage)
+	if refused < state.window && !strings.Contains(lowered, "rate limit error:") && !strings.Contains(lowered, "maximum size") {
+		state.updateWindow(refused)
+	}
 
 	// CHEAP FIRST STAGE (mirrors maybeCompact): a context-limit failure can
 	// often be fixed for free by dropping superseded reads and pruning old
@@ -648,7 +646,6 @@ func (state *compactionState) recover(
 	// prune). The free retry is taken only when the pruned history fits the
 	// window the provider enforces — otherwise a retry would fail the same
 	// way, so fall through to the paid summarizer in this same call.
-	toolTokens := estimateToolDefTokens(tools)
 	prunedAny := false
 	if pruned, reclaimed := pruneSupersededReadResults(messages); reclaimed > 0 {
 		messages, prunedAny = pruned, true

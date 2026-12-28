@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -46,7 +47,7 @@ func NewScopedGrepTool(workspaceRoot string, scope PathScope) Tool {
 				Properties: map[string]PropertySchema{
 					"pattern":          {Type: "string", Description: "Regular expression pattern to search for."},
 					"path":             {Type: "string", Description: "Directory or file to search. Relative paths stay in the workspace; use an absolute path to search a granted extra root. Defaults to workspace root.", Default: "."},
-					"glob":             {Type: "string", Description: `Optional glob filter, for example "**/*.go".`},
+					"glob":             {Type: "string", Description: `Optional glob filter, for example "**/*.{ts,tsx}".`},
 					"output_mode":      {Type: "string", Description: "Output mode.", Enum: []string{"content", "files_with_matches", "count"}, Default: "content"},
 					"case_insensitive": {Type: "boolean", Description: "Case insensitive search.", Default: false},
 					"head_limit":       {Type: "integer", Description: "Maximum content results to return.", Default: 50, Minimum: intPtr(1)},
@@ -146,8 +147,17 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 	}
 
 	var globMatcher *regexp.Regexp
+	var leftOut string
 	if globPattern != "" {
-		globMatcher, err = compileGlob(globPattern)
+		if shouldSkipWorkspaceFile(globPattern) {
+			return errorResult("Error running grep: " + leftOutError("grep", globPattern).Error())
+		}
+		folder := target
+		// A single file is compared by its name, so the glob starts at its folder.
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			folder = filepath.Dir(target)
+		}
+		globMatcher, leftOut, err = compileSearchGlob(folder, globPattern, exclude)
 		if err != nil {
 			return errorResult("Error running grep: " + err.Error())
 		}
@@ -163,7 +173,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 			}
 			return errorResult("Error running grep: " + err.Error())
 		}
-		return applyDirectSearchBudget(collector.result(), directBudget, "narrow path/glob/pattern to continue")
+		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern to continue")
 	case "files_with_matches":
 		collector := &grepFileListCollector{}
 		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
@@ -172,7 +182,7 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 			}
 			return errorResult("Error running grep: " + err.Error())
 		}
-		return applyDirectSearchBudget(collector.result(), directBudget, "narrow path/glob/pattern to continue")
+		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern to continue")
 	default:
 		collector := &grepContentCollector{headLimit: headLimit}
 		if err := scanGrepMatches(ctx, resolvedRoot, target, globMatcher, exclude, absolutePaths, presenceGrepLineMatcher(compiled), collector.collect); err != nil {
@@ -181,27 +191,31 @@ func (tool grepTool) runWith(ctx context.Context, args map[string]any, exclude r
 			}
 			return errorResult("Error running grep: " + err.Error())
 		}
-		return applyDirectSearchBudget(collector.result(), directBudget, "narrow path/glob/pattern or increase head_limit")
+		return applyDirectSearchBudget(collector.result(), leftOut, directBudget, "narrow path/glob/pattern or increase head_limit")
 	}
 }
 
-func applyDirectSearchBudget(result Result, directBudget bool, hint string) Result {
+func applyDirectSearchBudget(result Result, leftOut string, directBudget bool, hint string) Result {
+	result.Output += leftOut
 	if !directBudget {
 		return result
 	}
 	return applyLegacyByteBudgetToResult(result, searchOutputBudgetBytes, hint)
 }
 
-// resolveGrepRoot picks the scope root whose EvalSymlinks-resolved path contains
-// the already-resolved target, so that confineGrepFile computes correct
+// resolveGrepRoot picks the root whose EvalSymlinks-resolved path contains the
+// already-resolved target, so that confineGrepFile computes correct
 // workspace-relative paths even when the target lives in an extra root.
-// Falls back to EvalSymlinks(workspaceRoot) when no scoped root matches.
+// The candidates have to be all the places resolveScopedReadPath accepts, with
+// read-only roots and saved tool output among them. A target outside all of them
+// is an error: a search confined to a root that does not contain the target skips
+// every file and then reports that nothing matches.
 func resolveGrepRoot(workspaceRoot string, scope PathScope, resolvedTarget string) (string, error) {
-	roots, err := scopedRoots(workspaceRoot, scope)
+	roots, err := scopedReadRoots(workspaceRoot, scope)
 	if err != nil {
 		return "", err
 	}
-	for _, root := range roots {
+	for _, root := range append(slices.Clip(roots), workspaceRoot, spillRootPath()) {
 		resolved, err := filepath.EvalSymlinks(root)
 		if err != nil {
 			continue
@@ -214,8 +228,7 @@ func resolveGrepRoot(workspaceRoot string, scope PathScope, resolvedTarget strin
 			return resolved, nil
 		}
 	}
-	// Fall back to the workspace root.
-	return filepath.EvalSymlinks(workspaceRoot)
+	return "", outsideWorkspaceError(resolvedTarget)
 }
 
 // confineGrepFile resolves a candidate file through symlinks and returns its
@@ -243,29 +256,43 @@ func confineGrepFile(resolvedRoot string, path string) (string, string, bool) {
 	return filepath.ToSlash(relative), resolved, true
 }
 
-func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, globMatcher *regexp.Regexp, exclude readExcluder, visit func(string) error) error {
+// walkGrepFiles calls visit for every file the search should read. regular tells
+// visit that the walk listed the path as a regular file; links and special files
+// report false. Below a folder the paths are NOT confined yet: openGrepFile does
+// that when it opens them.
+func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, globMatcher *regexp.Regexp, exclude readExcluder, visit func(path string, regular bool) error) error {
 	info, err := os.Stat(target)
 	if err != nil {
 		return err
 	}
 
 	if !info.IsDir() {
-		relative, _, ok := confineGrepFile(resolvedRoot, target)
+		relative, resolved, ok := confineGrepFile(resolvedRoot, target)
 		if !ok {
 			return nil
 		}
 		if shouldSkipWorkspaceFile(relative) {
-			return nil
+			return leftOutError("grep", relative)
 		}
 		if exclude.fileExcluded(target) {
 			return nil
 		}
+		// The scan skips a file it cannot open. For the one file that was asked for
+		// that would read as "No matches found.". A pipe is left alone, because
+		// opening it here would take the data away from the scan.
+		if info.Mode().IsRegular() {
+			handle, err := os.Open(resolved)
+			if err != nil {
+				return err
+			}
+			_ = handle.Close()
+		}
 		// A single explicit file is matched by its base name so a pattern like
 		// "*.go" applies regardless of how deep the file sits under the workspace.
 		if globMatcher == nil || globMatcher.MatchString(filepath.Base(target)) {
-			return visit(target)
+			return visit(target, false)
 		}
-		return nil
+		return fmt.Errorf("%s was not searched, because its name does not match the glob", relative)
 	}
 
 	return filepath.WalkDir(target, func(path string, entry os.DirEntry, walkErr error) error {
@@ -286,6 +313,10 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 			return nil
 		}
 		if path == target {
+			// WalkDir does not enter a link. os.Stat above does, so this is one.
+			if !entry.IsDir() {
+				return notFolderError(path, nameBelow(resolvedRoot, path))
+			}
 			return nil
 		}
 		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {
@@ -301,29 +332,19 @@ func walkGrepFiles(ctx context.Context, resolvedRoot string, target string, glob
 		if exclude.fileExcluded(path) {
 			return nil
 		}
-		// Confine each candidate through symlinks: a symlink inside the workspace
-		// pointing to a file OUTSIDE the root must be skipped, not searched.
-		relative, _, ok := confineGrepFile(resolvedRoot, path)
-		if !ok {
-			return nil
-		}
-		if shouldSkipWorkspaceFile(relative) {
-			return nil
-		}
 		// Match the glob against the path relative to the SEARCH directory, not the
 		// workspace root, so "*.go" with path="subdir" matches subdir/a.go (as
-		// "a.go") — matching ripgrep's --glob semantics. Falls back to the
-		// workspace-relative path if Rel fails.
-		globPath := relative
-		if rel, relErr := filepath.Rel(target, path); relErr == nil {
-			globPath = filepath.ToSlash(rel)
-		}
-		if globMatcher == nil || globMatcher.MatchString(globPath) {
-			if err := visit(path); err != nil {
+		// "a.go") — matching ripgrep's --glob semantics.
+		if globMatcher != nil {
+			globPath, err := filepath.Rel(target, path)
+			if err != nil {
 				return err
 			}
+			if !globMatcher.MatchString(filepath.ToSlash(globPath)) {
+				return nil
+			}
 		}
-		return nil
+		return visit(path, entry.Type().IsRegular())
 	})
 }
 
@@ -349,8 +370,14 @@ func exactGrepLineMatcher(compiled *regexp.Regexp) grepLineMatcher {
 }
 
 func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, globMatcher *regexp.Regexp, exclude readExcluder, absolutePaths bool, matcher grepLineMatcher, emit func(grepMatch) bool) error {
-	err := walkGrepFiles(ctx, resolvedRoot, target, globMatcher, exclude, func(file string) error {
-		return scanGrepFile(ctx, resolvedRoot, absolutePaths, file, matcher, emit)
+	folders := newGrepFolders(resolvedRoot)
+	defer folders.close()
+	err := walkGrepFiles(ctx, resolvedRoot, target, globMatcher, exclude, func(file string, regular bool) error {
+		opener := folders
+		if !regular {
+			opener = nil
+		}
+		return scanGrepFile(ctx, opener, resolvedRoot, absolutePaths, file, matcher, emit)
 	})
 	if errors.Is(err, errGrepLimitReached) {
 		return nil
@@ -358,32 +385,153 @@ func scanGrepMatches(ctx context.Context, resolvedRoot string, target string, gl
 	return err
 }
 
-func scanGrepFile(ctx context.Context, resolvedRoot string, absolutePaths bool, file string, matcher grepLineMatcher, emit func(grepMatch) bool) error {
-	// Re-confine at read time (defense-in-depth) AND to compute the clean
-	// workspace-relative path used in output.
-	relative, resolvedPath, ok := confineGrepFile(resolvedRoot, file)
-	if !ok {
+// grepFolders holds the folders from the root of a search down to the one the
+// walk is in, so that a file is opened by its name in an open folder. Resolving
+// every folder above every file again took most of the time of a search on
+// Windows.
+//
+// Each step down is checked to be the listed folder or file itself and not a link
+// that took its place, so what is opened is always at its resolved path.
+type grepFolders struct {
+	// open starts with the root, and each entry is a folder in the one before it.
+	open []grepFolder
+}
+
+// grepFolder has no root when the folder could not be opened. The files in it are
+// then opened by path.
+type grepFolder struct {
+	name string // in the folder before it
+	root *os.Root
+}
+
+func newGrepFolders(resolvedRoot string) *grepFolders {
+	root, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		root = nil
+	}
+	return &grepFolders{open: []grepFolder{{root: root}}}
+}
+
+func (folders *grepFolders) close() {
+	folders.keep(0)
+}
+
+// keep closes every folder after the first count.
+func (folders *grepFolders) keep(count int) {
+	for _, folder := range folders.open[count:] {
+		if folder.root != nil {
+			_ = folder.root.Close()
+		}
+	}
+	folders.open = folders.open[:count]
+}
+
+// openFile opens a regular file that the walk listed. inRoot is its path relative
+// to the root. It returns nil for a file that has to be opened by path: one that
+// is a link by now, or that an open folder does not give access to, which needs
+// read permission on every folder above the file.
+func (folders *grepFolders) openFile(inRoot string) *os.File {
+	names := strings.Split(inRoot, string(filepath.Separator))
+	last := len(names) - 1
+	depth := 0
+	for depth < last && depth+1 < len(folders.open) && folders.open[depth+1].name == names[depth] {
+		depth++
+	}
+	folders.keep(depth + 1)
+	for ; depth < last; depth++ {
+		folders.open = append(folders.open, grepFolder{names[depth], openListedFolder(folders.open[depth].root, names[depth])})
+	}
+	return openListedFile(folders.open[last].root, names[last])
+}
+
+// openListedFolder opens a folder by its name in parent, or returns nil. A Root
+// follows a link that stays below it, so the opened folder is compared with what
+// the name stands for.
+func openListedFolder(parent *os.Root, name string) *os.Root {
+	if parent == nil {
 		return nil
 	}
-	if shouldSkipWorkspaceFile(relative) {
+	folder, err := parent.OpenRoot(name)
+	if err != nil {
 		return nil
 	}
-	fileLabel := relative
-	if absolutePaths {
-		// Extra-root search: report the absolute, symlink-resolved path
-		// confineGrepFile already validated, so a bare workspace-relative
-		// name can't resolve under the workspace and hit the wrong file when
-		// the same name exists in both roots.
-		fileLabel = filepath.ToSlash(resolvedPath)
+	if opened, err := folder.Stat("."); err != nil || !isListedEntry(parent, name, opened) {
+		_ = folder.Close()
+		return nil
+	}
+	return folder
+}
+
+// openListedFile is openListedFolder for a file.
+func openListedFile(parent *os.Root, name string) *os.File {
+	if parent == nil {
+		return nil
+	}
+	file, err := parent.Open(name)
+	if err != nil {
+		return nil
+	}
+	if opened, err := file.Stat(); err != nil || !isListedEntry(parent, name, opened) {
+		_ = file.Close()
+		return nil
+	}
+	return file
+}
+
+// isListedEntry reports whether name in parent is the opened file or folder
+// itself. Lstat describes a link and not its target, so a link never is.
+func isListedEntry(parent *os.Root, name string, opened os.FileInfo) bool {
+	listed, err := parent.Lstat(name)
+	return err == nil && os.SameFile(listed, opened)
+}
+
+// openGrepFile opens a candidate and returns it with its clean, slash-separated
+// path relative to the root and its absolute symlink-resolved path. ok is false
+// when the file is skipped, unreadable or outside the root.
+//
+// A caller passes folders only for a regular file the walk listed. The walk
+// starts at a resolved folder and never descends into a link, so the path of such
+// a file is already its resolved path unless something changed since. folders
+// notices that, and the file is then resolved by path like a link.
+func openGrepFile(folders *grepFolders, resolvedRoot string, file string) (handle *os.File, relative string, resolvedPath string, ok bool) {
+	if folders != nil {
+		if inRoot, err := filepath.Rel(resolvedRoot, file); err == nil {
+			relative = filepath.ToSlash(inRoot)
+			if shouldSkipWorkspaceFile(relative) {
+				return nil, "", "", false
+			}
+			if handle := folders.openFile(inRoot); handle != nil {
+				return handle, relative, file, true
+			}
+		}
 	}
 
+	relative, resolvedPath, ok = confineGrepFile(resolvedRoot, file)
+	if !ok || shouldSkipWorkspaceFile(relative) {
+		return nil, "", "", false
+	}
 	// Read the symlink-RESOLVED path that confineGrepFile validated, not the
 	// raw candidate, so a symlink swapped in after the check can't escape.
 	handle, err := os.Open(resolvedPath)
 	if err != nil {
+		return nil, "", "", false
+	}
+	return handle, relative, resolvedPath, true
+}
+
+func scanGrepFile(ctx context.Context, folders *grepFolders, resolvedRoot string, absolutePaths bool, file string, matcher grepLineMatcher, emit func(grepMatch) bool) error {
+	handle, fileLabel, resolvedPath, ok := openGrepFile(folders, resolvedRoot, file)
+	if !ok {
 		return nil
 	}
 	defer handle.Close()
+	if absolutePaths {
+		// Extra-root search: report the absolute, symlink-resolved path
+		// openGrepFile already validated, so a bare workspace-relative
+		// name can't resolve under the workspace and hit the wrong file when
+		// the same name exists in both roots.
+		fileLabel = filepath.ToSlash(resolvedPath)
+	}
 
 	reader := bufio.NewReader(handle)
 	lineNumber := 1

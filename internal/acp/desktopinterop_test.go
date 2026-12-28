@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // ---- an offered option is an acceptable answer ----
@@ -151,6 +152,20 @@ func TestARealFailureIsStillAnError(t *testing.T) {
 
 	if _, err := stopReasonFor(agent.Result{}, failure); !errors.Is(err, failure) {
 		t.Fatalf("stopReasonFor(%v) = %v, want the failure preserved", failure, err)
+	}
+}
+
+// A client must not see a normal end when the answer was withheld or cut off.
+func TestAnAnswerThatEndedEarlyIsReported(t *testing.T) {
+	for finish, want := range map[string]string{
+		"":                                    StopEndTurn,
+		zeroruntime.FinishReasonLength:        StopMaxTokens,
+		zeroruntime.FinishReasonContextWindow: StopMaxTokens,
+		zeroruntime.FinishReasonContentFilter: StopRefusal,
+	} {
+		if reason, err := stopReasonFor(agent.Result{FinishReason: finish}, nil); err != nil || reason != want {
+			t.Errorf("stopReasonFor(%q) = %q, %v, want %q", finish, reason, err, want)
+		}
 	}
 }
 

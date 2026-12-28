@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -15,6 +16,28 @@ func TestModelContextWindowUsesCachedCatalog(t *testing.T) {
 
 	if got := m.modelContextWindow("custom-long-context"); got != 12345 {
 		t.Fatalf("modelContextWindow = %d, want 12345", got)
+	}
+}
+
+// The gauge, /compact and the compaction trigger all read modelContextWindow, so
+// it has to be the longest prompt the provider accepts. The picker goes on
+// showing the total window of a model.
+func TestModelContextWindowIsTheInputLimit(t *testing.T) {
+	entry := testModelEntry("listed", 400_000, []modelregistry.ModelCapability{modelregistry.ModelCapabilityChat})
+	entry.ContextLimits.MaxInputTokens = 272_000
+	discovered := providermodeldiscovery.Model{ID: "discovered", ContextWindow: 400_000, MaxInputTokens: 272_000}
+	m := model{
+		modelCatalog:              mustTestModelRegistry(t, entry),
+		modelPickerLiveByProvider: map[string][]providermodeldiscovery.Model{"openrouter": {discovered}},
+	}
+
+	for _, name := range []string{"listed", "discovered"} {
+		if got := m.modelContextWindow(name); got != 272_000 {
+			t.Errorf("modelContextWindow(%q) = %d, want 272000", name, got)
+		}
+	}
+	if items := providerWizardModelsFromDiscovery([]providermodeldiscovery.Model{discovered}); len(items) != 1 || !strings.Contains(items[0].Meta, "400K") {
+		t.Errorf("the model list shows %+v, want the 400K window", items)
 	}
 }
 

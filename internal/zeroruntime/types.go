@@ -42,7 +42,7 @@ const (
 	StreamEventToolCallDelta StreamEventType = "tool-call-delta"
 	StreamEventToolCallEnd   StreamEventType = "tool-call-end"
 	// StreamEventToolCallDropped signals the model attempted a tool call that
-	// was malformed (no usable name/id) and could not be dispatched. The agent
+	// was malformed (e.g. no usable name/id) and could not be dispatched. The agent
 	// uses this to ask the model to retry instead of silently ending the turn.
 	StreamEventToolCallDropped StreamEventType = "tool-call-dropped"
 	StreamEventUsage           StreamEventType = "usage"
@@ -63,6 +63,9 @@ const (
 	// content/safety filter (OpenAI finish_reason=="content_filter",
 	// Gemini finishReason=="SAFETY").
 	FinishReasonContentFilter = "content_filter"
+	// FinishReasonContextWindow means the response was cut off because the
+	// conversation filled the model's context window.
+	FinishReasonContextWindow = "model_context_window_exceeded"
 )
 
 // ToolCall is a normalized assistant request to run a tool.

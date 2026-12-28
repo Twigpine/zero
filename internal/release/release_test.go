@@ -561,6 +561,50 @@ func TestStageLocalControlHelpersCarriesPackageOverrides(t *testing.T) {
 	}
 }
 
+// npm 10's npm ci checks an overridden dependency against the newest version
+// its range allows, not against the locked one. A range therefore packages fine
+// until upstream publishes again, then fails the release with "lock file's X
+// does not satisfy Y". Exact versions keep the check independent of the registry.
+func TestRepoHelperOverridesMatchLockfileExactly(t *testing.T) {
+	rootDir := filepath.Join("..", "..")
+	_, raw, err := localControlHelperPins(rootDir)
+	if err != nil {
+		t.Fatalf("localControlHelperPins: %v", err)
+	}
+	if raw == nil {
+		t.Skip("package.json has no overrides")
+	}
+	var overrides map[string]map[string]string
+	if err := json.Unmarshal(raw, &overrides); err != nil {
+		t.Fatalf("parse overrides as helper -> dependency -> version: %v", err)
+	}
+	lockBytes, err := os.ReadFile(filepath.Join(rootDir, "package-lock.json"))
+	if err != nil {
+		t.Fatalf("read package-lock.json: %v", err)
+	}
+	var lock struct {
+		Packages map[string]struct {
+			Version string `json:"version"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(lockBytes, &lock); err != nil {
+		t.Fatalf("parse package-lock.json: %v", err)
+	}
+	for helper, dependencies := range overrides {
+		for name, want := range dependencies {
+			// npm nests a dependency under its helper only when the
+			// hoisted copy is a different version.
+			locked, ok := lock.Packages["node_modules/"+helper+"/node_modules/"+name]
+			if !ok {
+				locked = lock.Packages["node_modules/"+name]
+			}
+			if locked.Version == "" || want != locked.Version {
+				t.Errorf("override %s > %s is %q, want the exact locked version %q", helper, name, want, locked.Version)
+			}
+		}
+	}
+}
+
 func TestStageLocalControlHelpersOmitsAbsentOverrides(t *testing.T) {
 	for name, extra := range map[string]string{
 		"absent": "",

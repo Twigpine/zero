@@ -540,17 +540,6 @@ func TestPlanUpdateAndStatus(t *testing.T) {
 	}
 }
 
-func TestPromptText(t *testing.T) {
-	got := promptText([]ContentBlock{
-		TextBlock("hello "),
-		ImageBlock("base64", "image/png"),
-		TextBlock("world"),
-	})
-	if got != "hello world" {
-		t.Fatalf("promptText = %q", got)
-	}
-}
-
 func TestToolTitleTruncateHintRuneSafe(t *testing.T) {
 	// A 61-character string containing multi-byte UTF-8 runes (emojis / CJK characters).
 	// We want to verify that it is truncated without cutting any runes or producing invalid UTF-8.

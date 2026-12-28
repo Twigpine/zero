@@ -197,10 +197,11 @@ type PromptParams struct {
 
 // StopReason values (why a prompt turn ended).
 const (
-	StopEndTurn   = "end_turn"
-	StopMaxTokens = "max_tokens"
-	StopRefusal   = "refusal"
-	StopCancelled = "cancelled"
+	StopEndTurn         = "end_turn"
+	StopMaxTokens       = "max_tokens"
+	StopMaxTurnRequests = "max_turn_requests"
+	StopRefusal         = "refusal"
+	StopCancelled       = "cancelled"
 )
 
 type PromptResult struct {

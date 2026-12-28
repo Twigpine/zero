@@ -675,7 +675,10 @@ func (state *guardState) observeToolResult(name string, failed bool, hintable bo
 func (state *guardState) observeTurn(collected zeroruntime.CollectedStream) (stop bool) {
 	hasToolCalls := len(collected.ToolCalls) > 0
 	hasVisibleText := strings.TrimSpace(collected.Text) != ""
-	hasReasoning := collected.HasReasoning || len(collected.ReasoningBlocks) > 0
+	// Thinking counts as progress, but not in a turn that was refused or cut off
+	// before any output. Such a turn tends to repeat until the turn limit.
+	hasReasoning := collected.FinishReason == "" &&
+		(collected.HasReasoning || len(collected.ReasoningBlocks) > 0)
 
 	if hasToolCalls || hasVisibleText || hasReasoning {
 		state.emptyTurns = 0
