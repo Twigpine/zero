@@ -35,7 +35,7 @@ func TestStreamCompletionReadsContentChunks(t *testing.T) {
 			want:     []zeroruntime.StreamEvent{{Type: zeroruntime.StreamEventReasoning, Content: "hm"}},
 		},
 		"other chunks and null": {
-			contents: []string{`null`, `[]`, `[{"type":"reference","reference_ids":[1]},{"type":"text","text":"ok"}]`},
+			contents: []string{`null`, `[]`, `[{"type":"reference","reference_ids":[1]},{"type":"new","text":{},"thinking":{}},{"type":"text","text":"ok"}]`},
 			want:     []zeroruntime.StreamEvent{{Type: zeroruntime.StreamEventText, Content: "ok"}},
 		},
 	} {
