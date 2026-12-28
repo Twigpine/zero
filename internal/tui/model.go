@@ -5786,7 +5786,7 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 			text: "session create error: " + err.Error(),
 		})
 	} else {
-		if m.activeLoopID == "" && sessions.IsResumableKind(m.activeSession.SessionKind) &&
+		if m.activeLoopID == "" && sessions.IsResumableByID(m.activeSession.SessionKind) &&
 			m.activeSession.Goal != nil && m.activeSession.Goal.Status == sessions.GoalStatusActive {
 			if updated, resetErr := m.sessionStore.ResetGoalContinuations(m.activeSession.SessionID); resetErr != nil {
 				m = m.appendGoalError("reset automatic continuation count: " + resetErr.Error())
@@ -6158,7 +6158,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
-			sessions.IsResumableKind(m.activeSession.SessionKind)
+			sessions.IsResumableByID(m.activeSession.SessionKind)
 		if goalAwareRun {
 			options.Registry = m.goalRegistry()
 		}
