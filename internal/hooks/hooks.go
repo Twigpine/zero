@@ -99,6 +99,18 @@ type LoadResult struct {
 	Paths       Paths        `json:"paths"`
 }
 
+// Incomplete reports whether a hooks file, or a definition in one, was left out
+// because it could not be read. LoadConfig returns no error for a definition
+// left out while hooks are turned off, so reports ask here.
+func (result LoadResult) Incomplete() bool {
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Kind != DiagnosticDuplicate {
+			return true
+		}
+	}
+	return false
+}
+
 type ResolvePathOptions struct {
 	Cwd string
 	Env map[string]string

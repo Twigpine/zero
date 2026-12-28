@@ -46,6 +46,9 @@ func TestLoadConfigWithABrokenHook(t *testing.T) {
 			if len(result.Diagnostics) == 0 {
 				t.Error("the broken file is not in the diagnostics")
 			}
+			if !result.Incomplete() {
+				t.Error("the result does not say that something was left out")
+			}
 			if tc.wantField != "" {
 				if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.wantField) {
 					t.Fatalf("err = %v, want one with %q", err, tc.wantField)
