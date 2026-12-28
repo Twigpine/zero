@@ -110,6 +110,33 @@ func TestMeasureTranscriptBodyItemsUsesHeightCache(t *testing.T) {
 	}
 }
 
+func TestTranscriptBodyLayoutAllocatesSpansOnce(t *testing.T) {
+	items := make([]transcriptBodyItem, 1024)
+	for i := range items {
+		items[i] = transcriptBlankBodyItem()
+	}
+	cache := newTranscriptBodyHeightCache(1)
+	var metrics transcriptBodyLayout
+	allocs := testing.AllocsPerRun(10, func() {
+		metrics = measureTranscriptBodyItems(items, cache)
+	})
+	if allocs > 1 {
+		t.Errorf("measuring cached items took %.0f allocations, want at most 1 for spans", allocs)
+	}
+
+	window := transcriptViewportWindow{start: 2, end: 4, height: 2}
+	layout := layoutVisibleTranscriptBodyItems(items, metrics, window)
+	if len(metrics.spans) != len(items) || len(layout.spans) != len(items) {
+		t.Fatalf("measured %d spans and kept %d, want %d", len(metrics.spans), len(layout.spans), len(items))
+	}
+	if &layout.spans[0] != &metrics.spans[0] {
+		t.Error("visible layout copied the measured spans")
+	}
+	if len(layout.lines) != window.height || layout.totalLines() != len(items) {
+		t.Errorf("visible lines = %d, total = %d, want %d and %d", len(layout.lines), layout.totalLines(), window.height, len(items))
+	}
+}
+
 func TestVisibleTranscriptBodyLayoutRendersOnlyIntersectingItems(t *testing.T) {
 	cache := newTranscriptBodyHeightCache(8)
 	renders := [3]int{}

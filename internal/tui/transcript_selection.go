@@ -709,7 +709,7 @@ func layoutTranscriptBodyItems(items []transcriptBodyItem) transcriptBodyLayout 
 }
 
 func measureTranscriptBodyItems(items []transcriptBodyItem, cache *transcriptBodyHeightCache) transcriptBodyLayout {
-	layout := transcriptBodyLayout{}
+	layout := transcriptBodyLayout{spans: make([]transcriptBodyItemSpan, 0, len(items))}
 	startY := 0
 	for _, item := range items {
 		height := transcriptBodyItemHeight(item, cache)
@@ -725,7 +725,8 @@ func measureTranscriptBodyItems(items []transcriptBodyItem, cache *transcriptBod
 }
 
 func layoutVisibleTranscriptBodyItems(items []transcriptBodyItem, metrics transcriptBodyLayout, window transcriptViewportWindow) transcriptBodyLayout {
-	layout := transcriptBodyLayout{spans: append([]transcriptBodyItemSpan(nil), metrics.spans...)}
+	// Both layouts read the same spans. Only lines and selectable text are clipped.
+	layout := transcriptBodyLayout{spans: metrics.spans}
 	if window.end <= window.start {
 		return layout
 	}
