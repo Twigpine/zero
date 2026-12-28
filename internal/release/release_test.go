@@ -606,6 +606,22 @@ func TestRepoHelperOverridesMatchLockfileExactly(t *testing.T) {
 	}
 	for helper, dependencies := range overrides {
 		for name, want := range dependencies {
+			if helper == "" {
+				copies := 0
+				for path, locked := range lock.Packages {
+					if path != "node_modules/"+name && !strings.HasSuffix(path, "/node_modules/"+name) {
+						continue
+					}
+					copies++
+					if want != locked.Version {
+						t.Errorf("override %s is %q, want the exact version %q locked at %s", name, want, locked.Version, path)
+					}
+				}
+				if copies == 0 {
+					t.Errorf("override %s matches no locked package", name)
+				}
+				continue
+			}
 			// npm nests a dependency under its helper only when the
 			// hoisted copy is a different version.
 			locked, ok := lock.Packages["node_modules/"+helper+"/node_modules/"+name]
