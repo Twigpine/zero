@@ -289,3 +289,48 @@ func TestPatchKeepsAModeSetAfterPlanning(t *testing.T) {
 		t.Errorf("mode = %v, %v, want 0600", info.Mode(), err)
 	}
 }
+
+func TestOverwriteRefusesWhenAnAttributeChangesMeanwhile(t *testing.T) {
+	prepare := func(t *testing.T, path string) { setExtendedAttribute(t, path, "user.zero.note", []byte("before")) }
+	for name, change := range map[string]func(t *testing.T, path string){
+		"changed": func(t *testing.T, path string) { setExtendedAttribute(t, path, "user.zero.note", []byte("after!")) },
+		"added":   func(t *testing.T, path string) { setExtendedAttribute(t, path, "user.zero.other", nil) },
+		"removed": func(t *testing.T, path string) {
+			if err := unix.Removexattr(path, "user.zero.note"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) { changeWhileStaged(t, prepare, change) })
+	}
+}
+
+func TestFileSecurityComparesOwnerGroupAndAttributes(t *testing.T) {
+	read := func() *fileSecurity {
+		return &fileSecurity{uid: 1, gid: 2, attributes: []extendedAttribute{{"b", []byte("2")}, {"a", []byte("1")}}}
+	}
+	carried := read()
+	observed := carried.clone()
+	// What applyFileSecurity does to the one it carries.
+	slices.Reverse(carried.attributes)
+	carried.attributes[0].value, carried.groupLost = []byte("narrowed"), true
+	if !observed.equal(read()) {
+		t.Errorf("the copy changed along: %+v", observed)
+	}
+	for name, change := range map[string]func(*fileSecurity){
+		"owner":     func(security *fileSecurity) { security.uid = 9 },
+		"group":     func(security *fileSecurity) { security.gid = 9 },
+		"attribute": func(security *fileSecurity) { security.attributes[1].value = nil },
+	} {
+		changed := read()
+		change(changed)
+		if observed.equal(changed) {
+			t.Errorf("another %s counts as the same", name)
+		}
+	}
+	reordered := read()
+	slices.Reverse(reordered.attributes)
+	if !observed.equal(reordered) {
+		t.Error("the order of the attributes matters")
+	}
+}

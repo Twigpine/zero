@@ -120,3 +120,15 @@ func TestPatchKeepsAReadOnlyACLAndAttributes(t *testing.T) {
 		t.Errorf("user.zero.note = %q, present %t", value, ok)
 	}
 }
+
+// Someone's access is taken away while the write is under way. Publishing the
+// ACL that was read before would give it back.
+func TestOverwriteRefusesWhenTheACLChangesMeanwhile(t *testing.T) {
+	changeWhileStaged(t, func(t *testing.T, path string) {
+		setExtendedAttribute(t, path, accessACLAttribute, aclReadingUser())
+	}, func(t *testing.T, path string) {
+		acl := aclReadingUser()
+		acl[4+8+2] = 0 // the named user; the mask, and so the mode, stays
+		setExtendedAttribute(t, path, accessACLAttribute, acl)
+	})
+}

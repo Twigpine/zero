@@ -342,3 +342,12 @@ func TestPatchMoveOnWindowsDoesNotFallBackToACopy(t *testing.T) {
 		t.Fatalf("directory after a refused move: %v, %v", entries, err)
 	}
 }
+
+func TestOverwriteRefusesWhenTheAccessListChangesMeanwhile(t *testing.T) {
+	own := "(A;;FA;;;" + currentUserSIDString(t) + ")"
+	changeWhileStaged(t, func(t *testing.T, path string) {
+		setTestFileDACL(t, path, "D:"+own+"(A;;FR;;;WD)", true)
+	}, func(t *testing.T, path string) {
+		setTestFileDACL(t, path, "D:"+own, true)
+	})
+}

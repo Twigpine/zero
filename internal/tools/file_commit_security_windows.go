@@ -79,6 +79,17 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 	}, nil
 }
 
+// clone is the capture itself: applyFileSecurity does not change it here.
+func (security *fileSecurity) clone() *fileSecurity { return security }
+
+// equal compares two captures of one file.
+func (security *fileSecurity) equal(other *fileSecurity) bool {
+	if security == nil || other == nil {
+		return security == other
+	}
+	return security.descriptor.String() == other.descriptor.String()
+}
+
 // applyFileSecurity stamps the captured access control list on the staged
 // file, through a handle reopened from the staged file's own handle, before
 // the rename publishes it. An unprotected list is applied unprotected, so the

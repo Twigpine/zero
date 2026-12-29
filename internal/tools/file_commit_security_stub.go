@@ -10,6 +10,10 @@ type fileSecurity struct{}
 
 func captureFileSecurity(*os.File) (*fileSecurity, error) { return nil, nil }
 
+func (security *fileSecurity) clone() *fileSecurity { return security }
+
+func (*fileSecurity) equal(*fileSecurity) bool { return true }
+
 func applyFileSecurity(*os.File, *fileSecurity) error { return nil }
 
 func carriedPermissions(mode os.FileMode, _ *fileSecurity) os.FileMode { return mode }

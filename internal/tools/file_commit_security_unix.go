@@ -76,6 +76,29 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 	return security, nil
 }
 
+// clone keeps what was read, because applyFileSecurity adjusts what it carries.
+func (security *fileSecurity) clone() *fileSecurity {
+	if security == nil {
+		return nil
+	}
+	copied := *security
+	copied.attributes = slices.Clone(security.attributes)
+	return &copied
+}
+
+// equal compares two captures of one file.
+func (security *fileSecurity) equal(other *fileSecurity) bool {
+	if security == nil || other == nil {
+		return security == other
+	}
+	byName := func(a, b extendedAttribute) int { return strings.Compare(a.name, b.name) }
+	return security.uid == other.uid && security.gid == other.gid && slices.EqualFunc(
+		slices.SortedFunc(slices.Values(security.attributes), byName),
+		slices.SortedFunc(slices.Values(other.attributes), byName),
+		func(a, b extendedAttribute) bool { return a.name == b.name && bytes.Equal(a.value, b.value) },
+	)
+}
+
 // applyFileSecurity puts the captured metadata on the staged file. An extended
 // attribute that cannot be set refuses the write. The owner and group are
 // different: only root can give a file away, and only a member can give it to a

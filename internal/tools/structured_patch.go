@@ -914,11 +914,18 @@ func applyStructuredPatchChange(root *os.Root, change structuredPatchChange) (st
 		return structuredPatchChangeOutcome{completed: []structuredPatchChange{change}}, nil
 	case structuredPatchUpdate:
 		moving := change.from.absolute != change.to.absolute
-		mode, security, attributes, err := captureStructuredPatchMetadata(root, change)
+		info, security, err := captureStructuredPatchMetadata(root, change)
 		if err != nil {
 			return structuredPatchChangeOutcome{}, fmt.Errorf("writing %s: %w", change.to.relative, err)
 		}
-		published, err := writeStructuredPatchFile(root, change.to, change.after, mode, security, attributes, moving, structuredPatchPrePublishGuard(root, change))
+		observed := security.clone()
+		preimage := structuredPatchPrePublishGuard(root, change)
+		published, err := writeStructuredPatchFile(root, change.to, change.after, info.Mode(), security, carriedFileAttributes(info), moving, func() error {
+			if err := preimage(); err != nil {
+				return err
+			}
+			return verifyCarriedMetadata(root, change.from.relative, os.O_RDONLY, info, observed)
+		})
 		if err != nil {
 			return incompleteStructuredPatchWrite(root, change, published), err
 		}
@@ -955,24 +962,24 @@ func structuredPatchPrePublishGuard(root *os.Root, change structuredPatchChange)
 // captureStructuredPatchMetadata reads what an updated or moved file keeps
 // besides its content, as write_file and edit_file do. The mode is read again
 // too, because the one from planning can be older than a chmod.
-func captureStructuredPatchMetadata(root *os.Root, change structuredPatchChange) (os.FileMode, *fileSecurity, *uint32, error) {
+func captureStructuredPatchMetadata(root *os.Root, change structuredPatchChange) (os.FileInfo, *fileSecurity, error) {
 	file, err := root.Open(change.from.relative)
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, nil, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, nil, err
 	}
 	if change.beforeInfo != nil && !os.SameFile(change.beforeInfo, info) {
-		return 0, nil, nil, errFileChangedDuringWrite
+		return nil, nil, errFileChangedDuringWrite
 	}
 	security, err := fileWriteCaptureSecurity(file)
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, nil, err
 	}
-	return info.Mode(), security, carriedFileAttributes(info), nil
+	return info, security, nil
 }
 
 func writeStructuredPatchFile(root *os.Root, target structuredPatchTarget, content string, mode os.FileMode, security *fileSecurity, attributes *uint32, createOnly bool, beforePublish func() error) (bool, error) {
