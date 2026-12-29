@@ -47,6 +47,9 @@ func TestReadBackDoesNotWaitForAFIFO(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			workspace := t.TempDir()
 			target := filepath.Join(workspace, "a.txt")
+			if err := syscall.Mkfifo(filepath.Join(t.TempDir(), "probe"), 0o600); err != nil {
+				t.Skipf("cannot create a FIFO here: %v", err)
+			}
 			swap := func(_ context.Context, root *os.Root, relative, _, _ string, _ PathScope, content string) formatOnWriteResult {
 				if err := root.Remove(relative); err != nil {
 					t.Error(err)
@@ -80,6 +83,30 @@ func TestReadBackDoesNotWaitForAFIFO(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the read back waited for the FIFO")
+			}
+		})
+	}
+}
+
+func TestReadToolsDoNotWaitForAFIFO(t *testing.T) {
+	workspace := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(workspace, "pipe.go"), 0o600); err != nil {
+		t.Skipf("cannot create a FIFO here: %v", err)
+	}
+	for _, tool := range []Tool{
+		NewScopedReadMinifiedFileTool(workspace, nil),
+		NewScopedReadFileTool(workspace, nil),
+	} {
+		t.Run(tool.Name(), func(t *testing.T) {
+			done := make(chan Result, 1)
+			go func() { done <- tool.Run(context.Background(), map[string]any{"path": "pipe.go"}) }()
+			select {
+			case result := <-done:
+				if result.Status != StatusError || !strings.Contains(result.Output, "not a regular file") {
+					t.Fatalf("result = %s %q", result.Status, result.Output)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the read waited for the FIFO")
 			}
 		})
 	}

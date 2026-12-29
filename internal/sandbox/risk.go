@@ -637,6 +637,20 @@ func DiffGitPaths(operands string) (string, string, bool) {
 	return source, destination, true
 }
 
+// CutDiffGitSource reports whether the operand section of a "diff --git " line
+// starts with exactly source, with no prefix removed, and returns the operand
+// that follows it. ExtendedGitHeaderPath reads that one.
+func CutDiffGitSource(operands, source string) (string, bool) {
+	if strings.HasPrefix(operands, `"`) {
+		path, rest, ok := consumeGitPath(operands)
+		if !ok || path != source {
+			return "", false
+		}
+		return strings.CutPrefix(rest, " ")
+	}
+	return strings.CutPrefix(operands, source+" ")
+}
+
 // StripPatchPrefix removes a single leading a/ or b/ from a unified-diff path
 // and normalizes separators to "/", preserving every other byte.
 func StripPatchPrefix(path string) string {

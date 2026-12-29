@@ -20,7 +20,8 @@ import (
 // cannot be redirected to the token between authorization and use.
 
 // protectedReadOpen opens path through the workspace root and verifies the
-// identity obtained from that same handle before any content is consumed.
+// identity obtained from that same handle before any content is consumed. Like
+// protectedRootRead it returns only a regular file and does not wait on a FIFO.
 func protectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error) {
 	rootPath, relative, err := rootedPathWithin([]string{workspaceRoot}, path)
 	if err != nil {
@@ -34,7 +35,7 @@ func protectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error
 	if err != nil {
 		return nil, nil, err
 	}
-	file, err := root.Open(relative)
+	file, err := root.OpenFile(relative, os.O_RDONLY|openNonblocking, 0)
 	closeErr := root.Close()
 	if err != nil {
 		return nil, nil, err
@@ -52,6 +53,14 @@ func protectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error
 	if exclusions.FileHandleExcluded(path, file, info) {
 		file.Close()
 		return nil, nil, protectedCredentialErr(path, "readable")
+	}
+	if info.IsDir() {
+		file.Close()
+		return nil, nil, fmt.Errorf("%s is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	return file, info, nil
 }

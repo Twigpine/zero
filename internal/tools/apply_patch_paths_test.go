@@ -307,3 +307,40 @@ func TestApplyPatchKeepsRealFoldersInNoPrefixRename(t *testing.T) {
 		}
 	}
 }
+
+// Git quotes a name with bytes outside ASCII, also with --no-prefix.
+func TestApplyPatchReadsQuotedNoPrefixRename(t *testing.T) {
+	const from, to = `"a/old-\303\251.txt"`, `"b/new-\303\251.txt"`
+	for name, test := range map[string]struct{ operands, from, to, wantFrom, wantTo string }{
+		"both quoted":        {from + " " + to, from, to, "a/old-é.txt", "b/new-é.txt"},
+		"source quoted":      {from + " b/new.txt", from, "b/new.txt", "a/old-é.txt", "b/new.txt"},
+		"destination quoted": {"a/old.txt " + to, "a/old.txt", to, "a/old.txt", "b/new-é.txt"},
+		"with prefix":        {from + " " + to, `"old-\303\251.txt"`, `"new-\303\251.txt"`, "old-é.txt", "new-é.txt"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "a"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, test.wantFrom), []byte("old\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			patch := "diff --git " + test.operands + "\nsimilarity index 50%\nrename from " + test.from + "\nrename to " + test.to +
+				"\n--- " + strings.SplitN(test.operands, " ", 2)[0] + "\n+++ " + strings.SplitN(test.operands, " ", 2)[1] + "\n@@ -1 +1 @@\n-old\n+new\n"
+			result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+			if result.Status != StatusOK {
+				t.Fatalf("result = %s %q", result.Status, result.Output)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, test.wantTo)); err != nil || string(got) != "new\n" {
+				t.Fatalf("%s = %q, %v", test.wantTo, got, err)
+			}
+			if _, err := os.Lstat(filepath.Join(root, test.wantFrom)); !os.IsNotExist(err) {
+				t.Fatalf("%s is still there (%v)", test.wantFrom, err)
+			}
+		})
+	}
+	patch := "diff --git " + from + " " + to + "\nrename from " + from + "\nrename to \"b/other-\\303\\251.txt\"\n"
+	if _, err := prepareApplyPatchArguments(map[string]any{"patch": patch}); err == nil {
+		t.Fatal("contradicting names were accepted")
+	}
+}
