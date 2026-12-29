@@ -62,7 +62,7 @@ func (owner *helperProcessOwner) cleanup(t *testing.T) {
 	if owner.pid <= 0 {
 		return
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(helperExitLimit)
 	for time.Now().Before(deadline) {
 		err := syscall.Kill(owner.pid, syscall.Signal(0))
 		if errors.Is(err, syscall.ESRCH) || (err == nil && helperIsZombie(owner.pid)) {
@@ -81,7 +81,7 @@ func (owner *helperProcessOwner) cleanup(t *testing.T) {
 
 func (owner *helperProcessOwner) awaitExit(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(helperExitLimit)
 	for {
 		err := syscall.Kill(owner.pid, syscall.Signal(0))
 		if errors.Is(err, syscall.ESRCH) || (err == nil && helperIsZombie(owner.pid)) {

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/tools"
 )
 
@@ -95,6 +97,35 @@ func TestStdioCredentialReferencesReachChildEnvironment(t *testing.T) {
 	// helper's default answer.
 	if got := read("MEMLAWB_NOT_SET"); got != "" {
 		t.Fatalf("unset variable = %q, want empty", got)
+	}
+}
+
+// The sandbox engine filters the environment by name, and a stored credential
+// often has a name that is on its list.
+func TestStdioCredentialReferencesPassTheEngineFilter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	workspace := t.TempDir()
+	policy := sandbox.DefaultPolicy()
+	policy.Mode = sandbox.ModeDisabled
+	engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: policy, SensitiveEnvKeys: []string{"DOCS_TOKEN"}})
+	server := credentialHelperServer(t, map[string]string{"DOCS_TOKEN": "docs"}, nil)
+
+	client, err := ConnectWithOptions(ctx, server, ConnectOptions{
+		Credentials:   &fakeCredentialStore{values: map[string]string{"docs": "from-the-store"}},
+		Execution:     execution.NewRunner(engine),
+		WorkspaceRoot: workspace,
+	})
+	if err != nil {
+		t.Fatalf("ConnectWithOptions() error = %v", err)
+	}
+	defer client.Close()
+	result, err := client.CallTool(ctx, "env", map[string]any{"name": "DOCS_TOKEN"})
+	if err != nil {
+		t.Fatalf("CallTool() error = %v", err)
+	}
+	if got := reversed(strings.TrimPrefix(TextContent(result.Content), "reversed:")); got != "from-the-store" {
+		t.Fatalf("child DOCS_TOKEN = %q, want the store's value", got)
 	}
 }
 

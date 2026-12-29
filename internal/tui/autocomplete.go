@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/workspaceindex"
@@ -89,7 +90,8 @@ func (m *model) recomputeSuggestions() {
 
 	// File reference: a trailing "@token" (even mid-prompt) drives a workspace
 	// file picker. Checked before the slash path so "@" is handled distinctly.
-	if query := extractPathQuery(value, m.input.Position()); query != nil {
+	// A "!" line gets no picker: the shell would receive the "@" with the path.
+	if query := extractPathQuery(value, m.input.Position()); query != nil && parseCommand(value).kind != commandBash && !m.pathQueryTouchesFoldedPaste() {
 		// A LEADING "@token" (the first word of the message) instead offers the
 		// delegatable specialists, so "@explorer" routes to a sub-agent rather than
 		// a file. Mid-message "@token" stays a file reference.
@@ -159,7 +161,7 @@ func extractPathQuery(text string, cursorPos int) *pathQuery {
 	cursorPos = clampInt(cursorPos, 0, len(runes))
 	at := -1
 	for i := cursorPos - 1; i >= 0; i-- {
-		if runes[i] == '@' {
+		if runes[i] == '@' && !atSignInsideWord(runes, i) {
 			at = i
 			break
 		}
@@ -186,6 +188,35 @@ func extractPathQuery(text string, cursorPos int) *pathQuery {
 
 func isPathQueryBoundary(r rune) bool {
 	return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+}
+
+// atSignInsideWord reports whether the "@" at index at belongs to the text before
+// it, as in react@19, jane@example.com, src/@types or pkg[extra]@2. Letters without
+// case do not count: scripts such as Chinese are written without a space before a
+// mention.
+func atSignInsideWord(runes []rune, at int) bool {
+	if at == 0 {
+		return false
+	}
+	r := runes[at-1]
+	return unicode.IsLower(r) || unicode.IsUpper(r) || unicode.IsDigit(r) || strings.ContainsRune(`._-+/\)]}>`, r)
+}
+
+// pathQueryTouchesFoldedPaste reports whether the "@" word at the cursor lies in a
+// folded paste, at least in part. Such a paste is edited as one block, so replacing
+// or removing the word would drop the whole paste.
+func (m model) pathQueryTouchesFoldedPaste() bool {
+	state := m.fileSuggestionComposerState()
+	query := extractPathQuery(state.text, state.cursor)
+	if query == nil {
+		return false
+	}
+	for _, preview := range validComposerPastePreviews(state, m.composerPastePreviews) {
+		if composerRangesOverlap(query.StartIndex, query.EndIndex, preview.start, preview.end) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m model) matchCommandSuggestions(token string) []commandSuggestion {

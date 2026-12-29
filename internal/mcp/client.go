@@ -274,7 +274,7 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 		prepared, err := options.Execution.Prepare(ctx, execution.Request{
 			Origin:           execution.OriginMCPServer,
 			Mode:             execution.ModeDurable,
-			Command:          execution.Command{Name: server.Command, Args: append([]string(nil), server.Args...), Env: mergeProcessEnv(childEnv)},
+			Command:          execution.Command{Name: server.Command, Args: append([]string(nil), server.Args...), Env: mergeProcessEnv(childEnv), ConfiguredEnv: envList(childEnv)},
 			WorkingDirectory: workspaceRoot,
 			WorkspaceRoots:   []string{workspaceRoot},
 			Approval:         execution.ApprovalContext{PolicyVersion: execution.PolicyVersion},
@@ -847,13 +847,18 @@ func (client *Client) notify(method string, params any) error {
 }
 
 func mergeProcessEnv(env map[string]string) []string {
-	// Only inherit filtered host values. A server can still receive credentials
-	// supplied explicitly for it, subject to the execution backend's policy.
-	merged := sandbox.ScrubSensitiveEnv(os.Environ())
+	// Only inherit filtered host values. A server still receives the credentials
+	// supplied explicitly for it.
+	return append(sandbox.ScrubSensitiveEnv(os.Environ()), envList(env)...)
+}
+
+func envList(env map[string]string) []string {
+	list := make([]string, 0, len(env))
 	for key, value := range env {
-		merged = append(merged, key+"="+value)
+		list = append(list, key+"="+value)
 	}
-	return merged
+	sort.Strings(list)
+	return list
 }
 
 func TextContent(content []Content) string {

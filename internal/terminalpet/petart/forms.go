@@ -439,7 +439,7 @@ func drawInky(g *canvas, p pose, t float64) {
 	hx := 22 + p.hx
 	hy := 17 + J + p.hy
 	s := p.sq
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		bx := float64(10 + i*6)
 		tx := bx + math.Sin(t*3+float64(i)*1.3)*1.8
 		g.capsule(bx, 28+J+s, tx, 36+J, 2, 'T')

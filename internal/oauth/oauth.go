@@ -96,7 +96,7 @@ var (
 	// ErrPKCEDowngrade is returned if a flow is asked to use anything but S256.
 	ErrPKCEDowngrade = errors.New("oauth: PKCE S256 is mandatory; plain is refused")
 	// ErrStateMismatch is returned when the callback state does not match (CSRF).
-	ErrStateMismatch = errors.New("oauth: callback state mismatch; possible CSRF, login aborted")
+	ErrStateMismatch = errors.New("oauth: callback state mismatch; possible CSRF")
 	// ErrInsecureTokenEndpoint is returned when a credential would be sent over a
 	// non-https, non-loopback endpoint.
 	ErrInsecureTokenEndpoint = errors.New("oauth: refusing to send credential to a non-https token endpoint")

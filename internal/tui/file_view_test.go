@@ -312,7 +312,7 @@ func TestOpenFileViewSamePathIsNoOp(t *testing.T) {
 func TestFileViewFullBodyTruncatesLongFile(t *testing.T) {
 	dir := t.TempDir()
 	var b strings.Builder
-	for i := 0; i < fileViewMaxLines+50; i++ {
+	for i := range fileViewMaxLines + 50 {
 		fmt.Fprintf(&b, "line %d\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "big.txt"), []byte(b.String()), 0o644); err != nil {
@@ -439,7 +439,7 @@ func TestFileViewRepeatedViewNoDiskIOOrHighlighting(t *testing.T) {
 	}
 
 	// Repeated renders (e.g. 10 frames during typing/scrolling/resize)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		rendered := m.renderFileViewFull(80)
 		if rendered != firstRender {
 			t.Fatalf("subsequent render %d mismatch", i)
@@ -503,7 +503,7 @@ func TestFileViewMaxBytesBudgetTruncation(t *testing.T) {
 	line := strings.Repeat("a", 500) + "\n"
 	numLines := (fileViewMaxBytes / 500) + 100
 	var sb strings.Builder
-	for i := 0; i < numLines; i++ {
+	for range numLines {
 		sb.WriteString(line)
 	}
 	if err := os.WriteFile(filePath, []byte(sb.String()), 0o644); err != nil {
@@ -565,7 +565,7 @@ func TestFileViewCacheEviction(t *testing.T) {
 
 	dir := t.TempDir()
 	numFiles := defaultFileViewCacheMaxEntries + 10
-	for i := 0; i < numFiles; i++ {
+	for i := range numFiles {
 		fname := fmt.Sprintf("file_%d.txt", i)
 		if err := os.WriteFile(filepath.Join(dir, fname), []byte(fmt.Sprintf("content %d\n", i)), 0o644); err != nil {
 			t.Fatal(err)
@@ -574,7 +574,7 @@ func TestFileViewCacheEviction(t *testing.T) {
 
 	m := filesPanelTestModel()
 	m.cwd = dir
-	for i := 0; i < numFiles; i++ {
+	for i := range numFiles {
 		fname := fmt.Sprintf("file_%d.txt", i)
 		m = testOpenFile(m, fname)
 		m = testSetMode(m, fileViewFull)
@@ -680,7 +680,7 @@ func TestReadFileViewBounded_ExactMaxBytesNotTruncated(t *testing.T) {
 	remainder := maxTotalBytes % lineLen
 
 	var sb strings.Builder
-	for i := 0; i < numLines; i++ {
+	for range numLines {
 		sb.WriteString(strings.Repeat("B", lineLen-1) + "\n")
 	}
 	if remainder > 0 {
@@ -968,11 +968,11 @@ func TestFileViewCache_RenderVariantsBoundedUnderResize(t *testing.T) {
 	workers := 8
 	callsPerWorker := 20
 
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			for i := 0; i < callsPerWorker; i++ {
+			for i := range callsPerWorker {
 				width := 40 + ((workerID*callsPerWorker + i) % 50)
 				changed := map[string]bool{}
 				if width%2 == 0 {
@@ -2449,7 +2449,7 @@ func TestRunDetails_KeyboardActivationStrictRowTargets(t *testing.T) {
 	m.runDetailsOpen = true
 
 	// Build a transcript with 7 files touched so files 0..3 are visible, file 4 is overflow trailer ("… more in transcript"), files 5..6 hidden
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		name := fmt.Sprintf("file_%d.go", i)
 		m.transcript = append(m.transcript, transcriptRow{
 			kind:         rowToolResult,
@@ -2958,7 +2958,7 @@ func TestFileViewCacheByteBudget(t *testing.T) {
 	cache := newFileViewRenderCache(64, maxBytes)
 
 	payload := strings.Repeat("abcdefghij\n", 400) // ~4 KiB per file
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		name := fmt.Sprintf("byte_cap_%d.txt", i)
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte(payload), 0o644); err != nil {
@@ -3232,7 +3232,7 @@ func TestFileViewLifecycle_PendingRefreshPreservesViewport(t *testing.T) {
 	dir := t.TempDir()
 	name := "viewport.go"
 	var body strings.Builder
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		fmt.Fprintf(&body, "line %d\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body.String()), 0o644); err != nil {
@@ -3348,7 +3348,7 @@ func TestFileViewLifecycle_RevisionMetadataBounded(t *testing.T) {
 		t.Fatalf("warm load: %v", err)
 	}
 
-	for i := 0; i < 10000; i++ {
+	for i := range 10000 {
 		cache.invalidatePath(filepath.Join(dir, fmt.Sprintf("never_cached_%d.go", i)))
 	}
 
@@ -3452,7 +3452,7 @@ func TestFileViewLifecycle_VariantAccountingConsistency(t *testing.T) {
 	if delta := entry.putRender(key, current); delta != len(key)+len(current) {
 		t.Fatalf("initial put delta = %d, want %d", delta, len(key)+len(current))
 	}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		next := strings.Repeat("b", 40+i)
 		delta := entry.putRender(key, next)
 		if want := len(next) - len(current); delta != want {
@@ -3590,7 +3590,7 @@ func TestFileViewReviewAbsolutePosition(t *testing.T) {
 			write := func(n int) {
 				t.Helper()
 				var body strings.Builder
-				for i := 0; i < n; i++ {
+				for i := range n {
 					fmt.Fprintf(&body, "numbered-line-%03d\n", i)
 				}
 				if err := os.WriteFile(filepath.Join(m.cwd, "lines.txt"), []byte(body.String()), 0600); err != nil {
@@ -3616,7 +3616,7 @@ func TestFileViewReviewAbsolutePosition(t *testing.T) {
 			}
 			after := plainRender(t, m.View().Content)
 			if count >= 200 {
-				for i := 0; i < 200; i++ {
+				for i := range 200 {
 					line := fmt.Sprintf("numbered-line-%03d", i)
 					if strings.Contains(before, line) != strings.Contains(after, line) {
 						t.Fatalf("visible line changed: %s", line)
@@ -3861,7 +3861,7 @@ func TestFileViewPendingReloadAcceptsScrollInput(t *testing.T) {
 	dir := t.TempDir()
 	name := "pending_scroll.go"
 	var body strings.Builder
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		fmt.Fprintf(&body, "line %d\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body.String()), 0o644); err != nil {
@@ -3911,7 +3911,7 @@ func TestFileViewPendingReloadPromptSubmissionReturnsToBottom(t *testing.T) {
 	dir := t.TempDir()
 	name := "pending_submit.go"
 	var body strings.Builder
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		fmt.Fprintf(&body, "line %d\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body.String()), 0o644); err != nil {

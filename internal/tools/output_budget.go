@@ -191,10 +191,7 @@ func applyOutputBudget(output string, maxBytes int, hint string) outputBudgetRes
 	}
 
 	marker := fmt.Sprintf("\n\n[truncated: output exceeded %d bytes; %s]", maxBytes, hint)
-	budget := maxBytes - len(marker)
-	if budget < 0 {
-		budget = 0
-	}
+	budget := max(maxBytes-len(marker), 0)
 	result.Output = utf8Prefix(output, budget) + marker
 	result.Truncated = true
 	result.EmittedBytes = len(result.Output)
@@ -292,10 +289,7 @@ func (builder *outputBudgetBuilder) Result() outputBudgetResult {
 	}
 
 	marker := fmt.Sprintf("\n\n[truncated: output exceeded %d bytes; %s]", builder.maxBytes, builder.hint)
-	budget := builder.maxBytes - len(marker)
-	if budget < 0 {
-		budget = 0
-	}
+	budget := max(builder.maxBytes-len(marker), 0)
 	if builder.capture != nil {
 		headBytes := budget / 2
 		result.Output = utf8Prefix(output, headBytes) + marker + utf8Suffix(output, budget-headBytes)
