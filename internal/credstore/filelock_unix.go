@@ -123,7 +123,7 @@ func openCredentialLock(path string) (*os.File, error) {
 				euid := uint32(os.Geteuid())
 				trustedLinkOwner := linkStat.Uid == 0 || linkStat.Uid == euid
 				trustedParentOwner := currentStat.Uid == 0 || currentStat.Uid == euid
-				parentIsSafe := currentStat.Mode&0o022 == 0 || currentStat.Mode&unix.S_ISVTX != 0
+				parentIsSafe := currentStat.Mode&0o002 == 0 || currentStat.Mode&unix.S_ISVTX != 0
 				if !trustedLinkOwner || !trustedParentOwner || !parentIsSafe {
 					return nil, fmt.Errorf("credstore: unsafe lock path %q contains an untrusted symlink", absolute)
 				}
@@ -224,6 +224,10 @@ func openCredentialLockFile(directoryFD int, name string) (int, error) {
 
 var credentialLockOpenat = unix.Openat
 
+// validateCredentialDirectory refuses a directory of another user and one that
+// everybody can write to. Write access for the group is fine: with the usual
+// umask 002 a folder like ~/.config has it, and whoever could swap the lock that
+// way could swap the credentials beside it too.
 func validateCredentialDirectory(path string, stat *unix.Stat_t, final bool) error {
 	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return fmt.Errorf("credstore: unsafe lock path %q is not a directory", path)
@@ -235,7 +239,7 @@ func validateCredentialDirectory(path string, stat *unix.Stat_t, final bool) err
 	if final && stat.Uid != euid {
 		return fmt.Errorf("credstore: unsafe lock path %q is not owned by the current user", path)
 	}
-	if stat.Mode&0o022 != 0 && (stat.Uid != 0 || stat.Mode&unix.S_ISVTX == 0) {
+	if stat.Mode&0o002 != 0 && (stat.Uid != 0 || stat.Mode&unix.S_ISVTX == 0) {
 		return fmt.Errorf("credstore: unsafe permissions on lock directory %q: mode %#o", path, stat.Mode&0o7777)
 	}
 	return nil

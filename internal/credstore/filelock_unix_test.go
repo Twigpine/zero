@@ -60,6 +60,38 @@ func TestFileLockRejectsUnsafeParentPermissions(t *testing.T) {
 	}
 }
 
+// With umask 002, the default on Ubuntu and Fedora, ~/.config can be writable
+// for the user's own group.
+func TestFileLockAllowsGroupWritableDirectories(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, ".config")
+	dir := filepath.Join(parent, "zero")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, "linked")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{parent, dir} {
+		if err := os.Chmod(path, 0o775); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{dir, link} {
+		store, err := New(Options{Dir: path, Storage: "file"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Set("openai", "secret"); err != nil {
+			t.Fatalf("Set in %s: %v", path, err)
+		}
+		if key, ok, err := store.Get("openai"); err != nil || !ok || key != "secret" {
+			t.Fatalf("Get in %s: found %t, error %v", path, ok, err)
+		}
+	}
+}
+
 func TestFileLockAllowsTrustedSymlinkedDirectoryComponent(t *testing.T) {
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
