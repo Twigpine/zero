@@ -410,6 +410,34 @@ func resolveScopedTargetPath(workspaceRoot string, scope PathScope, requestedPat
 	return "", "", firstErr
 }
 
+// recheckScopedWriteTarget mirrors recheckWorkspaceWriteTarget across roots.
+// Prefix symlinks outside a root are resolved per root (macOS /var aliasing);
+// symlinks INSIDE a root stay visible to the single-root checks, so a write
+// target may resolve through a symlink only when its final location lies
+// inside a DIFFERENT granted root — mirroring sandbox.Scope.validate's
+// documented widening.
+func recheckScopedWriteTarget(workspaceRoot string, scope PathScope, requestedPath string) error {
+	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
+		return recheckWorkspaceWriteTarget(workspaceRoot, requestedPath)
+	}
+	roots, err := scopedRoots(workspaceRoot, scope)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, root := range roots {
+		candidate := sandbox.NormalizePrefixForRoot(requestedPath, root)
+		err := recheckWorkspaceWriteTarget(root, candidate)
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func rootedPathWithin(roots []string, absolute string) (string, string, error) {
 	for _, candidate := range roots {
 		root, err := filepath.Abs(candidate)

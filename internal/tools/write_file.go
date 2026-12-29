@@ -174,6 +174,9 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 			return errorResult("Error writing file " + relativePath + ": " + err.Error())
 		}
 	}
+	if err := recheckScopedWriteTarget(tool.workspaceRoot, tool.scope, requestedPath); err != nil {
+		return errorResult("Error writing file " + relativePath + ": " + err.Error())
+	}
 	if err := protectedMutationDenied(absolutePath, tool.workspaceRoot); err != nil {
 		return errorResult("Error writing file " + relativePath + ": " + err.Error())
 	}
