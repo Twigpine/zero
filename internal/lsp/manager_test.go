@@ -182,7 +182,7 @@ func TestManagerCheckConcurrentReusesOneServer(t *testing.T) {
 	defer m.Shutdown(context.Background())
 
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -227,13 +227,13 @@ func TestManagerCheckDoesNotWaitForTheSpareServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			_, err := m.Check(ctx, "main.go", "package main")
 			done <- err
 		}()
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case err := <-done:
 			if err != nil {
@@ -587,7 +587,7 @@ func TestWaitForDiagnosticsPreservesPublishHandledBeforeClientCloses(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		client := &Client{
 			pending: make(map[int64]chan rpcResponse),
 			closed:  make(chan struct{}),
@@ -1076,7 +1076,7 @@ func TestWaitForDiagnosticsPreservesPublishHandledAtDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		client := &Client{closed: make(chan struct{})}
 		uri := PathToURI("/repo/main.go")
 		sess := &session{

@@ -38,7 +38,7 @@ func TestRunCommandPreservesRedirectedChildAfterSuccessfulExit(t *testing.T) {
 		}
 		return
 	case "child":
-		waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_UNIX_COMMAND_TREE_STOP_FILE"), 30*time.Second)
+		waitForCommandTreeStop(os.Getenv("ZERO_SUCCESSFUL_UNIX_COMMAND_TREE_STOP_FILE"), helperLifetime)
 		return
 	}
 
@@ -56,7 +56,7 @@ func TestRunCommandPreservesRedirectedChildAfterSuccessfulExit(t *testing.T) {
 	)
 	result := runCommandAsync(ctx, command)
 	pid := child.waitReady(t, 20*time.Second)
-	if err := waitForRunCommand(t, result, 4*time.Second); err != nil {
+	if err := waitForRunCommand(t, result); err != nil {
 		t.Fatalf("RunCommand failed: %v", err)
 	}
 	if !signalTargetRunning(pid) {

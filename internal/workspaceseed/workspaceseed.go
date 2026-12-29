@@ -3,6 +3,7 @@
 package workspaceseed
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -28,7 +29,7 @@ var detectedProjectFileOrder = []string{
 }
 
 // Input is the pure builder input. Callers provide paths and git metadata; the
-// builder never shells out.
+// builder never shells out. A path that ends with a slash is a folder.
 type Input struct {
 	CWD              string
 	GitBranch        string
@@ -86,10 +87,15 @@ func Build(input Input) Seed {
 }
 
 // BuildFromWorkspace scans the local filesystem with workspaceindex and builds
-// a seed from the resulting file list. Its only git operation is the read-only
-// ignored-path lookup inside workspaceindex.Scan; branch and dirty state come
-// from the caller's GitInfo, and so does the lookup when it is already done.
+// a seed from the resulting file list. A scan that hit a limit may have missed
+// entries of the root and project files, so these are then looked up separately.
+// Its only git operation is the read-only ignored-path lookup of workspaceindex;
+// branch and dirty state come from the caller's GitInfo, and so does the lookup
+// when it is already done.
 func BuildFromWorkspace(root string, git GitInfo) (Seed, error) {
+	if git.Ignored == nil {
+		git.Ignored = workspaceindex.LookUpIgnored(context.Background(), root)
+	}
 	summary, err := workspaceindex.Scan(root, workspaceindex.Options{
 		MaxFiles: workspaceindex.DefaultMaxFiles,
 		MaxDepth: workspaceindex.DefaultMaxDepth,
@@ -101,6 +107,13 @@ func BuildFromWorkspace(root string, git GitInfo) (Seed, error) {
 	paths := make([]string, 0, len(summary.Files))
 	for _, file := range summary.Files {
 		paths = append(paths, file.Path)
+	}
+	if summary.Truncated {
+		entries, err := workspaceindex.RootEntries(root, git.Ignored, defaultMaxLayoutEntries, detectedProjectFileOrder...)
+		if err != nil {
+			return Seed{}, err
+		}
+		paths = append(paths, entries...)
 	}
 	return Build(Input{
 		CWD:        summary.Root,
@@ -176,6 +189,7 @@ func normalizePath(cwd string, value string) string {
 		return ""
 	}
 	value = strings.ReplaceAll(value, "\\", "/")
+	isFolder := strings.HasSuffix(value, "/")
 	if filepath.IsAbs(value) {
 		if cwd == "" {
 			return ""
@@ -199,6 +213,9 @@ func normalizePath(cwd string, value string) string {
 	}
 	if value == "." || value == ".." || strings.HasPrefix(value, "../") {
 		return ""
+	}
+	if isFolder {
+		value += "/"
 	}
 	return value
 }

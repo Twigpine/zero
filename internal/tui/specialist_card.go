@@ -32,6 +32,7 @@ type specialistInfo struct {
 	name           string
 	description    string
 	childSessionID string
+	background     bool // only read from stored sessions, to tell overlapping runs apart
 	status         specialistStatus
 	startedAt      time.Time
 	completedAt    time.Time
@@ -249,38 +250,34 @@ func (m model) renderSpecialistCard(info specialistInfo, width int) string {
 	}
 
 	// Elapsed: live while running, frozen at completion once the specialist is
-	// done.
-	var elapsed time.Duration
+	// done. A stored session may lack one of the two times.
+	end := info.completedAt
 	if info.status == specialistRunning {
-		elapsed = m.now().Sub(info.startedAt)
-	} else if !info.completedAt.IsZero() {
-		elapsed = info.completedAt.Sub(info.startedAt)
-	} else {
-		elapsed = m.now().Sub(info.startedAt)
+		end = m.now()
 	}
-	elapsedStr := formatSpecialistElapsed(elapsed)
+	elapsed := ""
+	if !info.startedAt.IsZero() && !end.IsZero() {
+		elapsed = " · " + formatSpecialistElapsed(end.Sub(info.startedAt))
+	}
 
 	// Description truncation. The header reserves room for the icon, the name,
 	// the two " · " separators, the elapsed string, and a safety margin. Clamp
 	// to zero so very long names never underflow.
-	descMax := width - len(info.name) - 25
-	if descMax < 0 {
-		descMax = 0
-	}
+	descMax := max(width-len(info.name)-25, 0)
 	description := truncateRunes(info.description, descMax)
 
-	// Header line: icon + name + " · " + description + " · " + elapsed.
+	// Header line: icon + name + " · " + description + elapsed.
 	var header string
 	switch info.status {
 	case specialistRunning:
 		icon := m.spinnerGlyph()
-		header = zeroTheme.accent.Render(fmt.Sprintf("%s%s · %s · %s", icon, info.name, description, elapsedStr))
+		header = zeroTheme.accent.Render(fmt.Sprintf("%s%s · %s%s", icon, info.name, description, elapsed))
 	case specialistCompleted:
-		header = zeroTheme.green.Render(fmt.Sprintf("✓ %s · %s · %s", info.name, description, elapsedStr))
+		header = zeroTheme.green.Render(fmt.Sprintf("✓ %s · %s%s", info.name, description, elapsed))
 	case specialistError:
-		header = zeroTheme.red.Render(fmt.Sprintf("✗ %s · %s · %s", info.name, description, elapsedStr))
+		header = zeroTheme.red.Render(fmt.Sprintf("✗ %s · %s%s", info.name, description, elapsed))
 	default:
-		header = zeroTheme.accent.Render(fmt.Sprintf("• %s · %s · %s", info.name, description, elapsedStr))
+		header = zeroTheme.accent.Render(fmt.Sprintf("• %s · %s%s", info.name, description, elapsed))
 	}
 
 	// Body line: "  status · N tool calls · M,NNN tokens".
@@ -319,10 +316,7 @@ func (m model) renderSpecialistCard(info specialistInfo, width int) string {
 
 	// Optional error detail line.
 	if info.status == specialistError && strings.TrimSpace(info.errorMsg) != "" {
-		errMax := width - 4
-		if errMax < 1 {
-			errMax = 1
-		}
+		errMax := max(width-4, 1)
 		errMsg := truncateRunes(strings.TrimSpace(info.errorMsg), errMax)
 		lines = append(lines, zeroTheme.red.Render("  "+errMsg))
 	}
