@@ -213,7 +213,7 @@ func inheritsRetiredTransport(entry MCPServerConfig) bool {
 // because a memlawb of one's own needs no API key.
 func lacksDefaultSecrets(name string, server MCPServerConfig) bool {
 	preset := DefaultMCPServers()[name]
-	if len(preset.EnvFrom) == 0 || mcpServerTransportKind(server) != "stdio" || strings.TrimSpace(server.Command) != preset.Command {
+	if len(preset.EnvFrom) == 0 || strings.TrimSpace(server.Command) != preset.Command {
 		return false
 	}
 	for variable := range preset.EnvFrom {

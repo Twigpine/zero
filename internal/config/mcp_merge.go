@@ -18,7 +18,7 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 	for name, server := range src.Servers {
 		base := dst.Servers[name]
 		if replacesTransport(base, server) {
-			// Nothing else of the built-in server fits the new one.
+			// Nothing else of the built-in server fits.
 			base = MCPServerConfig{Disabled: base.Disabled, disabledSet: base.disabledSet}
 		}
 		merged := mergeMCPServer(base, server, canReenable)
@@ -29,11 +29,10 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 	}
 }
 
-// replacesTransport reports whether server makes a remote server of a built-in
-// one that is a command, or the other way round.
+// replacesTransport reports whether server makes a remote server of base, which
+// is a command, or the other way round.
 func replacesTransport(base, server MCPServerConfig) bool {
-	builtIn := !base.configured && (base.Command != "" || base.URL != "")
-	if !builtIn || strings.TrimSpace(server.Type+server.URL+server.Command) == "" {
+	if base.Command+base.URL == "" || strings.TrimSpace(server.Type+server.URL+server.Command) == "" {
 		return false
 	}
 	return (mcpServerTransportKind(base) == "stdio") != (mcpServerTransportKind(server) == "stdio")
