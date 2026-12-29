@@ -36,7 +36,7 @@ func TestCodexTurnSessionChainsOnlyAppendOnlyRequests(t *testing.T) {
 			return
 		}
 		defer connection.CloseNow()
-		for index := 0; index < 3; index++ {
+		for index := range 3 {
 			_, body, err := connection.Read(request.Context())
 			if err != nil {
 				return
@@ -160,7 +160,7 @@ func TestCodexTurnSessionFallsBackWhenPreviousResponseIsMissing(t *testing.T) {
 				return
 			}
 			defer connection.CloseNow()
-			for index := 0; index < 2; index++ {
+			for index := range 2 {
 				if _, _, err := connection.Read(request.Context()); err != nil {
 					return
 				}
@@ -275,7 +275,7 @@ func TestCodexTurnSessionKeepsWebSocketAfterIncompleteResponse(t *testing.T) {
 				return
 			}
 			defer connection.CloseNow()
-			for index := 0; index < 2; index++ {
+			for index := range 2 {
 				if _, _, err := connection.Read(request.Context()); err != nil {
 					return
 				}

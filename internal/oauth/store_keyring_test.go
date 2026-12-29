@@ -79,10 +79,7 @@ func (f *fakeKR) MaxSecretLen(_, account string) (int, bool) {
 	if f.budget == 0 {
 		return 0, false
 	}
-	limit := f.budget - len(account)
-	if limit < 0 {
-		limit = 0
-	}
+	limit := max(f.budget-len(account), 0)
 	return limit, true
 }
 

@@ -96,7 +96,7 @@ func TestDirectReadAndSearchToolsKeepLegacyByteBudgets(t *testing.T) {
 		t.Fatalf("direct read_file output is not bounded: %#v", result)
 	}
 
-	for index := 0; index < 800; index++ {
+	for index := range 800 {
 		name := fmt.Sprintf("%04d-%s.txt", index, strings.Repeat("n", 80))
 		if err := os.WriteFile(filepath.Join(root, name), []byte("match\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -123,7 +123,7 @@ func TestRegistryLargeFileUsesSemanticFilePolicy(t *testing.T) {
 	root := t.TempDir()
 	var content strings.Builder
 	content.WriteString("HEAD_MARK\n")
-	for line := 0; line < 7000; line++ {
+	for range 7000 {
 		content.WriteString("ordinary source line with enough text to fill the output budget\n")
 	}
 	content.WriteString("TAIL_MARK\n")

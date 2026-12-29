@@ -181,10 +181,7 @@ func (k *Keyring) MaxSecretLen(service, account string) (int, bool) {
 	}
 	// Measuring the real command with an empty secret counts the surrounding
 	// quotes too, so a secret of exactly this length lands on securityMaxLine.
-	budget := securityMaxLine - len(securityAddLine(service, account, ""))
-	if budget < 0 {
-		budget = 0
-	}
+	budget := max(securityMaxLine-len(securityAddLine(service, account, "")), 0)
 	return budget, true
 }
 
