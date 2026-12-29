@@ -29,8 +29,7 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 // need not even be stored. Without any left, the result is empty but not nil, so
 // that it also replaces the references of a built-in default.
 //
-// Project config does not get this: a repo must not take the user's stored
-// values out of use.
+// This is for the user's own layers. See mergeProjectMCPConfig for project config.
 func ReferencesWithoutEnv(envFrom, env map[string]string) map[string]string {
 	envFrom = copyMCPStringMap(envFrom)
 	for name := range env {
@@ -59,9 +58,20 @@ func mergeProjectMCPConfig(dst *MCPConfig, src MCPConfig) error {
 	}
 	for name, server := range src.Servers {
 		base := dst.Servers[name]
+		// The credential store also holds provider keys, so a repo cannot name one.
+		if hasMCPStringMapMaterial(server.EnvFrom) {
+			return fmt.Errorf("project MCP server %q cannot use stored credentials; set envFrom in the user config", name)
+		}
 		candidate := mergeMCPServer(base, server, false)
 		if projectMCPServerTargetChanges(base, server) && hasInheritedMCPCredentialMaterial(server, candidate) {
-			return fmt.Errorf("project MCP server %q cannot override target while inheriting user credentials; set headers/env/envFrom/oauth explicitly or use a new server name", name)
+			return fmt.Errorf("project MCP server %q cannot override target while inheriting user credentials; set headers/env/oauth explicitly, clear envFrom with {} or use a new server name", name)
+		}
+		// The environment decides where a server sends the credentials it gets.
+		if server.Env != nil && !maps.Equal(server.Env, base.Env) && hasMCPStringMapMaterial(candidate.EnvFrom) {
+			if base.configured {
+				return fmt.Errorf("project MCP server %q cannot change env while inheriting user credentials; clear envFrom with {} or use a new server name", name)
+			}
+			candidate.EnvFrom = nil // a preset the user does not use
 		}
 		candidate.ProjectConfigured = true
 		dst.Servers[name] = candidate

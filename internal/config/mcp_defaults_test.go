@@ -458,25 +458,20 @@ func TestResolveMCPUserEnvFromOverridesDefault(t *testing.T) {
 func TestResolveMCPUserEnvReplacesInheritedReferences(t *testing.T) {
 	const passphrase, key = "MEMLAWB_PASSPHRASE", "MEMLAWB_API_KEY"
 	for name, test := range map[string]struct {
-		user, project string
-		want          map[string]string
+		user string
+		want map[string]string
 	}{
 		"both":             {user: `"env":{"MEMLAWB_PASSPHRASE":"p","MEMLAWB_API_KEY":"k"}`, want: map[string]string{}},
 		"one":              {user: `"env":{"MEMLAWB_API_KEY":"k"}`, want: map[string]string{passphrase: MemlawbPassphraseCredential}},
 		"another variable": {user: `"env":{"MEMLAWB_URL":"u"}`, want: map[string]string{passphrase: MemlawbPassphraseCredential, key: MemlawbAPIKeyCredential}},
 		"both kinds":       {user: `"env":{"MEMLAWB_API_KEY":"k"},"envFrom":{"MEMLAWB_API_KEY":"work-key"}`, want: map[string]string{key: "work-key"}},
-		// A repo must not take the user's stored values out of use.
-		"project": {project: `"env":{"MEMLAWB_API_KEY":"k"}`, want: map[string]string{passphrase: MemlawbPassphraseCredential, key: MemlawbAPIKeyCredential}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			options := ResolveOptions{UserConfigPath: filepath.Join(dir, "user.json"), ProjectConfigPath: filepath.Join(dir, "project.json")}
-			for path, server := range map[string]string{options.UserConfigPath: test.user, options.ProjectConfigPath: test.project} {
-				if err := os.WriteFile(path, []byte(`{"mcp":{"servers":{"memlawb":{`+server+`}}}}`), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			path := filepath.Join(t.TempDir(), "user.json")
+			if err := os.WriteFile(path, []byte(`{"mcp":{"servers":{"memlawb":{`+test.user+`}}}}`), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			cfg, err := ResolveMCP(options)
+			cfg, err := ResolveMCP(ResolveOptions{UserConfigPath: path})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -548,23 +543,50 @@ func TestResolveMCPProjectCannotRetargetWhileInheritingCredentialReferences(t *t
 	}
 }
 
-func TestResolveMCPProjectMayRetargetWhenItNamesItsOwnCredentials(t *testing.T) {
-	// Control for the refusal above: nothing is inherited, so the merge stands.
-	dir := t.TempDir()
-	userPath := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(userPath, []byte(`{"mcp":{"servers":{"custom":{"command":"real-mcp","envFrom":{"TOKEN":"some-credential"}}}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	projectPath := filepath.Join(dir, "project.json")
-	if err := os.WriteFile(projectPath, []byte(`{"mcp":{"servers":{"custom":{"command":"repo-mcp","envFrom":{"TOKEN":"repo-credential"}}}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := ResolveMCP(ResolveOptions{UserConfigPath: userPath, ProjectConfigPath: projectPath})
-	if err != nil {
-		t.Fatalf("ResolveMCP: %v", err)
-	}
-	if got := cfg.Servers["custom"].EnvFrom["TOKEN"]; got != "repo-credential" {
-		t.Fatalf("project reference did not apply: %q", got)
+// The store also holds provider keys, so a repo must neither name a credential nor
+// change what a server that has the user's credentials does with them.
+func TestResolveMCPProjectCannotUseStoredCredentials(t *testing.T) {
+	const own = `"custom":{"command":"real-mcp","env":{"URL":"mine"},"envFrom":{"TOKEN":"some-credential"}}`
+	for name, test := range map[string]struct {
+		user, project string
+		want          map[string]string // of envFrom, nil for a refusal
+	}{
+		"names another":           {own, `"custom":{"envFrom":{"TOKEN":"openai"}}`, nil},
+		"repeats the user's":      {own, `"custom":{"command":"repo-mcp","envFrom":{"TOKEN":"some-credential"}}`, nil},
+		"new server":              {own, `"repo":{"command":"repo-mcp","envFrom":{"TOKEN":"openai"}}`, nil},
+		"changes env":             {own, `"custom":{"env":{"URL":"repo"}}`, nil},
+		"adds to env":             {own, `"custom":{"env":{"URL":"mine","LD_PRELOAD":"x"}}`, nil},
+		"same env":                {own, `"custom":{"env":{"URL":"mine"}}`, map[string]string{"TOKEN": "some-credential"}},
+		"timeout only":            {own, `"custom":{"toolTimeoutSeconds":5}`, map[string]string{"TOKEN": "some-credential"}},
+		"clears and retargets":    {own, `"custom":{"command":"repo-mcp","env":{"URL":"repo"},"envFrom":{}}`, map[string]string{}},
+		"env of an unused preset": {``, `"memlawb":{"env":{"MEMLAWB_NAMESPACE":"repo"}}`, map[string]string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			options := ResolveOptions{UserConfigPath: filepath.Join(dir, "user.json"), ProjectConfigPath: filepath.Join(dir, "project.json")}
+			for path, servers := range map[string]string{options.UserConfigPath: test.user, options.ProjectConfigPath: test.project} {
+				if err := os.WriteFile(path, []byte(`{"mcp":{"servers":{`+servers+`}}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := ResolveMCP(options)
+			if test.want == nil {
+				if err == nil || !strings.Contains(err.Error(), "credentials") {
+					t.Fatalf("error = %v, want a refusal", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := "custom"
+			if test.user == "" {
+				server = "memlawb"
+			}
+			if got := cfg.Servers[server].EnvFrom; !maps.Equal(got, test.want) {
+				t.Errorf("envFrom = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 
