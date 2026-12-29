@@ -404,6 +404,14 @@ func redactedPayload(raw json.RawMessage) any {
 // original directly mis-slices runes and could even run past the end of the
 // string (a panic in buildContext).
 func findMatch(text string, query string, terms []string) (Match, bool) {
+	// Most texts do not match. Every match contains all terms, and ToLower gives
+	// the same string as lowerWithOffsets, so these texts need no offset table.
+	plain := strings.ToLower(text)
+	for _, term := range terms {
+		if !strings.Contains(plain, term) {
+			return Match{}, false
+		}
+	}
 	lowered, offsets := lowerWithOffsets(text)
 	mapBack := func(start, end int) Match {
 		return Match{Start: offsets[start], End: offsets[end]}

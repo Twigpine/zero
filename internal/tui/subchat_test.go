@@ -11,14 +11,14 @@ func TestSubchatEnterAndExit(t *testing.T) {
 	}
 
 	// enter with nil store should return an error message
-	errMsg := s.enter(nil, "s1", "worker · task", 5)
+	errMsg := s.enter(nil, "s1", "worker · task", scrollPlace{offset: 5, bodyLines: 90})
 	if errMsg == "" {
 		t.Error("enter with nil store should return error message")
 	}
 
-	// exit when not active returns 0
-	if offset := s.exit(); offset != 0 {
-		t.Errorf("exit when inactive should return 0, got %d", offset)
+	// exit when not active returns the end of the chat
+	if place := s.exit(); place != (scrollPlace{}) {
+		t.Errorf("exit when inactive should return the end of the chat, got %+v", place)
 	}
 }
 
@@ -28,11 +28,11 @@ func TestSubchatExitRestoresScrollOffset(t *testing.T) {
 	s.active = true
 	s.childSessionID = "s1"
 	s.childSessionTitle = "test"
-	s.parentScrollOffset = 42
+	saved := scrollPlace{offset: 42, bodyLines: 90, width: 80}
+	s.parentPlace = saved
 
-	offset := s.exit()
-	if offset != 42 {
-		t.Errorf("exit should return saved offset 42, got %d", offset)
+	if place := s.exit(); place != saved {
+		t.Errorf("exit should return the saved place %+v, got %+v", saved, place)
 	}
 	if s.active {
 		t.Error("subchat should be inactive after exit")

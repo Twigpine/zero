@@ -17,6 +17,8 @@ type toolState struct {
 	calls          map[int]*pendingToolCall
 	think          thinkTagSplitter
 	parseThinkTags bool
+	// reasoning is the streamed reasoning_content, see Provider.reasoningBlocks.
+	reasoning strings.Builder
 	// finishReason holds the normalized terminal stop reason (zeroruntime
 	// FinishReason*) when the response ended abnormally (length/content_filter),
 	// so the provider can attach it to the done event. Empty for a normal finish.

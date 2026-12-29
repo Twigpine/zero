@@ -9,7 +9,7 @@ import (
 // collectGarbage runs the collector and gives finalizers time to run, so a file
 // left only to a Store that is gone would be closed by the time it returns.
 func collectGarbage() {
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
 	}
