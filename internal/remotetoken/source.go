@@ -51,12 +51,9 @@ func SourceFromEnv() (FileSource, bool) {
 	if configured == "" {
 		return FileSource{}, false
 	}
-	absolute, err := absoluteTokenPath(configured)
-	if err != nil {
-		// Still reserve the name when the folder it goes through is missing.
-		if absolute, err = filepath.Abs(configured); err != nil {
-			return FileSource{}, false
-		}
+	absolute, opened, err := tokenPaths(configured)
+	if absolute == "" {
+		return FileSource{}, false
 	}
 	source := FileSource{Configured: absolute}
 	if resolved := os.Getenv(EnvTokenFileResolved); strings.TrimSpace(resolved) != "" {
@@ -64,42 +61,35 @@ func SourceFromEnv() (FileSource, bool) {
 			source.Resolved = absoluteResolved
 		}
 	}
-	if source.Resolved == "" {
-		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
-			source.Resolved = resolved
-		}
+	if source.Resolved == "" && err == nil {
+		source.Resolved = opened
 	}
 	source.Identity = os.Getenv(EnvTokenFileIdentity)
 	return source, true
 }
 
-// absoluteTokenPath makes the configured name absolute without changing the file
-// it names. filepath.Abs drops "link/.." as text, but opening "link/../token"
-// follows the link first, so everything up to the last ".." is resolved on disk.
-// Links after it stay as they were written. Windows itself treats ".." as text.
-func absoluteTokenPath(configured string) (string, error) {
-	if runtime.GOOS == "windows" {
-		return filepath.Abs(configured)
+// tokenPaths returns the configured name made absolute as text, and the file that
+// opening it reaches. The two differ for "link/../token": as text that is the file
+// next to the link, but the system follows the link first. Windows treats ".." as
+// text itself.
+func tokenPaths(configured string) (absolute, resolved string, err error) {
+	absolute, err = filepath.Abs(configured)
+	if err != nil {
+		return "", "", err
 	}
-	if !filepath.IsAbs(configured) {
-		workingDir, err := os.Getwd()
-		if err != nil {
-			return "", err
+	opened := absolute
+	if runtime.GOOS != "windows" {
+		opened = configured
+		if !filepath.IsAbs(opened) {
+			workingDir, err := os.Getwd()
+			if err != nil {
+				return absolute, "", err
+			}
+			opened = workingDir + string(filepath.Separator) + opened
 		}
-		configured = workingDir + string(filepath.Separator) + configured
 	}
-	parts := strings.Split(configured, string(filepath.Separator))
-	for index := len(parts) - 1; index >= 0; index-- {
-		if parts[index] != ".." {
-			continue
-		}
-		parent, err := filepath.EvalSymlinks(strings.Join(parts[:index+1], string(filepath.Separator)))
-		if err != nil {
-			return "", err
-		}
-		return filepath.Join(append([]string{parent}, parts[index+1:]...)...), nil
-	}
-	return filepath.Clean(configured), nil
+	resolved, err = filepath.EvalSymlinks(opened)
+	return absolute, resolved, err
 }
 
 // ResolveSource resolves the currently selected file source for daemon startup.
@@ -108,13 +98,14 @@ func ResolveSource() (FileSource, bool, error) {
 	if configured == "" {
 		return FileSource{}, false, nil
 	}
-	absolute, err := absoluteTokenPath(configured)
+	absolute, resolved, err := tokenPaths(configured)
 	if err != nil {
 		return FileSource{}, false, fmt.Errorf("resolve token file %q: %w", configured, err)
 	}
-	resolved, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return FileSource{}, false, fmt.Errorf("resolve token file %q: %w", configured, err)
+	// A name that means two files depends on a link that is not part of either
+	// protected path. Whoever moves that link would choose the next token.
+	if asText, err := filepath.EvalSymlinks(absolute); err != nil || asText != resolved {
+		return FileSource{}, false, fmt.Errorf("token file %q goes through a link before \"..\"; set the variable to %q instead", configured, resolved)
 	}
 	return FileSource{Configured: absolute, Resolved: resolved}, true, nil
 }

@@ -4,13 +4,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/remotetoken"
 )
 
-// "link/../token" names the file next to the link's target, not next to the link.
-func TestTokenFileFollowsLinkBeforeParentFolder(t *testing.T) {
+// "link/../token" is the file next to the link's target, but as text the file next
+// to the link. The daemon must not start on either, and both stay protected.
+func TestTokenFileBehindLinkAndParentFolderIsRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows resolves .. as text")
 	}
@@ -18,12 +20,13 @@ func TestTokenFileFollowsLinkBeforeParentFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{"base", filepath.Join("other", "sub")} {
+	for _, dir := range []string{filepath.Join("base", "sub"), filepath.Join("other", "sub")} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	want := filepath.Join(root, "other", "token")
+	neighbour := filepath.Join(root, "base", "token")
 	for file, content := range map[string]string{
 		want:                                 "intended",
 		filepath.Join(root, "base", "token"): "neighbour",
@@ -47,18 +50,22 @@ func TestTokenFileFollowsLinkBeforeParentFolder(t *testing.T) {
 			t.Setenv(EnvTokenFileResolved, "")
 			t.Setenv(EnvTokenFileIdentity, "")
 			source, selected := remotetoken.SourceFromEnv()
-			if !selected || source.Configured != want || source.Resolved != want {
-				t.Fatalf("protected source = %#v, want %q", source, want)
+			if !selected || source.Configured != neighbour || source.Resolved != want {
+				t.Fatalf("protected source = %#v, want %q and %q", source, neighbour, want)
 			}
+			if _, err := NewAuthenticatorFromEnv(); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %v, want a refusal that names %q", err, want)
+			}
+			if _, err := TokenFromFreshEnv(); err == nil {
+				t.Fatal("a client accepted the name")
+			}
+			t.Setenv(EnvTokenFile, "./sub/../token")
 			auth, err := NewAuthenticatorFromEnv()
 			if err != nil {
+				t.Fatalf("a plain .. was refused: %v", err)
+			}
+			if err := auth.Authenticate("neighbour"); err != nil {
 				t.Fatal(err)
-			}
-			if err := auth.Authenticate("intended"); err != nil {
-				t.Fatalf("the configured token was refused: %v", err)
-			}
-			if err := auth.Authenticate("neighbour"); err == nil {
-				t.Fatal("the token of the neighbouring file was accepted")
 			}
 		})
 	}
