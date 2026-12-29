@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -69,7 +70,7 @@ func createStagedBinary(targetPath string) (*stagedBinary, error) {
 // so openAndVerifyStagingDirectory additionally verifies that the entry still
 // names this object and is a private directory owned by this effective user.
 func createStagingDirectory(parent *os.File) (string, unix.Stat_t, error) {
-	for attempt := 0; attempt < stagingDirectoryCreateAttempts; attempt++ {
+	for range stagingDirectoryCreateAttempts {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return "", unix.Stat_t{}, err
@@ -148,6 +149,42 @@ func createStagingFileAt(dir *os.File, name string, displayPath string) (*os.Fil
 		return nil, fmt.Errorf("create %s: %w", displayPath, err)
 	}
 	return os.NewFile(uintptr(fd), displayPath), nil
+}
+
+// Hard-link the running binary before replacing its directory entry. Linkat
+// never overwrites an existing backup. Both names are relative to the same
+// bound parent used by promote, and neither operation follows a final symlink.
+func (staged *stagedBinary) prepareRollback(targetPath string) (string, error) {
+	parent := int(staged.parentHandle.Fd())
+	name := filepath.Base(targetPath)
+	var original unix.Stat_t
+	if err := unix.Fstatat(parent, name, &original, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return "", err
+	}
+	if original.Mode&unix.S_IFMT != unix.S_IFREG || original.Mode&0o111 == 0 {
+		return "", errors.New("installed binary is not a regular executable")
+	}
+	suffix := strings.TrimPrefix(filepath.Base(staged.dir), stagingDirPrefix)
+	backup := name + ".zero-update-" + suffix + ".old"
+	if err := unix.Linkat(parent, name, parent, backup, 0); err != nil {
+		return "", fmt.Errorf("link previous binary: %w", err)
+	}
+	staged.verifyRollback = func() error {
+		for _, entry := range []string{name, backup} {
+			var current unix.Stat_t
+			if err := unix.Fstatat(parent, entry, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return fmt.Errorf("verify rollback link %s: %w", entry, err)
+			}
+			if current.Dev != original.Dev || current.Ino != original.Ino {
+				return errors.New("installed binary or rollback copy was replaced")
+			}
+		}
+		return nil
+	}
+	if err := staged.verifyRollback(); err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(targetPath), backup), nil
 }
 
 func (staged *stagedBinary) promote(targetPath string) error {

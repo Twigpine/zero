@@ -2,18 +2,17 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/Gitlawb/zero/internal/release"
 )
 
 // ErrTargetPossiblyTampered reports that an executable path may hold content
@@ -36,6 +35,7 @@ type ApplyResult struct {
 	Applied       bool          `json:"applied"`
 	InstallMethod InstallMethod `json:"installMethod,omitempty"`
 	BinaryPath    string        `json:"binaryPath,omitempty"`
+	RollbackPath  string        `json:"rollbackPath,omitempty"`
 	Message       string        `json:"message,omitempty"`
 	Warnings      []string      `json:"warnings,omitempty"`
 }
@@ -96,7 +96,7 @@ func Apply(ctx context.Context, options Options) (ApplyResult, error) {
 			executablePath,
 		)
 	case InstallMethodNpm:
-		if err := applyNpmUpdate(ctx); err != nil {
+		if err := applyNpmUpdate(ctx, checkResult.LatestVersion); err != nil {
 			return ApplyResult{}, err
 		}
 		return ApplyResult{
@@ -107,7 +107,7 @@ func Apply(ctx context.Context, options Options) (ApplyResult, error) {
 			Message:       fmt.Sprintf("updated via npm to %s", checkResult.LatestVersion),
 		}, nil
 	default:
-		warnings, err := applyStandaloneUpdate(ctx, checkResult, executablePath)
+		install, err := applyStandaloneUpdate(ctx, checkResult, executablePath)
 		if err != nil {
 			return ApplyResult{}, err
 		}
@@ -117,7 +117,8 @@ func Apply(ctx context.Context, options Options) (ApplyResult, error) {
 			InstallMethod: method,
 			BinaryPath:    executablePath,
 			Message:       fmt.Sprintf("updated to %s", checkResult.LatestVersion),
-			Warnings:      warnings,
+			Warnings:      install.warnings,
+			RollbackPath:  install.rollbackPath,
 		}, nil
 	}
 }
@@ -131,35 +132,44 @@ func FormatApply(result ApplyResult) string {
 		fmt.Sprintf("[zero] %s (%s -> %s)", result.Message, result.CurrentVersion, result.LatestVersion),
 		"Binary: " + result.BinaryPath,
 	}
+	if result.RollbackPath != "" {
+		lines = append(lines, "Previous binary: "+result.RollbackPath)
+	}
 	for _, warning := range result.Warnings {
 		lines = append(lines, "Warning: "+warning)
 	}
 	return strings.Join(lines, "\n")
 }
 
-func applyNpmUpdate(ctx context.Context) error {
+func applyNpmUpdate(ctx context.Context, version string) error {
+	spec := npmPackageName + "@" + version
 	npmPath, err := exec.LookPath("npm")
 	if err != nil {
-		return fmt.Errorf("npm not found on PATH: reinstall with `npm install -g %s@latest`", npmPackageName)
+		return fmt.Errorf("npm not found on PATH: reinstall with `npm install -g %s`", spec)
 	}
-	command := exec.CommandContext(ctx, npmPath, "install", "-g", npmPackageName+"@latest")
+	command := exec.CommandContext(ctx, npmPath, "install", "-g", spec)
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	if err := command.Run(); err != nil {
-		return fmt.Errorf("npm install -g %s@latest: %w", npmPackageName, err)
+		return fmt.Errorf("npm install -g %s: %w", spec, err)
 	}
 	return nil
 }
 
-func applyStandaloneUpdate(ctx context.Context, result Result, executablePath string) ([]string, error) {
+type standaloneInstall struct {
+	warnings     []string
+	rollbackPath string
+}
+
+func applyStandaloneUpdate(ctx context.Context, result Result, executablePath string) (standaloneInstall, error) {
 	asset := result.ReleaseAsset
 	if !asset.Verified {
-		return nil, fmt.Errorf("release asset for %s-%s could not be verified", asset.Platform, asset.Arch)
+		return standaloneInstall{}, fmt.Errorf("release asset for %s-%s could not be verified", asset.Platform, asset.Arch)
 	}
 
 	tempDir, err := os.MkdirTemp("", "zero-update-*")
 	if err != nil {
-		return nil, err
+		return standaloneInstall{}, err
 	}
 	defer func() {
 		_ = os.RemoveAll(tempDir)
@@ -169,23 +179,16 @@ func applyStandaloneUpdate(ctx context.Context, result Result, executablePath st
 	defer cancel()
 
 	archivePath := filepath.Join(tempDir, asset.ArchiveName)
-	if err := downloadFile(downloadCtx, asset.ArchiveURL, archivePath); err != nil {
-		return nil, fmt.Errorf("download release archive: %w", err)
-	}
-	checksumPath := filepath.Join(tempDir, asset.ChecksumName)
-	if err := downloadFile(downloadCtx, asset.ChecksumURL, checksumPath); err != nil {
-		return nil, fmt.Errorf("download release checksum: %w", err)
-	}
-	if err := verifyArchiveChecksum(checksumPath, asset.ArchiveName); err != nil {
-		return nil, err
+	if err := downloadSignedArchive(downloadCtx, asset, archivePath); err != nil {
+		return standaloneInstall{}, err
 	}
 
 	extractDir := filepath.Join(tempDir, "extracted")
 	if err := os.MkdirAll(extractDir, 0o755); err != nil {
-		return nil, err
+		return standaloneInstall{}, err
 	}
 	if err := extractArchive(archivePath, extractDir); err != nil {
-		return nil, fmt.Errorf("extract release archive: %w", err)
+		return standaloneInstall{}, fmt.Errorf("extract release archive: %w", err)
 	}
 
 	binaryName := "zero"
@@ -200,10 +203,20 @@ func applyStandaloneUpdate(ctx context.Context, result Result, executablePath st
 
 	newBinaryPath, err := findByBasename(extractDir, binaryName)
 	if err != nil {
-		return nil, err
+		return standaloneInstall{}, err
 	}
 	if newBinaryPath == "" {
-		return nil, fmt.Errorf("release archive did not contain %s", binaryName)
+		return standaloneInstall{}, fmt.Errorf("release archive did not contain %s", binaryName)
+	}
+
+	staged, err := stageCandidate(ctx, newBinaryPath, executablePath, result.LatestVersion)
+	if err != nil {
+		return standaloneInstall{}, err
+	}
+	defer staged.discard()
+	rollbackPath, err := staged.prepareRollback(executablePath)
+	if err != nil {
+		return standaloneInstall{}, fmt.Errorf("preserve previous binary: %w", err)
 	}
 
 	targetDir := filepath.Dir(executablePath)
@@ -229,7 +242,7 @@ func applyStandaloneUpdate(ctx context.Context, result Result, executablePath st
 			// success while a sibling executable is suspect. Fail the apply and
 			// keep errors.Is intact, exactly as the main binary does.
 			if errors.Is(err, ErrTargetPossiblyTampered) {
-				return nil, fmt.Errorf("update helper %s: %w", name, err)
+				return standaloneInstall{}, fmt.Errorf("update helper %s: %w", name, err)
 			}
 			warnings = append(warnings, fmt.Sprintf("failed to update helper %s: %v", name, err))
 		}
@@ -238,28 +251,22 @@ func applyStandaloneUpdate(ctx context.Context, result Result, executablePath st
 	// been tampered with, the running main binary must remain on the old version
 	// so the next invocation still sees this release as available and retries
 	// the helper instead of returning "already up to date".
-	if err := installBinary(newBinaryPath, executablePath); err != nil {
-		return nil, err
+	if err := staged.promoteMain(executablePath); err != nil {
+		return standaloneInstall{}, fmt.Errorf("install %s: %w", binaryName, err)
 	}
 
-	return warnings, nil
+	return standaloneInstall{warnings: warnings, rollbackPath: rollbackPath}, nil
 }
 
-// verifyArchiveChecksum verifies the checksum file at checksumPath and
-// cross-checks it names expectedArchiveName. VerifySHA256Checksum hashes
-// whichever file the checksum text names, not necessarily the archive we
-// downloaded — this mirrors the cross-check VerifyReleaseChecksums already
-// does, so a checksum file that names a different file can't be used to
-// verify (and thereby vouch for) the wrong bytes before extraction.
-func verifyArchiveChecksum(checksumPath string, expectedArchiveName string) error {
-	verified, err := release.VerifySHA256Checksum(checksumPath)
-	if err != nil {
-		return fmt.Errorf("verify release checksum: %w", err)
+// Only the main binary has a persistent rollback copy. Recheck its identity
+// after helper refreshes and before committing the swap.
+func (staged *stagedBinary) promoteMain(targetPath string) error {
+	if staged.verifyRollback != nil {
+		if err := staged.verifyRollback(); err != nil {
+			return err
+		}
 	}
-	if verified.ArchiveName != expectedArchiveName {
-		return fmt.Errorf("checksum file references %s, expected %s", verified.ArchiveName, expectedArchiveName)
-	}
-	return nil
+	return staged.promote(targetPath)
 }
 
 // installBinary stages sourcePath next to targetPath (same filesystem, so the
@@ -291,8 +298,9 @@ func installBinary(sourcePath string, targetPath string) error {
 // the verified bytes were written. Each platform closes that handoff with its
 // own primitive — see the promote implementations.
 type stagedBinary struct {
-	file *os.File
-	path string
+	digest string
+	file   *os.File
+	path   string
 	// dir is a private staging directory that must be removed with the file
 	// (POSIX). Empty on Windows, which binds the swap to the handle instead.
 	dir string
@@ -306,6 +314,8 @@ type stagedBinary struct {
 	dirHandle *os.File
 	// parentHandle is the descriptor-bound parent of dir (POSIX only).
 	parentHandle *os.File
+	// verifyRollback rechecks both POSIX links after optional helper refreshes.
+	verifyRollback func() error
 	// promoted records that path now IS the installed binary, so discard must
 	// not delete it.
 	promoted bool
@@ -342,9 +352,11 @@ func (staged *stagedBinary) copyFrom(sourcePath string) error {
 	defer func() {
 		_ = source.Close()
 	}()
-	if _, err := io.Copy(staged.file, source); err != nil {
+	hash := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(staged.file, hash), source); err != nil {
 		return err
 	}
+	staged.digest = hex.EncodeToString(hash.Sum(nil))
 	return staged.file.Sync()
 }
 
@@ -364,35 +376,4 @@ func (staged *stagedBinary) discard() {
 		_ = staged.file.Close()
 	}
 	staged.discardPaths()
-}
-
-func downloadFile(ctx context.Context, url string, destPath string) error {
-	if url == "" {
-		return fmt.Errorf("missing download URL")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("User-Agent", "zero/update")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = response.Body.Close()
-	}()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("download failed (%s): %s", response.Status, url)
-	}
-	out, err := os.Create(destPath)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, response.Body)
-	closeErr := out.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	return closeErr
 }

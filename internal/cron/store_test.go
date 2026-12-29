@@ -77,6 +77,10 @@ func TestStoreAddListGetRemove(t *testing.T) {
 }
 
 func TestStoreAddReservesUniqueIDsAcrossConcurrentStores(t *testing.T) {
+	// All of them try the same IDs at once, much more than real commands do.
+	limit := cronLockTimeout
+	cronLockTimeout = 2 * time.Minute
+	t.Cleanup(func() { cronLockTimeout = limit })
 	root := t.TempDir()
 	now := func() time.Time { return time.Unix(1000, 0).UTC() }
 	const adds = 32
@@ -85,7 +89,7 @@ func TestStoreAddReservesUniqueIDsAcrossConcurrentStores(t *testing.T) {
 	results := make(chan Job, adds)
 	errs := make(chan error, adds)
 	var wg sync.WaitGroup
-	for i := 0; i < adds; i++ {
+	for i := range adds {
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
@@ -233,7 +237,7 @@ func TestWriteReservedJobRemovesReservationOnFailure(t *testing.T) {
 func TestStoreAppendRun(t *testing.T) {
 	s := newTestStore(t)
 	job, _ := s.Add(Job{Expr: "* * * * *", Prompt: "x", Status: StatusActive})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := s.AppendRun(job.ID, RunRecord{JobID: job.ID, At: time.Unix(int64(i), 0).UTC(), ExitCode: i}); err != nil {
 			t.Fatalf("AppendRun: %v", err)
 		}

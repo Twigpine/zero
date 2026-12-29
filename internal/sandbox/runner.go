@@ -11,11 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 
-	"github.com/Gitlawb/zero/internal/execution"
-	"github.com/Gitlawb/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 var errNativeSandboxUnavailable = errors.New("native sandbox backend is unavailable")
@@ -33,6 +34,9 @@ type CommandSpec struct {
 	Args []string
 	Dir  string
 	Env  []string
+	// ConfiguredEnv holds entries that are set after Env is filtered. See
+	// execution.Command.
+	ConfiguredEnv []string
 	// sensitiveEnvKeys is populated by Engine from config-derived credential
 	// variable names and carried through SandboxManager to the platform plan.
 	sensitiveEnvKeys []string
@@ -126,6 +130,8 @@ func (engine *Engine) PrepareExecution(ctx context.Context, request execution.Re
 		Args: append([]string(nil), request.Command.Args...),
 		Dir:  request.WorkingDirectory,
 		Env:  append([]string(nil), request.Command.Env...),
+
+		ConfiguredEnv: append([]string(nil), request.Command.ConfiguredEnv...),
 	})
 	if err != nil {
 		return execution.PreparedCommand{}, err
@@ -168,14 +174,8 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 	}
 	backend = inferBackendCapabilities(backend)
 	preference := SandboxPreferenceAuto
-	// Re-entrancy guard: a command spawned by a process we already wrapped (both
-	// ZERO_SANDBOXED=1 and ZERO_SANDBOX_BACKEND set in its env — see
-	// IsAlreadySandboxed) must not be wrapped again — nested platform wrappers
-	// fail and a second sandbox wrapper would be redundant. Return a pass-through
-	// plan.
-	if IsAlreadySandboxed() {
-		preference = SandboxPreferenceForbid
-	}
+	// Inherited markers cannot establish an outer sandbox. Always apply this
+	// engine's normal wrapping and deny-rule checks, even for a nested Zero.
 	if policy.Mode == ModeDisabled {
 		preference = SandboxPreferenceForbid
 	}
@@ -187,8 +187,17 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 			return CommandPlan{}, err
 		}
 	}
+	if preference != SandboxPreferenceForbid && engine.missingSettings != nil && backend.Name == BackendWindowsRestrictedToken {
+		roots := make([]string, len(profile.FileSystem.WriteRoots))
+		for i, root := range profile.FileSystem.WriteRoots {
+			roots[i] = root.Root
+		}
+		if err := engine.missingSettings(roots); err != nil {
+			return CommandPlan{}, err
+		}
+	}
 	var runtimeCleanup func()
-	if preference != SandboxPreferenceForbid && policy.Mode != ModeDisabled {
+	if preference != SandboxPreferenceForbid {
 		runtimeState, cleanup, runtimeErr := prepareSandboxRuntime(workspaceRoot)
 		if runtimeErr != nil {
 			return CommandPlan{}, runtimeErr
@@ -277,7 +286,7 @@ func linuxSandboxHelperCommandPlan(execRequest SandboxExecutionRequest, policy P
 	if err != nil {
 		return CommandPlan{}, err
 	}
-	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendLinuxBwrap, "", spec.sensitiveEnvKeys)
+	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendLinuxBwrap, "", spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	env = sandboxRuntimeEnvironment(env, execRequest.PermissionProfile.Runtime)
 	planDir := spec.Dir
 	if helper.Dir != "" {
@@ -354,7 +363,30 @@ func directCommandEnv(spec CommandSpec) []string {
 		// nil through to exec.Cmd, which would skip scrubbing entirely.
 		env = os.Environ()
 	}
-	return scrubSensitiveEnv(env, spec.sensitiveEnvKeys...)
+	return withConfiguredEnv(scrubSensitiveEnv(env, spec.sensitiveEnvKeys...), spec.ConfiguredEnv)
+}
+
+// withConfiguredEnv sets the configured entries in a filtered environment. It
+// takes values and not names, so an inherited value never comes back with them.
+func withConfiguredEnv(env []string, configured []string) []string {
+	if len(configured) == 0 {
+		return env
+	}
+	sameKey := func(a, b string) bool { return a == b }
+	if runtime.GOOS == "windows" {
+		sameKey = strings.EqualFold
+	}
+	out := make([]string, 0, len(env)+len(configured))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if !slices.ContainsFunc(configured, func(set string) bool {
+			setKey, _, _ := strings.Cut(set, "=")
+			return sameKey(key, setKey)
+		}) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, configured...)
 }
 
 func (engine *Engine) resolveCommandDir(dir string, policy Policy) (string, string, error) {
@@ -418,7 +450,7 @@ func seatbeltCommandPlanWithProfile(spec CommandSpec, workspaceRoot string, prof
 	if envBackend == "" {
 		envBackend = BackendMacOSSeatbelt
 	}
-	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, envBackend, "", spec.sensitiveEnvKeys)
+	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, envBackend, "", spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	env = sandboxRuntimeEnvironment(env, profile.Runtime)
 	plan := CommandPlan{
 		Backend:           backend,
@@ -441,10 +473,10 @@ func seatbeltCommandPlanWithProfile(spec CommandSpec, workspaceRoot string, prof
 }
 
 func sandboxEnvironmentForCommand(specEnv []string, policy Policy, backend BackendName, workspaceRoot string) []string {
-	return sandboxEnvironmentForCommandWithSensitiveEnv(specEnv, policy, backend, workspaceRoot, nil)
+	return sandboxEnvironmentForCommandWithSensitiveEnv(specEnv, policy, backend, workspaceRoot, nil, nil)
 }
 
-func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Policy, backend BackendName, workspaceRoot string, sensitiveEnvKeys []string) []string {
+func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Policy, backend BackendName, workspaceRoot string, sensitiveEnvKeys []string, configured []string) []string {
 	env := cloneStrings(specEnv)
 	if specEnv == nil {
 		// Preserve the caller environment for sandboxed commands. The sandbox
@@ -452,7 +484,7 @@ func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Polic
 		// command env values still replace inherited values below.
 		env = os.Environ()
 	}
-	env = scrubSensitiveEnv(env, sensitiveEnvKeys...)
+	env = withConfiguredEnv(scrubSensitiveEnv(env, sensitiveEnvKeys...), configured)
 	pathValue := envListValue(env, "PATH", defaultPath())
 	if runtime.GOOS == "darwin" {
 		// Preserve standard user tool locations so a bare `python3`/`node`
@@ -1094,11 +1126,19 @@ func regexpQuoteMeta(value string) string {
 	return replacer.Replace(value)
 }
 
-// ScrubSensitiveEnv removes credential-bearing variables from a child
-// environment. It is exported for callers that exec a host tool OUTSIDE the
-// platform sandbox — notably format-on-write, which runs a project's formatter
-// in-process — so that a formatter doing dynamic configuration evaluation
-// cannot read API keys and tokens out of the inherited environment.
+// ChildEnvironment filters the host environment even when the command is
+// approved to run outside the sandbox. Keep the engine's configured provider
+// variable names for that decision. A nil engine uses the shared rules.
+func (engine *Engine) ChildEnvironment() []string {
+	if engine == nil {
+		return ScrubSensitiveEnv(os.Environ())
+	}
+	return scrubSensitiveEnv(os.Environ(), engine.sensitiveEnvKeys...)
+}
+
+// ScrubSensitiveEnv removes known credential names and common secret-bearing
+// name patterns from a child environment. The result is always non-nil so
+// an empty environment cannot turn back into implicit inheritance.
 func ScrubSensitiveEnv(env []string) []string {
 	return scrubSensitiveEnv(env)
 }
@@ -1187,12 +1227,13 @@ func normalizeSensitiveEnvKeys(keys []string) []string {
 }
 
 func isDynamicSensitiveEnvKey(key string) bool {
-	const (
-		prefix = "ZERO_OAUTH_"
-		suffix = "_CLIENT_SECRET"
-	)
-	key = strings.ToUpper(strings.TrimSpace(key))
-	return strings.HasPrefix(key, prefix) &&
-		strings.HasSuffix(key, suffix) &&
-		len(key) > len(prefix)+len(suffix)
+	// Include file pointers such as DEPLOY_TOKEN_FILE. Match whole components
+	// so innocuous names like MONKEY and TOKEN_COUNT survive.
+	key = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(key)), "_FILE")
+	for _, name := range []string{"SECRET", "TOKEN", "KEY", "PASSWORD", "PASSWD", "CREDENTIALS", "DATABASE_URL", "DB_URL"} {
+		if key == name || strings.HasSuffix(key, "_"+name) {
+			return true
+		}
+	}
+	return key == "PGPASSWORD"
 }

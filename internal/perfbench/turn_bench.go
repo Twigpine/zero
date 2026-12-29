@@ -15,8 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/execprofile"
-	"github.com/Gitlawb/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/execprofile"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/trace"
 )
 
 // TurnSchemaVersion is the schema version of a published turn-benchmark result.
@@ -228,10 +229,7 @@ func RunTurnBench(ctx context.Context, set TaskSet, cfg TurnBenchConfig) (TurnBe
 		}
 		benchProfile = profile.Name
 	}
-	iterations := cfg.Iterations
-	if iterations < 1 {
-		iterations = 1
-	}
+	iterations := max(cfg.Iterations, 1)
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -665,11 +663,20 @@ func NewTurnExecRunner(binary string, extraArgs ...string) TurnRunner {
 		cmd.Stdout = &outBuf
 		cmd.Stderr = &errBuf
 		start := time.Now()
-		runErr := cmd.Run()
+		runErr := execution.RunCommand(ctx, cmd)
 		wallMs := float64(time.Since(start).Microseconds()) / 1000
 
-		exitCode, haveExit := streamJSONExitCode(outBuf.Bytes())
 		outcome := TurnTaskOutcome{WallMs: wallMs}
+		if !runEndCanReconcile(runErr) {
+			if errors.Is(runErr, exec.ErrWaitDelay) {
+				outcome.Err = fmt.Errorf("zero exec output cleanup failed: %w", runErr)
+			} else {
+				outcome.Err = fmt.Errorf("zero exec command failed: %w", runErr)
+			}
+			return outcome
+		}
+
+		exitCode, haveExit := streamJSONExitCode(outBuf.Bytes())
 		if haveExit && exitCode != 0 {
 			outcome.VerifyErr = fmt.Sprintf("agent run_end exit code %d", exitCode)
 		} else if !haveExit {

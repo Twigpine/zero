@@ -16,7 +16,7 @@ jobs:
     name: Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write # create/upload the GitHub Release on a tag push
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -33,19 +33,19 @@ jobs:
     steps:
       - name: Checkout
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.ref == '' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Checkout requested ref
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.ref != '' }}
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -71,34 +71,79 @@ jobs:
           echo "tag $GITHUB_REF_NAME matches package.json version v$pkg_version."
 
       - name: Package release artifact
-        run: go run ./cmd/zero-release package
+        env:
+          ZERO_RELEASE_PUBLIC_KEY: ${{ vars.ZERO_RELEASE_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* && -z "$ZERO_RELEASE_PUBLIC_KEY" ]]; then
+            echo "::error::set ZERO_RELEASE_PUBLIC_KEY before packaging a release"
+            exit 1
+          fi
+          go run ./cmd/zero-release package
 
       - name: Verify release checksums
         run: go run ./cmd/zero-release verify
 
       - name: Upload package
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zero-${{ runner.os }}-${{ runner.arch }}
           path: dist/release/*
           if-no-files-found: error
 
-      # On a `v*` tag ref (pushed manually, or dispatched at the tag by the
-      # release-please workflow), publish the packaged archive + .sha256 as GitHub
-      # Release assets so the documented `scripts/install.sh` / `install.ps1` path
-      # (which reads /releases/latest) works. Uses the preinstalled `gh` (no new
-      # action dependency); each matrix OS creates the release if absent
-      # (best-effort — release-please normally creates it first) then uploads its
-      # own assets with --clobber. Tags come from merging the release-please PR.
-      - name: Publish to GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+  # Do not check out or execute project code in the signing job. Only the
+  # protected release environment has the private key. An arbitrary dispatch
+  # ref is useful for a test build but must never be signed as the tag.
+  sign-release:
+    needs: package
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.ref }}
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - name: Download native release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zero-*
+          path: dist/release
+          merge-multiple: true
+
+      - name: Sign versioned checksums
+        shell: bash
+        env:
+          ZERO_RELEASE_SIGNING_KEY: ${{ secrets.ZERO_RELEASE_SIGNING_KEY }}
+          ZERO_RELEASE_PUBLIC_KEY: ${{ vars.ZERO_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          key="${ZERO_RELEASE_SIGNING_KEY:?missing release signing key}"
+          unset ZERO_RELEASE_SIGNING_KEY
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          public="$(printf '%s\n' "$key" | openssl pkey -pubout -outform DER | openssl base64 -A)"
+          if [[ -z "$public" || "$public" != "$ZERO_RELEASE_PUBLIC_KEY" ]]; then
+            echo "::error::release signing key does not match the build key"
+            exit 1
+          fi
+          mkdir signed
+          cd dist/release
+          for target in linux-x64.tar.gz linux-arm64.tar.gz macos-x64.tar.gz macos-arm64.tar.gz windows-x64.zip; do
+            asset="zero-${GITHUB_REF_NAME}-$target"
+            sum="$(sha256sum "$asset")"
+            printf '%s  %s\n' "${sum:0:64}" "$asset" | cmp - "$asset.sha256"
+            openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$key") \
+              -in "$asset.sha256" -out "../../signed/$asset.sha256.sig"
+            cp "$asset" "$asset.sha256" ../../signed/
+          done
+
+      - name: Publish signed GitHub Release assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --generate-notes 2>/dev/null || true
-          gh release upload "$tag" dist/release/* --repo "$GITHUB_REPOSITORY" --clobber
+          tag="$GITHUB_REF_NAME"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null ||
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --generate-notes
+          gh release upload "$tag" signed/* --repo "$GITHUB_REPOSITORY" --clobber
 
   # Publishes the npm package named in package.json (@twigpine/zero): first
   # the five platform payloads (versions of the SAME package at suffixed
@@ -119,7 +164,7 @@ jobs:
   # that single trusted-publisher configuration.
   publish-npm:
     name: Publish npm package
-    needs: package
+    needs: sign-release
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     # Manual approval gate: this environment carries a required-reviewer rule
@@ -133,7 +178,7 @@ jobs:
       id-token: write # OIDC token exchange for npm trusted publishing + provenance
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -141,7 +186,7 @@ jobs:
       # .npmrc line referencing $NODE_AUTH_TOKEN, and npm hard-fails on the
       # unset env var. Trusted publishing needs no token at all.
       - name: Setup Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -184,7 +229,7 @@ jobs:
             "zero-v${version}-macos-x64.tar.gz" \
             "zero-v${version}-macos-arm64.tar.gz" \
             "zero-v${version}-windows-x64.zip"; do
-            for url in "${base}/${asset}" "${base}/${asset}.sha256"; do
+            for url in "${base}/${asset}" "${base}/${asset}.sha256" "${base}/${asset}.sha256.sig"; do
               if ! curl -fsSLI -o /dev/null "$url"; then
                 echo "::error::${url} is not publicly downloadable — the wrapper's fallback downloader and install.sh would fail. Is the repo public and are all assets uploaded?" >&2
                 exit 1
@@ -194,7 +239,7 @@ jobs:
           echo "all release assets for v${version} are publicly downloadable."
 
       - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: zero-*
           path: dist/artifacts

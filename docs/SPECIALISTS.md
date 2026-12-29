@@ -12,8 +12,19 @@ Specialists can be built in, user-scoped, or project-scoped:
 | User | `~/.config/zero/specialists/*.md` | Available across local workspaces. |
 | Project | `.zero/specialists/*.md` | Shared with the current repository when committed. |
 
-Project specialists override user and built-in specialists with the same name.
-User specialists override built-ins.
+Zero loads project specialists for delegation only after you run `zero trust`
+in the workspace. Review them first with `zero specialist list` and
+`zero specialist show <name>`. These commands inspect project files even
+before trust. You can revoke trust with `zero trust remove`.
+
+When names match, user specialists take precedence over trusted project
+specialists, which take precedence over built-ins. The delegation prompt and
+Task approval requests identify specialists that use project instructions,
+including through `extends`.
+
+A user specialist that extends a project specialist needs that project to be
+trusted. Until then Zero leaves it out, says so when the run starts, and keeps
+your other specialists available.
 
 ## CLI Management
 

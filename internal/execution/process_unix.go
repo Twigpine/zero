@@ -24,6 +24,16 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
+// startProcessTree starts command as the leader of its own process group. It
+// returns how to kill that group, and how to release what tracks it.
+func startProcessTree(command *exec.Cmd) (kill func(pid int) error, release func(), err error) {
+	ConfigureProcessGroup(command)
+	if err := command.Start(); err != nil {
+		return nil, nil, err
+	}
+	return KillProcessTree, func() {}, nil
+}
+
 // KillProcessTree immediately kills pid and, when it is a group leader, its
 // descendant process group.
 func KillProcessTree(pid int) error {

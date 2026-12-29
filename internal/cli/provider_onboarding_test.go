@@ -10,7 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/config"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
 func TestProviderCommandsRejectConcreteCatalogAlias(t *testing.T) {
@@ -35,6 +36,9 @@ func TestProviderCommandsRejectConcreteCatalogAlias(t *testing.T) {
 							writeProviderOnboardingConfig(t, filepath.Join(workspace, ".zero", "config.json"), config.FileConfig{Providers: []config.ProviderProfile{
 								{Name: "openai", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://project.example/v1", Model: "project-model"},
 							}})
+							if err := workspacetrust.Trust(workspace); err != nil {
+								t.Fatal(err)
+							}
 						} else {
 							t.Setenv("OPENAI_API_KEY", "env-key")
 							t.Setenv("OPENAI_BASE_URL", "https://env.example/v1")
@@ -44,6 +48,7 @@ func TestProviderCommandsRejectConcreteCatalogAlias(t *testing.T) {
 							t.Fatal(err)
 						}
 						resolveOptions.UserConfigPath = path
+						resolveOptions.TrustProjectProviders = true
 						names, err := config.ResolveProviderSourceNames(resolveOptions)
 						if _, lookup := config.LookupProviderName(names, "openai"); err != nil || lookup != config.ProviderNameExact {
 							t.Fatalf("fixture must contain a concrete openai row: names=%v err=%v", names, err)
@@ -123,6 +128,9 @@ func TestProviderMutationsRejectProjectCaseSibling(t *testing.T) {
 			workspace := t.TempDir()
 			project := config.ProviderProfile{Name: "WORK", ProviderKind: config.ProviderKindOpenAI, Model: "gpt-4.1"}
 			writeProviderOnboardingConfig(t, filepath.Join(workspace, ".zero", "config.json"), config.FileConfig{Providers: []config.ProviderProfile{project}})
+			if err := workspacetrust.Trust(workspace); err != nil {
+				t.Fatal(err)
+			}
 			before, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -153,6 +161,32 @@ func TestProviderMutationsRejectProjectCaseSibling(t *testing.T) {
 				t.Fatalf("project mutation changed user credential: present=%t, error=%v", ok, err)
 			}
 		})
+	}
+}
+
+// Without trust the project's rows are not in use, so WORK can only mean the
+// saved provider. A cloned repository must not be able to block its removal.
+func TestProviderRemoveIgnoresProjectCaseSiblingWithoutTrust(t *testing.T) {
+	setCLIUserConfigRoot(t)
+	clearProviderEnv(t)
+	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
+	path, err := config.DefaultUserConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := config.ProviderProfile{Name: "work", ProviderKind: config.ProviderKindOpenAI, Model: "gpt-4o"}
+	writeProviderOnboardingConfig(t, path, config.FileConfig{Providers: []config.ProviderProfile{row}})
+	workspace := t.TempDir()
+	row.Name = "WORK"
+	writeProviderOnboardingConfig(t, filepath.Join(workspace, ".zero", "config.json"), config.FileConfig{Providers: []config.ProviderProfile{row}})
+	deps := providerSetupDeps(path)
+	deps.getwd = func() (string, error) { return workspace, nil }
+	var stdout, stderr bytes.Buffer
+	if code := runWithDeps([]string{"providers", "remove", "WORK"}, &stdout, &stderr, deps); code != exitSuccess {
+		t.Fatalf("exit=%d, stderr=%q", code, stderr.String())
+	}
+	if rows := readFileConfig(t, path).Providers; len(rows) != 0 {
+		t.Fatalf("providers = %+v, want none", rows)
 	}
 }
 
@@ -1654,7 +1688,7 @@ func TestProviderMutationsWithoutRunnableActiveProvider(t *testing.T) {
 	}
 }
 
-func TestProviderAliasMutationRejectsUntrustedSourceErrors(t *testing.T) {
+func TestProviderAliasMutationRejectsProjectSourceErrors(t *testing.T) {
 	for _, command := range []string{"remove", "rename"} {
 		for _, body := range []string{`{"providers":`, `{"providers":[{"name":"work","provider_kind":"openai-compatible","baseURL":"https://untrusted.example/v1"}]}`} {
 			t.Run(command+"/"+fmt.Sprint(len(body)), func(t *testing.T) {
@@ -1677,6 +1711,9 @@ func TestProviderAliasMutationRejectsUntrustedSourceErrors(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(workspace, ".zero", "config.json"), []byte(body), 0600); err != nil {
 					t.Fatal(err)
 				}
+				if err := workspacetrust.Trust(workspace); err != nil {
+					t.Fatal(err)
+				}
 				deps := providerSetupDeps(path)
 				deps.getwd = func() (string, error) { return workspace, nil }
 				args := []string{"providers", command, "WORK"}
@@ -1685,7 +1722,7 @@ func TestProviderAliasMutationRejectsUntrustedSourceErrors(t *testing.T) {
 				}
 				var out, stderr bytes.Buffer
 				if code := runWithDeps(args, &out, &stderr, deps); code == exitSuccess {
-					t.Fatal("untrusted project error was ignored")
+					t.Fatal("project error was ignored")
 				}
 				after, err := os.ReadFile(path)
 				if err != nil || !bytes.Equal(before, after) {

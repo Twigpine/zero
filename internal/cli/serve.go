@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/mcp"
-	"github.com/Gitlawb/zero/internal/redaction"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/mcp"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 type serveOptions struct {
@@ -83,6 +83,8 @@ func newServeRegistry(workspaceRoot string, scope tools.PathScope, allowUnsafeTo
 	for _, tool := range toolset {
 		registry.Register(tool)
 	}
+	// The MCP server runs commands without the sandbox.
+	tools.UseHostShell(registry)
 	return registry
 }
 

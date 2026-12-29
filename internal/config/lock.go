@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/lockutil"
+	"github.com/Twigpine/zero/internal/lockutil"
 )
 
 // ErrLockUnavailable reports that the config lock was still held by another
@@ -16,10 +16,9 @@ import (
 // timeout to fail the same way, turning one keystroke into two stalls.
 var ErrLockUnavailable = errors.New("config lock unavailable")
 
-const (
-	configLockTimeout    = 10 * time.Second
-	configLockRetryDelay = 20 * time.Millisecond
-)
+var configLockTimeout = 10 * time.Second
+
+const configLockRetryDelay = 20 * time.Millisecond
 
 // lockConfigFile serializes a config read-modify-write across processes.
 //

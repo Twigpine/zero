@@ -5,8 +5,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestMouseHoverPredicate(t *testing.T) {
@@ -210,7 +210,7 @@ func TestHoverChangesTranscriptRenderOutput(t *testing.T) {
 
 func TestHoverClearsOnWheelScroll(t *testing.T) {
 	m := mouseTestModel()
-	for i := 0; i < 80; i++ {
+	for range 80 {
 		m.transcript = appendRow(m.transcript, rowUser, "line content")
 	}
 	m.hover = hoverTarget{kind: hoverTranscript, bodyY: 5}

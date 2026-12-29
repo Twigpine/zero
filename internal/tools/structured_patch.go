@@ -9,8 +9,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/pathjail"
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/pathjail"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 const (
@@ -132,20 +132,20 @@ func (tool applyPatchTool) runStructuredPatch(applyRoot, relativeRoot, patch str
 	if err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
-	return applyPatchOperations(applyRoot, relativeRoot, operations, options)
+	return tool.applyOperations(applyRoot, relativeRoot, operations, options)
 }
 
-// applyPatchOperations applies parsed operations (from either patch format)
+// applyOperations applies parsed operations (from either patch format)
 // through an opened workspace root: every stat, read, create and write is
 // descriptor-relative and refuses to follow a link out of the root, so there
 // is no pathname check-to-use window between validation and write.
-func applyPatchOperations(applyRoot, relativeRoot string, operations []structuredPatchOperation, options RunOptions) Result {
-	workspace, err := os.OpenRoot(applyRoot)
+func (tool applyPatchTool) applyOperations(applyRoot, relativeRoot string, operations []structuredPatchOperation, options RunOptions) Result {
+	workspace, err := openScopedWriteFolder(tool.workspaceRoot, tool.scope, applyRoot)
 	if err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
 	defer workspace.Close()
-	changes, err := planStructuredPatch(workspace, operations, options.FileTracker)
+	changes, err := planStructuredPatch(workspace, applyRoot, operations, options.FileTracker)
 	if err != nil {
 		return errorResult("Error applying patch: " + err.Error())
 	}
@@ -161,7 +161,9 @@ func applyPatchOperations(applyRoot, relativeRoot string, operations []structure
 	if err != nil {
 		result := errorResult("Error applying patch: " + err.Error())
 		result.ChangedFiles = changedFilesFromStructuredPatch(relativeRoot, applyOutcome.committed)
-		result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, applyOutcome.committed)
+		if options.FileDiffs {
+			result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, applyOutcome.committed)
+		}
 		result.Redacted = structuredPatchContainsObfuscatedSecret(applyOutcome.committed)
 		result.Display = Display{Summary: result.Output, Kind: "diff", Preview: structuredPatchPreview(applyOutcome.committed)}
 		return result
@@ -190,7 +192,9 @@ func applyPatchOperations(applyRoot, relativeRoot string, operations []structure
 	}
 	result := okResult(summary)
 	result.ChangedFiles = changedFilesFromStructuredPatch(relativeRoot, changes)
-	result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, changes)
+	if options.FileDiffs {
+		result.FileDiffs = fileDiffsFromStructuredPatch(relativeRoot, changes)
+	}
 	result.Redacted = structuredPatchContainsObfuscatedSecret(changes)
 	result.Display = Display{Summary: summary, Kind: "diff", Preview: structuredPatchPreview(changes)}
 	return result
@@ -433,17 +437,17 @@ func structuredPatchOperationPaths(operations []structuredPatchOperation) []stri
 	return paths
 }
 
-func planStructuredPatch(root *os.Root, operations []structuredPatchOperation, tracker *FileTracker) ([]structuredPatchChange, error) {
+func planStructuredPatch(root *os.Root, applyRoot string, operations []structuredPatchOperation, tracker *FileTracker) ([]structuredPatchChange, error) {
 	seen := make(map[string]struct{})
 	var changes []structuredPatchChange
 	for _, operation := range operations {
-		from, err := resolveStructuredPatchTarget(root.Name(), operation.path)
+		from, err := resolveStructuredPatchTarget(applyRoot, operation.path)
 		if err != nil {
 			return nil, err
 		}
 		to := from
 		if operation.movePath != "" {
-			to, err = resolveStructuredPatchTarget(root.Name(), operation.movePath)
+			to, err = resolveStructuredPatchTarget(applyRoot, operation.movePath)
 			if err != nil {
 				return nil, err
 			}
@@ -485,11 +489,11 @@ func planStructuredPatch(root *os.Root, operations []structuredPatchOperation, t
 				}
 			}
 			if operation.kind == structuredPatchUpdate || operation.kind == structuredPatchCopy {
-				updated, err := applyStructuredPatchUpdate(change.before, from.relative, operation.chunks)
+				updated, err := applyStructuredPatchUpdate(change.before, from.relative, operation.chunks, operation.eofNewline)
 				if err != nil {
 					return nil, err
 				}
-				change.after = applyEOFNewline(updated, operation.eofNewline)
+				change.after = updated
 				if operation.kind == structuredPatchCopy && from.absolute == to.absolute {
 					return nil, fmt.Errorf("cannot copy %s onto itself", from.relative)
 				}
@@ -522,13 +526,17 @@ func resolveStructuredPatchTarget(root, path string) (structuredPatchTarget, err
 	return structuredPatchTarget{requested: path, absolute: absolute, relative: relative}, nil
 }
 
-func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchChunk) (string, error) {
+func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchChunk, eofNewline eofNewlineMode) (string, error) {
 	lineEnding := structuredPatchLineEnding(content)
 	if lineEnding == "\r\n" {
 		content = strings.ReplaceAll(content, "\r\n", "\n")
 	}
 	lines := strings.Split(content, "\n")
 	trailingNewline := content != "" && len(lines) > 0 && lines[len(lines)-1] == ""
+	if content == "" && len(chunks) > 0 && chunks[0].hasHint {
+		// A unified diff says so when its last line has no line ending.
+		trailingNewline = true
+	}
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
@@ -604,6 +612,14 @@ func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchCh
 	if len(lines) == 0 {
 		return "", nil
 	}
+	// Decided from the lines and not from the joined text: that also ends with a
+	// line ending when the last line is empty.
+	switch eofNewline {
+	case eofNewlinePresent:
+		trailingNewline = true
+	case eofNewlineAbsent:
+		trailingNewline = false
+	}
 	updated := strings.Join(lines, lineEnding)
 	if trailingNewline {
 		updated += lineEnding
@@ -652,21 +668,6 @@ func sequenceMatchesAt(lines, wanted []string, start int) bool {
 		}
 	}
 	return true
-}
-
-// applyEOFNewline forces or strips a single trailing line ending when a
-// unified diff's end-of-file marker asked for it.
-func applyEOFNewline(content string, mode eofNewlineMode) string {
-	switch mode {
-	case eofNewlinePresent:
-		if content != "" && !strings.HasSuffix(content, "\n") {
-			return content + structuredPatchLineEnding(content)
-		}
-	case eofNewlineAbsent:
-		content = strings.TrimSuffix(content, "\n")
-		content = strings.TrimSuffix(content, "\r")
-	}
-	return content
 }
 
 func structuredPatchReplacement(chunk structuredPatchChunk, source []string, start int) ([]string, error) {

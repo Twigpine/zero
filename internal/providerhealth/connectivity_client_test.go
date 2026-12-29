@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/config"
+	"github.com/Twigpine/zero/internal/config"
 )
 
 func TestDialValidatedAddrsFallsBackPastDeadAddress(t *testing.T) {
@@ -156,6 +156,44 @@ func TestConnectivityClientStripsCredentialsOnCrossHostRedirect(t *testing.T) {
 	}
 	if same.Header.Get("x-api-key") != "keep-me" {
 		t.Error("same-host redirect must not strip the credential")
+	}
+}
+
+func TestConnectivityClientStripsCredentialsOnSchemeChange(t *testing.T) {
+	resolver := staticResolver{addr: netip.MustParseAddr("93.184.216.34")}
+	client := newConnectivityClient(time.Second, resolver, []string{"X-Api-Key"}, false)
+	orig, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.example.org/models", nil)
+	next, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.org/models", nil)
+	next.Header.Set("X-Api-Key", "fixture")
+	if err := client.CheckRedirect(next, []*http.Request{orig}); err != nil {
+		t.Fatal(err)
+	}
+	if next.Header.Get("X-Api-Key") != "" {
+		t.Fatal("health redirect retained credentials across a scheme change")
+	}
+}
+
+func TestConnectivityCheckGuardsSuppliedClientRedirects(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls > 1 {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+		}
+		if r.Header.Get("X-Api-Key") == "" {
+			t.Fatal("missing original credential")
+		}
+		return &http.Response{
+			StatusCode: http.StatusFound, Body: http.NoBody, Request: r,
+			Header: http.Header{"Location": {"https://other.invalid/models"}},
+		}, nil
+	})}
+	profile := config.ProviderProfile{Name: "fixture", BaseURL: "https://api.invalid", APIKey: "fixture"}
+	result := connectivityCheck(t.Context(), profile, config.ProviderKindAnthropicCompat, Options{
+		HTTPClient: client, Resolver: staticResolver{addr: netip.MustParseAddr("93.184.216.34")},
+	})
+	if calls != 1 || result.Status != StatusFail {
+		t.Fatalf("health check made %d calls with status %s, want one call and a refusal", calls, result.Status)
 	}
 }
 

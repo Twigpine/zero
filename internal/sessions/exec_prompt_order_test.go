@@ -114,7 +114,8 @@ func TestResumeContextBlockIsIdenticalAcrossRenders(t *testing.T) {
 func renderOrderContext(t *testing.T, events []Event) string {
 	t.Helper()
 	lines := []string{}
-	for _, event := range promptContextEvents(events) {
+	selected, _ := promptContextEvents(events, promptContextBytes)
+	for _, event := range selected {
 		var decoded any
 		if len(event.Payload) > 0 {
 			if err := json.Unmarshal(event.Payload, &decoded); err != nil {

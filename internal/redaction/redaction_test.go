@@ -258,6 +258,25 @@ func TestRedactStringConditionalGates(t *testing.T) {
 			wantHit: false,
 		},
 		{
+			name:    "json number under a sensitive key",
+			in:      `{"password" : 123456, "api_key":-1234567.5e+3,"credentials":{"pin":1}}`,
+			leaked:  []string{"123456", "1234567", ".5e+3"},
+			keep:    []string{`"credentials":{"pin":1}`},
+			wantHit: true,
+		},
+		{
+			name:    "json sensitive key with escapes",
+			in:      `{"pass\u0077ord":"hunter2secret","\u0061piKey": 123456}`,
+			leaked:  []string{"hunter2secret", "123456"},
+			wantHit: true,
+		},
+		{
+			name:    "json numbers that are no secret",
+			in:      `{"password_min_length":12,"secret_version":20251,"id":12345678,"max_tokens":1000000,"input_tokens":1234567,"password":true}`,
+			keep:    []string{`12,`, `20251`, `12345678`, `1000000`, `1234567`, `true`},
+			wantHit: false,
+		},
+		{
 			name:    "assign sensitive",
 			in:      "AWS_SECRET_ACCESS_KEY=supersecretvalue",
 			leaked:  []string{"supersecretvalue"},
@@ -596,6 +615,23 @@ func TestRedactString_UnicodeFoldedHeaderNames(t *testing.T) {
 			}
 			if !strings.Contains(got, RedactedSecret) {
 				t.Fatalf("expected %q in %q", RedactedSecret, got)
+			}
+		})
+	}
+}
+
+func TestRedactStringBareProviderKeys(t *testing.T) {
+	for _, prefix := range []string{"xai-", "gsk_", "hf_"} {
+		t.Run(prefix, func(t *testing.T) {
+			key := prefix + strings.Repeat("aB3d", 12)
+			for _, input := range []string{key, key[:1] + "\x00" + key[1:], key[:12] + "\u200b" + key[12:]} {
+				if got := RedactString("("+input+")", Options{Replacement: "<hidden>"}); got != "(<hidden>)" {
+					t.Error("bare or split key was not fully redacted")
+				}
+			}
+			clean := "prefix" + key + " " + prefix + "short xai-grok-model-description hf_hub_download"
+			if RedactString(clean, Options{}) != clean {
+				t.Error("redacted a non-credential identifier")
 			}
 		})
 	}

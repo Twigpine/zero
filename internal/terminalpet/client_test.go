@@ -59,6 +59,7 @@ func TestCatalogPreviewInstallAndOfflineReload(t *testing.T) {
 	root := t.TempDir()
 	client := testClient(t, root, server)
 	entries, err := client.Catalog(context.Background())
+	entries = communityEntries(t, entries)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("Catalog() = %#v, %v", entries, err)
 	}
@@ -82,6 +83,7 @@ func TestCatalogPreviewInstallAndOfflineReload(t *testing.T) {
 	}
 	server.Close()
 	offlineEntries, err := client.Catalog(context.Background())
+	offlineEntries = communityEntries(t, offlineEntries)
 	if err != nil || len(offlineEntries) != 1 || !offlineEntries[0].Local {
 		t.Fatalf("offline Catalog() = %#v, %v", offlineEntries, err)
 	}
@@ -285,7 +287,7 @@ func TestCatalogOrdersRankedPetsBeforeAlphabeticalRemainder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := entrySlugs(entries); !slices.Equal(got, []string{"zeta", "alpha", "beta"}) {
+	if got := entrySlugs(communityEntries(t, entries)); !slices.Equal(got, []string{"zeta", "alpha", "beta"}) {
 		t.Fatalf("ranked catalog = %v", got)
 	}
 
@@ -295,7 +297,7 @@ func TestCatalogOrdersRankedPetsBeforeAlphabeticalRemainder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := entrySlugs(entries); !slices.Equal(got, []string{"alpha", "beta", "zeta"}) {
+	if got := entrySlugs(communityEntries(t, entries)); !slices.Equal(got, []string{"alpha", "beta", "zeta"}) {
 		t.Fatalf("fallback catalog = %v", got)
 	}
 }
@@ -372,7 +374,7 @@ func TestAtlasAnimationRejectsWrongGeometry(t *testing.T) {
 
 func TestAtlasAnimationUsesPerStateFrameCounts(t *testing.T) {
 	atlas := image.NewNRGBA(image.Rect(0, 0, 192, 26*9))
-	for column := 0; column < 6; column++ {
+	for column := range 6 {
 		atlas.SetNRGBA(column*24, 0, color.NRGBA{R: 255, A: 255})
 	}
 	animation, err := AtlasAnimation(atlas, 1)
@@ -389,8 +391,8 @@ func TestAtlasAnimationUsesPerStateFrameCounts(t *testing.T) {
 
 func TestAtlasAnimationRunningRepeatsThreeTimesThenLoopsIdle(t *testing.T) {
 	atlas := image.NewNRGBA(image.Rect(0, 0, 192, 26*9))
-	for x := 0; x < 6*24; x++ {
-		for y := 0; y < 26; y++ {
+	for x := range 6 * 24 {
+		for y := range 26 {
 			atlas.SetNRGBA(x, y, color.NRGBA{R: 255, A: 255})
 			atlas.SetNRGBA(x, 7*26+y, color.NRGBA{B: 255, A: 255})
 		}
@@ -472,8 +474,8 @@ func entrySlugs(entries []Entry) []string {
 func encodedPNG(t *testing.T, width, height int) []byte {
 	t.Helper()
 	value := image.NewNRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
+	for y := range height {
+		for x := range width {
 			value.SetNRGBA(x, y, color.NRGBA{R: uint8(x), G: uint8(y), B: 180, A: 255})
 		}
 	}

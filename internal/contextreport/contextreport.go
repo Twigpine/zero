@@ -8,12 +8,12 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/providers"
-	"github.com/Gitlawb/zero/internal/repomap"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providers"
+	"github.com/Twigpine/zero/internal/repomap"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 const ContractV1 = "zero.context.report.v1"
@@ -131,10 +131,7 @@ func Build(options Options) (Report, error) {
 	report.UsedTokens = used
 	if report.ContextWindow > 0 {
 		report.UsedFraction = float64(report.UsedTokens) / float64(report.ContextWindow)
-		report.FreeTokens = report.ContextWindow - report.UsedTokens
-		if report.FreeTokens < 0 {
-			report.FreeTokens = 0
-		}
+		report.FreeTokens = max(report.ContextWindow-report.UsedTokens, 0)
 	}
 	categories = append(categories, category(CategoryFree, "Free", report.FreeTokens, report.ContextWindow))
 	report.Categories = categories
@@ -207,7 +204,7 @@ func contextWindowForModel(modelID string, apiModel string) int {
 	}
 	for _, candidate := range []string{modelID, apiModel} {
 		if model, ok := registry.Get(candidate); ok {
-			return model.ContextLimits.ContextWindow
+			return model.ContextLimits.PromptLimit()
 		}
 	}
 	return 0

@@ -84,7 +84,7 @@ func TestCallbackServerBoundsAStalledHeaderWithoutClose(t *testing.T) {
 // the Serve goroutine back; the goroutine closing done is the last thing it
 // does, so done has to be closed by the time Close returns.
 func TestCallbackServerCloseWaitsForServe(t *testing.T) {
-	for attempt := 0; attempt < 50; attempt++ {
+	for attempt := range 50 {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)

@@ -188,7 +188,7 @@ func TestDetectInstallMethodStillRecognisesNpm(t *testing.T) {
 }
 
 func TestUpgradeGuidanceSendsHomebrewUsersToBrew(t *testing.T) {
-	guidance := upgradeGuidance(AssetCheck{}, "", InstallMethodHomebrew)
+	guidance := upgradeGuidance(Result{installMethod: InstallMethodHomebrew})
 	if !strings.Contains(guidance, "brew upgrade zero") {
 		t.Errorf("guidance does not name the command that works: %q", guidance)
 	}
@@ -199,7 +199,7 @@ func TestUpgradeGuidanceSendsHomebrewUsersToBrew(t *testing.T) {
 
 // A custom source flag must not talk a Homebrew user back into `zero upgrade`.
 func TestUpgradeGuidanceIgnoresSourceFlagForHomebrew(t *testing.T) {
-	guidance := upgradeGuidance(AssetCheck{}, "--source", InstallMethodHomebrew)
+	guidance := upgradeGuidance(Result{SourceFlag: "--source", installMethod: InstallMethodHomebrew})
 	if !strings.Contains(guidance, "brew upgrade zero") {
 		t.Errorf("source flag changed the Homebrew answer: %q", guidance)
 	}
@@ -223,7 +223,7 @@ func TestUpgradeGuidanceKeepsCrossTargetAnswerForHomebrew(t *testing.T) {
 	}
 	asset := AssetCheck{Platform: target.Platform, Arch: target.Arch}
 
-	guidance := upgradeGuidance(asset, "", InstallMethodHomebrew)
+	guidance := upgradeGuidance(Result{ReleaseAsset: asset, installMethod: InstallMethodHomebrew})
 	if strings.Contains(guidance, "brew upgrade zero") {
 		t.Errorf("a question about %s was answered with a command that changes this machine: %q", other, guidance)
 	}

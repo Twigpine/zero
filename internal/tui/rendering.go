@@ -14,8 +14,8 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func displayValue(value string, fallback string) string {
@@ -55,15 +55,24 @@ func helpText() string {
 // across turns (e.g. Gemini's gemini_tool_N), so a bare id could attribute a
 // decision or a result to a different run's call.
 type rowContext struct {
-	resolved map[string]bool
-	hints    map[string]string
-	args     map[string]string
-	auto     map[string]bool
-	decided  map[string]bool
+	resolved map[rowKey]bool
+	hints    map[rowKey]string
+	args     map[rowKey]string
+	auto     map[rowKey]bool
+	decided  map[rowKey]bool
 }
 
-func rcKey(runID int, id string) string {
-	return strconv.Itoa(runID) + ":" + id
+// rowKey identifies a tool call within a run for the rowContext maps. A
+// comparable struct avoids the strconv.Itoa + concatenation that the previous
+// string key paid on every lookup; the render path built millions of these
+// keys per session purely to hash them.
+type rowKey struct {
+	runID int
+	id    string
+}
+
+func rcKey(runID int, id string) rowKey {
+	return rowKey{runID: runID, id: id}
 }
 
 func buildRowContext(rows []transcriptRow) rowContext {
@@ -73,13 +82,13 @@ func buildRowContext(rows []transcriptRow) rowContext {
 		return rowContext{}
 	}
 	rc := rowContext{
-		resolved: map[string]bool{},
-		hints:    map[string]string{},
-		args:     map[string]string{},
-		auto:     map[string]bool{},
-		decided:  map[string]bool{},
+		resolved: map[rowKey]bool{},
+		hints:    map[rowKey]string{},
+		args:     map[rowKey]string{},
+		auto:     map[rowKey]bool{},
+		decided:  map[rowKey]bool{},
 	}
-	prompted := map[string]bool{}
+	prompted := map[rowKey]bool{}
 	for _, row := range rows {
 		switch row.kind {
 		case rowToolCall:
@@ -2791,7 +2800,7 @@ func bashCardBody(command string, detail string, width int, opts cardRenderOptio
 			output = append(output, commandOutputLine{text: line, style: style})
 		}
 	}
-	lines := renderCommandOutputLines(output, width, opts)
+	lines := renderCommandOutputLines(output, width)
 	return cardBody{lines: capCardLines(lines, opts.bodyCap), footer: footer}
 }
 
@@ -2828,7 +2837,7 @@ func execCommandCardBody(command string, detail string, width int, opts cardRend
 			output = append(output, commandOutputLine{text: line, style: style})
 		}
 	}
-	lines := renderCommandOutputLines(output, width, opts)
+	lines := renderCommandOutputLines(output, width)
 	return cardBody{lines: capCardLines(lines, opts.bodyCap), footer: footer}
 }
 
@@ -2837,7 +2846,7 @@ type commandOutputLine struct {
 	style lipgloss.Style
 }
 
-func renderCommandOutputLines(output []commandOutputLine, width int, opts cardRenderOptions) []string {
+func renderCommandOutputLines(output []commandOutputLine, width int) []string {
 	output = trimTrailingEmptyCommandOutput(output)
 	if len(output) == 0 {
 		return nil
@@ -2847,7 +2856,7 @@ func renderCommandOutputLines(output []commandOutputLine, width int, opts cardRe
 		prefix := "  └ "
 		budget := maxInt(8, width-lipgloss.Width(prefix))
 		text := truncateDisplayWidth(output[0].text, budget)
-		return capCardLines([]string{zeroTheme.faint.Render(prefix) + output[0].style.Render(text)}, opts.bodyCap)
+		return []string{zeroTheme.faint.Render(prefix) + output[0].style.Render(text)}
 	}
 
 	lines := make([]string, 0, len(output))
@@ -2857,7 +2866,7 @@ func renderCommandOutputLines(output []commandOutputLine, width int, opts cardRe
 		text := truncateDisplayWidth(item.text, budget)
 		lines = append(lines, zeroTheme.faint.Render(prefix)+item.style.Render(text))
 	}
-	return capCardLines(lines, opts.bodyCap)
+	return lines
 }
 
 func trimTrailingEmptyCommandOutput(output []commandOutputLine) []commandOutputLine {

@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/execution"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // defaultHookTimeout bounds a single hook command so a hung or slow hook cannot
@@ -51,16 +52,19 @@ type commandResult struct {
 // logic can be tested without spawning processes.
 type commandRunner func(ctx context.Context, command string, args []string, stdin []byte, cwd string, env []string) commandResult
 
-// DispatcherOptions configures a Dispatcher.
+// DispatcherOptions configures a Dispatcher. ConfigError is set when
+// hooks.json exists but could not be loaded; Dispatch blocks beforeTool rather
+// than running with an unknown policy.
 type DispatcherOptions struct {
-	Config    Config
-	Audit     *AuditStore       // optional; when set, every run is recorded
-	Cwd       string            // working directory for hook commands
-	Env       []string          // extra environment entries appended to the process env
-	Timeout   time.Duration     // per-command timeout (defaults to defaultHookTimeout)
-	Execution *execution.Runner // routes hook subprocesses through sandbox policy
-	now       func() time.Time
-	run       commandRunner
+	Config      Config
+	ConfigError string            // set when hooks.json exists but could not be loaded
+	Audit       *AuditStore       // optional; when set, every run is recorded
+	Cwd         string            // working directory for hook commands
+	Env         []string          // extra environment entries appended to the process env
+	Timeout     time.Duration     // per-command timeout (defaults to defaultHookTimeout)
+	Execution   *execution.Runner // routes hook subprocesses through sandbox policy
+	now         func() time.Time
+	run         commandRunner
 }
 
 // Dispatcher selects and runs the hooks configured for a lifecycle event,
@@ -68,13 +72,14 @@ type DispatcherOptions struct {
 // blocks the tool; hooks for other events are advisory (failures are recorded
 // but do not interrupt the run).
 type Dispatcher struct {
-	config  Config
-	audit   *AuditStore
-	cwd     string
-	env     []string
-	timeout time.Duration
-	now     func() time.Time
-	run     commandRunner
+	config      Config
+	configError string
+	audit       *AuditStore
+	cwd         string
+	env         []string
+	timeout     time.Duration
+	now         func() time.Time
+	run         commandRunner
 }
 
 // NewDispatcher builds a Dispatcher. A zero/empty config yields a dispatcher that
@@ -97,13 +102,14 @@ func NewDispatcher(options DispatcherOptions) *Dispatcher {
 		}
 	}
 	return &Dispatcher{
-		config:  options.Config,
-		audit:   options.Audit,
-		cwd:     options.Cwd,
-		env:     options.Env,
-		timeout: timeout,
-		now:     now,
-		run:     run,
+		config:      options.Config,
+		configError: options.ConfigError,
+		audit:       options.Audit,
+		cwd:         options.Cwd,
+		env:         options.Env,
+		timeout:     timeout,
+		now:         now,
+		run:         run,
 	}
 }
 
@@ -113,7 +119,7 @@ func executionCommandRunner(runner *execution.Runner) commandRunner {
 			Request: execution.Request{
 				Origin:           execution.OriginHook,
 				Mode:             execution.ModeCaptured,
-				Command:          execution.Command{Name: command, Args: append([]string(nil), args...), Env: append([]string(nil), env...)},
+				Command:          execution.Command{Name: command, Args: append([]string(nil), args...), Env: env},
 				WorkingDirectory: cwd,
 				WorkspaceRoots:   []string{cwd},
 				Approval:         execution.ApprovalContext{PolicyVersion: execution.PolicyVersion},
@@ -149,6 +155,27 @@ func blocksOn(event Event) bool {
 	return event == EventBeforeTool
 }
 
+// HasHooks reports whether any hook can run.
+func (dispatcher *Dispatcher) HasHooks() bool {
+	if dispatcher == nil || !dispatcher.config.Enabled {
+		return false
+	}
+	return slices.ContainsFunc(dispatcher.config.Hooks, func(hook Definition) bool { return hook.Enabled })
+}
+
+// WatchesTool reports whether a hook runs before or after calls of the tool.
+func (dispatcher *Dispatcher) WatchesTool(toolName string) bool {
+	if dispatcher == nil {
+		return false
+	}
+	for _, event := range []Event{EventBeforeTool, EventAfterTool} {
+		if len(Select(dispatcher.config, SelectInput{Event: event, ToolName: toolName})) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Dispatch runs every enabled hook configured for the input event (and matcher,
 // for tool events). It returns once all hooks have run, or early if a blocking
 // hook vetoes the action.
@@ -156,6 +183,17 @@ func (dispatcher *Dispatcher) Dispatch(ctx context.Context, input DispatchInput)
 	outcome := DispatchOutcome{}
 	if dispatcher == nil {
 		return outcome
+	}
+	if dispatcher.configError != "" {
+		// The config file exists but could not be read or parsed. The policy it
+		// contained is unknown; block a blocking event rather than selecting from
+		// an empty/partial config. Advisory events can still run the valid layers.
+		if blocksOn(input.Event) {
+			outcome.Blocked = true
+			outcome.BlockedBy = "hook-config"
+			outcome.Reason = "hook config could not be loaded: " + dispatcher.configError
+			return outcome
+		}
 	}
 	selected := Select(dispatcher.config, SelectInput{Event: input.Event, ToolName: input.ToolName})
 	if len(selected) == 0 {
@@ -197,10 +235,7 @@ func (dispatcher *Dispatcher) Dispatch(ctx context.Context, input DispatchInput)
 func (dispatcher *Dispatcher) runWithTimeout(ctx context.Context, hook Definition, stdin []byte) commandResult {
 	runCtx, cancel := context.WithTimeout(ctx, dispatcher.timeout)
 	defer cancel()
-	env := os.Environ()
-	if len(dispatcher.env) > 0 {
-		env = append(env, dispatcher.env...)
-	}
+	env := sandbox.ScrubSensitiveEnv(append(os.Environ(), dispatcher.env...))
 	result := dispatcher.run(runCtx, hook.Command, hook.Args, stdin, dispatcher.cwd, env)
 	// A deadline or cancellation that fired while the hook was running is distinct
 	// from a launch failure: the hook DID start, we just never got its verdict.
@@ -306,13 +341,12 @@ func execCommandRunner(ctx context.Context, command string, args []string, stdin
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := execution.RunCommand(ctx, cmd)
 	result := commandResult{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err == nil {
 		return result
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := execution.AsPureExitError(err); ok {
 		result.ExitCode = exitErr.ExitCode()
 		return result
 	}

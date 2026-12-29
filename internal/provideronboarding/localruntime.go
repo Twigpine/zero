@@ -2,14 +2,14 @@ package provideronboarding
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodelcatalog"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodelcatalog"
 )
 
 // LocalRuntime describes a local, OpenAI-compatible model server that ZERO can
@@ -202,7 +202,7 @@ func decodeLocalModelIDs(body io.Reader) []string {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(data, &parsed); err != nil {
+	if err := modelregistry.DecodeModelList(data, &parsed); err != nil {
 		return nil
 	}
 	ids := make([]string, 0, len(parsed.Data))

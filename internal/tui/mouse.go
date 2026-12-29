@@ -154,6 +154,11 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if next, cmd, handled := m.handlePetMouse(msg); handled {
 		return next, cmd
 	}
+	if mouseLeftPress(msg) && m.runDetailsVisible() {
+		if path, ok := m.runDetailsFileAtMouse(msg); ok {
+			return m.selectFile(path)
+		}
+	}
 	if mouseLeftPress(msg) {
 		switch {
 		case m.providerWizard != nil:
@@ -479,11 +484,8 @@ func (m *model) selectModelPickerAtMouse(msg tea.MouseMsg) (mouseSelectionTarget
 	if !ok {
 		return mouseSelectionTarget{}, false
 	}
-	line := 3
-	if strings.TrimSpace(m.modelPickerLoadError) != "" {
-		line++
-	}
 	innerWidth := maxInt(1, modelPickerOverlayWidth(width, m.picker)-4)
+	line := 3 + len(m.modelPickerDiscoveryNoticeLines(innerWidth))
 	lastGroup := ""
 	for index := start; index < start+count; index++ {
 		item := m.picker.items[index]

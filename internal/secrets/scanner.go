@@ -46,6 +46,9 @@ var patterns = []pattern{
 	{"slack_token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}`)},
 	{"google_api_key", regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35,}`)},
 	{"anthropic_key", regexp.MustCompile(`\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}`)},
+	{"xai_key", regexp.MustCompile(`\bxai-[A-Za-z0-9]{20,}`)},
+	{"groq_key", regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,}`)},
+	{"huggingface_token", regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}`)},
 	// Broad body (allows - and _) so sk-proj-…, sk-or-v1-…, sk-fw-…, and
 	// legacy sk-<alnum> all match. Scan drops digit-free matches only when
 	// the body contains an interior hyphen, which preserves kebab-case false

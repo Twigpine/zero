@@ -30,10 +30,10 @@ func TestProcessManagerReservesCapacityBeforeTransport(t *testing.T) {
 	entered := make(chan struct{}, 20)
 	release := make(chan struct{})
 	launchErr := errors.New("transport failed")
-	manager.startTransport = func(*exec.Cmd, io.Writer, bool) (io.WriteCloser, bool, func(), error) {
+	manager.startTransport = func(*exec.Cmd, io.Writer, bool) (processTransport, error) {
 		entered <- struct{}{}
 		<-release
-		return nil, false, nil, launchErr
+		return processTransport{}, launchErr
 	}
 	start := func() error {
 		command := exec.Command(os.Args[0])
@@ -99,9 +99,9 @@ func TestProcessManagerCapacityDoesNotEvictLiveProcesses(t *testing.T) {
 			manager.Remove(0) // Nor may removing a live identity bypass the limit.
 			launches := 0
 			launchErr := errors.New("unexpected launch")
-			manager.startTransport = func(*exec.Cmd, io.Writer, bool) (io.WriteCloser, bool, func(), error) {
+			manager.startTransport = func(*exec.Cmd, io.Writer, bool) (processTransport, error) {
 				launches++
-				return nil, false, nil, launchErr
+				return processTransport{}, launchErr
 			}
 			command := exec.Command(os.Args[0])
 			input := ProcessStart{Prepared: PreparedCommand{Command: command}, Request: processManagerRequest(root, command)}
@@ -391,9 +391,9 @@ func TestProcessManagerObservesChangesMadeDuringTransportStart(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "created.txt")
 	manager := NewProcessManager(ProcessManagerOptions{})
-	manager.startTransport = func(command *exec.Cmd, output io.Writer, tty bool) (io.WriteCloser, bool, func(), error) {
+	manager.startTransport = func(command *exec.Cmd, output io.Writer, tty bool) (processTransport, error) {
 		if err := os.WriteFile(target, []byte("created"), 0o600); err != nil {
-			return nil, false, nil, err
+			return processTransport{}, err
 		}
 		return startProcessTransport(command, output, tty)
 	}
@@ -453,7 +453,7 @@ func TestManagedProcessCollectRespectsDeadlineUnderContinuousOutput(t *testing.T
 	process := &managedProcess{output: newProcessOutputBuffer(), done: make(chan struct{})}
 	stop := make(chan struct{})
 	var writers sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		writers.Add(1)
 		go func() {
 			defer writers.Done()
@@ -482,7 +482,7 @@ func TestManagedProcessCollectCapsCumulativeOutput(t *testing.T) {
 	process := &managedProcess{output: newProcessOutputBuffer(), done: make(chan struct{})}
 	chunk := []byte(strings.Repeat("x", maxPendingOutputBytes/2))
 	go func() {
-		for i := 0; i < 5; i++ {
+		for range 5 {
 			_, _ = process.output.Write(chunk)
 			for {
 				process.output.mu.Lock()
@@ -526,7 +526,7 @@ func TestProcessPruningDoesNotRaceTouch(t *testing.T) {
 			}
 		}
 	}()
-	for i := 0; i < 2000; i++ {
+	for range 2000 {
 		manager.mu.Lock()
 		_ = manager.processToPruneLocked()
 		manager.mu.Unlock()

@@ -2,20 +2,27 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"github.com/Gitlawb/zero/internal/lsp"
-	"github.com/Gitlawb/zero/internal/redaction"
-	"github.com/Gitlawb/zero/internal/trace"
-	"github.com/Gitlawb/zero/internal/verify"
+	"github.com/Twigpine/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/verify"
 )
 
 // defaultSelfCorrectMaxAttempts bounds how many corrective rounds a single run
 // will drive before giving up, so an unattended run can never loop forever.
 const defaultSelfCorrectMaxAttempts = 3
+
+// lspCheckTimeout bounds the check of one changed file. Some servers never
+// publish, and others publish nothing when the diagnostics did not change.
+// A var so tests can shorten the wait.
+var lspCheckTimeout = 3 * time.Second
 
 // diagnosticsChecker returns the diagnostics for a single (absolute) file path.
 // *lsp.Manager is adapted to this via lspDiagnosticsChecker; tests inject a fake.
@@ -239,7 +246,13 @@ func (c lspDiagnosticsChecker) Check(ctx context.Context, path string) ([]lsp.Di
 	if err != nil {
 		return nil, err // unreadable (e.g. deleted) -> let the caller decide
 	}
-	return c.manager.Check(ctx, path, string(text))
+	checkCtx, cancel := context.WithTimeout(ctx, lspCheckTimeout)
+	defer cancel()
+	diagnostics, err := c.manager.Check(checkCtx, path, string(text))
+	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return nil, nil // the server did not start in time, which says nothing about the edit
+	}
+	return diagnostics, err
 }
 
 // detectPlanVerifier is the default projectVerifier: detect the plan once per

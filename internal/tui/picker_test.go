@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,12 +17,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/oauth"
-	"github.com/Gitlawb/zero/internal/providercatalog"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 func TestModelPickerDetectsOllamaCloudFromBaseURL(t *testing.T) {
@@ -213,8 +215,11 @@ func TestModelPickerShowsLoadingUntilDiscoveryCompletes(t *testing.T) {
 	}
 
 	// When the provider's discovery returns, its section shows the live models.
+	// Opening the picker registered the request, so the result carries the
+	// generation it was stamped with.
 	updated, _ = m.Update(modelPickerModelsDiscoveredMsg{
 		providerID: "ollama-cloud",
+		generation: m.modelPickerDiscoveryGeneration,
 		models:     []providermodeldiscovery.Model{{ID: "live-cloud-a", Description: "Live Cloud A"}},
 	})
 	m = updated.(model)
@@ -288,7 +293,7 @@ func TestModelPickerFallsBackWhenDiscoveryFails(t *testing.T) {
 		t.Fatal("expected opening the model picker to start discovery")
 	}
 	// A failed discovery leaves the static catalog list in place — no crash, no block.
-	updated, _ = m.Update(modelPickerModelsDiscoveredMsg{providerID: "ollama-cloud", models: nil, err: errors.New("offline")})
+	updated, _ = m.Update(modelPickerModelsDiscoveredMsg{providerID: "ollama-cloud", generation: m.modelPickerDiscoveryGeneration, models: nil, err: errors.New("offline")})
 	m = updated.(model)
 	view := plainRender(t, m.pickerOverlay(100))
 	assertNotContains(t, view, "Checking available models...")
@@ -850,6 +855,83 @@ func TestSwitchProviderModelRecordsRecentHistory(t *testing.T) {
 	persisted := readTUIConfigFixture(t, configPath)
 	if !reflect.DeepEqual(persisted.Preferences.RecentModels, want) {
 		t.Fatalf("persisted RecentModels = %#v, want %#v", persisted.Preferences.RecentModels, want)
+	}
+}
+
+// Switching providers warms discovery for the target and registers that request.
+// The switch's result must land even though the picker registered the provider
+// earlier and a /model list refresh of another provider advanced the generation,
+// and a result from that earlier picker request arriving after the switch must
+// not replace the switch's models.
+func TestSwitchProviderModelDiscoveryPassesRefreshGuard(t *testing.T) {
+	probe := httptest.NewServer(http.NotFoundHandler())
+	defer probe.Close()
+	configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+	ollama := config.ProviderProfile{Name: "ollama", CatalogID: "ollama", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: probe.URL + "/v1", Model: "kimi-k2.7-code:cloud"}
+	if _, err := config.UpsertProvider(configPath, config.ProviderProfile{Name: "openai", CatalogID: "openai", Model: "gpt-5.1"}, true); err != nil {
+		t.Fatalf("seed openai provider: %v", err)
+	}
+	if _, err := config.UpsertProvider(configPath, ollama, false); err != nil {
+		t.Fatalf("seed ollama provider: %v", err)
+	}
+	m := newModel(context.Background(), Options{
+		UserConfigPath:  configPath,
+		ProviderName:    "openai",
+		ModelName:       "gpt-5.1",
+		Provider:        &fakeProvider{},
+		ProviderProfile: config.ProviderProfile{Name: "openai", CatalogID: "openai", Model: "gpt-5.1"},
+		SavedProviders:  []config.ProviderProfile{{Name: "openai", CatalogID: "openai", Model: "gpt-5.1"}, ollama},
+		NewProvider: func(config.ProviderProfile) (zeroruntime.Provider, error) {
+			return &fakeProvider{}, nil
+		},
+	})
+	m.discoverProviderModels = func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error) {
+		return []providermodeldiscovery.Model{{ID: "kimi-live"}}, nil
+	}
+	// Picker registers both providers, then /model list advances the generation
+	// for the active one only.
+	m, _ = m.openModelPicker()
+	m.picker = nil
+	m, _ = m.modelListDiscoveryCmd()
+	descriptor, ok := m.descriptorForProfile(ollama)
+	if !ok {
+		t.Fatal("ollama profile has no descriptor")
+	}
+	ollamaKey := modelPickerDiscoveryKey(providerEndpointKey(ollama, descriptor), descriptor.ID)
+	pickerRequest := m.modelPickerDiscoveryRequests[ollamaKey]
+	if pickerRequest == 0 {
+		t.Fatal("opening the picker did not register the ollama request")
+	}
+
+	next, status, switched, cmd, _ := m.switchProviderModel("ollama", "kimi-k2.7-code:cloud")
+	if !switched || cmd == nil {
+		t.Fatalf("switch failed or scheduled no discovery: %q", status)
+	}
+	var result modelPickerModelsDiscoveredMsg
+	found := false
+	for _, sub := range cmd().(tea.BatchMsg) {
+		if msg, ok := sub().(modelPickerModelsDiscoveredMsg); ok {
+			result, found = msg, true
+		}
+	}
+	if !found {
+		t.Fatal("provider switch produced no discovery result")
+	}
+	if key := modelPickerDiscoveryKey(result.endpointKey, result.providerID); key != ollamaKey {
+		t.Fatalf("switch result keyed %q, want %q", key, ollamaKey)
+	}
+	updated, _ := next.Update(result)
+	if models := updated.(model).modelPickerLiveByProvider[ollamaKey]; len(models) != 1 || models[0].ID != "kimi-live" {
+		t.Fatalf("provider switch discovery was discarded as stale; cache = %#v", updated.(model).modelPickerLiveByProvider)
+	}
+	// The picker's earlier request for ollama answers late: the switch registered
+	// a newer request, so this older result must be dropped.
+	updated, _ = updated.(model).Update(modelPickerModelsDiscoveredMsg{
+		providerID: result.providerID, endpointKey: result.endpointKey, generation: pickerRequest,
+		models: []providermodeldiscovery.Model{{ID: "kimi-stale"}},
+	})
+	if models := updated.(model).modelPickerLiveByProvider[ollamaKey]; len(models) != 1 || models[0].ID != "kimi-live" {
+		t.Fatalf("older picker result replaced the switch's models; cache = %#v", models)
 	}
 }
 
@@ -1564,6 +1646,22 @@ func TestEffortPickerDoesNotFallbackWhenLiveModelAdvertisesNoSelectableEfforts(t
 	}
 }
 
+// models.dev lists models without the effort levels Zero looks for, and most
+// live lists do not have them either. Opening /model must not take away the
+// levels that the registry knows.
+func TestEffortPickerKeepsRegistryLevelsWhenTheListNamesNone(t *testing.T) {
+	m := newModel(context.Background(), Options{ModelName: "gpt-5.5"})
+	m.providerProfile = config.ProviderProfile{CatalogID: "test-provider"}
+	want := m.availableReasoningEfforts()
+	m.modelPickerLiveByProvider = map[string][]providermodeldiscovery.Model{
+		"test-provider": {{ID: "gpt-5.5", Reasoning: true, Source: "models.dev"}},
+	}
+
+	if got := m.availableReasoningEfforts(); len(want) == 0 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("reasoning efforts = %v, want %v as before the list arrived", got, want)
+	}
+}
+
 func TestEffortPickerAutoSelectionKeepsEffortUnset(t *testing.T) {
 	// Picking "auto" on a model without effort controls clears any stale
 	// preference and emits the success status text (handleEffortCommand("auto")).
@@ -1627,6 +1725,12 @@ func TestModelContextWindowResolution(t *testing.T) {
 	m.ollamaContextWindowByModel = map[string]int{"kimi-k2.7-code:cloud": 131072}
 	if got := m.modelContextWindow("kimi-k2.7-code:cloud"); got != 131072 {
 		t.Fatalf("ollama-discovered window should be used for an unregistered model, got %d", got)
+	}
+	// The same tag on Ollama Cloud has a window on models.dev. The answer of the
+	// local server still counts.
+	m.modelPickerLiveByProvider["ollama-cloud"] = []providermodeldiscovery.Model{{ID: "kimi-k2.7-code:cloud", ContextWindow: 262144}}
+	if got := m.modelContextWindow("kimi-k2.7-code:cloud"); got != 131072 {
+		t.Fatalf("window = %d, want the 131072 that the local Ollama server reported", got)
 	}
 }
 
@@ -1852,5 +1956,73 @@ func TestSavedProviderByNamePrefersExactLiveProfileBeforeIdentityFallbacks(t *te
 	}
 	if got.Model != live.Model {
 		t.Fatalf("savedProviderByName() = %+v, want exact live profile %+v", got, live)
+	}
+}
+
+func TestProviderDescriptorByBaseURLMapsLegacyOpenGatewayHost(t *testing.T) {
+	// A catalog-less profile saved against the gateway's earlier default host
+	// still maps to the Twigpine OpenGateway catalog entry, as does the new host.
+	for _, baseURL := range []string{"https://opengateway.gitlawb.com/v1", "https://api.twigpine.com/v1/"} {
+		descriptor, ok := providerDescriptorByBaseURL(baseURL)
+		if !ok || descriptor.ID != "gitlawb-opengateway" {
+			t.Fatalf("providerDescriptorByBaseURL(%q) = (%q, %v), want gitlawb-opengateway", baseURL, descriptor.ID, ok)
+		}
+		if !profileMatchesProviderBaseURL(config.ProviderProfile{BaseURL: baseURL}, descriptor) {
+			t.Fatalf("profileMatchesProviderBaseURL(%q) = false, want true", baseURL)
+		}
+	}
+	if _, ok := providerDescriptorByBaseURL("https://gateway.example.com/v1"); ok {
+		t.Fatal("an unknown host must not map to a catalog entry")
+	}
+}
+
+func TestModelContextWindowResolvesBaseURLOnlyProfilePerFrame(t *testing.T) {
+	// view.go calls modelContextWindow on every render, so its active-provider
+	// lookup must resolve a catalog-less, base-URL-only profile through the
+	// providercatalog.Find scan added for #1196. A model ID carried by both the
+	// active provider's discovered list and another provider's pins that the
+	// active-provider result wins, not the random-order fallback map scan.
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("load default registry: %v", err)
+	}
+	const unknownModel = "totally-unknown-proxy-model"
+	if _, ok := registry.Resolve(unknownModel); ok {
+		t.Fatalf("%q unexpectedly resolves in the curated registry; pick another ID", unknownModel)
+	}
+	m := model{
+		modelCatalog: registry,
+		providerProfile: config.ProviderProfile{
+			Name:         "proxy",
+			ProviderKind: config.ProviderKindOpenAICompatible,
+			BaseURL:      config.OpenAIBaseURL,
+		},
+		modelPickerLiveByProvider: map[string][]providermodeldiscovery.Model{
+			"openai": {{ID: unknownModel, ContextWindow: 246810}},
+			"xai":    {{ID: unknownModel, ContextWindow: 1}},
+		},
+	}
+	descriptor, ok := m.activeProviderDescriptor()
+	if !ok || descriptor.ID != "openai" {
+		t.Fatalf("activeProviderDescriptor for a base-URL-only profile = (%q, %v), want openai", descriptor.ID, ok)
+	}
+	// The per-frame lookup hands back clones: mutating the returned descriptor's
+	// shared-state fields must not poison the catalog for the next frame.
+	if len(descriptor.AuthEnvVars) > 0 {
+		descriptor.AuthEnvVars[0] = "MUTATED"
+	}
+	again, ok := m.activeProviderDescriptor()
+	if !ok || again.ID != "openai" {
+		t.Fatalf("per-frame lookup lost the openai entry after the first result was mutated: (%q, %v)", again.ID, ok)
+	}
+	if len(again.AuthEnvVars) > 0 && again.AuthEnvVars[0] == "MUTATED" {
+		t.Fatal("per-frame lookup returned an internal catalog slice without cloning")
+	}
+	// Drive the per-frame entry point itself. Map iteration order is random, so
+	// repeat enough that a fallback-order leak would fail long before this loop.
+	for i := 0; i < 16; i++ {
+		if got := m.modelContextWindow(unknownModel); got != 246810 {
+			t.Fatalf("modelContextWindow per-frame lookup #%d = %d, want the active provider's 246810", i, got)
+		}
 	}
 }

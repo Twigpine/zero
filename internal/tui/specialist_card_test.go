@@ -1,10 +1,115 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/sessions"
 )
+
+// session-1 runs more than once, as it does when a Task call resumes a specialist.
+// Each card shows its own run and the time that this run took.
+func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
+	start := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	check := func(t *testing.T, m model, want ...string) {
+		t.Helper()
+		cards := []string{}
+		for _, line := range strings.Split(plainRender(t, m.transcriptView()), "\n") {
+			if line = strings.TrimSpace(line); strings.HasPrefix(line, "│ ✓") || strings.HasPrefix(line, "│ ✗") {
+				cards = append(cards, strings.TrimSpace(strings.TrimPrefix(line, "│")))
+			}
+		}
+		if !slices.Equal(cards, want) {
+			t.Errorf("cards = %q, want %q", cards, want)
+		}
+	}
+	t.Run("run", func(t *testing.T) {
+		m := sidebarTestModel()
+		m.activeRunID = 1
+		now := start
+		m.now = func() time.Time { return now }
+		for _, step := range []struct {
+			after time.Duration
+			msg   any
+		}{
+			{0, specialistStartMsg{runID: 1, name: "worker", description: "fix the parser", childSessionID: "call-1"}},
+			{0, specialistStartMsg{runID: 1, name: "explorer", description: "find the callers", childSessionID: "call-2"}},
+			{10 * time.Second, specialistCompleteMsg{runID: 1, toolCallID: "call-1", childSessionID: "session-1", status: specialistCompleted}},
+			{8 * time.Second, specialistCompleteMsg{runID: 1, toolCallID: "call-2", childSessionID: "session-2", status: specialistError, errorMsg: "no such model"}},
+			{0, specialistStartMsg{runID: 1, name: "worker", description: "write the tests", childSessionID: "call-3"}},
+			{45 * time.Second, specialistCompleteMsg{runID: 1, toolCallID: "call-3", childSessionID: "session-1", status: specialistError, errorMsg: "stopped"}},
+		} {
+			now = now.Add(step.after)
+			updated, _ := m.Update(step.msg)
+			m = updated.(model)
+		}
+		check(t, m, "✓ worker · fix the parser · 10s", "✗ explorer · find the callers · 18s", "✗ worker · write the tests · 45s")
+	})
+	t.Run("stored session and fork", func(t *testing.T) {
+		now := start
+		store := sessions.NewStore(sessions.StoreOptions{RootDir: t.TempDir(), Now: func() time.Time { return now }})
+		if _, err := store.Create(sessions.CreateInput{SessionID: "parent"}); err != nil {
+			t.Fatal(err)
+		}
+		background := false
+		add := func(sessionID string, after time.Duration, kind sessions.EventType, child, name, description, status string) {
+			t.Helper()
+			now = now.Add(after)
+			payload := map[string]any{"childSessionId": child, "specialist": name, "description": description, "background": background}
+			if status != "" {
+				payload["status"] = status
+			}
+			if _, err := store.AppendEvent(sessionID, sessions.AppendEventInput{Type: kind, Payload: payload}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkStored := func(sessionID string, want ...string) {
+			t.Helper()
+			events, err := store.ReadEvents(sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := sidebarTestModel()
+			m.transcript = append(m.transcript, transcriptRowsFromSessionEvents(events)...)
+			check(t, m, want...)
+		}
+		const begin, end = sessions.EventSpecialistStart, sessions.EventSpecialistStop
+		add("parent", 0, begin, "session-1", "worker", "fix the parser", "")
+		add("parent", 125*time.Second, end, "session-1", "worker", "fix the parser", "success")
+		add("parent", 0, end, "session-2", "explorer", "find the callers", "error")
+		add("parent", 0, begin, "session-3", "explorer", "read the log", "")
+		// The third run of session-1 starts and ends while the second still runs.
+		add("parent", time.Hour, begin, "session-1", "worker", "write the tests", "")
+		add("parent", 10*time.Second, begin, "session-1", "worker", "write the docs", "")
+		add("parent", 7*time.Second, end, "session-1", "worker", "write the docs", "success")
+		add("parent", 3*time.Second, end, "session-1", "worker", "write the tests", "success")
+		// session-4 is resumed while its first run is in the background, and that run ends first.
+		background = true
+		add("parent", 0, begin, "session-4", "worker", "index the code", "")
+		background = false
+		add("parent", time.Minute, begin, "session-4", "worker", "add the links", "")
+		background = true
+		add("parent", 10*time.Second, end, "session-4", "worker", "index the code", "success")
+		background = false
+		add("parent", 5*time.Second, end, "session-4", "worker", "add the links", "success")
+		checkStored("parent", "✓ worker · fix the parser · 2m5s", "✗ explorer · find the callers", "✗ explorer · read the log",
+			"✓ worker · write the tests · 20s", "✓ worker · write the docs · 7s",
+			"✓ worker · index the code · 1m10s", "✓ worker · add the links · 15s")
+
+		// A fork gives all copied events the time of the fork.
+		now = now.Add(time.Hour)
+		if _, err := store.Fork("parent", sessions.ForkInput{SessionID: "fork"}); err != nil {
+			t.Fatal(err)
+		}
+		add("fork", 0, begin, "session-1", "worker", "check the docs", "")
+		add("fork", 5*time.Second, end, "session-1", "worker", "check the docs", "success")
+		checkStored("fork", "✓ worker · fix the parser", "✗ explorer · find the callers", "✗ explorer · read the log",
+			"✓ worker · write the tests", "✓ worker · write the docs", "✓ worker · index the code", "✓ worker · add the links",
+			"✓ worker · check the docs · 5s")
+	})
+}
 
 func TestSpecialistTrackerStartAndComplete(t *testing.T) {
 	var tracker specialistTracker

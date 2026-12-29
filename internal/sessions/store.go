@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
 const (
@@ -223,22 +223,40 @@ type Store struct {
 	RootDir string
 	now     func() time.Time
 	locksMu sync.Mutex
-	// sessionLocks holds one in-process mutex per session id. Entries are never
+	// sessionLocks holds one in-process lock per session id. Entries are never
 	// removed: doing so safely would require reference counting (a goroutine
 	// blocked on a mutex must not have it deleted and recreated out from under
 	// it, which would break mutual exclusion). The cost of leaving them is a
-	// single *sync.Mutex per distinct session id touched by this Store's
+	// single *sessionLock per distinct session id touched by this Store's
 	// lifetime, which is small and bounded in practice — the CLI process is
 	// short-lived and the TUI works with a bounded set of sessions. There is no
 	// session-close/delete lifecycle hook to prune against, so unbounded growth
 	// is accepted deliberately rather than risk an unsafe eviction.
-	sessionLocks map[string]*sync.Mutex
+	sessionLocks map[string]*sessionLock
 	idCounter    atomic.Uint64
 
 	// leases are the sessions this Store holds open, with the path of each
 	// lease file. The files themselves belong to the process. See Hold.
 	leasesMu sync.Mutex
 	leases   map[string]string
+}
+
+// sessionLock serializes this Store's writes to one session. appended belongs to
+// whoever holds the lock.
+type sessionLock struct {
+	sync.Mutex
+	appended appendedFiles
+}
+
+// appendedFiles is what the last append of this Store left on disk. The next
+// append uses it instead of reading back a file that is still the same: on
+// Windows a virus scanner can check a changed file when it is opened for reading,
+// and that took about as long as all the writes of an append. A file that was
+// changed since, by another process or by another method, is read again.
+type appendedFiles struct {
+	session  Metadata
+	metadata os.FileInfo
+	events   os.FileInfo
 }
 
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
@@ -252,7 +270,7 @@ func NewStore(options StoreOptions) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{RootDir: rootDir, now: now, sessionLocks: map[string]*sync.Mutex{}}
+	return &Store{RootDir: rootDir, now: now, sessionLocks: map[string]*sessionLock{}}
 }
 
 func DefaultRoot(env map[string]string) string {
@@ -669,9 +687,14 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 	if len(inputs) == 0 {
 		return []Event{}, nil
 	}
-	session, err := store.readMetadata(sessionID)
-	if err != nil {
-		return nil, err
+	lock := store.sessionLock(sessionID)
+	appended := lock.appended
+	session := appended.session
+	if !unchanged(store.metadataPath(sessionID), appended.metadata) {
+		var err error
+		if session, err = store.readMetadata(sessionID); err != nil {
+			return nil, err
+		}
 	}
 	sequence := session.EventCount + 1
 	// The events log is the source of truth for sequencing. metadata.EventCount is
@@ -680,7 +703,11 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 	// reusing a number (a duplicate that would mis-target /rewind). Best-effort: a
 	// log read error falls back to the metadata count. Only triggers on a real
 	// desync (log at/ahead of the metadata-derived sequence).
-	if logSeq, err := store.lastEventSequence(sessionID); err == nil && logSeq >= sequence {
+	logSeq := appended.session.EventCount
+	if !unchanged(store.eventsPath(sessionID), appended.events) {
+		logSeq, _ = store.lastEventSequence(sessionID) // 0 on error
+	}
+	if logSeq >= sequence {
 		sequence = logSeq + 1
 	}
 	events := make([]Event, 0, len(inputs))
@@ -730,7 +757,46 @@ func (store *Store) appendPreparedEventsLocked(sessionID string, inputs []prepar
 	if err := store.writeMetadata(session); err != nil {
 		return nil, err
 	}
+	lock.appended = appendedFiles{
+		session:  session,
+		metadata: describeForReuse(store.metadataPath(sessionID)),
+		events:   describeForReuse(store.eventsPath(sessionID)),
+	}
 	return events, nil
+}
+
+// describeForReuse describes the file at path for a later call of unchanged, or
+// returns nil when a file that replaced it could look the same.
+//
+// It cannot on a drive that gives every new file a number of its own. On others
+// only the time tells the two apart, so there the file is read again. That costs
+// next to nothing outside Windows. It is also read again when the drive seems to
+// round the time to 10 ms or more.
+func describeForReuse(path string) os.FileInfo {
+	if !keepsFileNumbersApart(path) {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.ModTime().Nanosecond()%int(10*time.Millisecond) == 0 {
+		return nil
+	}
+	// Go looks up the file number when it is first needed, by path. Comparing the
+	// file with itself does that now, while the path still names this file.
+	if !os.SameFile(info, info) {
+		return nil
+	}
+	return info
+}
+
+// unchanged reports whether path still is the file described by before, with the
+// same size and time.
+func unchanged(path string, before os.FileInfo) bool {
+	if before == nil {
+		return false
+	}
+	now, err := os.Stat(path)
+	return err == nil && os.SameFile(before, now) &&
+		now.Size() == before.Size() && now.ModTime().Equal(before.ModTime())
 }
 
 // UpdateTitle replaces a session's Title and returns the updated metadata. It is
@@ -923,15 +989,15 @@ func (store *Store) createID() string {
 	return fmt.Sprintf("zero_%s_%d_%d", timestamp.Format("20060102150405"), timestamp.UnixNano(), store.idCounter.Add(1))
 }
 
-func (store *Store) sessionLock(sessionID string) *sync.Mutex {
+func (store *Store) sessionLock(sessionID string) *sessionLock {
 	store.locksMu.Lock()
 	defer store.locksMu.Unlock()
 	if store.sessionLocks == nil {
-		store.sessionLocks = map[string]*sync.Mutex{}
+		store.sessionLocks = map[string]*sessionLock{}
 	}
 	lock := store.sessionLocks[sessionID]
 	if lock == nil {
-		lock = &sync.Mutex{}
+		lock = &sessionLock{}
 		store.sessionLocks[sessionID] = lock
 	}
 	return lock

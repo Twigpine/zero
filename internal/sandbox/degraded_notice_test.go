@@ -78,13 +78,7 @@ func clearNestingMarkers(t *testing.T) {
 	t.Setenv(EnvSandboxBackend, "")
 }
 
-// THE NESTING MARKERS SKIP WRAPPING, SO THEY HAVE TO BE SAID.
-//
-// With ZERO_SANDBOXED and ZERO_SANDBOX_BACKEND set, the runner passes every
-// command through unwrapped on the word of an outer sandbox nothing verifies
-// (#727). A native backend's plan knows nothing of that and reports full
-// enforcement, so the session used to run every command unwrapped in silence.
-func TestEngineDegradedNoticeSpeaksWhenTheNestingMarkersSkipWrapping(t *testing.T) {
+func TestEngineNoticeDoesNotMistakeInheritedMarkersForEnforcement(t *testing.T) {
 	root := t.TempDir()
 	native := Backend{Name: BackendLinuxBwrap, Platform: "linux", Available: true, NativeIsolation: true, CommandWrapping: true, Executable: "/usr/bin/bwrap"}
 
@@ -96,8 +90,14 @@ func TestEngineDegradedNoticeSpeaksWhenTheNestingMarkersSkipWrapping(t *testing.
 	t.Setenv(EnvSandboxed, "1")
 	t.Setenv(EnvSandboxBackend, string(BackendLinuxBwrap))
 	got := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: native}).DegradedNotice()
-	if !strings.Contains(got, EnvSandboxed) || !strings.Contains(got, "cannot verify") {
-		t.Errorf("with the nesting markers set the notice = %q, want one naming the markers and the unverified outer sandbox", got)
+	if !strings.Contains(got, EnvSandboxed) || !strings.Contains(got, "cannot verify") || strings.Contains(got, "degraded") {
+		t.Errorf("expected a marker warning without claiming loss of native wrapping, got %q", got)
+	}
+
+	unavailable := Backend{Name: BackendUnavailable, Platform: "linux", Fallback: true, Message: "Linux sandbox helper is not available"}
+	got = NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: unavailable}).DegradedNotice()
+	if !strings.Contains(got, unavailable.Message) {
+		t.Errorf("inherited markers hid the backend failure: %q", got)
 	}
 
 	disabled := DefaultPolicy()

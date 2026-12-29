@@ -96,7 +96,7 @@ var (
 	// ErrPKCEDowngrade is returned if a flow is asked to use anything but S256.
 	ErrPKCEDowngrade = errors.New("oauth: PKCE S256 is mandatory; plain is refused")
 	// ErrStateMismatch is returned when the callback state does not match (CSRF).
-	ErrStateMismatch = errors.New("oauth: callback state mismatch; possible CSRF, login aborted")
+	ErrStateMismatch = errors.New("oauth: callback state mismatch; possible CSRF")
 	// ErrInsecureTokenEndpoint is returned when a credential would be sent over a
 	// non-https, non-loopback endpoint.
 	ErrInsecureTokenEndpoint = errors.New("oauth: refusing to send credential to a non-https token endpoint")
@@ -107,6 +107,10 @@ var (
 	ErrUnsafeRedirect = errors.New("oauth: refusing to follow a redirect from a credential endpoint")
 	// ErrNoRefreshToken is returned when a refresh is attempted without one.
 	ErrNoRefreshToken = errors.New("oauth: no refresh token available")
+	// ErrGrantRefused is matched by the error of a token request that the server
+	// answered with status 400 or 401. The stored login or the code is no longer
+	// good, so only a new login helps.
+	ErrGrantRefused = errors.New("oauth: grant refused")
 	// ErrAuthorizationPending is the RFC 8628 "keep polling" signal.
 	ErrAuthorizationPending = errors.New("oauth: authorization pending")
 	// ErrSlowDown is the RFC 8628 "increase the poll interval" signal.

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 const TaskToolName = "Task"
@@ -86,6 +86,25 @@ func (tool *TaskTool) PermissionForArgs(args map[string]any) tools.Permission {
 	return tools.PermissionPrompt
 }
 
+// PermissionNotice resolves the current profile instead of relying on the
+// startup summary, since a specialist may have been created during this run.
+func (tool *TaskTool) PermissionNotice(args map[string]any) string {
+	params, err := parseTaskParameters(args)
+	if err != nil {
+		return ""
+	}
+	var manifest Manifest
+	if params.Resume != "" {
+		manifest, err = tool.executor.resumeManifest(params)
+	} else {
+		manifest, err = tool.executor.freshManifest(params)
+	}
+	if err != nil || !manifest.UsesProject() {
+		return ""
+	}
+	return "This specialist uses project instructions from .zero/specialists."
+}
+
 func (tool *TaskTool) Run(ctx context.Context, args map[string]any) tools.Result {
 	return tool.RunWithOptions(ctx, args, tools.RunOptions{})
 }
@@ -107,6 +126,7 @@ func (tool *TaskTool) RunWithOptions(ctx context.Context, args map[string]any, o
 		// child (exec.go specialistAutonomy). Dropping this made every Task
 		// sub-agent run at "--auto high" (unsafe) regardless of the parent.
 		PermissionMode: options.PermissionMode,
+		DisabledTools:  options.DisabledTools,
 		Progress:       options.Progress,
 	})
 	if err != nil {

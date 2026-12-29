@@ -116,13 +116,13 @@ func validateTokenEndpoint(endpoint string) error {
 	return ValidateEndpointURL(endpoint)
 }
 
-// withoutRedirects returns a shallow copy of client whose redirect policy
+// WithoutRedirects returns a shallow copy of client whose redirect policy
 // refuses to follow ANY redirect. A credential-bearing OAuth POST (token
 // exchange/refresh, device authorization, device-token poll) must never let a
 // 307/308 replay its form body — codes, PKCE verifiers, refresh tokens, client
 // secrets — to a target that was never endpoint-validated. The caller's client
 // is left unmodified.
-func withoutRedirects(client *http.Client) *http.Client {
+func WithoutRedirects(client *http.Client) *http.Client {
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -184,6 +184,11 @@ func Refresh(ctx context.Context, client *http.Client, cfg Config, current Token
 	return PostToken(ctx, client, cfg.TokenEndpoint, form, base, now)
 }
 
+// grantRefusedError matches ErrGrantRefused and keeps the text of the error.
+type grantRefusedError struct{ error }
+
+func (grantRefusedError) Is(target error) bool { return target == ErrGrantRefused }
+
 // PostToken performs a token-endpoint POST and maps the response onto a Token.
 // The https guard is applied first. The base token supplies values to preserve
 // (e.g. an existing refresh token or scopes) when the response omits them.
@@ -195,7 +200,7 @@ func PostToken(ctx context.Context, client *http.Client, tokenEndpoint string, f
 	}
 	// Refuse redirects so a 307/308 from the token endpoint can't replay this
 	// credential-bearing POST body to another (unvalidated) origin.
-	client = withoutRedirects(client)
+	client = WithoutRedirects(client)
 	if now == nil {
 		now = time.Now
 	}
@@ -219,13 +224,17 @@ func PostToken(ctx context.Context, client *http.Client, tokenEndpoint string, f
 	}
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		err := fmt.Errorf("oauth: token endpoint returned HTTP %d", response.StatusCode)
 		if parsed.Error != "" {
+			err = fmt.Errorf("oauth: token endpoint error %q", parsed.Error)
 			if parsed.ErrorDescription != "" {
-				return Token{}, fmt.Errorf("oauth: token endpoint error %q: %s", parsed.Error, parsed.ErrorDescription)
+				err = fmt.Errorf("%w: %s", err, parsed.ErrorDescription)
 			}
-			return Token{}, fmt.Errorf("oauth: token endpoint error %q", parsed.Error)
 		}
-		return Token{}, fmt.Errorf("oauth: token endpoint returned HTTP %d", response.StatusCode)
+		if response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusUnauthorized {
+			err = grantRefusedError{err}
+		}
+		return Token{}, err
 	}
 	if trimmed(parsed.AccessToken) == "" {
 		return Token{}, errors.New("oauth: token endpoint returned no access token")

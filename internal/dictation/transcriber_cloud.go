@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/providers/providerio"
 )
 
 // CloudConfig configures a batch cloud transcriber. Groq and OpenAI share the
@@ -71,7 +71,7 @@ func (c *cloudTranscriber) Transcribe(ctx context.Context, audio []byte) (string
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 
-	resp, err := providerio.HTTPClient(c.cfg.HTTPClient).Do(req)
+	resp, err := providerio.SameOriginClient(providerio.HTTPClient(c.cfg.HTTPClient)).Do(req)
 	if err != nil {
 		return "", fmt.Errorf("%s transcription request failed: %w", c.cfg.Provider, err)
 	}

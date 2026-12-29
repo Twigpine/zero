@@ -7,6 +7,7 @@ import "sync"
 func resetModelsDevCacheForTest() {
 	modelsDevOnce = sync.Once{}
 	modelsDevCached = nil
+	modelsDevLate.providers = nil
 	modelsDevEnabled.Store(false)
 }
 

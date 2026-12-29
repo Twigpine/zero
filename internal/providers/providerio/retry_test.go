@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -402,15 +403,116 @@ func TestSendWithRetryReturnsLastResponseAfterMaxAttempts(t *testing.T) {
 	}
 }
 
-// Redirects are still followed, so a gateway that answers the completion endpoint
-// with a 307/308 keeps working: the caller gets the final response, not the 3xx.
+func TestProviderRejectsCrossOriginRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, header string
+		status               int
+	}{
+		{"Anthropic", "https://other.invalid/v1", "X-Api-Key", 307},
+		{"Gemini", "https://api.invalid:8443/v1", "X-Goog-Api-Key", 308},
+		{"custom auth", "http://api.invalid/v1", "X-Private-Auth", 302},
+		{"subdomain", "https://sub.api.invalid/v1", "Authorization", 301},
+		{"custom headers only", "//other.invalid/v1", "", 303},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{
+				// A permissive caller must not disable the provider boundary.
+				CheckRedirect: func(*http.Request, []*http.Request) error { return nil },
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if calls > 1 {
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+					}
+					if r.Header.Get("X-Tenant") == "" || (tc.header != "" && r.Header.Get(tc.header) == "") {
+						t.Fatal("missing original provider headers")
+					}
+					return &http.Response{
+						StatusCode: tc.status, Body: http.NoBody, Request: r,
+						Header: http.Header{"Location": {tc.target + "?private=fixture"}},
+					}, nil
+				}),
+			}
+			auth := AuthHeaders{
+				APIKey: "fixture", AuthHeader: tc.header,
+				CustomHeaders: map[string]string{"X-Tenant": "fixture"},
+			}
+			resp, err := SendWithAuthRetry(t.Context(), client, http.MethodPost, "https://api.invalid/v1", []byte("{}"), auth, nil, nil, 3)
+			drain(resp)
+			if calls != 1 {
+				t.Fatalf("transport called %d times, want only the original request", calls)
+			}
+			if resp != nil || err == nil || !strings.Contains(err.Error(), "cross-origin") || strings.Contains(err.Error(), "fixture") {
+				t.Fatalf("want a cross-origin refusal without redirect details, got %v", err)
+			}
+		})
+	}
+}
+
+func TestProviderChecksDestinationAfterCallerRedirectPolicy(t *testing.T) {
+	calls := 0
+	client := &http.Client{
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			req.URL.Host = "other.invalid"
+			return nil
+		},
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls > 1 {
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusFound, Body: http.NoBody, Request: r,
+				Header: http.Header{"Location": {"/canonical"}},
+			}, nil
+		}),
+	}
+	auth := AuthHeaders{DefaultAuthHeader: "X-Api-Key", APIKey: "fixture"}
+	resp, err := SendWithAuthRetry(t.Context(), client, http.MethodGet, "https://api.invalid/models", nil, auth, nil, nil, 1)
+	drain(resp)
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("got %d requests and error %v, want the rewritten destination refused", calls, err)
+	}
+}
+
+func TestProviderChecksEveryRedirectAgainstOriginalOrigin(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls > 2 {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+		}
+		if r.Method != http.MethodPost || r.Header.Get("X-Api-Key") != "fixture" {
+			t.Fatal("same-origin redirect lost the method or credential")
+		}
+		target := "https://API.invalid:443/canonical"
+		if calls == 2 {
+			target = "https://other.invalid/next"
+		}
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect, Body: http.NoBody, Request: r,
+			Header: http.Header{"Location": {target}},
+		}, nil
+	})}
+	auth := AuthHeaders{DefaultAuthHeader: "X-Api-Key", APIKey: "fixture"}
+	resp, err := SendWithAuthRetry(t.Context(), client, http.MethodPost, "https://api.invalid/v1", []byte("{}"), auth, nil, nil, 3)
+	drain(resp)
+	if calls != 2 || err == nil || !strings.Contains(err.Error(), "cross-origin") {
+		t.Fatalf("got %d requests and error %v, want only the two same-origin requests", calls, err)
+	}
+	if client.CheckRedirect != nil {
+		t.Fatal("mutated the caller's shared HTTP client")
+	}
+}
+
+// A gateway can move the completion path within its own origin.
 func TestSendWithRetryFollowsRedirects(t *testing.T) {
 	var calls int32
 	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		if atomic.AddInt32(&calls, 1) == 1 {
 			return &http.Response{
 				StatusCode: http.StatusTemporaryRedirect,
-				Header:     http.Header{"Location": {"https://redirect-target.invalid/v1"}},
+				Header:     http.Header{"Location": {"/canonical"}},
 				Body:       http.NoBody,
 				Request:    r,
 			}, nil
@@ -443,7 +545,7 @@ func TestSendWithRetryDoesNotReplayAfterRedirect(t *testing.T) {
 		if atomic.AddInt32(&calls, 1) == 1 {
 			return &http.Response{
 				StatusCode: http.StatusTemporaryRedirect,
-				Header:     http.Header{"Location": {"https://redirect-target.invalid/v1"}},
+				Header:     http.Header{"Location": {"/canonical"}},
 				Body:       http.NoBody,
 				Request:    r,
 			}, nil
@@ -467,8 +569,7 @@ func TestSendWithRetryDoesNotReplayAfterRedirect(t *testing.T) {
 	}
 }
 
-// A caller that supplies its own CheckRedirect keeps it: the retry path observes
-// redirects, it does not take the decision away from the caller.
+// A caller can still refuse a same-origin redirect.
 func TestSendWithRetryPreservesCallerRedirectPolicy(t *testing.T) {
 	var policyCalls int32
 	client := &http.Client{
@@ -479,7 +580,7 @@ func TestSendWithRetryPreservesCallerRedirectPolicy(t *testing.T) {
 		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusTemporaryRedirect,
-				Header:     http.Header{"Location": {"https://redirect-target.invalid/v1"}},
+				Header:     http.Header{"Location": {"/canonical"}},
 				Body:       http.NoBody,
 				Request:    r,
 			}, nil
@@ -584,7 +685,7 @@ func TestSendWithRetryRetriesRedirectedRetryableStatus(t *testing.T) {
 			// The origin declines and delegates, both times.
 			return &http.Response{
 				StatusCode: http.StatusTemporaryRedirect,
-				Header:     http.Header{"Location": {"https://redirect-target.invalid/v1"}},
+				Header:     http.Header{"Location": {"/canonical"}},
 				Body:       http.NoBody,
 				Request:    r,
 			}, nil

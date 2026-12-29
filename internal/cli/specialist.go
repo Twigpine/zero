@@ -7,7 +7,7 @@ import (
 	osexec "os/exec"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/specialist"
+	"github.com/Twigpine/zero/internal/specialist"
 )
 
 type specialistOptions struct {
@@ -225,7 +225,7 @@ func validateSpecialistCommand(command string, remaining []string) error {
 }
 
 func runSpecialistList(paths specialist.Paths, options specialistOptions, stdout io.Writer, stderr io.Writer) int {
-	result, err := specialist.Load(specialist.LoadOptions{Paths: paths})
+	result, err := specialist.Load(specialist.LoadOptions{Paths: paths, IncludeProject: true})
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
@@ -250,7 +250,7 @@ func runSpecialistList(paths specialist.Paths, options specialistOptions, stdout
 }
 
 func runSpecialistShow(paths specialist.Paths, name string, options specialistOptions, stdout io.Writer, stderr io.Writer) int {
-	result, err := specialist.Load(specialist.LoadOptions{Paths: paths})
+	result, err := specialist.Load(specialist.LoadOptions{Paths: paths, IncludeProject: true})
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
