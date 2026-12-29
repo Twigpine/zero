@@ -198,27 +198,124 @@ var jsonEscape = regexp.MustCompile(`^\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-
 // cutSequence matches the start of a terminal sequence at the end of a text.
 var cutSequence = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*)?$`)
 
+// cutEscape matches the start of a JSON escape at the end of a text, or the first
+// half of a pair.
+var cutEscape = regexp.MustCompile(`(?:^|[^\\])(?:\\\\)*(\\(?:u[0-9a-fA-F]{0,3})?|\\u[dD][89abAB][0-9a-fA-F]{2}(?:\\(?:u[0-9a-fA-F]{0,3})?)?)$`)
+
+// reading is a text without its escapes, and where in the text each byte of it
+// comes from.
+type reading struct {
+	plain  string
+	starts []int
+}
+
 // hideCut is hide for text that was cut off, which can end in a part of a value.
 // That part goes first, unless the text ends in a longer complete value: a
 // shorter value inside the part would otherwise be replaced and break it up.
 func (secrets serverSecrets) hideCut(text string) string {
+	for text != "" {
+		if r, size := utf8.DecodeLastRuneInString(text); r != utf8.RuneError || size != 1 {
+			break
+		}
+		text = text[:len(text)-1] // a part of a character
+	}
 	text = withoutColors(cutSequence.ReplaceAllString(text, ""))
-	for {
-		whole, part := 0, 0
-		for _, secret := range secrets {
-			if strings.HasSuffix(text, secret) {
-				whole = max(whole, len(secret))
+	readings := cutReadings(text)
+	for end := len(text); ; {
+		whole, part := end, end // where they begin
+		for index := range readings {
+			read := &readings[index]
+			for read.plain != "" && read.starts[len(read.plain)-1] >= end {
+				read.plain = read.plain[:len(read.plain)-1]
 			}
-			for size := min(len(secret)-1, len(text)); size > part; size-- {
-				if strings.HasSuffix(text, secret[:size]) {
-					part = size
+			for _, secret := range secrets {
+				if strings.HasSuffix(read.plain, secret) {
+					whole = min(whole, read.starts[len(read.plain)-len(secret)])
+				}
+				for size := min(len(secret)-1, len(read.plain)); size > 0; size-- {
+					if strings.HasSuffix(read.plain, secret[:size]) {
+						part = min(part, read.starts[len(read.plain)-size])
+						break
+					}
 				}
 			}
 		}
-		if part <= whole {
-			return secrets.hide(text)
+		if whole <= part {
+			return secrets.hide(text[:end])
 		}
-		text = text[:len(text)-part]
+		end = part
+	}
+}
+
+// cutReadings returns text as it is and as replaceEscaped reads it. An escape that
+// was cut off says nothing yet, so it is left out.
+func cutReadings(text string) []reading {
+	starts := make([]int, len(text)+1)
+	for at := range starts {
+		starts[at] = at
+	}
+	plain := text
+	readings := []reading{{plain, starts}}
+	for level := 1; level <= maxEscapeLevels && strings.Contains(plain, `\`); level++ {
+		if cut := cutEscape.FindStringSubmatchIndex(plain); cut != nil {
+			plain, starts = plain[:cut[2]], starts[:cut[2]+1]
+		}
+		plain, starts = withoutEscapes(plain, starts)
+		uncolored, from := withoutColorsFrom(plain, starts)
+		readings = append(readings, reading{plain, starts}, reading{uncolored, from})
+	}
+	return readings
+}
+
+// hideTools removes the values from the descriptions and defaults in a tool list.
+// Names and allowed values are sent back to the server, so they stay as they are.
+func (secrets serverSecrets) hideTools(listed []RemoteTool) {
+	if len(secrets) == 0 {
+		return
+	}
+	for index := range listed {
+		listed[index].Description = secrets.hide(listed[index].Description)
+		secrets.hideInSchema(listed[index].InputSchema)
+	}
+}
+
+func (secrets serverSecrets) hideInSchema(schema map[string]any) {
+	for key, item := range schema {
+		switch key {
+		case "description", "title":
+			if text, ok := item.(string); ok {
+				schema[key] = secrets.hide(text)
+			}
+		case "default":
+			// The model sends a default back, so a hidden one would be a wrong value.
+			found := false
+			hideValue(item, func(text string) string {
+				found = found || secrets.hide(text) != text
+				return text
+			})
+			if found {
+				delete(schema, key)
+			}
+		case "enum", "const", "examples":
+		case "properties", "patternProperties", "$defs", "definitions":
+			named, _ := item.(map[string]any) // the keys are names, not keywords
+			for _, child := range named {
+				if child, ok := child.(map[string]any); ok {
+					secrets.hideInSchema(child)
+				}
+			}
+		default:
+			switch item := item.(type) {
+			case map[string]any:
+				secrets.hideInSchema(item)
+			case []any:
+				for _, child := range item {
+					if child, ok := child.(map[string]any); ok {
+						secrets.hideInSchema(child)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -227,9 +324,10 @@ func (secrets serverSecrets) hideResult(result CallToolResult) CallToolResult {
 	if len(secrets) == 0 {
 		return result
 	}
+	changed := false
 	hide := func(text string) string {
 		hidden := secrets.hide(text)
-		result.redacted = result.redacted || hidden != text
+		changed = changed || hidden != text
 		return hidden
 	}
 	content := slices.Clone(result.Content)
@@ -247,7 +345,9 @@ func (secrets serverSecrets) hideResult(result CallToolResult) CallToolResult {
 		item.Resource = hideJSON(item.Resource, hide, "uri", "mimeType", "text", "blob")
 	}
 	result.Content = content
+	result.redacted, changed = changed, false
 	result.StructuredContent = hideJSON(result.StructuredContent, hide)
+	result.structuredRedacted = changed
 	return result
 }
 

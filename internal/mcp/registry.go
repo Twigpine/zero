@@ -406,9 +406,10 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	images, disp, limitReason := forwardImages(result.Content)
 	// Structured content is shown only when the server sent nothing else. An empty
 	// text says nothing, so it counts as nothing.
-	redacted := false
+	redacted := result.redacted
 	if output == "" && dispCount(disp, dispText) == len(disp) {
 		output, redacted = structuredText(result.StructuredContent)
+		redacted = redacted || result.structuredRedacted
 	}
 	if result.note != "" {
 		output = strings.TrimSpace(output + "\n" + result.note)
@@ -470,7 +471,7 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 		Status:   status,
 		Output:   output,
 		Images:   images,
-		Redacted: redacted || result.redacted,
+		Redacted: redacted,
 		Meta:     tool.meta(),
 	}
 }

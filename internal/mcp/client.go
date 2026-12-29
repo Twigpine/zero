@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,8 +62,9 @@ type CallToolResult struct {
 	IsError           bool            `json:"isError,omitempty"`
 	// note is a text of Zero itself, shown after what the server sent.
 	note string
-	// redacted says that a credential of the server was taken out.
-	redacted bool
+	// These say that a credential of the server was taken out of Content and of
+	// StructuredContent.
+	redacted, structuredRedacted bool
 }
 
 type ToolClient interface {
@@ -189,7 +192,7 @@ func resolveCredentialEnv(server Server, resolver CredentialResolver) (map[strin
 }
 
 // stdioEnv merges the resolved credentials over the server's verbatim env.
-func stdioEnv(server Server, resolved map[string]string) map[string]string {
+func stdioEnv(server Server, resolved map[string]string, foldNames bool) map[string]string {
 	if len(resolved) == 0 {
 		return server.Env
 	}
@@ -198,6 +201,9 @@ func stdioEnv(server Server, resolved map[string]string) map[string]string {
 		merged[key] = value
 	}
 	for key, value := range resolved {
+		if foldNames { // Windows has one variable for both spellings
+			maps.DeleteFunc(merged, func(name, _ string) bool { return strings.EqualFold(name, key) })
+		}
 		merged[key] = value
 	}
 	return merged
@@ -257,7 +263,7 @@ func connectStdio(ctx context.Context, server Server, options ConnectOptions) (*
 	if err != nil {
 		return nil, err
 	}
-	childEnv := stdioEnv(server, resolved)
+	childEnv := stdioEnv(server, resolved, runtime.GOOS == "windows")
 	var cmd *exec.Cmd
 	var cleanup func()
 	cleanupTransferred := false
@@ -368,6 +374,7 @@ func (client *Client) ListTools(ctx context.Context) ([]RemoteTool, error) {
 	if err := client.request(ctx, "tools/list", map[string]any{}, &result); err != nil {
 		return nil, client.secrets.hideError(err)
 	}
+	client.secrets.hideTools(result.Tools)
 	return result.Tools, nil
 }
 

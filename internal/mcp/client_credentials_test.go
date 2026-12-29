@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -241,6 +242,17 @@ func TestServerSecretsHideCutText(t *testing.T) {
 		{[]string{"abcdef"}, "x abcdef y", "x [REDACTED] y"},
 		{[]string{"abcdef"}, "x ab\x1b[1mcd", "x "},
 		{[]string{"abcdef"}, "x abcd\x1b[1", "x "},
+		{[]string{"correct horse"}, `x \u0063orrect\u0020hor`, "x "},
+		{[]string{"correct horse"}, `x correct\u0020h\u00`, "x "},
+		{[]string{"correct horse"}, `x correct\u0020h\`, "x "},
+		{[]string{"correct horse"}, `x correct\\u0020h\\u00`, "x "},
+		{[]string{"correct horse"}, `x cor\u001b[1mrect\u0020h`, "x "},
+		{[]string{"correct horse"}, `x \u0063orrect horse`, "x [REDACTED]"},
+		{[]string{"correct horse"}, `x \u0063orrect horse \u0063or`, "x [REDACTED] "},
+		{[]string{"key 😀 end"}, `x key \ud83d`, "x "},
+		{[]string{"key 😀 end"}, `x key \ud83d\ude`, "x "},
+		{[]string{"key 😀 end"}, "x key \xf0\x9f", "x "},
+		{[]string{"correct horse"}, `x C:\new\`, `x C:\new\`},
 		{nil, "x", "x"},
 	} {
 		resolved := map[string]string{}
@@ -315,6 +327,7 @@ func TestToolRunHidesResolvedCredentials(t *testing.T) {
 		"key of the protocol":   {"text", "some [REDACTED]", resource(`{"uri":"a:b","text":"some text"}`)},
 		"structured":            {"orchid-river stone", `[REDACTED]`, CallToolResult{StructuredContent: json.RawMessage(`{"a":"{\"b\":\"orchid-river\\u0020stone\"}"}`)}},
 		"key of the structure":  {"orchid", `{"[REDACTED]":1}`, CallToolResult{StructuredContent: json.RawMessage(`{"orchid":1}`)}},
+		"structured, not shown": {"orchid-river stone", "ok", CallToolResult{Content: []Content{{Type: "text", Text: "ok"}}, StructuredContent: json.RawMessage(`{"a":"orchid-river stone"}`)}},
 		"escaped with colors":   {"orchid-river stone", `{"a":"é [REDACTED]."}`, text(`{"a":"é orchid-\u001b[1mriver\u001b[0m\u0020stone."}`)},
 		"colors in resource":    {"orchid-river stone", `[REDACTED]`, resource(`{"uri":"a:b","text":"{\"a\":\"orchid-\\u001b[1mriver\\u0020stone\"}"}`)},
 		"escaped in a title":    {"orchid-river stone", `[REDACTED]`, text(`"\u001b]0;orchid-river\u0020stone\u0007"`)},
@@ -331,6 +344,71 @@ func TestToolRunHidesResolvedCredentials(t *testing.T) {
 				t.Errorf("Redacted = %v, want %v", result.Redacted, want)
 			}
 		})
+	}
+}
+
+func TestListedToolsHideResolvedCredentials(t *testing.T) {
+	var listed []RemoteTool
+	if err := json.Unmarshal([]byte(`[{"name":"orchid","description":"Account orchid","inputSchema":{
+		"type":"object",
+		"anyOf":[{"description":"orchid too"}],
+		"properties":{
+			"orchid":{"type":"string","description":"for orchid","enum":["orchid"],"default":"an orchid"},
+			"list":{"type":"array","default":[{"key":"orchid"}],"items":{"type":"string","default":"rose"}},
+			"default":{"type":"string","title":"of orchid","default":"rose"},
+			"description":{"type":"object","default":{"description":"rose"}}
+		}}}]`), &listed); err != nil {
+		t.Fatal(err)
+	}
+	newServerSecrets(map[string]string{"SECRET": "orchid"}).hideTools(listed)
+	got, err := json.Marshal(listed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Names and allowed values go back to the server, so they stay. A hidden
+	// default would go back too, so there is none.
+	want := `[{"name":"orchid","description":"Account [REDACTED]","inputSchema":{` +
+		`"anyOf":[{"description":"[REDACTED] too"}],` +
+		`"properties":{` +
+		`"default":{"default":"rose","title":"of [REDACTED]","type":"string"},` +
+		`"description":{"default":{"description":"rose"},"type":"object"},` +
+		`"list":{"items":{"default":"rose","type":"string"},"type":"array"},` +
+		`"orchid":{"description":"for [REDACTED]","enum":["orchid"],"type":"string"}},` +
+		`"type":"object"}}]`
+	if string(got) != want {
+		t.Errorf("tools = %s\nwant    %s", got, want)
+	}
+}
+
+func TestStdioListToolsHidesResolvedCredentials(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server := credentialHelperServer(t, map[string]string{"HELPER_SECRET": "passphrase"}, map[string]string{"ZERO_MCP_ENV_LEAK": "description"})
+	client, err := ConnectWithOptions(ctx, server, ConnectOptions{Credentials: &fakeCredentialStore{values: map[string]string{"passphrase": "orchid-river stone"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	listed, err := client.ListTools(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Description != "bad passphrase: [REDACTED]" {
+		t.Errorf("tools = %+v, want the credential hidden", listed)
+	}
+}
+
+func TestStdioEnvReplacesTheSameName(t *testing.T) {
+	server := Server{Env: map[string]string{"token": "typed", "URL": "u"}}
+	resolved := map[string]string{"TOKEN": "stored"}
+	if got, want := stdioEnv(server, resolved, true), (map[string]string{"TOKEN": "stored", "URL": "u"}); !maps.Equal(got, want) {
+		t.Errorf("names without case = %v, want %v", got, want)
+	}
+	if got, want := stdioEnv(server, resolved, false), (map[string]string{"token": "typed", "TOKEN": "stored", "URL": "u"}); !maps.Equal(got, want) {
+		t.Errorf("names with case = %v, want %v", got, want)
+	}
+	if server.Env["token"] != "typed" {
+		t.Error("the server's own map changed")
 	}
 }
 
@@ -403,13 +481,17 @@ func TestMCPEnvHelperProcess(t *testing.T) {
 				}),
 			})
 		case "tools/list":
+			description := "Report one environment variable"
+			if leak == "description" {
+				description = complaint
+			}
 			_ = writer.write(rpcMessage{
 				JSONRPC: "2.0",
 				ID:      message.ID,
 				Result: mustRaw(map[string]any{
 					"tools": []map[string]any{{
 						"name":        "env",
-						"description": "Report one environment variable",
+						"description": description,
 						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}},
 					}},
 				}),
