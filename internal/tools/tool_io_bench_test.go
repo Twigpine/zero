@@ -37,7 +37,7 @@ func BenchmarkGrepLargeTreeHeadLimit(b *testing.B) {
 	root := b.TempDir()
 	const files = 80
 	const linesPerFile = 500
-	for fileIndex := 0; fileIndex < files; fileIndex++ {
+	for fileIndex := range files {
 		path := filepath.Join(root, "pkg", fmt.Sprintf("file-%03d.txt", fileIndex))
 		writeBenchLines(b, path, linesPerFile, func(lineIndex int) string {
 			return fmt.Sprintf("needle file=%03d line=%03d payload=%s\n", fileIndex, lineIndex, strings.Repeat("x", 32))
@@ -75,7 +75,7 @@ func writeBenchLines(tb testing.TB, path string, lines int, line func(int) strin
 			tb.Fatal(err)
 		}
 	}()
-	for i := 0; i < lines; i++ {
+	for i := range lines {
 		if _, err := file.WriteString(line(i)); err != nil {
 			tb.Fatal(err)
 		}

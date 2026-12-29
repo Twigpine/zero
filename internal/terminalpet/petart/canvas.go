@@ -420,8 +420,8 @@ func (c *canvas) finish(outline int) (pixels []byte, source []int32) {
 			near[i] = near[j]
 		}
 	}
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
+	for y := range height {
+		for x := range width {
 			i := y*width + x
 			if dist[i] == 0 {
 				continue

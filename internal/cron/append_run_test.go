@@ -23,7 +23,7 @@ func TestAppendRunRetainsNewestThousand(t *testing.T) {
 	}
 	// Seed an oversized legacy log, then cross the boundary again after compaction.
 	var history bytes.Buffer
-	for i := 0; i < 1207; i++ {
+	for i := range 1207 {
 		if err := json.NewEncoder(&history).Encode(RunRecord{ExitCode: i}); err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +94,7 @@ func TestRunsTail(t *testing.T) {
 	// A forward scan would fail on this old oversized line. A recent-window
 	// reader must stop before reaching it, rather than merely cap its output.
 	history.WriteString(strings.Repeat("x", 1024*1024+1) + "\n")
-	for i := 0; i < 1103; i++ {
+	for i := range 1103 {
 		if err := json.NewEncoder(&history).Encode(RunRecord{ExitCode: i, SessionTitle: strings.Repeat("界", 1500)}); err != nil {
 			t.Fatal(err)
 		}
@@ -301,7 +301,7 @@ func TestRunHistoryConcurrentStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	var history bytes.Buffer
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		if err := json.NewEncoder(&history).Encode(RunRecord{ExitCode: -1}); err != nil {
 			t.Fatal(err)
 		}
@@ -310,7 +310,7 @@ func TestRunHistoryConcurrentStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		wg.Go(func() {
 			other := NewStore(StoreOptions{RootDir: store.root})
 			if err := other.AppendRun(job.ID, RunRecord{ExitCode: i}); err != nil {

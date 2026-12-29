@@ -530,13 +530,7 @@ func (d *dictationController) pushLevel(height int) {
 
 // levelHeight maps a 0..1 audio level to a 0..8 bar height.
 func levelHeight(level float64) int {
-	h := int(level*8 + 0.5)
-	if h < 0 {
-		h = 0
-	}
-	if h > 8 {
-		h = 8
-	}
+	h := min(max(int(level*8+0.5), 0), 8)
 	return h
 }
 
