@@ -417,7 +417,9 @@ func FrontmatterValue(frontmatter string, key string) string {
 			if !block && (quote != 0 || len(words) == 0) {
 				quote = openQuote(next, quote)
 			}
-			words = append(words, strings.Fields(next)...)
+			if next != "" {
+				words = append(words, next)
+			}
 		}
 		if block || len(words) > 0 {
 			value = strings.Join(words, " ")
@@ -440,14 +442,16 @@ func openQuote(text string, open byte) byte {
 		}
 		open, text = text[0], text[1:]
 	}
-	// At the end, \" and '' are part of the text.
-	if open == '"' {
-		rest, closed := strings.CutSuffix(text, `"`)
-		if closed && (len(rest)-len(strings.TrimRight(rest, `\`)))%2 == 0 {
+	for index := 0; index < len(text); index++ {
+		switch {
+		case open == '"' && text[index] == '\\':
+			index++ // the next character is escaped
+		case text[index] != open:
+		case open == '\'' && index+1 < len(text) && text[index+1] == open:
+			index++ // two are one that belongs to the text
+		default:
 			return 0
 		}
-	} else if (len(text)-len(strings.TrimRight(text, "'")))%2 == 1 {
-		return 0
 	}
 	return open
 }
