@@ -947,6 +947,10 @@ func (cfg *mcpWritableConfig) upsertServer(name string, server config.MCPServerC
 	if strings.TrimSpace(server.URL) != "" {
 		// A remote server has no environment, and with references it is refused.
 		mergedServer.EnvFrom = nil
+	} else {
+		// A command has no sign-in, and with one it is refused.
+		mergedServer.Auth = server.Auth
+		mergedServer.OAuth = nil
 	}
 	cfg.file.MCP.Servers[name] = mergedServer
 	data, err := mergeMCPServerRaw(existingRaw, mergedServer)
@@ -1014,6 +1018,9 @@ func mergeMCPServerRaw(existing json.RawMessage, server config.MCPServerConfig) 
 	var typedRaw map[string]json.RawMessage
 	if err := json.Unmarshal(typed, &typedRaw); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(server.URL) == "" {
+		delete(merged, "oauth")
 	}
 	_, preserveRawOAuth := merged["oauth"]
 	for key, value := range typedRaw {

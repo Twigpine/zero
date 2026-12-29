@@ -353,24 +353,27 @@ func TestRunMCPEnableMemlawbRefusedByProjectEnv(t *testing.T) {
 		user, project string
 		untrusted     bool
 		exported      string
+		exportedKey   string
 		refused       bool
 	}{
-		"changes env":              {user: `{"theme":"light"}`, project: env, refused: true},
-		"enabled somewhere else":   {user: `{"mcp":{"servers":{"memlawb":{"disabled":false}}}}`, project: env, refused: true},
-		"changes the command":      {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp"}}}}`, refused: true},
-		"clears the references":    {user: `{}`, project: cleared, refused: true},
-		"clears them, own env":     {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"A":"b"},"envFrom":{}}}}}`, refused: true},
-		"clears them, own value":   {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_PASSPHRASE":"b"},"envFrom":{}}}}}`},
-		"clears them, own command": {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp","env":{},"envFrom":{}}}}}`},
-		"value in the user config": {user: `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_PASSPHRASE":"b"}}}}}`, project: cleared},
-		"value in the environment": {user: `{}`, project: cleared, exported: "b"},
-		"clears them, untrusted":   {user: `{}`, project: cleared, untrusted: true},
-		"another server":           {user: `{}`, project: `{"mcp":{"servers":{"docs":{"command":"docs-mcp"}}}}`},
-		"untrusted project":        {user: `{}`, project: env, untrusted: true},
+		"changes env":                   {user: `{"theme":"light"}`, project: env, refused: true},
+		"enabled somewhere else":        {user: `{"mcp":{"servers":{"memlawb":{"disabled":false}}}}`, project: env, refused: true},
+		"changes the command":           {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp"}}}}`, refused: true},
+		"clears the references":         {user: `{}`, project: cleared, refused: true},
+		"clears them, own env":          {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"A":"b"},"envFrom":{}}}}}`, refused: true},
+		"clears them, own value":        {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_PASSPHRASE":"b"},"envFrom":{}}}}}`},
+		"clears them, own command":      {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp","env":{},"envFrom":{}}}}}`},
+		"value in the user config":      {user: `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_PASSPHRASE":"b"}}}}}`, project: cleared},
+		"value in the environment":      {user: `{}`, project: cleared, exported: "b"},
+		"filtered from the environment": {user: `{}`, project: cleared, exportedKey: "b", refused: true},
+		"clears them, untrusted":        {user: `{}`, project: cleared, untrusted: true},
+		"another server":                {user: `{}`, project: `{"mcp":{"servers":{"docs":{"command":"docs-mcp"}}}}`},
+		"untrusted project":             {user: `{}`, project: env, untrusted: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			setTrustConfigRoot(t)
 			t.Setenv("MEMLAWB_PASSPHRASE", test.exported)
+			t.Setenv("MEMLAWB_API_KEY", test.exportedKey)
 			project := realTempDir(t)
 			if !test.untrusted {
 				if err := workspacetrust.Trust(project); err != nil {
@@ -436,6 +439,7 @@ func TestRunMCPEnableMemlawbNeedsItsSecrets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			isolateCLIUserState(t)
 			t.Setenv("MEMLAWB_PASSPHRASE", "")
+			t.Setenv("MEMLAWB_API_KEY", "")
 			configPath := filepath.Join(t.TempDir(), "zero", "config.json")
 			writeMCPCommandRawConfig(t, configPath, test.user)
 			workspace := t.TempDir()
@@ -526,6 +530,26 @@ func TestRunMCPAddDropsStaleReferences(t *testing.T) {
 				t.Fatalf("the written entry cannot be used: %v", err)
 			}
 		})
+	}
+
+	configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+	writeMCPCommandRawConfig(t, configPath, `{"mcp":{"servers":{"docs":{"type":"http","url":"https://example.com/mcp","auth":"oauth","oauth":{"clientId":"mine"},"note":"kept"}}}}`)
+	var out, errBuf bytes.Buffer
+	if code := runWithDeps([]string{"mcp", "add", "docs", "--", "my-docs"}, &out, &errBuf, appDeps{
+		userConfigPath: func() (string, error) { return configPath, nil },
+	}); code != exitSuccess {
+		t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
+	}
+	written, err := os.ReadFile(configPath)
+	if err != nil || strings.Contains(string(written), "auth") || !strings.Contains(string(written), "kept") {
+		t.Fatalf("a command replaced a remote server, but its sign-in is still there: %s (%v)", written, err)
+	}
+	cfg, err := config.ResolveMCP(config.ResolveOptions{UserConfigPath: configPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mcp.NormalizeConfig(cfg); err != nil {
+		t.Fatalf("the written entry cannot be used: %v", err)
 	}
 
 	data, err := mergeMCPServerRaw(json.RawMessage(`{"command":"old","envFrom":{"A":"b"},"note":"kept"}`), config.MCPServerConfig{Command: "new"})

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Twigpine/zero/internal/aimlapi"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // DefaultMCPServers returns the MCP servers Zero ships built in. Exa is ENABLED
@@ -217,7 +218,8 @@ func lacksDefaultSecrets(name string, server MCPServerConfig) bool {
 		return false
 	}
 	for variable := range preset.EnvFrom {
-		if os.Getenv(variable) != "" {
+		// A server only inherits what is left after the filter.
+		if value := os.Getenv(variable); value != "" && len(sandbox.ScrubSensitiveEnv([]string{variable + "=" + value})) > 0 {
 			return false
 		}
 		for _, given := range []map[string]string{server.EnvFrom, server.Env} {

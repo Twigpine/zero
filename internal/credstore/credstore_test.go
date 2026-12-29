@@ -172,3 +172,75 @@ func TestProvidersListsFileBackend(t *testing.T) {
 		t.Fatalf("providers = %v, want [gemini openai]", names)
 	}
 }
+
+// No name in one namespace is an entry of another, whatever the name is.
+func TestNamespacesAreApart(t *testing.T) {
+	for _, storage := range []string{"file", "encrypted-file", "keyring"} {
+		t.Run(storage, func(t *testing.T) {
+			options := Options{Dir: t.TempDir(), Storage: storage, Keyring: &memoryKeyring{}}
+			providers, err := New(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			options.Namespace = "mcp"
+			secrets, err := New(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := secrets.Set("openai", "secret"); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"openai", "mcp:openai", " mcp:openai", "MCP:openai", "apikey:openai"} {
+				if value, found, err := providers.Get(name); err != nil || found {
+					t.Errorf("provider %q reads the secret: %q, %v", name, value, err)
+				}
+				if err := providers.Set(name, "key"); err != nil {
+					t.Fatal(err)
+				}
+				if existed, err := providers.Delete(name); err != nil || !existed {
+					t.Errorf("provider %q: deleted = %v, %v", name, existed, err)
+				}
+			}
+			if value, found, err := secrets.Get("OpenAI"); err != nil || !found || value != "secret" {
+				t.Errorf("secret = %q, %v, %v", value, found, err)
+			}
+			if err := providers.Set("groq", "key"); err != nil {
+				t.Fatal(err)
+			}
+			for want, store := range map[string]*Store{"groq": providers, "openai": secrets} {
+				if storage == "keyring" {
+					continue // it cannot list
+				}
+				if names, err := store.Providers(); err != nil || len(names) != 1 || names[0] != want {
+					t.Errorf("names = %q, %v, want %s", names, err, want)
+				}
+			}
+			if existed, err := secrets.Delete("openai"); err != nil || !existed {
+				t.Errorf("deleted = %v, %v", existed, err)
+			}
+			if value, found, err := secrets.Get("openai"); err != nil || found {
+				t.Errorf("deleted, but still there: %q, %v", value, err)
+			}
+		})
+	}
+}
+
+type memoryKeyring struct{ entries map[string]string }
+
+func (*memoryKeyring) Available() bool { return true }
+func (k *memoryKeyring) Set(service, account, secret string) error {
+	if k.entries == nil {
+		k.entries = map[string]string{}
+	}
+	k.entries[service+"/"+account] = secret
+	return nil
+}
+func (k *memoryKeyring) Get(service, account string) (string, bool, error) {
+	secret, found := k.entries[service+"/"+account]
+	return secret, found, nil
+}
+func (k *memoryKeyring) Delete(service, account string) (bool, error) {
+	_, found := k.entries[service+"/"+account]
+	delete(k.entries, service+"/"+account)
+	return found, nil
+}

@@ -142,7 +142,7 @@ type ConnectOptions struct {
 }
 
 // CredentialResolver reads a named secret out of Zero's credential store.
-// config.MCPSecretStore satisfies it; tests inject a fake.
+// *credstore.Store satisfies it; tests inject a fake.
 type CredentialResolver interface {
 	Get(name string) (value string, found bool, err error)
 }
@@ -160,7 +160,7 @@ func resolveCredentialEnv(server Server, resolver CredentialResolver) (map[strin
 		return nil, nil
 	}
 	if resolver == nil {
-		store, err := config.OpenMCPSecretStore()
+		store, err := config.MCPSecretStore()
 		if err != nil {
 			return nil, fmt.Errorf("start MCP server %s: open credential store: %w", server.Name, err)
 		}
