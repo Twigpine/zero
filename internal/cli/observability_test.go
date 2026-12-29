@@ -489,6 +489,7 @@ func TestRunDoctorReportsConfigValidationForMalformedFile(t *testing.T) {
 }
 
 func TestRunDoctorForwardsPersistedProviderNameValidation(t *testing.T) {
+	isolateCLIUserState(t)
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(configPath, []byte(`{"providers":[{"name":""},{"name":"work"},{"name":"WORK"}]}`), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)

@@ -35,6 +35,9 @@ func TestProviderCommandsRejectConcreteCatalogAlias(t *testing.T) {
 							writeProviderOnboardingConfig(t, filepath.Join(workspace, ".zero", "config.json"), config.FileConfig{Providers: []config.ProviderProfile{
 								{Name: "openai", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://project.example/v1", Model: "project-model"},
 							}})
+							if err := workspacetrust.Trust(workspace); err != nil {
+								t.Fatal(err)
+							}
 						} else {
 							t.Setenv("OPENAI_API_KEY", "env-key")
 							t.Setenv("OPENAI_BASE_URL", "https://env.example/v1")
@@ -44,6 +47,7 @@ func TestProviderCommandsRejectConcreteCatalogAlias(t *testing.T) {
 							t.Fatal(err)
 						}
 						resolveOptions.UserConfigPath = path
+						resolveOptions.TrustProjectProviders = true
 						names, err := config.ResolveProviderSourceNames(resolveOptions)
 						if _, lookup := config.LookupProviderName(names, "openai"); err != nil || lookup != config.ProviderNameExact {
 							t.Fatalf("fixture must contain a concrete openai row: names=%v err=%v", names, err)
