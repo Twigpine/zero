@@ -1154,6 +1154,14 @@ func normalizeProvider(profile ProviderProfile, env map[string]string, options n
 	}
 }
 
+// ValidateProviderProfile reports why Resolve would refuse profile, so a command
+// that saves one can say so before it writes a config that no later command can
+// load.
+func ValidateProviderProfile(profile ProviderProfile) error {
+	_, err := normalizeProvider(profile, nil, normalizeOptions{})
+	return err
+}
+
 func applyCatalogDescriptor(profile *ProviderProfile, descriptor providercatalog.Descriptor, explicitBaseURL bool) {
 	if descriptor.ID != "" {
 		profile.CatalogID = descriptor.ID
