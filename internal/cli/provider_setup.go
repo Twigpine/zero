@@ -486,7 +486,7 @@ func validateProviderSetupBaseURL(profile config.ProviderProfile) error {
 		return nil
 	}
 	parsed, err := url.Parse(profile.BaseURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid base URL for provider %s: want a full URL such as http://localhost:8080/v1", profile.Name)
 	}
 	return nil

@@ -32,6 +32,7 @@ func TestProviderCommandsRefuseUnusableBaseURL(t *testing.T) {
 		{"not a URL", "mistral", "notaurl", "want a full URL"},
 		{"other scheme", "ollama", "ftp://localhost/v1", "want a full URL"},
 		{"no host", "custom-anthropic-compatible", "http:///v1", "want a full URL"},
+		{"port without a host", "ollama", "http://:8080/v1", "want a full URL"},
 	}
 	for command, prefix := range commands {
 		for _, tc := range cases {
