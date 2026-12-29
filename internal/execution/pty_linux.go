@@ -17,7 +17,7 @@ import (
 func startPTYProcess(command *exec.Cmd, output io.Writer) (io.WriteCloser, func(), error) {
 	master, slave, err := openPTY()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", errNoPTY, err)
 	}
 	cleanup := func() { _ = master.Close(); _ = slave.Close() }
 	command.Stdin, command.Stdout, command.Stderr = slave, slave, slave
@@ -38,12 +38,15 @@ func startPTYProcess(command *exec.Cmd, output io.Writer) (io.WriteCloser, func(
 	}, nil
 }
 
+// ptyMultiplexer hands out terminals.
+var ptyMultiplexer = "/dev/ptmx"
+
 func openPTY() (*os.File, *os.File, error) {
-	masterFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	masterFD, err := unix.Open(ptyMultiplexer, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	master := os.NewFile(uintptr(masterFD), "/dev/ptmx")
+	master := os.NewFile(uintptr(masterFD), ptyMultiplexer)
 	if err := unix.IoctlSetPointerInt(masterFD, unix.TIOCSPTLCK, 0); err != nil {
 		_ = master.Close()
 		return nil, nil, err
@@ -90,7 +93,7 @@ func hardenPTYProcess(command *exec.Cmd) {
 func resizePTY(w io.Writer, cols, rows int) error {
 	file, ok := w.(interface{ Fd() uintptr })
 	if !ok {
-		return errors.New("pty transport is unavailable on this platform")
+		return errNoPTY
 	}
 	return unix.IoctlSetWinsize(int(file.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
 		Row: uint16(rows), Col: uint16(cols),

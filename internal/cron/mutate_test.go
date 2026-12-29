@@ -19,7 +19,7 @@ func TestMutateIsAtomicUnderConcurrency(t *testing.T) {
 	const goroutines = 20
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < goroutines; i++ {
+	for range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

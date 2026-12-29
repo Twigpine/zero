@@ -18,8 +18,10 @@ Environment:
   ZERO_VERSION          Release version or tag. Defaults to latest.
   ZERO_REPO             GitHub repository. Defaults to Twigpine/zero.
   ZERO_INSTALL_DIR      Directory for the zero binary. Defaults to ~/.local/bin.
-  ZERO_GITHUB_API       GitHub API base URL. Defaults to https://api.github.com.
-  ZERO_GITHUB_BASE_URL  GitHub web base URL. Defaults to https://github.com.
+  ZERO_GITHUB_API       HTTPS API base URL. Defaults to https://api.github.com.
+  ZERO_GITHUB_BASE_URL  HTTPS web base URL. Defaults to https://github.com.
+
+Downloads require curl 7.21.0+ or GNU Wget 1.16+ for HTTPS redirect controls.
 EOF
 }
 
@@ -59,29 +61,56 @@ need_command() {
   command -v "$1" >/dev/null 2>&1 || fail "$1 is required"
 }
 
-download() {
-  local url="$1"
-  local output="$2"
-
-  if command -v curl >/dev/null 2>&1; then
-    curl --fail --location --show-error --silent "$url" --output "$output"
-  elif command -v wget >/dev/null 2>&1; then
-    wget --quiet "$url" --output-document "$output"
-  else
-    fail "curl or wget is required"
-  fi
+require_https_base() {
+  local pattern='^https://[^/?#@[:space:]\\]+(/[^?#[:space:]\\]*)?$'
+  [[ "$2" =~ $pattern ]] || fail "$1 must be an HTTPS base URL without credentials, query or fragment"
 }
 
-download_json() {
-  local url="$1"
-  local output="$2"
+# Resolve a Location value against the HTTPS URL that returned it. A value with
+# a scheme of its own must be HTTPS too. Wget folds any dot segments itself, but
+# a base that ends in ".." is a directory, so the next hop goes inside it.
+resolve_https_redirect() {
+  local base="${1%%[?#]*}" location="$2" scheme='^[A-Za-z][A-Za-z0-9+.-]*:' authority
+  authority="${base#https://}"
+  authority="${authority%%/*}"
+  case "$location" in
+    https://*) echo "$location" ;;
+    //*) echo "https:$location" ;;
+    /*) echo "https://$authority$location" ;;
+    \?*) echo "$base$location" ;;
+    *)
+      [[ ! "$location" =~ $scheme ]] || fail "refusing non-HTTPS redirect"
+      case "$base" in "https://$authority" | */..) base="$base/" ;; esac
+      echo "${base%/*}/$location"
+      ;;
+  esac
+}
 
-  if command -v curl >/dev/null 2>&1; then
-    curl --fail --location --show-error --silent --header 'Accept: application/vnd.github+json' "$url" --output "$output"
-  elif command -v wget >/dev/null 2>&1; then
-    wget --quiet --header='Accept: application/vnd.github+json' "$url" --output-document "$output"
+# Wget's --https-only covers recursive retrieval. Disable automatic redirects
+# and check each Location before sending the next request.
+wget_https() {
+  local url="$1" output="$2" headers location hop
+  shift 2
+  for ((hop=0; hop<10; hop++)); do
+    if headers="$(LC_ALL=C wget --no-config --max-redirect=0 --server-response \
+        "$@" --output-document "$output" -- "$url" 2>&1)"; then
+      return 0
+    fi
+    location="$(printf '%s\n' "$headers" | sed -n 's/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)"
+    [ -n "$location" ] || fail "HTTPS download failed"
+    url="$(resolve_https_redirect "$url" "$location")" || exit 1
+  done
+  fail "too many HTTPS redirects"
+}
+
+download() {
+  local url="$1" output="$2"
+  shift 2
+  if [ "$downloader" = curl ]; then
+    curl --disable --fail --location --show-error --silent --globoff \
+      --proto '=https' --proto-redir '=https' "$@" --output "$output" -- "$url"
   else
-    fail "curl or wget is required"
+    wget_https "$url" "$output" "$@"
   fi
 }
 
@@ -106,7 +135,7 @@ latest_tag() {
   local api_url="${ZERO_GITHUB_API%/}/repos/${ZERO_REPO}/releases/latest"
   local tag
 
-  download_json "$api_url" "$metadata_file"
+  download "$api_url" "$metadata_file" --header 'Accept: application/vnd.github+json' || fail "could not download release metadata"
   tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$metadata_file" | head -n 1)"
   [ -n "$tag" ] || fail "could not read tag_name from $api_url"
   echo "$tag"
@@ -176,6 +205,18 @@ copy_optional_dir() {
     cp -R "$source_path" "$ZERO_INSTALL_DIR/$name"
   fi
 }
+
+require_https_base ZERO_GITHUB_API "$ZERO_GITHUB_API"
+require_https_base ZERO_GITHUB_BASE_URL "$ZERO_GITHUB_BASE_URL"
+# curl added --proto and --proto-redir in 7.21.0. GNU Wget added
+# --max-redirect in 1.11 and --no-config in 1.16.
+if command -v curl >/dev/null 2>&1 && curl --disable --proto '=https' --proto-redir '=https' --version >/dev/null 2>&1; then
+  downloader=curl
+elif command -v wget >/dev/null 2>&1 && wget --no-config --max-redirect=0 --version >/dev/null 2>&1; then
+  downloader=wget
+else
+  fail "HTTPS downloads require curl 7.21.0+ or GNU Wget 1.16+"
+fi
 
 need_command uname
 need_command sed

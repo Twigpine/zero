@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 func TestReadFileToolReadsLineRanges(t *testing.T) {
@@ -255,8 +255,8 @@ func TestListDirectoryToolListsRecursivelyAndIgnoresJunk(t *testing.T) {
 	if !strings.Contains(result.Output, "README.md") {
 		t.Fatalf("expected README.md, got %q", result.Output)
 	}
-	if strings.Contains(result.Output, "node_modules") || strings.Contains(result.Output, "leftpad") {
-		t.Fatalf("expected ignored junk directory, got %q", result.Output)
+	if !strings.Contains(result.Output, "node_modules/ (not listed)") || strings.Contains(result.Output, "leftpad") {
+		t.Fatalf("expected the junk directory to be named but not opened, got %q", result.Output)
 	}
 }
 
@@ -355,7 +355,7 @@ func TestGrepToolMakesHeadLimitTruncationVisible(t *testing.T) {
 func TestGrepToolStopsAfterHeadLimitInContentMode(t *testing.T) {
 	root := t.TempDir()
 	var builder strings.Builder
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		builder.WriteString("needle ")
 		builder.WriteString(strings.Repeat("x", 8))
 		builder.WriteString("\n")
@@ -388,7 +388,7 @@ func TestGrepToolStopsAfterHeadLimitInContentMode(t *testing.T) {
 func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 	root := t.TempDir()
 	var builder strings.Builder
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		builder.WriteString("needle\n")
 	}
 	writeTestFile(t, filepath.Join(root, "notes.txt"), builder.String())
@@ -421,6 +421,8 @@ func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "subdir", "a.go"), "package sub\nfunc target() {}\n")
+	writeTestFile(t, filepath.Join(root, "subdir", "a.txt"), "func target() {}\n")
+	writeTestFile(t, filepath.Join(root, "subdir", "deeper", "a.go"), "func target() {}\n")
 
 	result := NewScopedGrepTool(root, nil).Run(context.Background(), map[string]any{
 		"pattern": "func target",
@@ -431,8 +433,8 @@ func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	if result.Status != StatusOK {
 		t.Fatalf("expected ok status, got %s: %s", result.Status, result.Output)
 	}
-	if !strings.Contains(result.Output, "subdir/a.go:2: func target() {}") {
-		t.Fatalf("expected subdir match with non-recursive glob, got %q", result.Output)
+	if result.Output != "subdir/a.go:2: func target() {}" {
+		t.Fatalf("expected only the subdir match with non-recursive glob, got %q", result.Output)
 	}
 }
 
@@ -899,11 +901,8 @@ func TestGrepSkipsBinaryLikeFiles(t *testing.T) {
 		"pattern": "needle",
 		"path":    "image.png",
 	})
-	if direct.Status != StatusOK {
-		t.Fatalf("direct status=%s output=%s", direct.Status, direct.Output)
-	}
-	if strings.Contains(direct.Output, "image.png") || strings.Contains(direct.Output, "needle hidden") {
-		t.Fatalf("direct binary-like grep should be skipped, got:\n%s", direct.Output)
+	if direct.Status != StatusError || !strings.Contains(direct.Output, "image.png was not searched") || strings.Contains(direct.Output, "needle hidden") {
+		t.Fatalf("direct binary-like grep should be skipped and say so, got %s:\n%s", direct.Status, direct.Output)
 	}
 }
 

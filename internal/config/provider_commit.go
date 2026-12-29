@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/credstore"
+	"github.com/Twigpine/zero/internal/credstore"
 )
 
 type providerCredentialSnapshot struct {

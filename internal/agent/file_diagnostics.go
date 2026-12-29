@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/lsp"
+	"github.com/Twigpine/zero/internal/lsp"
 )
 
 // fileDiagnosticsTimeout bounds one inline post-edit diagnostics check so a
@@ -30,6 +30,9 @@ func NewFileDiagnostics(manager *lsp.Manager, workspaceRoot string) func(context
 		return nil
 	}
 	return func(ctx context.Context, absPath string) string {
+		if !manager.CanCheck(absPath) {
+			return ""
+		}
 		text, err := os.ReadFile(absPath)
 		if err != nil {
 			return ""

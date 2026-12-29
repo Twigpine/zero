@@ -441,7 +441,7 @@ func xterm256Hex(t *testing.T, hexColor string) string {
 			}
 		}
 	}
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		gray := 8 + 10*i
 		try(gray, gray, gray)
 	}

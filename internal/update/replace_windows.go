@@ -13,7 +13,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/Gitlawb/zero/internal/config"
+	"github.com/Twigpine/zero/internal/config"
 	"golang.org/x/sys/windows"
 )
 
@@ -30,7 +30,7 @@ const (
 // between attempts would let a substitute be restored instead.
 func renameOpenFileWithRetry(file *os.File, newPath string) error {
 	var lastErr error
-	for attempt := 0; attempt < restoreRenameRetryAttempts; attempt++ {
+	for range restoreRenameRetryAttempts {
 		if err := renameRecoveryFileByHandle(file, newPath); err == nil {
 			return nil
 		} else {

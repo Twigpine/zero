@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const (
@@ -44,12 +44,15 @@ func projectCompactionInput(messages []zeroruntime.Message) compactionProjection
 			}
 			trimmed := strings.TrimSpace(content)
 			if strings.HasPrefix(trimmed, summaryLabel) {
+				// The request is carried over separately, see appendUserRequest. Its
+				// heading is a line of its own; the summary may also mention it.
+				trimmed, _, _ = strings.Cut(trimmed, "\n"+userRequestLabel+"\n")
 				fullSummary := strings.TrimSpace(strings.TrimPrefix(trimmed, summaryLabel))
 				previousSummary = clipHeadTailBytes(fullSummary, compactionPreviousSummaryBytes)
 				truncated = truncated || len(fullSummary) > compactionPreviousSummaryBytes
 				continue
 			}
-			if content = clipInformativeWords(content, compactionUserWordBudget); content != "" {
+			if content = clipInformativeWordsBothEnds(content, compactionUserWordBudget); content != "" {
 				sections = append(sections, fmt.Sprintf("[user #%d]\n%s", index, content))
 			}
 		case zeroruntime.MessageRoleAssistant:
@@ -187,6 +190,28 @@ func clipInformativeWords(text string, limit int) string {
 		}
 	}
 	return flat
+}
+
+// clipInformativeWordsBothEnds is clipInformativeWords for the user's messages.
+// It cuts the middle and gives the end the larger share, because the prompt of a
+// continued session lists the earlier conversation first and the request the
+// user is waiting for last.
+func clipInformativeWordsBothEnds(text string, limit int) string {
+	flat := strings.Join(strings.Fields(text), " ")
+	if flat == "" || limit <= 0 {
+		return ""
+	}
+	var starts []int
+	for _, location := range compactionWordPattern.FindAllStringIndex(flat, -1) {
+		if !compactionStopWords[strings.ToLower(flat[location[0]:location[1]])] {
+			starts = append(starts, location[0])
+		}
+	}
+	if len(starts) <= limit {
+		return flat
+	}
+	head := limit / 4
+	return strings.TrimSpace(flat[:starts[head]]) + " ...(truncated)... " + flat[starts[len(starts)-(limit-head)]:]
 }
 
 func clipBytes(text string, limit int) string {

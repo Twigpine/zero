@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/tools"
 )
 
 func TestBuildCountsProjectGuidelinesAndFreeBudget(t *testing.T) {
@@ -380,5 +381,25 @@ func writeTestFile(t *testing.T, root string, name string, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
+	}
+}
+
+// Without a window from the caller the report looks the model up itself, and
+// that has to be the longest prompt too.
+func TestBuildUsesTheInputLimitOfTheModel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "modelsdev.json")
+	if err := os.WriteFile(path, []byte(`{"openai":{"models":{"gpt-4o":{"limit":{"context":400000,"input":272000,"output":16384}}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_MODELS_CACHE_PATH", path)
+	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+	modelregistry.EnableModelsDevOverlay()
+
+	report, err := Build(Options{WorkspaceRoot: t.TempDir(), Provider: config.ProviderProfile{ProviderKind: config.ProviderKindOpenAI, Model: "gpt-4o"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ContextWindow != 272_000 {
+		t.Fatalf("window = %d, want 272000", report.ContextWindow)
 	}
 }

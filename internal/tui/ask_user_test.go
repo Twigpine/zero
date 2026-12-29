@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/agent"
 )
 
 // testAskUserRequest is a two-question request used by model_test.go too.
@@ -23,7 +23,7 @@ func testAskUserRequest() agent.AskUserRequest {
 
 func newAskUserModel(t *testing.T, request agent.AskUserRequest, answers *[][]string) model {
 	t.Helper()
-	m := newModel(context.Background(), Options{})
+	m := newViewTestModel(t, Options{})
 	m.pending = true
 	m.activeRunID = 7
 	m.width = 96
@@ -86,7 +86,7 @@ func TestAskUserSingleTypeMyOwnSubmitsTypedText(t *testing.T) {
 	next := newAskUserModel(t, askUserSingle([]string{"Postgres", "SQLite", "MySQL"}, "SQLite"), &answers)
 
 	// Move from SQLite (1) to the "type your own" entry (index 3).
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		updated, _ := next.Update(testKey(tea.KeyDown))
 		next = updated.(model)
 	}
@@ -168,7 +168,7 @@ func TestAskUserTypeMyOwnEscReturnsToPicker(t *testing.T) {
 	var answers [][]string
 	next := newAskUserModel(t, askUserSingle([]string{"Postgres", "SQLite", "MySQL"}, "SQLite"), &answers)
 
-	for i := 0; i < 2; i++ { // to type-your-own
+	for range 2 { // to type-your-own
 		updated, _ := next.Update(testKey(tea.KeyDown))
 		next = updated.(model)
 	}

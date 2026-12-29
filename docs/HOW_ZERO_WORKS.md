@@ -364,7 +364,9 @@ The trigger is intentionally approximate:
 
 - Zero estimates request size using message text, images, tool-call arguments, and
   the tool definitions advertised on that turn.
-- The proactive threshold is roughly **two-thirds of the context window**.
+- The proactive threshold is **70 percent of the longest prompt the model
+  accepts**. That is its context window, or its input limit when the provider
+  sets a smaller one.
 - Provider usage from completed turns is used to calibrate the rough estimate over
   time, so the budget gauge and compaction decision track the provider more
   closely after a few turns.
@@ -634,6 +636,10 @@ Core tool groups include:
   `HTTP_PROXY`/`HTTPS_PROXY` set, the proxy is dialed instead and resolves the
   target itself, so destination enforcement ends at the proxy; see the note in
   the README.
+  With `ZERO_WEBFETCH_PROVIDER=aimlapi` (opt-in; a key alone does not select
+  it), the same URL checks run and the page is then fetched as Markdown by the
+  billed AI/ML API Toolbox tool `search1api/crawl`, with no fallback to a
+  direct fetch; see the README.
 - **Local-control tools**: config-gated wrappers for browser, terminal, desktop,
   and artifact helpers backed by packages such as `internal/localcontrol` and
   `internal/browser`.
@@ -680,6 +686,11 @@ The sandbox engine can:
 - run shell commands through a platform backend when available;
 - remember session or persistent grants;
 - support narrow command-prefix approvals.
+
+When Zero inherits `ZERO_SANDBOXED=1` and a nonempty `ZERO_SANDBOX_BACKEND`,
+it warns about possible nesting and disables sandbox-based shell auto-allow.
+Approved commands still follow the configured sandbox policy. If the native
+wrapper fails inside an outer sandbox, Zero does not retry the command directly.
 
 The user-facing TUI and `zero exec` mode both route permission requests through
 callbacks, but the TUI can show interactive modals while headless mode generally

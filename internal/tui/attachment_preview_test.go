@@ -11,15 +11,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/terminalpet"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/terminalpet"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 func previewImageBlock(t *testing.T) zeroruntime.ImageBlock {
 	t.Helper()
 	frame := image.NewNRGBA(image.Rect(0, 0, 8, 6))
-	for y := 0; y < 6; y++ {
-		for x := 0; x < 8; x++ {
+	for y := range 6 {
+		for x := range 8 {
 			frame.Set(x, y, color.NRGBA{R: 60, G: 170, B: 220, A: 255})
 		}
 	}

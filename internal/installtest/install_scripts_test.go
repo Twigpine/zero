@@ -26,7 +26,9 @@ func TestUnixInstallerScriptMatchesReleaseContracts(t *testing.T) {
 		`ZERO_INSTALL_DIR="${ZERO_INSTALL_DIR:-$HOME/.local/bin}"`,
 		`archive_name="zero-v${version}-${platform}-${arch}.tar.gz"`,
 		`checksum_name="${archive_name}.sha256"`,
-		"curl --fail --location --show-error --silent --header 'Accept: application/vnd.github+json'",
+		"--proto '=https' --proto-redir '=https'",
+		"wget --no-config --max-redirect=0 --server-response",
+		"--header 'Accept: application/vnd.github+json'",
 		`verify_checksum "$checksum_name"`,
 		`tar -xzf "$archive_path" -C "$extract_dir"`,
 		`find_extracted_binary "$extract_dir"`,
@@ -45,6 +47,10 @@ func TestPowerShellInstallerScriptMatchesWindowsReleaseContracts(t *testing.T) {
 		`Join-Path $env:LOCALAPPDATA "zero\bin"`,
 		`$archiveName = "zero-v$releaseVersion-windows-$arch.zip"`,
 		`$checksumName = "$archiveName.sha256"`,
+		`$handler.AllowAutoRedirect = $false`,
+		`$Uri.Scheme -ne 'https'`,
+		`Get-ZeroDownload -Uri "$releaseUrl/$archiveName"`,
+		`Get-ZeroDownload -Uri "$releaseUrl/$checksumName"`,
 		`Get-FileHash -Path $archivePath -Algorithm SHA256`,
 		`Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force`,
 		`Find-ZeroExtractedFile -Root $extractDir -FileName $fileName`,
@@ -169,6 +175,9 @@ output=""
 url=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --version)
+      exit 0
+      ;;
     --output)
       output="$2"
       shift 2

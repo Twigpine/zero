@@ -199,3 +199,13 @@ func TestResolveMCPProjectArgsTargetCompareUsesNormalizedArgs(t *testing.T) {
 		t.Fatalf("docs = %#v, want project marker", resolved.MCP.Servers["docs"])
 	}
 }
+
+func TestMergeMCPServerKeepsAndOverridesTheToolTimeout(t *testing.T) {
+	user := MCPServerConfig{Command: "docs-mcp", ToolTimeoutSeconds: 900}
+	if got := mergeMCPServer(user, MCPServerConfig{Args: []string{"--verbose"}}, false).ToolTimeoutSeconds; got != 900 {
+		t.Fatalf("a layer that does not set the limit changed it to %d, want 900", got)
+	}
+	if got := mergeMCPServer(user, MCPServerConfig{ToolTimeoutSeconds: 60}, false).ToolTimeoutSeconds; got != 60 {
+		t.Fatalf("limit = %d, want the later layer's 60", got)
+	}
+}

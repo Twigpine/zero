@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/testutil"
+	"github.com/Twigpine/zero/internal/testutil"
 )
 
 // controllableLauncher records every launched spec and lets a test control each
@@ -137,7 +137,7 @@ func TestConcurrencyCapAndQueueDrains(t *testing.T) {
 	l.gate = gate
 	sw := newSwarmFor(t, l) // MaxTeamSize 2
 	pol := Policy{Model: "m"}
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if _, err := sw.Spawn(pol, "team", "teammate", "task", ""); err != nil {
 			t.Fatalf("Spawn %d: %v", i, err)
 		}
@@ -148,10 +148,13 @@ func TestConcurrencyCapAndQueueDrains(t *testing.T) {
 	}
 	// Release everyone; the queue should drain one-per-slot until all are done.
 	close(gate)
-	testutil.WaitFor(t, "all tasks done", func() bool { return sw.Coordinator().Summarize().Done == 5 })
-	if team.Running() != 0 || team.QueueDepth() != 0 {
-		t.Fatalf("after drain running=%d queue=%d, want 0/0", team.Running(), team.QueueDepth())
-	}
+	// A member's task reads Done before its slot is released: the supervisor
+	// completes the task, then removes the member and only then frees the slot
+	// in afterExit. So the counts are settled once the drain has finished, not
+	// the moment the fifth task reads Done, and the wait covers both.
+	testutil.WaitFor(t, "all tasks done and every slot released", func() bool {
+		return sw.Coordinator().Summarize().Done == 5 && team.Running() == 0 && team.QueueDepth() == 0
+	})
 	if got := len(l.recorded()); got != 5 {
 		t.Fatalf("launched %d members, want 5", got)
 	}
@@ -239,7 +242,7 @@ func TestCloseDoesNotLaunchQueuedMembers(t *testing.T) {
 	sw := newSwarmFor(t, l)
 
 	var ids []string
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		id, err := sw.Spawn(Policy{}, "team", "teammate", "task", "")
 		if err != nil {
 			t.Fatalf("Spawn %d: %v", i, err)
@@ -323,14 +326,14 @@ func TestCloseWaitsForMemberWatchers(t *testing.T) {
 	const callers = 3
 	closing := make(chan struct{}, callers)
 	closed := make(chan struct{}, callers)
-	for i := 0; i < callers; i++ {
+	for range callers {
 		go func() {
 			closing <- struct{}{}
 			sw.Close()
 			closed <- struct{}{}
 		}()
 	}
-	for i := 0; i < callers; i++ {
+	for range callers {
 		<-closing
 	}
 	select {
@@ -339,7 +342,7 @@ func TestCloseWaitsForMemberWatchers(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)
-	for i := 0; i < callers; i++ {
+	for range callers {
 		select {
 		case <-closed:
 		case <-time.After(3 * time.Second):
@@ -1375,7 +1378,7 @@ func TestCloseRacesLifecycleAdmission(t *testing.T) {
 	}, spawns)
 	var callers sync.WaitGroup
 	callers.Add(spawns)
-	for i := 0; i < spawns; i++ {
+	for range spawns {
 		go func() {
 			defer callers.Done()
 			<-start

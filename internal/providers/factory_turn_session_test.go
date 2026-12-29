@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // TestNewTurnSessionProviderForEveryKind asserts every current provider kind
@@ -74,6 +74,7 @@ func TestNewTurnSessionProviderProjectsRegistryCapabilities(t *testing.T) {
 		Provider:    modelregistry.ProviderOpenAI,
 		ContextLimits: modelregistry.ContextLimits{
 			ContextWindow:   200_000,
+			MaxInputTokens:  136_000,
 			MaxOutputTokens: 64_000,
 		},
 		ReasoningEfforts: []modelregistry.ReasoningEffort{
@@ -120,8 +121,8 @@ func TestNewTurnSessionProviderProjectsRegistryCapabilities(t *testing.T) {
 	if caps.Model != "pr7-caps-api-model" {
 		t.Fatalf("Model = %q, want the registry APIModel", caps.Model)
 	}
-	if caps.ContextWindow != 200_000 || caps.MaxOutputTokens != 64_000 {
-		t.Fatalf("limits = (%d, %d), want (200000, 64000)", caps.ContextWindow, caps.MaxOutputTokens)
+	if caps.ContextWindow != 136_000 || caps.MaxOutputTokens != 64_000 {
+		t.Fatalf("limits = (%d, %d), want (136000, 64000)", caps.ContextWindow, caps.MaxOutputTokens)
 	}
 	if !caps.SupportsVision || !caps.SupportsReasoning || !caps.SupportsPromptCache {
 		t.Fatalf("capability flags = %+v, want vision/reasoning/prompt-cache all true", caps)

@@ -79,10 +79,7 @@ func (f *fakeKR) MaxSecretLen(_, account string) (int, bool) {
 	if f.budget == 0 {
 		return 0, false
 	}
-	limit := f.budget - len(account)
-	if limit < 0 {
-		limit = 0
-	}
+	limit := max(f.budget-len(account), 0)
 	return limit, true
 }
 
@@ -157,13 +154,13 @@ func TestNewStoreStorageSelection(t *testing.T) {
 	if !strings.HasPrefix(s.FilePath(), "keyring:") {
 		t.Fatalf("env did not select keyring backend: %q", s.FilePath())
 	}
-	// Default is the file backend.
-	fileStore, err := NewStore(StoreOptions{FilePath: t.TempDir() + "/oauth-tokens.json"})
+	// Default is the encrypted file backend.
+	fileStore, err := NewStore(StoreOptions{FilePath: t.TempDir() + "/oauth-tokens.json", Env: map[string]string{}})
 	if err != nil {
 		t.Fatalf("NewStore(file): %v", err)
 	}
-	if strings.HasPrefix(fileStore.FilePath(), "keyring:") {
-		t.Fatalf("default backend should be file, got %q", fileStore.FilePath())
+	if fileStore.crypter == nil || strings.HasPrefix(fileStore.FilePath(), "keyring:") {
+		t.Fatalf("default backend should be encrypted-file, got %q", fileStore.FilePath())
 	}
 }
 

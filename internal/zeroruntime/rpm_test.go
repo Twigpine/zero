@@ -30,7 +30,7 @@ func TestRPMRejectsNPlusOneBeforeTransportAcrossSessions(t *testing.T) {
 	clock := time.Unix(0, 0)
 	l.now = func() time.Time { return clock }
 	p := &rpmTransport{}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if _, e := rpmSessionFor(t, l, "m", p).Stream(context.Background(), CompletionRequest{}); e != nil {
 			t.Fatal(e)
 		}
@@ -54,7 +54,7 @@ func TestRPMSlidingWindow(t *testing.T) {
 	clock := time.Unix(59, 0)
 	l.now = func() time.Time { return clock }
 	s := rpmSessionFor(t, l, "m", &rpmTransport{})
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, e := s.Stream(context.Background(), CompletionRequest{}); e != nil {
 			t.Fatal(e)
 		}
@@ -73,7 +73,7 @@ func TestRPMConcurrentAdmissions(t *testing.T) {
 	var grants, unexpected atomic.Int64
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		s := rpmSessionFor(t, l, "m", p)
 		wg.Add(1)
 		go func() {
@@ -112,7 +112,7 @@ func TestRPMCancellationFailedAttemptsAndIndependentModels(t *testing.T) {
 		t.Fatalf("failed attempt refunded: %v", e)
 	}
 	_, _ = rpmSessionFor(t, l, "b", p).Stream(context.Background(), CompletionRequest{})
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_, _ = rpmSessionFor(t, l, "unlimited", p).Stream(context.Background(), CompletionRequest{})
 	}
 	if len(p.requests) != 5 {
@@ -124,5 +124,42 @@ func TestRPMDisabled(t *testing.T) {
 	p := &providerTurnSessionProvider{provider: &rpmTransport{}}
 	if l != nil || l.Wrap("m", p) != p {
 		t.Fatal("disabled limit altered provider")
+	}
+}
+
+// The limits can change while the process runs. What was sent under the old ones
+// still counts, and the error says when enough of it has expired.
+func TestRPMWindowsKeepCountingWhenTheLimitChanges(t *testing.T) {
+	windows := NewModelRPMWindows()
+	clock := time.Unix(0, 0)
+	windows.now = func() time.Time { return clock }
+	send := func(limit int) time.Duration {
+		t.Helper()
+		_, err := rpmSessionFor(t, windows.Limiter(map[string]int{"m": limit}), "m", &rpmTransport{}).Stream(context.Background(), CompletionRequest{})
+		var hit *RPMLimitError
+		if err != nil && !errors.As(err, &hit) {
+			t.Fatal(err)
+		}
+		if hit == nil {
+			return 0
+		}
+		return hit.RetryAfter
+	}
+	for range 3 {
+		if wait := send(3); wait != 0 {
+			t.Fatalf("refused below the limit, retry after %s", wait)
+		}
+		clock = clock.Add(10 * time.Second)
+	}
+	// Sent at 0, 10 and 20 seconds, and it is second 30 now.
+	if wait := send(3); wait != 30*time.Second {
+		t.Errorf("retry after %s with the same limit, want 30s", wait)
+	}
+	if wait := send(2); wait != 40*time.Second {
+		t.Errorf("retry after %s with a lower limit, want 40s", wait)
+	}
+	clock = clock.Add(40 * time.Second)
+	if wait := send(2); wait != 0 {
+		t.Errorf("refused when the error said it would go through, retry after %s", wait)
 	}
 }

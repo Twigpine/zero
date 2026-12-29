@@ -5,7 +5,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/Gitlawb/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/agent"
 )
 
 // This file implements the settled-row flush frontier that gives the chat
@@ -59,9 +59,9 @@ func (m model) settledRow(row transcriptRow, rc rowContext) bool {
 		// decision lands or its run ends.
 		return !m.pending || row.runID == 0 || row.runID != m.activeRunID
 	default:
-		// User/system/error/assistant/ask-user rows are appended in final form;
+		// Other rows are appended in final form unless they wait for a result;
 		// welcome rows render nothing and settle trivially.
-		return true
+		return !row.waiting
 	}
 }
 
@@ -159,6 +159,10 @@ func (m *model) resetFlushFrontier(divider string) {
 	m.altScreenSettledItems = nil
 	m.altScreenSettledWidth = 0
 	m.altScreenSettledFrontier = 0
+	// The rebuilt transcript shares no working set with the old one; release the
+	// caches (and any auto-growth they earned) instead of holding dead entries.
+	m.transcriptBodyHeights.reset()
+	defaultTranscriptBodyRenders.reset()
 	// Renumbers every row's bodyY from the top (used by /clear, /resume, /rewind,
 	// /compact); a transcript-hover target's bodyY would otherwise risk
 	// coincidentally matching an unrelated row in the rebuilt transcript.

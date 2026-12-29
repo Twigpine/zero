@@ -3,8 +3,10 @@ package providerio
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"math"
 	"net/http"
@@ -16,12 +18,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
-	"github.com/Gitlawb/zero/internal/trace"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const maxSSELineBytes = 16 * 1024 * 1024
+
+const (
+	// maxForeignText is how much is kept of an answer that is not an event stream.
+	maxForeignText = 64 * 1024
+	// maxForeignQuote is how many characters of it an error shows.
+	maxForeignQuote = 300
+)
 
 // ErrStreamIdle reports that a streaming upstream stopped sending data without
 // closing the connection. Callers surface it as an idle-timeout error.
@@ -327,8 +339,12 @@ func SendEvent(ctx context.Context, events chan<- zeroruntime.StreamEvent, event
 // onComment (optional) fires for ":"-prefixed comment lines — SSE keep-alive
 // heartbeats (e.g. OpenRouter's ": OPENROUTER PROCESSING") that carry no data
 // but prove the upstream is alive; returning false stops the scan.
+// A body that has other text and no data line is a foreignAnswerError, except for an
+// error as plain JSON, which handle gets like an error inside the stream.
 func scanSSEPayloads(scanner *bufio.Scanner, handle func(data string) bool, onComment func() bool) error {
 	dataLines := []string{}
+	sawData := false
+	var foreign strings.Builder
 	flush := func() bool {
 		if len(dataLines) == 0 {
 			return true
@@ -356,14 +372,118 @@ func scanSSEPayloads(scanner *bufio.Scanner, handle func(data string) bool, onCo
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
+			sawData = true
 			dataLines = append(dataLines, strings.TrimLeft(strings.TrimPrefix(line, "data:"), " \t"))
+			continue
+		}
+		switch field, _, _ := strings.Cut(line, ":"); field {
+		case "data", "event", "id", "retry":
+		default:
+			if room := maxForeignText - foreign.Len(); !sawData && room > 0 {
+				foreign.WriteString(line[:min(len(line), room)])
+				foreign.WriteByte('\n')
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
+	if text := withoutControls(foreign.String()); !sawData && strings.TrimSpace(text) != "" {
+		if payload := errorPayload(text); payload != "" {
+			handle(payload)
+			return nil
+		}
+		return &foreignAnswerError{text: readable(text)}
+	}
 	flush()
 	return nil
+}
+
+// errorPayload returns the error of a JSON body in a form that every provider format
+// takes for an error inside the stream, or "" when the body has none. An error without
+// a message of its own gets the whole body as the message.
+func errorPayload(text string) string {
+	var body struct {
+		Error any `json:"error"`
+	}
+	if json.Unmarshal([]byte(text), &body) != nil {
+		return ""
+	}
+	message, _ := body.Error.(string)
+	detail, isObject := body.Error.(map[string]any)
+	if isObject {
+		message, _ = detail["message"].(string)
+		if strings.TrimSpace(message) == "" {
+			message = readable(text)
+		}
+	} else {
+		detail = map[string]any{}
+	}
+	if strings.TrimSpace(message) == "" {
+		return ""
+	}
+	detail["message"] = withoutControls(message)
+	payload, _ := json.Marshal(map[string]any{"type": "error", "error": detail})
+	return string(payload)
+}
+
+// foreignAnswerError reports an answer that is not an event stream, such as a web
+// page. text can repeat a credential, so only ScanErrorMessage shows it.
+type foreignAnswerError struct{ text string }
+
+func (err *foreignAnswerError) Error() string { return errhint.NotAStream }
+
+var jsonEscapes = regexp.MustCompile(`(?:\\u[0-9a-fA-F]{4}|\\["\\/bfnrt])+`)
+
+// readable decodes the escapes of JSON and HTML in text and removes its control
+// characters. A credential written with them would not be recognized. Without a
+// quote there is no JSON, and a backslash is more likely part of a Windows path.
+func readable(text string) string {
+	if strings.Contains(text, `"`) {
+		text = jsonEscapes.ReplaceAllStringFunc(text, func(run string) string {
+			_ = json.Unmarshal([]byte(`"`+run+`"`), &run)
+			return run
+		})
+	}
+	return withoutControls(html.UnescapeString(text))
+}
+
+// withoutControls removes control and format characters. Between the characters of a
+// credential they would keep it from being recognized.
+func withoutControls(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && r != '\n' && r != '\r' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+			return -1
+		}
+		return r
+	}, text)
+}
+
+// IsWebPage reports whether body is HTML. A server answers with a page when the base
+// URL lacks the path of its API.
+func IsWebPage(body string) bool {
+	body = strings.TrimPrefix(body, "\ufeff")
+	return strings.HasPrefix(http.DetectContentType([]byte(body)), "text/html")
+}
+
+// ScanErrorMessage returns the message for an error of ScanSSEDataWithContext, with
+// credentials masked by redact. It quotes the beginning of an answer that is not an
+// event stream. That is cut after redact ran, which does not know a part of a
+// credential.
+func ScanErrorMessage(err error, redact func(string) string) string {
+	var foreign *foreignAnswerError
+	if !errors.As(err, &foreign) {
+		return redact("provider stream error: " + err.Error())
+	}
+	reason := errhint.NotAStream
+	if IsWebPage(foreign.text) {
+		reason += " but with a web page. Check the base URL"
+	}
+	quote := []rune(redact(foreign.text))
+	if len(quote) > maxForeignQuote {
+		quote = append(quote[:maxForeignQuote], '…')
+	}
+	return "provider stream error: " + reason + ". It sent: " + string(quote)
 }
 
 // ScanSSEDataWithContext parses SSE data payloads while enforcing an idle
@@ -373,6 +493,7 @@ func scanSSEPayloads(scanner *bufio.Scanner, handle func(data string) bool, onCo
 // goes silent for idleTimeout, cancel is invoked to abort the in-flight request
 // (unblocking the reader) and ErrStreamIdle is returned. On ctx cancellation
 // ctx.Err() is returned. A non-positive idleTimeout disables the watchdog.
+// ScanErrorMessage turns the other errors into the text to show.
 func ScanSSEDataWithContext(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -531,11 +652,14 @@ func ClassifiedError(statusCode int, message string, secrets ...string) string {
 // heuristic in Redact only scrubs an actual token, not ordinary words.
 var tokenShape = regexp.MustCompile(`^[A-Za-z0-9._\-]{16,}$`)
 
+// tokenPunctuation is what a sentence may put around a token.
+const tokenPunctuation = ".,;:\"'`)("
+
 // looksLikeToken reports whether w is credential-shaped: long, token-charset, and
 // either very long or containing a digit (so "Bearer authentication" / "Bearer
 // token" in upstream help text is not mangled, while real keys/JWTs are redacted).
 func looksLikeToken(w string) bool {
-	w = strings.Trim(w, ".,;:\"'`)(")
+	w = strings.Trim(w, tokenPunctuation)
 	if !tokenShape.MatchString(w) {
 		return false
 	}
@@ -545,23 +669,87 @@ func looksLikeToken(w string) bool {
 	return strings.ContainsAny(w, "0123456789")
 }
 
-// Redact removes known API-key and bearer-token forms from provider messages.
-func Redact(message string, secrets ...string) string {
-	for _, secret := range secrets {
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[REDACTED]")
+// minHeaderSecretLength is the shortest custom header value treated as a
+// credential when the header's name does not suggest one. Built-in headers carry
+// values as short as "zero", and masking those would garble ordinary messages.
+const minHeaderSecretLength = 8
+
+// CredentialValues returns the configured values an error must not repeat: the
+// API key, the auth header value and the custom header values. A server may
+// quote only the token of a value such as "Token abc", so the part after the
+// scheme is listed too.
+func CredentialValues(apiKey, authHeaderValue string, customHeaders map[string]string) []string {
+	values := []string{strings.TrimSpace(apiKey)}
+	add := func(value string, credential bool) {
+		value = strings.TrimSpace(value)
+		if credential || len(value) >= minHeaderSecretLength {
+			values = append(values, value)
+		}
+		if fields := strings.Fields(value); len(fields) == 2 && (credential || looksLikeToken(fields[1])) {
+			values = append(values, fields[1])
 		}
 	}
-	words := strings.Fields(message)
+	add(authHeaderValue, true)
+	for name, value := range customHeaders {
+		add(value, credentialHeaderName(name))
+	}
+	return values
+}
+
+// HasCredential reports whether a profile sets a credential of its own, as an API key, an
+// auth header or a custom header with the name of one.
+func HasCredential(apiKey, authHeaderValue string, customHeaders map[string]string) bool {
+	if strings.TrimSpace(apiKey) != "" || strings.TrimSpace(authHeaderValue) != "" {
+		return true
+	}
+	for name, value := range customHeaders {
+		if strings.TrimSpace(value) != "" && credentialHeaderName(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func credentialHeaderName(name string) bool {
+	if redaction.IsSensitiveKey(name, redaction.Options{}) {
+		return true
+	}
+	name = strings.ToLower(name)
+	return strings.Contains(name, "auth") || strings.Contains(name, "key") || strings.Contains(name, "token")
+}
+
+// bearerTokens returns each distinct token that follows the word "Bearer" in
+// message. A server can repeat one token thousands of times in an error body,
+// and searching for it once is enough to mask every occurrence.
+func bearerTokens(message string) []string {
+	var tokens []string
+	seen := map[string]bool{}
+	// The message can be JSON or HTML, where a quote or a bracket ends a word.
+	words := strings.FieldsFunc(message, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("\"'`(){}[]<>", r)
+	})
 	for index := 0; index < len(words)-1; index++ {
 		// Only redact the word after "Bearer" when it is actually token-shaped, so the
 		// provider's own help text ("use Bearer authentication", "Bearer token") is no
 		// longer corrupted into "authorization [REDACTED]". (AUDIT-H7)
-		if strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") && looksLikeToken(words[index+1]) {
-			words[index+1] = "[REDACTED]"
+		if !strings.EqualFold(strings.TrimRight(words[index], ":"), "Bearer") || !looksLikeToken(words[index+1]) {
+			continue
+		}
+		if token := strings.Trim(words[index+1], tokenPunctuation); !seen[token] {
+			seen[token] = true
+			tokens = append(tokens, token)
 		}
 	}
-	return strings.Join(words, " ")
+	return tokens
+}
+
+// Redact removes known API-key and bearer-token forms from provider messages.
+func Redact(message string, secrets ...string) string {
+	// Mask the bearer tokens together with the configured values. Masking the
+	// values first would break up a token that contains a short one, and the
+	// rest of it would no longer look like a token.
+	message = redaction.RedactSecretValues(message, append(bearerTokens(message), secrets...)...)
+	return strings.Join(strings.Fields(message), " ")
 }
 
 // upstreamFailureMarkers are transport-level failures that mean a request never

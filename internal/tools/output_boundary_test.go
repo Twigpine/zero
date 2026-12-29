@@ -96,7 +96,7 @@ func TestDirectReadAndSearchToolsKeepLegacyByteBudgets(t *testing.T) {
 		t.Fatalf("direct read_file output is not bounded: %#v", result)
 	}
 
-	for index := 0; index < 800; index++ {
+	for index := range 800 {
 		name := fmt.Sprintf("%04d-%s.txt", index, strings.Repeat("n", 80))
 		if err := os.WriteFile(filepath.Join(root, name), []byte("match\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -123,7 +123,7 @@ func TestRegistryLargeFileUsesSemanticFilePolicy(t *testing.T) {
 	root := t.TempDir()
 	var content strings.Builder
 	content.WriteString("HEAD_MARK\n")
-	for line := 0; line < 7000; line++ {
+	for range 7000 {
 		content.WriteString("ordinary source line with enough text to fill the output budget\n")
 	}
 	content.WriteString("TAIL_MARK\n")
@@ -354,6 +354,52 @@ func TestRegistryAppliesSemanticBudgetToSelfManagedProcessOutput(t *testing.T) {
 		if !strings.Contains(result.Output, want) {
 			t.Fatalf("registry semantic process output missing %q:\n%s", want, result.Output)
 		}
+	}
+}
+
+func TestRegistryKeepsTheEndOfNoisyCommandOutput(t *testing.T) {
+	setTestTempDir(t)
+	const (
+		realError = "src/main.c:88:5: error: 'frobnicate' undeclared"
+		summary   = "make: *** [Makefile:12: all] stopped after 1 of 700 files, see build/compile.log"
+	)
+	var compiler strings.Builder
+	for index := 0; index < 700; index++ {
+		fmt.Fprintf(&compiler, "src/file%d.c:%d:12: warning: unused variable 'tmp%d' [-Wunused-variable]\n", index, index, index)
+		if index == 600 {
+			compiler.WriteString(realError + "\n")
+		}
+	}
+	compiler.WriteString("cleaning up\n" + summary + "\n")
+	tests := []struct {
+		name   string
+		args   map[string]any
+		max    int
+		exited bool
+		end    string
+	}{
+		{"default budget, exited", map[string]any{"command": "make"}, defaultMaxOutputTokens * 4, true, "exit_code: 1"},
+		{"default budget, running", map[string]any{"command": "make"}, defaultMaxOutputTokens * 4, false, "session_id: 1000"},
+		{"small budget, exited", map[string]any{"command": "make", "max_output_tokens": 2000}, 8000, true, "exit_code: 1"},
+		{"small budget, running", map[string]any{"command": "make", "max_output_tokens": 2000}, 8000, false, "session_id: 1000"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			output := formatExecCommandOutput(compiler.String(), 1000, test.exited, 1, false, false)
+			registry := NewRegistry()
+			registry.Register(semanticBashFakeTool{newCeilingFakeTool(ExecCommandToolName, output)})
+			result := registry.RunWithOptions(context.Background(), ExecCommandToolName, test.args, RunOptions{})
+			if len(result.Output) > test.max || result.Meta[outputBudgetReasonMeta] != "semantic_process_budget" {
+				t.Fatalf("bytes = %d, want at most %d; meta = %#v", len(result.Output), test.max, result.Meta)
+			}
+			for _, want := range []string{"output:", realError, summary, test.end} {
+				if !strings.Contains(result.Output, want) {
+					t.Errorf("%q is not in the %d bytes the model gets", want, len(result.Output))
+				}
+			}
+			retained, _, _ := strings.Cut(result.Output, "\n[zero] full output received")
+			requireOmissionMarksMatch(t, output, retained)
+		})
 	}
 }
 

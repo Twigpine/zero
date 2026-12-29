@@ -3,10 +3,13 @@
 package workspaceindex
 
 import (
+	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -24,6 +27,9 @@ type Options struct {
 	// files only; negative values use DefaultMaxDepth.
 	MaxDepth            int
 	MaxBytesPerFileName int
+	// Ignored is a lookup to use instead of asking git again. nil, or one made for
+	// another root, makes Scan do its own.
+	Ignored *Ignored
 }
 
 type Summary struct {
@@ -47,12 +53,20 @@ type File struct {
 	Important bool
 }
 
+// absoluteRoot is the form of root that paths are compared against.
+func absoluteRoot(root string) (string, error) {
+	absolute, err := filepath.Abs(strings.TrimSpace(root))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(absolute), nil
+}
+
 func Scan(root string, options Options) (Summary, error) {
-	cleanRoot, err := filepath.Abs(strings.TrimSpace(root))
+	cleanRoot, err := absoluteRoot(root)
 	if err != nil {
 		return Summary{}, err
 	}
-	cleanRoot = filepath.Clean(cleanRoot)
 
 	maxFiles := options.MaxFiles
 	if maxFiles <= 0 {
@@ -67,12 +81,16 @@ func Scan(root string, options Options) (Summary, error) {
 	// (or when git is unavailable or too old), a fixed list of build/cache directory names
 	// stands in. Both apply to Scan only: ShouldSkipDir is shared with glob, grep,
 	// list_directory and path autocomplete, which must keep seeing these directories.
-	ignored, hasIgnored := gitIgnoredPaths(cleanRoot)
+	lookup := options.Ignored
+	if lookup == nil || lookup.root != cleanRoot {
+		lookup = LookUpIgnored(context.Background(), cleanRoot)
+	}
+	ignored, hasIgnored := lookup.paths, lookup.fromGit
 	skipScanDir := func(rel, name string) bool {
 		if hasIgnored {
 			return ignored[rel]
 		}
-		return isScanOnlySkipDir(name)
+		return IsScanOnlySkipDir(name)
 	}
 
 	files := []File{}
@@ -80,6 +98,9 @@ func Scan(root string, options Options) (Summary, error) {
 	maxDepthSeen := 0
 	truncated := false
 	walkErr := filepath.WalkDir(cleanRoot, func(current string, entry fs.DirEntry, walkErr error) error {
+		if err := lookup.ctx.Err(); err != nil {
+			return err
+		}
 		if handled, err := HandleWalkError(cleanRoot, current, entry, walkErr, &truncated); handled {
 			return err
 		}
@@ -164,6 +185,85 @@ func Scan(root string, options Options) (Summary, error) {
 	return summary, nil
 }
 
+// RootEntries names the files and folders directly below root, a folder with a slash
+// at the end, and those of files ("docs/INSTALL.md") that exist in one of these
+// folders. What Scan skips is left out, and so is a folder with nothing else in it.
+// Only the first maxFolders folders are looked into for that; the rest are all named.
+// ignored is used like Options.Ignored, and its context ends this as it ends a Scan.
+func RootEntries(root string, ignored *Ignored, maxFolders int, files ...string) ([]string, error) {
+	cleanRoot, err := absoluteRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	if ignored == nil || ignored.root != cleanRoot {
+		ignored = LookUpIgnored(context.Background(), cleanRoot)
+	}
+	skips := func(rel string, entry fs.DirEntry) bool {
+		if isSymlink(entry) || ignored.paths[rel] {
+			return true
+		}
+		if entry.IsDir() {
+			return ShouldSkipDir(entry.Name()) || (!ignored.fromGit && IsScanOnlySkipDir(entry.Name()))
+		}
+		return ShouldSkipFile(rel)
+	}
+	// holds looks for a file in dir, or without a name for anything not skipped. It
+	// stops at the first match, because a folder can have very many entries, and when the
+	// context ends.
+	holds := func(dir, file string) bool {
+		folder, err := os.Open(filepath.Join(cleanRoot, dir))
+		if err != nil {
+			return false
+		}
+		defer folder.Close()
+		for ignored.ctx.Err() == nil {
+			children, err := folder.ReadDir(256)
+			if slices.ContainsFunc(children, func(child fs.DirEntry) bool {
+				wanted := file == "" || (child.Name() == file && !child.IsDir())
+				return wanted && !skips(path.Join(dir, child.Name()), child)
+			}) {
+				return true
+			}
+			if err != nil {
+				return false
+			}
+		}
+		return false
+	}
+	entries, err := os.ReadDir(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if err := ignored.ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := entry.Name()
+		if skips(name, entry) {
+			continue
+		}
+		if entry.IsDir() {
+			// A .gitignore of "*" inside a folder ignores all of its content. git then
+			// names the content and not the folder.
+			if maxFolders--; maxFolders >= 0 && !holds(name, "") {
+				continue
+			}
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	for _, file := range files {
+		if dir, base := path.Split(file); slices.Contains(names, dir) && holds(dir, base) {
+			names = append(names, file)
+		}
+	}
+	if err := ignored.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
 func HandleWalkError(cleanRoot string, current string, entry fs.DirEntry, walkErr error, truncated *bool) (bool, error) {
 	if walkErr == nil {
 		return false, nil
@@ -187,10 +287,11 @@ func ShouldSkipDir(name string) bool {
 	}
 }
 
-// isScanOnlySkipDir names build and cache directories Scan skips when it cannot ask git
+// IsScanOnlySkipDir names build and cache directories Scan skips when it cannot ask git
 // what is ignored. It is deliberately separate from ShouldSkipDir: a tracked package named
 // "target" or a question about a dependency inside .venv must stay visible to the tools.
-func isScanOnlySkipDir(name string) bool {
+// Path autocomplete lists these directories last.
+func IsScanOnlySkipDir(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "target", "__pycache__", ".venv", "venv", ".pytest_cache", ".terraform", ".mypy_cache", ".ruff_cache":
 		return true

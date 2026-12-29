@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/mcp"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/tui"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/mcp"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/tui"
 )
 
 // cliFakeDeferredTool is deferred-eligible (implements Deferred() bool), mirroring
@@ -45,7 +45,7 @@ func registryHasToolSearch(registry *tools.Registry) bool {
 
 func TestRegisterToolSearchIfEligibleRegistersAtThreshold(t *testing.T) {
 	registry := tools.NewRegistry()
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		registry.Register(cliFakeDeferredTool{name: "mcp_srv_t" + string(rune('a'+i))})
 	}
 
@@ -72,7 +72,7 @@ func TestRegisterToolSearchIfEligibleSkipsBelowThreshold(t *testing.T) {
 
 func TestRegisterToolSearchIfEligibleSkipsWhenThresholdZero(t *testing.T) {
 	registry := tools.NewRegistry()
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		registry.Register(cliFakeDeferredTool{name: "mcp_srv_t" + string(rune('a'+i))})
 	}
 

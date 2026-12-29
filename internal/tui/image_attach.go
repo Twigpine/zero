@@ -12,11 +12,11 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/imageinput"
-	"github.com/Gitlawb/zero/internal/modelregistry"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/terminalpet"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/imageinput"
+	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/terminalpet"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 	_ "golang.org/x/image/webp"
 )
 
@@ -311,7 +311,7 @@ func (m *model) refreshPendingImageThumbnail() {
 	}
 	count := min(len(m.pendingImages), attachmentPreviewMaxImages)
 	m.pendingImageThumbnails = make([]*terminalpet.Animation, count)
-	for index := 0; index < count; index++ {
+	for index := range count {
 		preview, err := attachmentThumbnail(m.pendingImages[index])
 		if err == nil {
 			m.pendingImageThumbnails[index] = preview

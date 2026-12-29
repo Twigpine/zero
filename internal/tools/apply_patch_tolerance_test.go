@@ -690,7 +690,7 @@ func TestApplyPatchOperationsReportsCommittedPrefixOnFailure(t *testing.T) {
 		"*** Update File: third.txt", "@@", "-three", "+THREE",
 		"*** End Patch", "",
 	}, "\n")
-	result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+	result := runForFileDiffs(NewScopedApplyPatchTool(root, nil), map[string]any{"patch": patch})
 	if result.Status == StatusOK {
 		t.Fatal("patch must fail when a later change is refused")
 	}
@@ -784,7 +784,7 @@ func TestApplyPatchSeparatesVerifiedAndUnverifiedPartialPublications(t *testing.
 		"*** Add File: untouched.txt", "+untouched",
 		"*** End Patch", "",
 	}, "\n")
-	result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+	result := runForFileDiffs(NewScopedApplyPatchTool(root, nil), map[string]any{"patch": patch})
 
 	if result.Status != StatusError {
 		t.Fatalf("partial publication status = %s, want error", result.Status)
@@ -841,7 +841,7 @@ func TestApplyPatchMoveReportsPublishedDestinationWhenSourceRemovalFails(t *test
 		"*** End Patch",
 		"",
 	}, "\n")
-	result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+	result := runForFileDiffs(NewScopedApplyPatchTool(root, nil), map[string]any{"patch": patch})
 	if result.Status != StatusError {
 		t.Fatalf("move status = %s, want error", result.Status)
 	}
