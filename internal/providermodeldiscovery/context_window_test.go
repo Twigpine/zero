@@ -64,6 +64,8 @@ func TestDiscoverContextWindow(t *testing.T) {
 			if got != tt.want {
 				t.Errorf("window = %d, want %d", got, tt.want)
 			}
+			// The answer that never came may still be running.
+			server.Close()
 			close(requests)
 			var paths []string
 			for path := range requests {

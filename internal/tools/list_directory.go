@@ -116,14 +116,16 @@ func listDirectoryEntries(path string, depth int, maxDepth int) ([]string, error
 
 	results := make([]string, 0, len(dirEntries))
 	for _, entry := range dirEntries {
-		if entry.IsDir() && shouldSkipDirectory(entry.Name()) {
-			continue
-		}
-
 		indent := strings.Repeat("  ", depth)
 		if entry.IsDir() {
-			results = append(results, indent+entry.Name()+"/")
-			if depth < maxDepth {
+			name := indent + entry.Name() + "/"
+			// A folder like node_modules is not opened here, but it is there.
+			skip := shouldSkipDirectory(entry.Name())
+			if skip && depth < maxDepth {
+				name += " (not listed)"
+			}
+			results = append(results, name)
+			if depth < maxDepth && !skip {
 				children, err := listDirectoryEntries(filepath.Join(path, entry.Name()), depth+1, maxDepth)
 				if err == nil {
 					results = append(results, children...)

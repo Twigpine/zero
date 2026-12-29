@@ -16,10 +16,9 @@ import (
 // timeout to fail the same way, turning one keystroke into two stalls.
 var ErrLockUnavailable = errors.New("config lock unavailable")
 
-const (
-	configLockTimeout    = 10 * time.Second
-	configLockRetryDelay = 20 * time.Millisecond
-)
+var configLockTimeout = 10 * time.Second
+
+const configLockRetryDelay = 20 * time.Millisecond
 
 // lockConfigFile serializes a config read-modify-write across processes.
 //

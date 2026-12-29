@@ -146,6 +146,17 @@ func (l transcriptBodyLayout) totalLines() int {
 	return len(l.lines)
 }
 
+// rowSpan returns false when the row is not in the body, for example because a
+// file is shown instead of the transcript.
+func (l transcriptBodyLayout) rowSpan(rowIndex int) (transcriptBodyItemSpan, bool) {
+	for _, span := range l.spans {
+		if span.kind == transcriptBodyItemRow && span.rowIndex == rowIndex {
+			return span, true
+		}
+	}
+	return transcriptBodyItemSpan{}, false
+}
+
 // padTranscriptBodyLines left-indents transcript body rows when a non-zero
 // gutter is configured. It is horizontal only — it never changes the line count,
 // so the width-keyed height cache stays valid. Two-column mode right-pads the
@@ -628,6 +639,9 @@ func (m model) renderExploreResultGroup(rows []transcriptRow, width int, rc rowC
 // session's events). It mirrors the main loop's logic but operates on the
 // provided rows instead of m.transcript, and skips pending/permission state.
 func (m model) transcriptBodyItemsFromRows(rows []transcriptRow, width int) []transcriptBodyItem {
+	if m.transcriptInteraction != nil {
+		m.transcriptInteraction.set(m.transcriptSelection, m.hover)
+	}
 	items := []transcriptBodyItem{}
 	if len(rows) == 0 {
 		items = append(items, transcriptBlockBodyItem(transcriptBodyItemEmpty, -1, "No events in this subagent session."))
@@ -654,13 +668,20 @@ func (m model) transcriptBodyItemsFromRows(rows []transcriptRow, width int) []tr
 			items = append(items, transcriptBlankBodyItem())
 		}
 		rowIndex, transcriptRow := index, row
+		heightCacheKey, heightCacheStable := m.transcriptRowBodyHeightCacheKeyOpts(transcriptRow, contentWidth, rc, cardBodyMaxLines)
 		items = append(items, transcriptBodyItem{
-			kind:           transcriptBodyItemRow,
-			rowIndex:       rowIndex,
-			heightCacheKey: "subchat:" + strconv.Itoa(index) + ":" + strconv.Itoa(contentWidth),
+			kind:              transcriptBodyItemRow,
+			rowIndex:          rowIndex,
+			heightCacheKey:    heightCacheKey,
+			heightCacheStable: heightCacheStable,
 			render: func(startBodyY int) transcriptBodyRenderedItem {
-				rendered, selectable := m.renderTranscriptRow(rowIndex, transcriptRow, contentWidth, rc, startBodyY)
-				return m.finalizeTranscriptBodyRow(rendered, selectable, gutter, startBodyY)
+				identity := transcriptRowIdentity{rowIndex: rowIndex}
+				if transcriptRow.specialistInfo != nil {
+					identity.specialistID = transcriptRow.specialistInfo.childSessionID
+				}
+				return m.cachedTranscriptBodyRender(heightCacheKey, heightCacheStable, startBodyY, func() (string, []transcriptSelectableLine) {
+					return m.renderTranscriptRow(rowIndex, transcriptRow, contentWidth, rc, 0)
+				}, gutter, identity)
 			},
 		})
 		shownAny = true
@@ -1213,7 +1234,7 @@ func splitPlainAtDisplayWidth(text string, width int) (string, string) {
 	return text, ""
 }
 
-// transcriptHitTestSource returns the header/body-items/width mouse hit-testing
+// transcriptHitTestSource returns the header/body-items/width scrolling and mouse hit-testing
 // must use to match what's actually on screen. It mirrors transcriptView's own
 // branching exactly: the subchat drill-in swaps BOTH the header (nav bar instead
 // of the pinned title bar) and the row source (the child session's rows instead
@@ -1457,7 +1478,7 @@ func (m model) handleTranscriptSelectionMouse(msg tea.MouseMsg) (model, tea.Cmd,
 		if line.specialistCard {
 			// Click on a specialist card drills into its child session.
 			title := m.specialistTitleFor(line.specialistID)
-			if errMsg := m.subchat.enter(m.sessionStore, line.specialistID, title, m.chatScrollOffset); errMsg != "" {
+			if errMsg := m.subchat.enter(m.sessionStore, line.specialistID, title, m.currentScrollPlace()); errMsg != "" {
 				m = m.appendSystemNotice(errMsg)
 			}
 			m.chatScrollOffset = 0
@@ -1546,12 +1567,17 @@ func (m model) handleTranscriptSelectionMouse(msg tea.MouseMsg) (model, tea.Cmd,
 // toggleTranscriptRow flips the collapse state of a collapsible row (a provider
 // thought or a tool result card).
 func (m model) toggleTranscriptRow(rowIndex int) model {
-	if rowIndex < 0 || rowIndex >= len(m.transcript) {
+	// The index belongs to the rows of transcriptHitTestSource.
+	rows := m.transcript
+	if m.subchat.active && !m.transcriptDetailed {
+		rows = m.subchat.childRows
+	}
+	if rowIndex < 0 || rowIndex >= len(rows) {
 		return m
 	}
-	switch m.transcript[rowIndex].kind {
+	switch rows[rowIndex].kind {
 	case rowReasoning, rowToolResult:
-		m.transcript[rowIndex].expanded = !m.transcript[rowIndex].expanded
+		rows[rowIndex].expanded = !rows[rowIndex].expanded
 		// Settled alt-screen rows are cached across frames; force a rebuild so an
 		// expand/collapse interaction is reflected immediately.
 		if rowIndex < m.flushed {

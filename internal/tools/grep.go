@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -552,6 +553,11 @@ func scanGrepFile(ctx context.Context, folders *grepFolders, resolvedRoot string
 		}
 		if err != nil {
 			return nil
+		}
+		if lineNumber == 1 {
+			// The mark tells the encoding and is not a part of the text. With it no
+			// pattern that starts with "^" would match the first line.
+			raw = bytes.TrimPrefix(raw, utf8BOM)
 		}
 		line := trimTrailingCarriageReturns(trimLineBreak(raw, ended))
 		if err := emitGrepLine(matcher, fileLabel, lineNumber, line, emit); err != nil {

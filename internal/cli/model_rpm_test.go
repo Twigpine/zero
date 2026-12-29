@@ -65,7 +65,7 @@ func TestInteractiveRPMFactorySharesWindow(t *testing.T) {
 		if o.ModelRPM == nil {
 			t.Fatal("TUI escalation lacks limiter")
 		}
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			ss := o.NewTurnSessionProvider(o.ProviderProfile, p)
 			s, e := ss.OpenTurnSession(ctx)
 			if e != nil {

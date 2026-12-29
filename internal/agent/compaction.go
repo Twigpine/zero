@@ -122,8 +122,8 @@ func ApproxTextTokens(value string) int {
 }
 
 // estimateTokens is a cheap, dependency-free token estimate (see ApproxTextTokens)
-// across message content plus tool call names/arguments and a flat per-image
-// cost. It deliberately uses no real tokenizer; it only needs to be monotonic
+// across message content plus tool call names/arguments, reasoning text and a flat
+// per-image cost. It deliberately uses no real tokenizer; it only needs to be monotonic
 // and roughly proportional so the loop can decide when to compact.
 func estimateTokens(messages []zeroruntime.Message) int {
 	total := 0
@@ -133,6 +133,9 @@ func estimateTokens(messages []zeroruntime.Message) int {
 			total += ApproxTextTokens(call.Name)
 			total += ApproxTextTokens(call.Arguments)
 			total += 4 // small per-call overhead
+		}
+		for _, block := range message.Reasoning {
+			total += ApproxTextTokens(block.Text)
 		}
 		total += len(message.Images) * imageTokenEstimate
 		total += 4 // per-message overhead

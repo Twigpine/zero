@@ -238,6 +238,18 @@ func TestEstimateTokensCountsToolCallsAndResults(t *testing.T) {
 	}
 }
 
+func TestEstimateTokensCountsReasoning(t *testing.T) {
+	plain := []zeroruntime.Message{{Role: zeroruntime.MessageRoleAssistant, Content: "hi"}}
+	withReasoning := []zeroruntime.Message{{
+		Role:      zeroruntime.MessageRoleAssistant,
+		Content:   "hi",
+		Reasoning: []zeroruntime.ReasoningBlock{{Text: strings.Repeat("a", 400)}, {Data: "opaque"}},
+	}}
+	if got, want := estimateTokens(withReasoning), estimateTokens(plain)+100; got != want {
+		t.Fatalf("estimate with 400 characters of reasoning = %d, want %d", got, want)
+	}
+}
+
 func TestEstimateTokensCountsImages(t *testing.T) {
 	// A tiny image carries far more model tokens than its text content suggests;
 	// the estimate must rise with each image so an image-heavy context still
