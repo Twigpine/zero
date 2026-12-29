@@ -107,6 +107,10 @@ var (
 	ErrUnsafeRedirect = errors.New("oauth: refusing to follow a redirect from a credential endpoint")
 	// ErrNoRefreshToken is returned when a refresh is attempted without one.
 	ErrNoRefreshToken = errors.New("oauth: no refresh token available")
+	// ErrGrantRefused is matched by the error of a token request that the server
+	// answered with status 400 or 401. The stored login or the code is no longer
+	// good, so only a new login helps.
+	ErrGrantRefused = errors.New("oauth: grant refused")
 	// ErrAuthorizationPending is the RFC 8628 "keep polling" signal.
 	ErrAuthorizationPending = errors.New("oauth: authorization pending")
 	// ErrSlowDown is the RFC 8628 "increase the poll interval" signal.

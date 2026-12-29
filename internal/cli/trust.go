@@ -4,12 +4,12 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/Gitlawb/zero/internal/redaction"
-	"github.com/Gitlawb/zero/internal/workspacetrust"
+	"github.com/Twigpine/zero/internal/redaction"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
-// runTrust implements `zero trust`, letting the user opt a workspace into running
-// its project-scoped executable config (hooks, plugins, MCP servers). Trust is
+// runTrust implements `zero trust`, letting the user opt a workspace into
+// project-scoped providers, budgets, specialists, hooks, plugins and MCP servers. Trust is
 // keyed on the exact normalized working directory, matching the exact-match trust
 // model and cwd-relative project-config discovery.
 //
@@ -114,8 +114,8 @@ func writeTrustUsage(w io.Writer) {
   zero trust list           List trusted workspace roots
   zero trust remove [path]  Untrust the current directory, or a named path
 
-Trust lets Zero run a workspace's project-scoped hooks, plugins, and MCP
-servers (./.zero/hooks.json, ./.zero/plugins/, project MCP config). Trust is
-exact per directory.
+Trust lets Zero run project hooks, plugins, MCP servers and specialists
+(./.zero/specialists). It also lets the project select providers and models
+and set turn and swarm limits in ./.zero/config.json. Trust is exact per directory.
 `)
 }

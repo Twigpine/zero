@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/execution"
-	zeroSandbox "github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/secrets"
+	"github.com/Twigpine/zero/internal/execution"
+	zeroSandbox "github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/secrets"
 )
 
 const defaultBashTimeoutMS = 120000
@@ -22,6 +23,7 @@ type bashTool struct {
 	baseTool
 	workspaceRoot string
 	scope         PathScope
+	shell         func() shellRuntime
 }
 
 func (bashTool) outputCategory(args map[string]any) outputCategory {
@@ -38,16 +40,15 @@ func NewBashTool(workspaceRoot string) Tool {
 }
 
 func NewScopedBashTool(workspaceRoot string, scope PathScope) Tool {
-	shellGuidance := shellGuidanceForGOOS(runtime.GOOS)
 	return bashTool{
 		baseTool: baseTool{
 			name:        "bash",
-			description: "Execute a shell command inside the workspace (or an explicitly granted extra directory) after permission is granted. " + shellGuidance,
+			description: "Execute a shell command inside the workspace (or an explicitly granted extra directory) after permission is granted. ",
 			deferred:    true,
 			parameters: Schema{
 				Type: "object",
 				Properties: map[string]PropertySchema{
-					"command":             {Type: "string", Description: "Shell command to execute using the host shell. " + shellGuidance},
+					"command":             {Type: "string", Description: "Shell command to execute using the host shell. "},
 					"cwd":                 {Type: "string", Description: "Directory to run the command in. Relative paths stay in the workspace; use an absolute path to run in a granted extra directory. Defaults to workspace root. Prefer cwd over cd when changing directories.", Default: "."},
 					"timeout_ms":          {Type: "integer", Description: "Command timeout in milliseconds.", Default: defaultBashTimeoutMS, Minimum: intPtr(1), Maximum: intPtr(maxBashTimeoutMS)},
 					"sandbox_permissions": {Type: "string", Enum: []string{string(SandboxPermissionsUseDefault), string(SandboxPermissionsWithAdditionalPermissions), string(SandboxPermissionsRequireEscalated)}, Description: sandboxPermissionsDescription, Default: string(SandboxPermissionsUseDefault)},
@@ -70,7 +71,37 @@ func NewScopedBashTool(workspaceRoot string, scope PathScope) Tool {
 		},
 		workspaceRoot: normalizeWorkspaceRoot(workspaceRoot),
 		scope:         scope,
+		shell:         sandboxShell,
 	}
+}
+
+func (tool bashTool) CapabilitiesForArgs(args map[string]any) ToolCapabilities {
+	command, commandErr := bashCommandArg(args)
+	cwd, cwdErr := stringArg(args, "cwd", ".", false)
+	if commandErr != nil || cwdErr != nil {
+		return tool.Capabilities()
+	}
+	return tool.shell().callCapabilities(tool.Capabilities(), command, tool.workspaceRoot, cwd, args)
+}
+
+func (tool bashTool) withShell(shell func() shellRuntime) Tool {
+	tool.shell = shell
+	return tool
+}
+
+// Description names the shell, so it waits until the shell is known.
+func (tool bashTool) Description() string {
+	return tool.description + shellGuidanceForRuntime(tool.shell())
+}
+
+// Parameters names the shell too, in the command argument.
+func (tool bashTool) Parameters() Schema {
+	schema := tool.parameters
+	schema.Properties = maps.Clone(schema.Properties)
+	command := schema.Properties["command"]
+	command.Description += shellGuidanceForRuntime(tool.shell())
+	schema.Properties["command"] = command
+	return schema
 }
 
 func (tool bashTool) Run(ctx context.Context, args map[string]any) Result {
@@ -107,7 +138,8 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	// unsandboxed) can actually bypass the MSYS guard instead of being
 	// hard-blocked by the same check it was meant to escalate past.
 	commandEngine := commandEngineForSandboxPermissions(engine, sandboxPermissions)
-	if issue := detectShellCommandIssueForRuntime(commandText, detectShellRuntime(runtime.GOOS)); issue != nil && !msysGuardBypassed(issue, commandEngine) {
+	shell := tool.shell()
+	if issue := detectShellCommandIssueForRuntime(commandText, shell); issue != nil && !msysGuardBypassed(issue, commandEngine) {
 		return shellIssueBlockResult(*issue)
 	}
 
@@ -133,7 +165,7 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	if commandEngine == nil && sandboxPermissions == SandboxPermissionsRequireEscalated {
 		meta["sandbox_permissions"] = string(SandboxPermissionsRequireEscalated)
 	}
-	command, plan, err := buildBashCommand(commandCtx, commandText, absoluteCwd, commandEngine)
+	command, plan, err := buildBashCommand(commandCtx, shell, commandText, absoluteCwd, commandEngine, engine.ChildEnvironment)
 	if err != nil {
 		meta["exit_code"] = "-1"
 		return Result{
@@ -145,7 +177,11 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 	defer plan.Cleanup()
 	addSandboxMeta(meta, plan)
 	executionRequest := execExecutionRequest(command, plan, absoluteCwd, false)
-	changeObserver := execution.NewChangeObserver(plan.WorkspaceRoot)
+	// A nil observer reports no changes.
+	var changeObserver *execution.ChangeObserver
+	if !shell.onlyReads(commandText, tool.workspaceRoot, absoluteCwd, command.Env) {
+		changeObserver = execution.NewChangeObserver(plan.WorkspaceRoot)
+	}
 
 	// Bound the capture so a command with runaway output (`cat huge.log`, `yes`)
 	// can't grow Zero's memory before truncation: only the head+tail each stream
@@ -197,7 +233,7 @@ func (tool bashTool) run(ctx context.Context, args map[string]any, engine *zeroS
 		outText, errText, truncated := prepareBashOutput(stdoutText, stdout.total, stderrText, stderrTotal, meta, directBudget)
 		result := Result{
 			Status:    StatusError,
-			Output:    formatBashOutputWithShellHint(outText, errText, exitCode, meta),
+			Output:    formatBashOutputWithShellHint(shell, outText, errText, exitCode, meta),
 			Truncated: truncated,
 			Meta:      meta,
 		}
@@ -296,17 +332,17 @@ func shellIssueBlockResult(issue shellIssue) Result {
 // buildBashCommand returns the exec.Cmd and the sandbox plan for running
 // commandText. PowerShell is preferred on Windows, with cmd.exe retained as
 // the fallback. Only cmd.exe needs the raw command-line override.
-func buildBashCommand(ctx context.Context, commandText string, absoluteCwd string, engine *zeroSandbox.Engine) (*exec.Cmd, zeroSandbox.CommandPlan, error) {
-	hostShell := detectShellRuntime(runtime.GOOS)
+// directEnv preserves the original engine's credential filters on escalation.
+func buildBashCommand(ctx context.Context, shell shellRuntime, commandText string, absoluteCwd string, engine *zeroSandbox.Engine, directEnv func() []string) (*exec.Cmd, zeroSandbox.CommandPlan, error) {
 	spec := zeroSandbox.CommandSpec{
-		Name: hostShell.Executable,
-		Args: hostShell.arguments(commandText),
+		Name: shell.Executable,
+		Args: shell.arguments(commandText),
 		Dir:  absoluteCwd,
 	}
 	if engine != nil {
 		command, plan, err := engine.CommandContext(ctx, spec)
 		if err == nil {
-			applyWindowsShellCommandLine(command, commandText, plan.Wrapped, hostShell.Kind == shellKindCmd)
+			applyWindowsShellCommandLine(command, commandText, plan.Wrapped, shell.Kind == shellKindCmd)
 		}
 		return command, plan, err
 	}
@@ -327,10 +363,12 @@ func buildBashCommand(ctx context.Context, commandText string, absoluteCwd strin
 		Name:              spec.Name,
 		Args:              spec.Args,
 		Dir:               spec.Dir,
+		Env:               directEnv(),
 	}
 	command := exec.CommandContext(ctx, spec.Name, spec.Args...)
 	command.Dir = spec.Dir
-	applyWindowsShellCommandLine(command, commandText, plan.Wrapped, hostShell.Kind == shellKindCmd)
+	command.Env = plan.Env
+	applyWindowsShellCommandLine(command, commandText, plan.Wrapped, shell.Kind == shellKindCmd)
 	return command, plan, nil
 }
 
@@ -602,9 +640,9 @@ func truncateHeadTailWithTotal(value string, total, maxBytes int) (string, int, 
 	return utf8Prefix(value, head) + marker + utf8Suffix(value, tail), total, true
 }
 
-func formatBashOutputWithShellHint(stdout string, stderr string, exitCode int, meta map[string]string) string {
+func formatBashOutputWithShellHint(shell shellRuntime, stdout string, stderr string, exitCode int, meta map[string]string) string {
 	output := formatBashOutput(stdout, stderr, exitCode)
-	if issue := detectShellOutputIssueForRuntime(stdout+"\n"+stderr, detectShellRuntime(runtime.GOOS)); issue != nil {
+	if issue := detectShellOutputIssueForRuntime(stdout+"\n"+stderr, shell); issue != nil {
 		meta["shell_issue"] = issue.Kind
 		output = appendShellIssueHint(output, *issue)
 	}

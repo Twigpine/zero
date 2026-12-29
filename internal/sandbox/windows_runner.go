@@ -9,6 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/Twigpine/zero/internal/fsutil"
+	"github.com/Twigpine/zero/internal/lockutil"
 )
 
 const WindowsSandboxCommandRunnerName = "zero-windows-command-runner.exe"
@@ -469,44 +473,101 @@ func WindowsCapabilitySIDPath(sandboxHome string) string {
 }
 
 func LoadOrCreateWindowsCapabilitySIDs(sandboxHome string) (WindowsCapabilitySIDs, error) {
+	return ensureWindowsCapabilitySIDs(sandboxHome, func(*WindowsCapabilitySIDs) bool { return false })
+}
+
+// ensureWindowsCapabilitySIDs returns the stored SIDs after add has put in what
+// its caller needs. add reports whether it changed anything.
+//
+// Commands start side by side and share the file, so what is missing is added
+// under a lock and to a fresh copy. Otherwise two commands would each save their
+// own addition over the other's, and one would run with a SID that the file no
+// longer has. Nothing missing is the usual case and takes no lock.
+func ensureWindowsCapabilitySIDs(sandboxHome string, add func(*WindowsCapabilitySIDs) bool) (_ WindowsCapabilitySIDs, resultErr error) {
 	sandboxHome = strings.TrimSpace(sandboxHome)
 	if sandboxHome == "" {
 		return WindowsCapabilitySIDs{}, errors.New("windows sandbox home is required")
 	}
 	path := WindowsCapabilitySIDPath(sandboxHome)
-	if bytes, err := os.ReadFile(path); err == nil {
-		var caps WindowsCapabilitySIDs
-		if err := json.Unmarshal(bytes, &caps); err != nil {
-			return WindowsCapabilitySIDs{}, fmt.Errorf("parse windows capability SIDs %s: %w", path, err)
+	complete := func() (WindowsCapabilitySIDs, bool, error) {
+		caps, changed, err := readWindowsCapabilitySIDs(path)
+		if err != nil {
+			return WindowsCapabilitySIDs{}, false, err
 		}
-		normalizeWindowsCapabilitySIDs(&caps)
-		if caps.ReadOnly != "" {
-			// Back-compat: an older (schema 1) file has no offline-marker SID.
-			// Mint one and persist so the setup helper and the runner agree on a
-			// single value for the WFP filter scope across processes.
-			if caps.Offline == "" {
-				caps.Offline = randomWindowsCapabilitySID()
-				caps.SchemaVersion = windowsCapabilitySIDSchemaVersion
-				if err := saveWindowsCapabilitySIDs(path, caps); err != nil {
-					return WindowsCapabilitySIDs{}, err
-				}
-			}
-			return caps, nil
-		}
-	} else if !os.IsNotExist(err) {
-		return WindowsCapabilitySIDs{}, fmt.Errorf("read windows capability SIDs %s: %w", path, err)
+		return caps, add(&caps) || changed, nil
 	}
-	caps := WindowsCapabilitySIDs{
-		SchemaVersion:      windowsCapabilitySIDSchemaVersion,
-		ReadOnly:           randomWindowsCapabilitySID(),
-		Offline:            randomWindowsCapabilitySID(),
-		WorkspaceByRoot:    map[string]string{},
-		WritableRootByPath: map[string]string{},
+	caps, changed, err := complete()
+	if err != nil || !changed {
+		return caps, err
 	}
-	if err := saveWindowsCapabilitySIDs(path, caps); err != nil {
+	lock, err := lockWindowsCapabilitySIDs(path)
+	if err != nil {
 		return WindowsCapabilitySIDs{}, err
 	}
-	return caps, nil
+	defer func() {
+		if err := lock.Release(); err != nil && resultErr == nil {
+			resultErr = fmt.Errorf("unlock windows capability SIDs: %w", err)
+		}
+	}()
+	caps, changed, err = complete()
+	if err != nil || !changed {
+		return caps, err
+	}
+	return caps, saveWindowsCapabilitySIDs(path, caps)
+}
+
+// readWindowsCapabilitySIDs reads the file, or makes up what a missing or older
+// one lacks. It reports whether it did, and then the result has to be saved.
+func readWindowsCapabilitySIDs(path string) (WindowsCapabilitySIDs, bool, error) {
+	var caps WindowsCapabilitySIDs
+	bytes, err := fsutil.ReadFileWithRetry(path, nil)
+	if err == nil {
+		if err := json.Unmarshal(bytes, &caps); err != nil {
+			return WindowsCapabilitySIDs{}, false, fmt.Errorf("parse windows capability SIDs %s: %w", path, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return WindowsCapabilitySIDs{}, false, fmt.Errorf("read windows capability SIDs %s: %w", path, err)
+	}
+	if caps.ReadOnly == "" {
+		return WindowsCapabilitySIDs{
+			SchemaVersion:      windowsCapabilitySIDSchemaVersion,
+			ReadOnly:           randomWindowsCapabilitySID(),
+			Offline:            randomWindowsCapabilitySID(),
+			WorkspaceByRoot:    map[string]string{},
+			WritableRootByPath: map[string]string{},
+		}, true, nil
+	}
+	normalizeWindowsCapabilitySIDs(&caps)
+	// Back-compat: an older (schema 1) file has no offline-marker SID. Mint one
+	// and persist it so the setup helper and the runner agree on a single value
+	// for the WFP filter scope across processes.
+	if caps.Offline == "" {
+		caps.Offline = randomWindowsCapabilitySID()
+		caps.SchemaVersion = windowsCapabilitySIDSchemaVersion
+		return caps, true, nil
+	}
+	return caps, false, nil
+}
+
+// windowsCapabilitySIDLockTimeout is far longer than an update takes, which is
+// one small file.
+const windowsCapabilitySIDLockTimeout = 10 * time.Second
+
+func lockWindowsCapabilitySIDs(path string) (*lockutil.FileLock, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create windows capability SID dir: %w", err)
+	}
+	deadline := time.Now().Add(windowsCapabilitySIDLockTimeout)
+	for {
+		lock, err := lockutil.TryAcquireFileLock(path + ".lock")
+		if err == nil {
+			return lock, nil
+		}
+		if !errors.Is(err, lockutil.ErrLockHeld) || !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("lock windows capability SIDs: %w", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // WindowsOfflineMarkerSID returns the sandbox home's offline-marker SID (minting
@@ -538,43 +599,39 @@ func windowsRuntimeTokenSIDs(capabilitySIDs []string, offlineSID string, mode Ne
 }
 
 func WindowsWorkspaceCapabilitySID(sandboxHome string, root string) (string, error) {
-	caps, err := LoadOrCreateWindowsCapabilitySIDs(sandboxHome)
-	if err != nil {
-		return "", err
-	}
 	key := windowsCapabilityPathKey(root)
 	if key == "" {
 		return "", errors.New("workspace root is required")
 	}
-	if sid := caps.WorkspaceByRoot[key]; sid != "" {
-		return sid, nil
-	}
-	if caps.WorkspaceByRoot == nil {
-		caps.WorkspaceByRoot = map[string]string{}
-	}
-	sid := randomWindowsCapabilitySID()
-	caps.WorkspaceByRoot[key] = sid
-	return sid, saveWindowsCapabilitySIDs(WindowsCapabilitySIDPath(sandboxHome), caps)
-}
-
-func WindowsWritableRootCapabilitySID(sandboxHome string, root string) (string, error) {
-	caps, err := LoadOrCreateWindowsCapabilitySIDs(sandboxHome)
+	caps, err := ensureWindowsCapabilitySIDs(sandboxHome, func(caps *WindowsCapabilitySIDs) bool {
+		if caps.WorkspaceByRoot[key] != "" {
+			return false
+		}
+		caps.WorkspaceByRoot[key] = randomWindowsCapabilitySID()
+		return true
+	})
 	if err != nil {
 		return "", err
 	}
+	return caps.WorkspaceByRoot[key], nil
+}
+
+func WindowsWritableRootCapabilitySID(sandboxHome string, root string) (string, error) {
 	key := windowsCapabilityPathKey(root)
 	if key == "" {
 		return "", errors.New("writable root is required")
 	}
-	if sid := caps.WritableRootByPath[key]; sid != "" {
-		return sid, nil
+	caps, err := ensureWindowsCapabilitySIDs(sandboxHome, func(caps *WindowsCapabilitySIDs) bool {
+		if caps.WritableRootByPath[key] != "" {
+			return false
+		}
+		caps.WritableRootByPath[key] = randomWindowsCapabilitySID()
+		return true
+	})
+	if err != nil {
+		return "", err
 	}
-	if caps.WritableRootByPath == nil {
-		caps.WritableRootByPath = map[string]string{}
-	}
-	sid := randomWindowsCapabilitySID()
-	caps.WritableRootByPath[key] = sid
-	return sid, saveWindowsCapabilitySIDs(WindowsCapabilitySIDPath(sandboxHome), caps)
+	return caps.WritableRootByPath[key], nil
 }
 
 func WindowsCapabilitySIDsForConfig(config WindowsSandboxCommandConfig) ([]string, error) {
@@ -649,7 +706,7 @@ func saveWindowsCapabilitySIDs(path string, caps WindowsCapabilitySIDs) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("close windows capability SID temp file: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := fsutil.RenameWithRetry(tmpPath, path, nil); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("replace windows capability SID file: %w", err)
 	}

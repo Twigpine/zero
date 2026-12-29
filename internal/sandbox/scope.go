@@ -208,12 +208,18 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
+	return root, s.holdTemporaryRead(root), nil
+}
+
+// holdTemporaryRead grants root, which is already normalized, to one more reader
+// and returns the function that ends that reader's grant.
+func (s *Scope) holdTemporaryRead(root string) func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Genuinely permanent — the workspace root, or a session-scoped grant. It
 	// outlives this reader, so there is nothing to release.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, func() {}, nil
+		return func() {}
 	}
 	// A TEMPORARY write root covering this path is NOT borrowed, and this is the
 	// one place the distinction bites hardest.
@@ -240,7 +246,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	// else while ExtraReadRoots() also read it, and that accessor has since been
 	// removed as belonging to a different change.
 	if s.permanentReadRootCoversLocked(root) {
-		return root, func() {}, nil
+		return func() {}
 	}
 	if s.tempReads == nil {
 		s.tempReads = map[string]int{}
@@ -249,7 +255,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 	// match shares — a narrower request must not, which is the whole point below.
 	if _, held := s.tempReads[root]; held {
 		s.tempReads[root]++
-		return root, oncePerHolder(func() { s.releaseTemporaryRead(root) }), nil
+		return oncePerHolder(func() { s.releaseTemporaryRead(root) })
 	}
 	// A NARROWER REQUEST RECORDS ITS OWN ROOT, even under a broader temporary
 	// read that currently covers it.
@@ -266,7 +272,7 @@ func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
 		s.tempReads = map[string]int{}
 	}
 	s.tempReads[root] = 1
-	return root, oncePerHolder(func() { s.releaseTemporaryRead(root) }), nil
+	return oncePerHolder(func() { s.releaseTemporaryRead(root) })
 }
 
 func (s *Scope) AddTemporaryWrite(path string) (string, func(), error) {
@@ -495,8 +501,10 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 // It is exported because the tools layer shares it to normalize absolute
 // paths per scope root before running its own single-root checks.
 //
-// Algorithm: walk absPath component-by-component, resolving each via
-// EvalSymlinks. Once the running resolved prefix equals resolvedRoot we are
+// Algorithm: walk absPath component-by-component, resolving each link via
+// EvalSymlinks. Of everything else only its own name is looked up, because the
+// path to it is resolved by then, and this runs for every file a search visits.
+// Once the running resolved prefix equals resolvedRoot we are
 // inside the root — stop resolving and append the remaining components
 // verbatim. If a component inside the root is a symlink, leave it for
 // validateWorkspacePath to handle. Non-existent tail components are always
@@ -519,6 +527,7 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 	tail := strings.TrimPrefix(filepath.Clean(absPath), volume)
 	parts := strings.Split(strings.TrimPrefix(tail, string(filepath.Separator)), string(filepath.Separator))
 	current := volumeRoot
+	resolvable := true
 	for i, part := range parts {
 		if part == "" {
 			continue
@@ -547,15 +556,23 @@ func NormalizePrefixForRoot(absPath, resolvedRoot string) string {
 				return filepath.Join(append([]string{current}, parts[i:]...)...)
 			}
 			current = resolved
+			// The link can lead to a junction, see below.
+			target, err := os.Lstat(resolved)
+			resolvable = err == nil && target.IsDir()
 			continue
 		}
 		// Regular component outside root — resolve it.
-		resolved, err := filepath.EvalSymlinks(next)
-		if err != nil {
-			current = next
-		} else {
-			current = resolved
+		if resolvable {
+			if resolved, err := resolvedChild(current, part); err == nil {
+				next = resolved
+			} else {
+				resolvable = false
+			}
 		}
+		current = next
+		// What is below a name that cannot be resolved stays as it is written, and so
+		// does what is below a junction, which is not a folder for EvalSymlinks.
+		resolvable = resolvable && info.IsDir()
 	}
 	return current
 }

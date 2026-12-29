@@ -93,14 +93,10 @@ func TestSandboxedBashAutoAllowDoesNotAffectNonShell(t *testing.T) {
 	}
 }
 
-// Forged re-entrancy markers (ambient ZERO_SANDBOXED=1 + ZERO_SANDBOX_BACKEND at
-// an unsandboxed process boundary) must NOT let a shell command combine an
-// auto-allow decision with an unwrapped pass-through plan (issue #727). The
-// runner skips wrapping when the markers are present, so the policy must stop
-// auto-allowing on the basis of an "active sandbox" — the command takes the
-// normal prompt instead. Without the markers the identical setup auto-allows
-// (TestSandboxedBashAutoAllowedWhenSandboxActive), so this is the before/after.
-func TestForgedReentrancyMarkersDoNotAutoAllowUnwrappedShell(t *testing.T) {
+// Inherited markers still disable shell auto-allow (#727). Even an approved
+// command must go through the native wrapper (#1270).
+func TestInheritedMarkersRequireApprovalAndNativeWrapping(t *testing.T) {
+	isolateMarkerTestDirs(t)
 	t.Setenv(EnvSandboxed, "1")
 	t.Setenv(EnvSandboxBackend, string(BackendLinuxBwrap))
 	root := t.TempDir()
@@ -116,14 +112,14 @@ func TestForgedReentrancyMarkersDoNotAutoAllowUnwrappedShell(t *testing.T) {
 		t.Fatalf("forged markers must not auto-allow the shell command, got %#v", decision)
 	}
 
-	// Planning side: the same command is an unwrapped pass-through. Together with
-	// the prompt above, this proves auto-allow and unwrapped can no longer combine.
+	// Planning must still wrap the command after approval.
 	plan, err := engine.BuildCommandPlan(CommandSpec{Name: "/bin/sh", Args: []string{"-c", "echo hi"}, Dir: root})
 	if err != nil {
 		t.Fatalf("BuildCommandPlan: %v", err)
 	}
-	if plan.Wrapped {
-		t.Fatalf("re-entrancy plan must be an unwrapped pass-through, got wrapped=%v", plan.Wrapped)
+	defer plan.Cleanup()
+	if !plan.Wrapped || plan.Name != nativeWrappingBackend.Executable {
+		t.Fatalf("expected a wrapped plan after approval, got %q", plan.Name)
 	}
 }
 

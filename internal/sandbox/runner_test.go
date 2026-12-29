@@ -129,7 +129,7 @@ func TestBuildCommandPlanDegradesUnavailableFallback(t *testing.T) {
 // environment — including configured and dynamically named credentials —
 // unscrubbed.
 func TestBuildCommandPlanDegradedFallbackScrubsInheritedEnv(t *testing.T) {
-	t.Setenv("COMPANY_LLM_SECRET", "custom-secret")
+	t.Setenv("COMPANY_LLM_AUTH_VALUE", "custom-secret")
 	t.Setenv("ZERO_OAUTH_ACME_CLIENT_SECRET", "oauth-secret")
 	t.Setenv("SAFE_VAR", "hello")
 
@@ -138,7 +138,7 @@ func TestBuildCommandPlanDegradedFallbackScrubsInheritedEnv(t *testing.T) {
 		WorkspaceRoot:    root,
 		Policy:           DefaultPolicy(),
 		Backend:          Backend{Name: BackendUnavailable, Message: "native sandbox unavailable"},
-		SensitiveEnvKeys: []string{"COMPANY_LLM_SECRET"},
+		SensitiveEnvKeys: []string{"COMPANY_LLM_AUTH_VALUE"},
 	})
 
 	plan, err := engine.BuildCommandPlan(CommandSpec{
@@ -154,7 +154,7 @@ func TestBuildCommandPlanDegradedFallbackScrubsInheritedEnv(t *testing.T) {
 	}
 	for _, entry := range plan.Env {
 		key, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(key, "COMPANY_LLM_SECRET") || strings.EqualFold(key, "ZERO_OAUTH_ACME_CLIENT_SECRET") {
+		if strings.EqualFold(key, "COMPANY_LLM_AUTH_VALUE") || strings.EqualFold(key, "ZERO_OAUTH_ACME_CLIENT_SECRET") {
 			t.Fatalf("degraded plan.Env retained sensitive key %q: %v", key, plan.Env)
 		}
 	}
@@ -830,6 +830,20 @@ func TestLinuxHelperPlanPreservesRealExtraRootCwd(t *testing.T) {
 	assertArgsContainSequence(t, bwrapArgs, "--chdir", resolvedExtra)
 }
 
+func TestScrubSensitiveEnvHandlesCredentialNames(t *testing.T) {
+	safe := []string{"PATH=/bin", "AWS_PROFILE=work", "MONKEY=ok", "TOKEN_COUNT=2", "DISPLAY_NAME=x=y"}
+	input := append([]string{}, safe...)
+	for _, name := range []string{"STRIPE_SECRET_KEY", "NPM_TOKEN", "DATABASE_URL", "STAGING_DATABASE_URL", "My_Secret", "CUSTOM_password", "TOKEN", "KEY", "SECRET", "ZERO_OAUTH_CLIENT_SECRET", "custom_access_TOKEN", "CUSTOM_TOKEN_FILE", "PGPASSWORD"} {
+		input = append(input, name+"=fixture")
+	}
+	if got := ScrubSensitiveEnv(input); !reflect.DeepEqual(got, safe) {
+		t.Errorf("expected only %d non-credential entries, got %d", len(safe), len(got))
+	}
+	if got := ScrubSensitiveEnv([]string{"NPM_TOKEN=fixture"}); got == nil || len(got) != 0 {
+		t.Error("scrubbing all variables must yield an explicit empty environment")
+	}
+}
+
 func TestScrubSensitiveEnv(t *testing.T) {
 	inputEnv := []string{
 		"PATH=/usr/bin",
@@ -849,19 +863,18 @@ func TestScrubSensitiveEnv(t *testing.T) {
 		// path to read it from (#677).
 		"ZERO_DAEMON_REMOTE_TOKEN=bridge-token-inline",
 		"ZERO_DAEMON_REMOTE_TOKEN_FILE=/home/user/.zero/remote-token",
-		"COMPANY_LLM_SECRET=custom-secret",
+		"COMPANY_LLM_AUTH_VALUE=custom-secret",
 		"ZERO_OAUTH_MY_SVC_CLIENT_SECRET=oauth-secret",
 		"zero_oauth_second_client_secret=case-insensitive-secret",
-		"ZERO_OAUTH_CLIENT_SECRET=not-a-provider-secret",
+		"ZERO_OAUTH_CLIENT_SECRET=fixture",
 		"AWS_PROFILE=staging",
 		"SAFE_VAR=hello",
 	}
-	scrubbed := scrubSensitiveEnv(inputEnv, " COMPANY_LLM_SECRET ", "company_llm_secret", "GITHUB_TOKEN=ghp_pasted-assignment", "=", "")
+	scrubbed := scrubSensitiveEnv(inputEnv, " COMPANY_LLM_AUTH_VALUE ", "company_llm_auth_value", "GITHUB_TOKEN=ghp_pasted-assignment", "=", "")
 	expected := map[string]string{
-		"PATH":                     "/usr/bin",
-		"SAFE_VAR":                 "hello",
-		"AWS_PROFILE":              "staging",
-		"ZERO_OAUTH_CLIENT_SECRET": "not-a-provider-secret",
+		"PATH":        "/usr/bin",
+		"SAFE_VAR":    "hello",
+		"AWS_PROFILE": "staging",
 	}
 	actual := make(map[string]string, len(scrubbed))
 	for _, entry := range scrubbed {
@@ -882,13 +895,13 @@ func TestEngineScrubsConfiguredSensitiveEnvKeys(t *testing.T) {
 		WorkspaceRoot:    workspace,
 		Policy:           DefaultPolicy(),
 		Backend:          Backend{Name: BackendLinuxBwrap, Available: true, Executable: "/usr/bin/zero-linux-sandbox"},
-		SensitiveEnvKeys: []string{"COMPANY_LLM_SECRET"},
+		SensitiveEnvKeys: []string{"COMPANY_LLM_AUTH_VALUE"},
 	})
 	plan, err := engine.BuildCommandPlan(CommandSpec{
 		Name: "true",
 		Env: []string{
 			"PATH=/usr/bin",
-			"COMPANY_LLM_SECRET=custom-secret",
+			"COMPANY_LLM_AUTH_VALUE=custom-secret",
 			"ZERO_OAUTH_CUSTOM_CLIENT_SECRET=oauth-secret",
 			"SAFE_VAR=hello",
 		},
@@ -898,7 +911,7 @@ func TestEngineScrubsConfiguredSensitiveEnvKeys(t *testing.T) {
 	}
 	for _, entry := range plan.Env {
 		key, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(key, "COMPANY_LLM_SECRET") || strings.EqualFold(key, "ZERO_OAUTH_CUSTOM_CLIENT_SECRET") {
+		if strings.EqualFold(key, "COMPANY_LLM_AUTH_VALUE") || strings.EqualFold(key, "ZERO_OAUTH_CUSTOM_CLIENT_SECRET") {
 			t.Fatalf("plan.Env retained sensitive key %q: %v", key, plan.Env)
 		}
 	}

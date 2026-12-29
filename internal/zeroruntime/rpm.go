@@ -7,17 +7,34 @@ import (
 	"time"
 )
 
-// ModelRPMLimiter shares a sliding 60-second window across turn sessions in
-// one runtime process. Separate processes do not share state.
-type ModelRPMLimiter struct {
+// ModelRPMWindows remembers the admissions of the last 60 seconds per model.
+// Limiters made from the same windows count together, so a process that reads its
+// config again uses the new limits and still knows what it already sent.
+type ModelRPMWindows struct {
 	mu      sync.Mutex
-	limits  map[string]int
 	windows map[string][]time.Time
 	now     func() time.Time
 }
 
+func NewModelRPMWindows() *ModelRPMWindows {
+	return &ModelRPMWindows{windows: make(map[string][]time.Time), now: time.Now}
+}
+
+// ModelRPMLimiter shares a sliding 60-second window across turn sessions in
+// one runtime process. Separate processes do not share state.
+type ModelRPMLimiter struct {
+	*ModelRPMWindows
+	limits map[string]int
+}
+
 // NewModelRPMLimiter copies validated canonical-model limits. Zero/unset is off.
 func NewModelRPMLimiter(limits map[string]int) *ModelRPMLimiter {
+	return NewModelRPMWindows().Limiter(limits)
+}
+
+// Limiter is NewModelRPMLimiter for these windows. Requests for a model without a
+// limit are not counted.
+func (w *ModelRPMWindows) Limiter(limits map[string]int) *ModelRPMLimiter {
 	active := make(map[string]int)
 	for m, n := range limits {
 		if n > 0 {
@@ -27,7 +44,7 @@ func NewModelRPMLimiter(limits map[string]int) *ModelRPMLimiter {
 	if len(active) == 0 {
 		return nil
 	}
-	return &ModelRPMLimiter{limits: active, windows: make(map[string][]time.Time), now: time.Now}
+	return &ModelRPMLimiter{ModelRPMWindows: w, limits: active}
 }
 
 // RPMLimitError denotes rejection before the wrapped Stream method is called.
@@ -66,8 +83,9 @@ func (l *ModelRPMLimiter) admit(ctx context.Context, model string) error {
 	}
 	w = w[:copy(w, w[first:])]
 	l.windows[model] = w
-	if len(w) >= l.limits[model] {
-		return &RPMLimitError{Model: model, Limit: l.limits[model], RetryAfter: w[0].Add(time.Minute).Sub(now)}
+	if limit := l.limits[model]; len(w) >= limit {
+		// More than one has to expire when the limit was higher before.
+		return &RPMLimitError{Model: model, Limit: limit, RetryAfter: w[len(w)-limit].Add(time.Minute).Sub(now)}
 	}
 	l.windows[model] = append(w, now)
 	return nil

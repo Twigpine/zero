@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -29,6 +30,9 @@ type windowsACLPathGroup struct {
 	Anchor      string
 	Entries     []WindowsACLEntry
 	Materialize bool
+	// SkipUnchanged leaves a target alone when its DACL already holds every
+	// entry. See applyMissingWindowsACLs.
+	SkipUnchanged bool
 }
 
 type windowsACLSnapshot struct {
@@ -38,7 +42,29 @@ type windowsACLSnapshot struct {
 }
 
 func applyWindowsACLPlan(plan WindowsACLPlan) (func() error, error) {
+	return applyWindowsACLPathGroups(groupWindowsACLPlanByPath(plan))
+}
+
+// applyMissingWindowsACLs applies the plan only where a target does not hold
+// its entries yet. Setting a DACL on a directory makes Windows rewrite every
+// file below it, even when the DACL is the one already there, and the temp
+// directory is in every workspace's plan: with 300,000 files under
+// it, the first command in each new workspace had not started after 48 seconds,
+// for a rewrite that changed nothing.
+//
+// A target whose own DACL is right needs no write, because Windows updates the
+// files below first and the target itself last. An apply that was killed part
+// way leaves the target without its entry, so the next one starts over.
+func applyMissingWindowsACLs(plan WindowsACLPlan) error {
 	groups := groupWindowsACLPlanByPath(plan)
+	for i := range groups {
+		groups[i].SkipUnchanged = true
+	}
+	_, err := applyWindowsACLPathGroups(groups)
+	return err
+}
+
+func applyWindowsACLPathGroups(groups []windowsACLPathGroup) (func() error, error) {
 	snapshots := make([]windowsACLSnapshot, 0, len(groups))
 	for _, group := range groups {
 		snapshot, applied, err := applyWindowsACLPathGroup(group)
@@ -169,6 +195,10 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 	} else {
 		nextDACL = baseDACL
 	}
+	if group.SkipUnchanged && !materialized && sameWindowsDACL(oldDACL, nextDACL) {
+		_ = windows.CloseHandle(handle)
+		return windowsACLSnapshot{}, false, nil
+	}
 	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, nextDACL, nil); err != nil {
 		return fail(fmt.Errorf("apply windows ACL for %s: %w", path, err))
 	}
@@ -178,6 +208,29 @@ func applyWindowsACLPathGroup(group windowsACLPathGroup) (windowsACLSnapshot, bo
 	// the whole sandbox lifetime, since one caller discards the rollback closure.
 	_ = windows.CloseHandle(handle)
 	return windowsACLSnapshot{Path: path, Descriptor: descriptor, Materialized: materialized}, true, nil
+}
+
+// sameWindowsDACL reports whether both lists hold the same entries in the same
+// order. It compares entries, not whole buffers: a list may have spare room
+// after its last entry. A nil list grants everyone full access, so it is never
+// the same as one that has entries.
+func sameWindowsDACL(a, b *windows.ACL) bool {
+	if a == nil || b == nil || a.AceCount != b.AceCount {
+		return false
+	}
+	for i := uint32(0); i < uint32(a.AceCount); i++ {
+		var aceA, aceB *windows.ACCESS_ALLOWED_ACE
+		if windows.GetAce(a, i, &aceA) != nil || windows.GetAce(b, i, &aceB) != nil {
+			return false
+		}
+		if !bytes.Equal(
+			unsafe.Slice((*byte)(unsafe.Pointer(aceA)), aceA.Header.AceSize),
+			unsafe.Slice((*byte)(unsafe.Pointer(aceB)), aceB.Header.AceSize),
+		) {
+			return false
+		}
+	}
+	return true
 }
 
 // openWindowsACLTarget opens path for reading and rewriting its DACL without

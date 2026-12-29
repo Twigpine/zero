@@ -14,9 +14,9 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/Gitlawb/zero/internal/providers/providerio"
-	"github.com/Gitlawb/zero/internal/trace"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/providers/providerio"
+	"github.com/Twigpine/zero/internal/trace"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const (
@@ -29,6 +29,10 @@ const (
 )
 
 var errCodexTurnSessionBusy = errors.New("codex turn session already has an active stream")
+
+// streamEndWait bounds how long a request waits for the stream before it to end. The
+// caller has the last event of that stream a moment before the session is free again.
+var streamEndWait = 5 * time.Second
 
 // NewCodexTurnSessionProvider enables one Responses WebSocket connection for
 // each agent run. The session falls back to the existing HTTP/SSE provider when
@@ -70,7 +74,7 @@ type codexTurnSession struct {
 	lastRequest    *responsesRequest
 	lastResponseID string
 	lastOutput     []inputItem
-	streamActive   bool
+	streamDone     chan struct{} // open while a stream runs, otherwise nil
 
 	prewarmOnce sync.Once
 	prewarmDone chan struct{}
@@ -116,16 +120,32 @@ func (session *codexTurnSession) Stream(ctx context.Context, request zeroruntime
 	}
 
 	session.mu.Lock()
-	if session.streamActive {
+	if previous := session.streamDone; previous != nil {
 		session.mu.Unlock()
-		return nil, errCodexTurnSessionBusy
+		select {
+		case <-previous:
+		case <-time.After(streamEndWait):
+			return nil, errCodexTurnSessionBusy
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		session.mu.Lock()
+		// The stream may have ended because of the same cancel.
+		if err := ctx.Err(); err != nil {
+			session.mu.Unlock()
+			return nil, err
+		}
+		if session.streamDone != nil {
+			session.mu.Unlock()
+			return nil, errCodexTurnSessionBusy
+		}
 	}
 	if session.webSocketOff || session.connection == nil {
 		session.mu.Unlock()
 		trace.FromContext(ctx).Counter(trace.CounterResponsesHTTPFallback, 1)
 		return session.provider.StreamCompletion(ctx, request)
 	}
-	session.streamActive = true
+	session.streamDone = make(chan struct{})
 	connection := session.connection
 	wireRequest := *fullRequest
 	wireRequest.Type = responsesWebSocketRequest
@@ -157,7 +177,8 @@ func (session *codexTurnSession) Stream(ctx context.Context, request zeroruntime
 
 func (session *codexTurnSession) releaseStream() {
 	session.mu.Lock()
-	session.streamActive = false
+	close(session.streamDone)
+	session.streamDone = nil
 	session.mu.Unlock()
 }
 
@@ -261,20 +282,23 @@ func (session *codexTurnSession) streamWebSocket(
 
 		var responseEvent responsesEvent
 		decodeErr := json.Unmarshal(data, &responseEvent)
-		if decodeErr == nil {
-			if (responseEvent.Code == previousResponseNotFoundCode || responseEvent.Code == webSocketConnectionLimitCode) &&
-				!state.emitted {
+		if decodeErr != nil || responseEvent.Type == "" {
+			// This ends the turn, but the rest of the answer can still follow. The
+			// next request must not read it as its own answer.
+			session.disableWebSocket(connection)
+		} else {
+			if !state.emitted && session.provider.worthSendingOverHTTP(&responseEvent, state) {
 				session.disableWebSocket(connection)
 				session.forwardHTTP(ctx, runtimeRequest, events)
 				return
 			}
-			if responseEvent.Type == responsesEventIncomplete {
+			switch {
+			case responseEvent.Type == responsesEventIncomplete:
 				session.resetResponseChain(connection)
-				providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
-					Type:         zeroruntime.StreamEventDone,
-					FinishReason: zeroruntime.FinishReasonLength,
-				})
-				return
+			case responseEvent.isError():
+				// A response.failed for the same request can still follow. The
+				// next request must not read it as its own answer.
+				session.disableWebSocket(connection)
 			}
 		}
 
@@ -301,6 +325,23 @@ func (session *codexTurnSession) streamWebSocket(
 		}
 		return
 	}
+}
+
+// worthSendingOverHTTP reports whether an event refuses a request that
+// is worth sending over plain HTTP instead: this connection or its response chain
+// is gone, or the refusal is one the HTTP path recovers from by itself (it
+// refreshes an expired login and waits out a rate limit). After a finished item, or
+// with usage in a failed response, it is not a refusal, because the server worked on it.
+func (provider *CodexProvider) worthSendingOverHTTP(event *responsesEvent, state *responsesState) bool {
+	if state.itemDone || !event.isError() && (event.Type != responsesEventFailed || event.Response == nil || event.Response.Usage != nil) {
+		return false
+	}
+	detail, status := event.errorDetail()
+	if status == 0 {
+		status = provider.inner.streamErrorStatus(detail.Code, detail.Type)
+	}
+	return detail.Code == previousResponseNotFoundCode || detail.Code == webSocketConnectionLimitCode ||
+		status == http.StatusUnauthorized || provider.inner.refused(status, detail.Code, detail.Type)
 }
 
 func (session *codexTurnSession) resetResponseChain(connection *websocket.Conn) {
@@ -353,7 +394,7 @@ func (provider *CodexProvider) dialResponsesWebSocket(ctx context.Context) (*web
 			return nil, err
 		}
 		connection, response, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
-			HTTPClient:      provider.inner.httpClient,
+			HTTPClient:      providerio.SameOriginClient(provider.inner.httpClient),
 			HTTPHeader:      headers,
 			CompressionMode: websocket.CompressionNoContextTakeover,
 		})

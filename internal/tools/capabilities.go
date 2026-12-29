@@ -101,6 +101,21 @@ func CapabilitiesOf(tool Tool) ToolCapabilities {
 	return UnknownCapabilities()
 }
 
+// ArgsCapabilityProvider is implemented by a tool whose capabilities depend on
+// the arguments of a call. Like ArgsPermissioner it may only relax what it can
+// prove, and returns its static capabilities for everything else.
+type ArgsCapabilityProvider interface {
+	CapabilitiesForArgs(args map[string]any) ToolCapabilities
+}
+
+// CapabilitiesForCall returns the capabilities of one call of tool.
+func CapabilitiesForCall(tool Tool, args map[string]any) ToolCapabilities {
+	if provider, ok := tool.(ArgsCapabilityProvider); ok {
+		return normalizeCapabilities(provider.CapabilitiesForArgs(args))
+	}
+	return CapabilitiesOf(tool)
+}
+
 // (baseTool).Capabilities exposes the capabilities field set at construction,
 // normalized so ThreadSafe cannot surface on non-ReadOnly effects.
 // Tools that embed baseTool inherit this method.

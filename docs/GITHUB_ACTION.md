@@ -27,7 +27,7 @@ jobs:
   run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Twigpine/zero@v1
         with:
           prompt: ${{ inputs.task }}
@@ -41,9 +41,9 @@ jobs:
 > provider-neutral: `api-key-env` is the environment variable name the chosen
 > provider reads its key from (for example `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
 > `OPENROUTER_API_KEY`), and `api-key` is the secret value. The action exports
-> that variable only for the ZERO step and never prints it. If your repository
-> already commits a `.zero/config.json` with an active provider, you can omit
-> `provider`.
+> that variable only for the ZERO step and never prints it. Set `provider`
+> unless the runner already selects one. A fresh checkout has no workspace
+> trust, so its `.zero/config.json` cannot select the provider.
 
 ## Inputs
 
@@ -100,7 +100,7 @@ jobs:
     if: github.event.label.name == 'zero'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Twigpine/zero@v1
         with:
           prompt: |
@@ -133,7 +133,7 @@ jobs:
   deps:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Twigpine/zero@v1
         id: zero
         with:
@@ -153,7 +153,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Upload ZERO output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zero-output
           path: ${{ steps.zero.outputs.output-file }}

@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/workspaceindex"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/workspaceindex"
 )
 
 var ignoredDirectories = map[string]bool{
@@ -41,10 +42,11 @@ func resolveWorkspacePath(workspaceRoot string, requestedPath string) (string, s
 	if err != nil {
 		return "", "", err
 	}
-	root, err = filepath.EvalSymlinks(root)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return "", "", err
+		return "", "", explainJunction(root, root, err)
 	}
+	root = resolvedRoot
 
 	target := requestedPath
 	if !filepath.IsAbs(target) {
@@ -55,10 +57,15 @@ func resolveWorkspacePath(workspaceRoot string, requestedPath string) (string, s
 	if err != nil {
 		return "", "", err
 	}
-	target, err = filepath.EvalSymlinks(target)
+	resolvedTarget, err := filepath.EvalSymlinks(target)
 	if err != nil {
+		// Where a junction outside the workspace leads is not told.
+		if relative, relErr := filepath.Rel(root, target); relErr == nil && filepath.IsLocal(relative) {
+			err = explainJunction(root, target, err)
+		}
 		return "", "", err
 	}
+	target = resolvedTarget
 
 	relative, err := filepath.Rel(root, target)
 	if err != nil {
@@ -254,6 +261,16 @@ func scopedReadRoots(workspaceRoot string, scope PathScope) ([]string, error) {
 	return scopedRoots(workspaceRoot, scope)
 }
 
+// isChosenRoot reports whether a resolved path is the workspace or a folder that
+// the user added or allowed to read, and not only something inside them.
+func isChosenRoot(workspaceRoot string, scope PathScope, resolvedPath string) bool {
+	roots, err := scopedReadRoots(workspaceRoot, scope)
+	return err == nil && slices.ContainsFunc(roots, func(root string) bool {
+		resolved, err := filepath.EvalSymlinks(root)
+		return err == nil && resolved == resolvedPath
+	})
+}
+
 func resolveScopedReadPath(workspaceRoot string, scope PathScope, requestedPath string) (string, string, error) {
 	return resolveScopedReadPathForGOOS(runtimeGOOS(), workspaceRoot, scope, requestedPath)
 }
@@ -295,7 +312,8 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 			}
 			return absolute, relative, nil
 		}
-		if firstErr == nil {
+		// Only the root that contains the path can tell that a junction is the reason.
+		if firstErr == nil || errors.Is(err, errJunctionNotFollowed) {
 			firstErr = err
 		}
 	}

@@ -19,13 +19,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Gitlawb/zero/internal/agent"
-	"github.com/Gitlawb/zero/internal/config"
-	"github.com/Gitlawb/zero/internal/providermodeldiscovery"
-	"github.com/Gitlawb/zero/internal/sandbox"
-	"github.com/Gitlawb/zero/internal/sessions"
-	"github.com/Gitlawb/zero/internal/tools"
-	"github.com/Gitlawb/zero/internal/zeroruntime"
+	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/providermodeldiscovery"
+	"github.com/Twigpine/zero/internal/sandbox"
+	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // fakeProvider streams a canned assistant message and ends the turn — enough to
@@ -107,6 +107,7 @@ type clientHarness struct {
 	client        *Conn
 	updates       chan string
 	notifications chan ContentChunk
+	thoughts      chan string
 	// tools carries replayed and live tool-call notifications. They are a
 	// different wire shape from a message chunk, so decoding them into
 	// ContentChunk would silently blank every field the assertions need.
@@ -122,7 +123,7 @@ func newHarness(t *testing.T, deps Deps) *clientHarness {
 	client := NewConn(br, bw)
 	a := NewAgent(agentConn, deps)
 
-	h := &clientHarness{agent: a, client: client, updates: make(chan string, 128), notifications: make(chan ContentChunk, 128), tools: make(chan ToolCallUpdate, 128)}
+	h := &clientHarness{agent: a, client: client, updates: make(chan string, 128), notifications: make(chan ContentChunk, 128), thoughts: make(chan string, 128), tools: make(chan ToolCallUpdate, 128)}
 	client.HandleNotify(MethodSessionUpdate, func(_ context.Context, params json.RawMessage) {
 		// Decode the discriminator ALONE first. ContentChunk and ToolCallUpdate
 		// disagree on the shape of "content" (a block vs an array of them), so
@@ -154,6 +155,9 @@ func newHarness(t *testing.T, deps Deps) *clientHarness {
 		}
 		if probe.Update.SessionUpdate == UpdateAgentMessageChunk || probe.Update.SessionUpdate == UpdateUserMessageChunk {
 			h.notifications <- probe.Update
+		}
+		if probe.Update.SessionUpdate == UpdateAgentThoughtChunk {
+			h.thoughts <- probe.Update.Content.Text
 		}
 		if probe.Update.SessionUpdate == UpdateAgentMessageChunk {
 			h.updates <- probe.Update.Content.Text
@@ -205,8 +209,8 @@ func TestACPEndToEndPrompt(t *testing.T) {
 	if len(newRes.ConfigOptions) != 2 || newRes.ConfigOptions[0].ID != configIDModel || newRes.ConfigOptions[0].CurrentValue != "fake-model" {
 		t.Fatalf("model config option = %+v, want fake-model fallback", newRes.ConfigOptions)
 	}
-	if newRes.ConfigOptions[1].ID != configIDMode || newRes.ConfigOptions[1].CurrentValue != string(agent.PermissionModeAuto) {
-		t.Fatalf("mode config option = %+v", newRes.ConfigOptions[1])
+	if mode := configOptionByID(t, newRes.ConfigOptions, configIDMode); mode.CurrentValue != string(agent.PermissionModeAuto) {
+		t.Fatalf("mode config option = %+v", mode)
 	}
 
 	// session/prompt
@@ -455,7 +459,7 @@ func TestACPModelConfigOptionsCatalogSelectionAndLoad(t *testing.T) {
 	if len(loaded.ConfigOptions) != 2 || loaded.ConfigOptions[0].CurrentValue != "gpt-5.4-mini" {
 		t.Fatalf("load model option = %+v", loaded.ConfigOptions)
 	}
-	if loaded.ConfigOptions[1].CurrentValue != string(agent.PermissionModeAuto) {
+	if mode := configOptionByID(t, loaded.ConfigOptions, configIDMode); mode.CurrentValue != string(agent.PermissionModeAuto) {
 		t.Fatalf("load mode option = %+v", loaded.ConfigOptions[1])
 	}
 }
@@ -654,12 +658,76 @@ func TestACPSetModeUpdatesSession(t *testing.T) {
 		t.Fatalf("config mode options missing plan: %#v", planConfigured.ConfigOptions[1].Options)
 	}
 	// Unsafe must be rejected over ACP — a client can't self-grant no-prompt host access.
-	if err := h.client.Call(ctx, MethodSessionSetMode, SetSessionModeParams{SessionID: newRes.SessionID, ModeID: string(agent.PermissionModeUnsafe)}, &SetSessionModeResult{}); err == nil {
+	if err := h.client.Call(ctx, MethodSessionSetMode, SetSessionModeParams{SessionID: newRes.SessionID, ModeID: string(agent.PermissionModeFullAuto)}, &SetSessionModeResult{}); err == nil {
 		t.Fatal("expected Unsafe mode to be rejected over ACP")
 	}
 	// An unknown mode must be rejected.
 	if err := h.client.Call(ctx, MethodSessionSetMode, SetSessionModeParams{SessionID: newRes.SessionID, ModeID: "bogus"}, &SetSessionModeResult{}); err == nil {
 		t.Fatal("expected error for unknown mode")
+	}
+}
+
+// The legacy "unsafe" spelling has to reach the full-auto arm of both mode
+// doors, not fall through to "unknown mode".
+//
+// It is an accepted alias everywhere else in the tree, so a client that sends it
+// is naming the mode ACP deliberately refuses. Unnormalized, both handlers
+// answered "unknown mode: unsafe" — the mode was still refused, so nothing
+// escalated, but the client was told the wrong thing about why: that the mode
+// does not exist, rather than that this transport will not grant it. That
+// invites retrying under another spelling instead of stopping.
+//
+// Both doors are checked because they are two entry points onto one contract,
+// and the previous round of this bug was exactly one layer normalizing while
+// another did not.
+func TestACPRejectsLegacyUnsafeAliasAsDisallowedNotUnknown(t *testing.T) {
+	h := newHarness(t, testDeps(t))
+	defer h.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var newRes NewSessionResult
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: t.TempDir(), McpServers: []McpServer{}}, &newRes); err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+
+	assertDisallowed := func(door string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: legacy unsafe alias was accepted over ACP", door)
+		}
+		if !strings.Contains(err.Error(), "mode not permitted over ACP") {
+			t.Errorf("%s: error = %q, want the disallowed-mode message", door, err)
+		}
+		if strings.Contains(err.Error(), "unknown mode") {
+			t.Errorf("%s: error = %q, want the alias resolved instead of reported as unknown", door, err)
+		}
+	}
+
+	// Spelled literally on purpose: this is the value that travels over the wire,
+	// and the Go alias for it is the canonical string, not the legacy one.
+	const legacyModeID = "unsafe"
+	assertDisallowed("set_mode", h.client.Call(ctx, MethodSessionSetMode,
+		SetSessionModeParams{SessionID: newRes.SessionID, ModeID: legacyModeID}, &SetSessionModeResult{}))
+	assertDisallowed("set_config_option", h.client.Call(ctx, MethodSessionSetConfigOption,
+		SetSessionConfigOptionParams{SessionID: newRes.SessionID, ConfigID: configIDMode, Value: legacyModeID}, &SetSessionConfigOptionResult{}))
+
+	// Refusing must leave the session where it was, not in a half-applied state.
+	var configured SetSessionConfigOptionResult
+	if err := h.client.Call(ctx, MethodSessionSetConfigOption, SetSessionConfigOptionParams{
+		SessionID: newRes.SessionID, ConfigID: configIDMode, Value: string(agent.PermissionModeAsk),
+	}, &configured); err != nil {
+		t.Fatalf("set_config_option ask: %v", err)
+	}
+	if got := configured.ConfigOptions[1].CurrentValue; got != string(agent.PermissionModeAsk) {
+		t.Fatalf("mode after the refusals = %q, want ask", got)
+	}
+
+	// A genuinely unknown mode must still say so, or the assertions above would
+	// hold for a handler that answered "not permitted" to everything.
+	err := h.client.Call(ctx, MethodSessionSetMode, SetSessionModeParams{SessionID: newRes.SessionID, ModeID: "bogus"}, &SetSessionModeResult{})
+	if err == nil || !strings.Contains(err.Error(), "unknown mode") {
+		t.Fatalf("set_mode bogus = %v, want an unknown-mode error", err)
 	}
 }
 
@@ -960,7 +1028,11 @@ func TestACPHardTurnFailureDoesNotCommitHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{
-		SessionID: created.SessionID, Prompt: []ContentBlock{TextBlock("failed question")},
+		SessionID: created.SessionID,
+		Prompt: []ContentBlock{
+			TextBlock("failed question"),
+			ImageBlock(base64.StdEncoding.EncodeToString([]byte("failed image")), "image/png"),
+		},
 	}, &PromptResult{}); err == nil {
 		t.Fatal("hard RunAgent failure was reported as a successful turn")
 	}
@@ -2047,6 +2119,76 @@ func TestACPLoadDisambiguatesRepeatedStoredToolIDs(t *testing.T) {
 	}
 }
 
+// writeOnceProvider plays a model that creates one file and then stops.
+type writeOnceProvider struct{ requests int }
+
+func (p *writeOnceProvider) StreamCompletion(context.Context, zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
+	p.requests++
+	events := []zeroruntime.StreamEvent{{Type: zeroruntime.StreamEventText, Content: "done"}}
+	if p.requests == 1 {
+		events = []zeroruntime.StreamEvent{
+			{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "call", ToolName: "write_file"},
+			{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: "call", ArgumentsFragment: `{"path":"new.txt","content":"hello\n"}`},
+			{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: "call"},
+		}
+	}
+	ch := make(chan zeroruntime.StreamEvent, len(events)+1)
+	for _, event := range append(events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone}) {
+		ch <- event
+	}
+	close(ch)
+	return ch, nil
+}
+
+// The file tools return the text of a change only to a run that asks for it, and
+// an editor needs that text to show the change.
+func TestACPPromptSendsTheTextOfAChange(t *testing.T) {
+	deps := testDeps(t)
+	deps.BuildWorkspace = func(_ context.Context, root string, _ config.ResolvedConfig, _ agent.PermissionMode) (*Workspace, error) {
+		registry := tools.NewRegistry()
+		registry.Register(tools.NewScopedWriteFileTool(root, nil))
+		return &Workspace{Registry: registry}, nil
+	}
+	deps.RunAgent = func(ctx context.Context, prompt string, _ zeroruntime.Provider, opts agent.Options) (agent.Result, error) {
+		opts.PermissionMode = agent.PermissionModeFullAuto
+		return agent.Run(ctx, prompt, &writeOnceProvider{}, opts)
+	}
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, deps)
+	defer h.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var created NewSessionResult
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: workspace}, &created); err != nil {
+		t.Fatalf("session/new: %v", err)
+	}
+	if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{
+		SessionID: created.SessionID,
+		Prompt:    []ContentBlock{{Type: "text", Text: "write the file"}},
+	}, &PromptResult{}); err != nil {
+		t.Fatalf("session/prompt: %v", err)
+	}
+	for {
+		select {
+		case update := <-h.tools:
+			if update.SessionUpdate != UpdateToolCallUpdate {
+				continue
+			}
+			content := update.Content
+			if len(content) != 2 || content[1].Type != "diff" || content[1].Path != filepath.Join(workspace, "new.txt") ||
+				content[1].OldText != nil || content[1].NewText == nil || *content[1].NewText != "hello\n" {
+				t.Fatalf("tool result content = %+v, want the output and the text of the new file", content)
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("the editor got no tool result")
+		}
+	}
+}
+
 // Drive the callback-to-store boundary through session/prompt rather than
 // seeding replay-shaped events by hand. A fresh agent must then reconstruct the
 // same call/result pair and changed-file locations from the durable log.
@@ -2540,6 +2682,22 @@ func payloadString(payload any, key string) string {
 	}
 	value, _ := decoded[key].(string)
 	return value
+}
+
+// configOptionByID finds an advertised option by its identity rather than by
+// position. Asserting on ConfigOptions[1] made every one of these tests depend
+// on the ORDER the options are advertised in: reordering them would move the
+// assertion onto a different option, or panic, instead of failing with a
+// message about the option it means.
+func configOptionByID(t *testing.T, options []SessionConfigOption, id string) SessionConfigOption {
+	t.Helper()
+	for _, option := range options {
+		if option.ID == id {
+			return option
+		}
+	}
+	t.Fatalf("no config option %q was advertised; got %+v", id, options)
+	return SessionConfigOption{}
 }
 
 // Load is best effort about a history it cannot read, but a session that zero
