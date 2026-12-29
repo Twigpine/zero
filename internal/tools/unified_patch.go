@@ -251,7 +251,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if strings.HasPrefix(raw, "copy from ") {
 				pendingHeader = "copy"
 			}
-			from, ok := sandbox.ExtendedGitHeaderPath(strings.TrimPrefix(strings.TrimPrefix(raw, "rename from "), "copy from "))
+			from, ok := sandbox.ExtendedGitHeaderPath(strings.TrimPrefix(raw, pendingHeader+" from "))
 			if !ok {
 				return nil, fmt.Errorf("invalid unified diff at line %d: source path cannot be interpreted exactly", lineNumber)
 			}
@@ -271,7 +271,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if strings.HasPrefix(raw, "copy to ") {
 				toHeader = "copy"
 			}
-			to, ok := sandbox.ExtendedGitHeaderPath(strings.TrimPrefix(strings.TrimPrefix(raw, "rename to "), "copy to "))
+			to, ok := sandbox.ExtendedGitHeaderPath(strings.TrimPrefix(raw, toHeader+" to "))
 			if !ok {
 				return nil, fmt.Errorf("invalid unified diff at line %d: destination path cannot be interpreted exactly", lineNumber)
 			}
@@ -285,10 +285,11 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if diffHeaderLine != 0 {
 				matches := pendingFrom == diffOldPath && to == diffNewPath
 				if !diffPathsOK {
-					// Git's --no-prefix output does not quote ordinary spaces in
-					// diff --git operands. Extended headers delimit those paths,
-					// allowing their exact concatenation to resolve the ambiguity.
-					matches = diffOperands == pendingFrom+" "+to
+					// Git does not quote ordinary spaces in diff --git operands.
+					// Extended headers delimit those paths, allowing their exact
+					// concatenation, with or without a/ and b/, to resolve the
+					// ambiguity.
+					matches = diffOperands == pendingFrom+" "+to || diffOperands == "a/"+pendingFrom+" b/"+to
 					if matches {
 						diffOldPath, diffNewPath, diffPathsOK = pendingFrom, to, true
 					}

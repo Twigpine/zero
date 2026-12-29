@@ -525,8 +525,8 @@ func TestDaemonTokenAliasesDeniedEndToEnd(t *testing.T) {
 				t.Fatalf("read_file followed protected %s: status=%s output=%q", aliasKind, read.Status, read.Output)
 			}
 
-			write := registry.RunWithOptions(context.Background(), "write_file", map[string]any{"path": alias, "content": "attacker-controlled\n"}, RunOptions{Sandbox: engine})
-			if write.Status == StatusOK {
+			write := registry.RunWithOptions(context.Background(), "write_file", map[string]any{"path": alias, "content": "attacker-controlled\n", "overwrite": true}, RunOptions{Sandbox: engine})
+			if write.Status == StatusOK || !strings.Contains(write.Output, "holds the remote bridge token") {
 				t.Fatalf("write_file followed protected %s: output=%q", aliasKind, write.Output)
 			}
 			contents, err := os.ReadFile(token)

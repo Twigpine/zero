@@ -153,8 +153,8 @@ func TestEngineLessRegistryMatrix(t *testing.T) {
 		ws, token := setup(t)
 		registry := NewRegistry()
 		registry.Register(NewScopedWriteFileTool(ws, nil))
-		result := registry.Run(context.Background(), "write_file", map[string]any{"path": "bridge-token", "content": "attacker\n", "overwrite": true})
-		if result.Status == StatusOK {
+		result := registry.RunWithOptions(context.Background(), "write_file", map[string]any{"path": "bridge-token", "content": "attacker\n", "overwrite": true}, RunOptions{PermissionGranted: true})
+		if result.Status == StatusOK || !strings.Contains(result.Output, "holds the remote bridge token") {
 			t.Fatalf("write_file overwrote the protected token: %+v", result)
 		}
 		contents, err := os.ReadFile(token)
@@ -167,8 +167,8 @@ func TestEngineLessRegistryMatrix(t *testing.T) {
 		ws, token := setup(t)
 		registry := NewRegistry()
 		registry.Register(NewScopedEditFileTool(ws, nil))
-		result := registry.Run(context.Background(), "edit_file", map[string]any{"path": "bridge-token", "old_string": "bridge-secret", "new_string": "attacker"})
-		if result.Status == StatusOK {
+		result := registry.RunWithOptions(context.Background(), "edit_file", map[string]any{"path": "bridge-token", "old_string": "bridge-secret", "new_string": "attacker"}, RunOptions{PermissionGranted: true})
+		if result.Status == StatusOK || !strings.Contains(result.Output, "holds the remote bridge token") {
 			t.Fatalf("edit_file rewrote the protected token: %+v", result)
 		}
 		contents, err := os.ReadFile(token)
@@ -182,8 +182,8 @@ func TestEngineLessRegistryMatrix(t *testing.T) {
 		registry := NewRegistry()
 		registry.Register(NewScopedApplyPatchTool(ws, nil))
 		patch := "--- a/bridge-token\n+++ b/bridge-token\n@@ -1 +1 @@\n-bridge-secret\n+attacker\n"
-		result := registry.Run(context.Background(), "apply_patch", map[string]any{"patch": patch})
-		if result.Status == StatusOK {
+		result := registry.RunWithOptions(context.Background(), "apply_patch", map[string]any{"patch": patch}, RunOptions{PermissionGranted: true})
+		if result.Status == StatusOK || !strings.Contains(result.Output, "holds the remote bridge token") {
 			t.Fatalf("apply_patch rewrote the protected token: %+v", result)
 		}
 		contents, err := os.ReadFile(token)
@@ -197,8 +197,8 @@ func TestEngineLessRegistryMatrix(t *testing.T) {
 		registry := NewRegistry()
 		registry.Register(NewScopedApplyPatchTool(ws, nil))
 		patch := "*** Begin Patch\n*** Update File: bridge-token\n@@\n-bridge-secret\n+attacker\n*** End Patch\n"
-		result := registry.Run(context.Background(), "apply_patch", map[string]any{"patch": patch})
-		if result.Status == StatusOK {
+		result := registry.RunWithOptions(context.Background(), "apply_patch", map[string]any{"patch": patch}, RunOptions{PermissionGranted: true})
+		if result.Status == StatusOK || !strings.Contains(result.Output, "holds the remote bridge token") {
 			t.Fatalf("apply_patch (structured) rewrote the protected token: %+v", result)
 		}
 		contents, err := os.ReadFile(token)

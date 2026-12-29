@@ -95,5 +95,13 @@ func protectedMutationDenied(path, workspaceRoot string) error {
 }
 
 func protectedCredentialErr(path, verb string) error {
-	return fmt.Errorf("%s holds the remote bridge token and is never %s", path, verb)
+	return &protectedCredentialError{path: path, verb: verb}
+}
+
+// protectedCredentialError is its own type so that a tool which can go on after
+// an ordinary read error still stops at the token.
+type protectedCredentialError struct{ path, verb string }
+
+func (err *protectedCredentialError) Error() string {
+	return fmt.Sprintf("%s holds the remote bridge token and is never %s", err.path, err.verb)
 }

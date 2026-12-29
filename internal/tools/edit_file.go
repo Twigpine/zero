@@ -81,6 +81,10 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	if err != nil {
 		return errorResult("Error reading " + relativePath + ": " + err.Error())
 	}
+	if !readInfo.Mode().IsRegular() {
+		readFile.Close()
+		return errorResult("Error reading " + relativePath + ": " + relativePath + " is not a regular file")
+	}
 	contentBytes, err := io.ReadAll(readFile)
 	readFile.Close()
 	if err != nil {
@@ -214,7 +218,7 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	published, newInfo, err := readRootedFile(root, rootedRelative)
 	if err != nil {
 		options.FileTracker.Forget(absolutePath)
-		return errorResult("Error reading written file " + relativePath + ": " + err.Error())
+		return writtenButUnreadResult(relativePath, err)
 	}
 	updated = string(published)
 	// Re-baseline to the content we just wrote so subsequent edits in this session

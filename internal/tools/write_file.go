@@ -202,7 +202,10 @@ func (tool writeFileTool) RunWithOptions(ctx context.Context, args map[string]an
 	published, newInfo, err := readRootedFile(root, rootedRelative)
 	if err != nil {
 		options.FileTracker.Forget(absolutePath)
-		return errorResult("Error reading written file " + relativePath + ": " + err.Error())
+		if !existed {
+			options.FileTracker.RecordCreated(absolutePath)
+		}
+		return writtenButUnreadResult(relativePath, err)
 	}
 	content = string(published)
 	// Encoding preservation must be the last thing to touch the bytes. Formatters
@@ -331,4 +334,12 @@ func lineEndingCounts(content []byte) (crlf, loneLF int) {
 // is allowed (writing an empty file), so allowEmpty is true.
 func fileContentArg(args map[string]any) (string, error) {
 	return aliasedStringArg(args, []string{"content", "contents", "text", "body", "data", "file_content"}, "", true, true)
+}
+
+// writtenButUnreadResult reports a write that reached the disk but could not be
+// read back. The file did change, so it stays in ChangedFiles.
+func writtenButUnreadResult(relativePath string, err error) Result {
+	result := errorResult(relativePath + " was written, but reading it back failed, so its content is not verified: " + err.Error())
+	result.ChangedFiles = []string{relativePath}
+	return result
 }

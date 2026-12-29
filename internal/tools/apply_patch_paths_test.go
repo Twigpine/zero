@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -163,7 +164,8 @@ func gitGeneratedPatch(t *testing.T, operation string, noPrefix bool) (string, s
 		cmd := exec.Command("git", args...)
 		cmd.Dir = dir
 		for _, entry := range os.Environ() {
-			if !strings.HasPrefix(entry, "GIT_CONFIG_") {
+			// GIT_DIR, GIT_INDEX_FILE and the like would lead git out of dir.
+			if !strings.HasPrefix(entry, "GIT_") {
 				cmd.Env = append(cmd.Env, entry)
 			}
 		}
@@ -225,4 +227,47 @@ func gitGeneratedPatch(t *testing.T, operation string, noPrefix bool) (string, s
 		t.Fatalf("git did not produce %s metadata:\n%s", operation, patch)
 	}
 	return patch, source, destination
+}
+
+// Only the header itself is removed, also when the name starts like another one.
+func TestApplyPatchKeepsNamesThatStartLikeAHeader(t *testing.T) {
+	for _, tc := range []struct{ name, patch, from, to string }{
+		{"source", "rename from copy from notes.txt\nrename to moved.txt\n", "copy from notes.txt", "moved.txt"},
+		{"destination", "rename from notes.txt\nrename to copy to moved.txt\n", "notes.txt", "copy to moved.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, name := range []string{"notes.txt", "copy from notes.txt"} {
+				if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": tc.patch})
+			if result.Status != StatusOK {
+				t.Fatalf("result = %s %q", result.Status, result.Output)
+			}
+			if content, err := os.ReadFile(filepath.Join(root, tc.to)); err != nil || string(content) != tc.from {
+				t.Fatalf("%q = %q, %v, want the content of %q", tc.to, content, err, tc.from)
+			}
+			for _, name := range []string{"notes.txt", "copy from notes.txt"} {
+				if _, err := os.Stat(filepath.Join(root, name)); (err == nil) == (name == tc.from) {
+					t.Fatalf("%q: %v after moving %q", name, err, tc.from)
+				}
+			}
+		})
+	}
+}
+
+func TestApplyPatchUsesRenameHeadersForAnAmbiguousDiffLine(t *testing.T) {
+	headers := "similarity index 100%\nrename from old b/name.txt\nrename to new.txt\n"
+	for _, operands := range []string{"a/old b/name.txt b/new.txt", "old b/name.txt new.txt"} {
+		got := mustApplyPatchPaths(t, "diff --git "+operands+"\n"+headers)
+		if !slices.Equal(got, []string{"old b/name.txt", "new.txt"}) {
+			t.Fatalf("%q: paths = %q", operands, got)
+		}
+	}
+	patch := "diff --git a/old b/other.txt b/new.txt\n" + headers
+	if _, err := prepareApplyPatchArguments(map[string]any{"patch": patch}); err == nil {
+		t.Fatal("contradicting names were accepted")
+	}
 }

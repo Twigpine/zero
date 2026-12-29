@@ -50,8 +50,8 @@ func TestListDirectoryDoesNotNameADeniedSkippedFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"dist", "node_modules"} {
-		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+	for _, name := range []string{"dist", filepath.Join("node_modules", "open")} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -50,9 +51,12 @@ func SourceFromEnv() (FileSource, bool) {
 	if configured == "" {
 		return FileSource{}, false
 	}
-	absolute, err := filepath.Abs(configured)
+	absolute, err := absoluteTokenPath(configured)
 	if err != nil {
-		return FileSource{}, false
+		// Still reserve the name when the folder it goes through is missing.
+		if absolute, err = filepath.Abs(configured); err != nil {
+			return FileSource{}, false
+		}
 	}
 	source := FileSource{Configured: absolute}
 	if resolved := os.Getenv(EnvTokenFileResolved); strings.TrimSpace(resolved) != "" {
@@ -69,13 +73,42 @@ func SourceFromEnv() (FileSource, bool) {
 	return source, true
 }
 
+// absoluteTokenPath makes the configured name absolute without changing the file
+// it names. filepath.Abs drops "link/.." as text, but opening "link/../token"
+// follows the link first, so everything up to the last ".." is resolved on disk.
+// Links after it stay as they were written. Windows itself treats ".." as text.
+func absoluteTokenPath(configured string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(configured)
+	}
+	if !filepath.IsAbs(configured) {
+		workingDir, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		configured = workingDir + string(filepath.Separator) + configured
+	}
+	parts := strings.Split(configured, string(filepath.Separator))
+	for index := len(parts) - 1; index >= 0; index-- {
+		if parts[index] != ".." {
+			continue
+		}
+		parent, err := filepath.EvalSymlinks(strings.Join(parts[:index+1], string(filepath.Separator)))
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(append([]string{parent}, parts[index+1:]...)...), nil
+	}
+	return filepath.Clean(configured), nil
+}
+
 // ResolveSource resolves the currently selected file source for daemon startup.
 func ResolveSource() (FileSource, bool, error) {
 	configured := SelectedFilePath()
 	if configured == "" {
 		return FileSource{}, false, nil
 	}
-	absolute, err := filepath.Abs(configured)
+	absolute, err := absoluteTokenPath(configured)
 	if err != nil {
 		return FileSource{}, false, fmt.Errorf("resolve token file %q: %w", configured, err)
 	}

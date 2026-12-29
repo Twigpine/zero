@@ -155,6 +155,14 @@ func newProtectedPathCache(roots []string) *protectedPathCache {
 	if len(roots) == 0 {
 		return nil
 	}
+	// A folder link in the configured name can be pointed elsewhere after
+	// startup. A file created where the name leads now would be the next token,
+	// so that place is reserved as well, also while it is empty.
+	current := append([]string{}, roots...)
+	for _, root := range roots {
+		current = append(current, resolveExistingPrefix(root))
+	}
+	roots = dedupeStrings(current)
 	cache := &protectedPathCache{
 		roots: roots,
 		folds: make([]bool, len(roots)),
@@ -168,6 +176,23 @@ func newProtectedPathCache(roots []string) *protectedPathCache {
 		}
 	}
 	return cache
+}
+
+// resolveExistingPrefix resolves the links in the part of path that exists and
+// keeps the missing rest as written.
+func resolveExistingPrefix(path string) string {
+	rest := ""
+	for current := filepath.Clean(path); ; {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(path)
+		}
+		rest = filepath.Join(filepath.Base(current), rest)
+		current = parent
+	}
 }
 
 // denied reports whether path targets one of the protected credential files.
@@ -350,13 +375,21 @@ func pathUnderProtectedRootFolding(requestedPath, root, workspaceRoot string, fo
 	if !ok {
 		return false
 	}
-	if pathWithinRootExact(root, normalized) {
-		return true
+	// The name as written counts too: normalizing follows a folder link to where
+	// it points now, which need not be where it pointed at startup.
+	literal := requestedPath
+	if !filepath.IsAbs(literal) {
+		literal = filepath.Join(workspaceRoot, literal)
 	}
-	if !folds {
-		return false
+	for _, candidate := range []string{normalized, literal} {
+		if pathWithinRootExact(root, candidate) {
+			return true
+		}
+		if folds && pathWithinRootExact(strings.ToLower(root), strings.ToLower(candidate)) {
+			return true
+		}
 	}
-	return pathWithinRootExact(strings.ToLower(root), strings.ToLower(normalized))
+	return false
 }
 
 func pathWithinRootExact(root, candidate string) bool {

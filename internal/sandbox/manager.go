@@ -341,13 +341,24 @@ func protectedCredentialStartupIdentityChanged(protected []string) (string, bool
 		return "", false
 	}
 	for _, path := range protected {
-		file, err := os.Open(path)
-		if err != nil {
+		// Opening a FIFO waits for a writer, and nothing can cancel that here.
+		// Stat gives the same identity without opening on Unix.
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
 			return path, true
 		}
-		identity, ok := remotetoken.IdentityOfFile(file)
-		closeErr := file.Close()
-		if !ok || closeErr != nil || identity != source.Identity {
+		identity, ok := remotetoken.IdentityOf(info)
+		if !ok {
+			file, err := os.Open(path)
+			if err != nil {
+				return path, true
+			}
+			identity, ok = remotetoken.IdentityOfFile(file)
+			if err := file.Close(); err != nil {
+				return path, true
+			}
+		}
+		if !ok || identity != source.Identity {
 			return path, true
 		}
 	}
@@ -373,12 +384,14 @@ func protectedCredentialLinkableIntoLinuxShellRoot(profile PermissionProfile, pr
 	if profile.FileSystem.Kind != FileSystemRestricted {
 		return "", false
 	}
-	writeRoots := make([]string, 0, len(profile.FileSystem.WriteRoots)+len(sandboxWritableSubpaths))
-	for _, root := range profile.FileSystem.WriteRoots {
-		writeRoots = append(writeRoots, normalizeProfilePath(root.Root))
-	}
+	// The same roots the Bubblewrap planner binds writable.
+	boundRoots := profile.FileSystem.WriteRoots
 	if profile.FileSystem.AllowTemp {
-		writeRoots = append(writeRoots, normalizeProfilePaths(sandboxWritableSubpaths)...)
+		boundRoots = linuxWriteRootsWithTemp(profile.FileSystem)
+	}
+	writeRoots := make([]string, 0, len(boundRoots))
+	for _, root := range boundRoots {
+		writeRoots = append(writeRoots, normalizeProfilePath(root.Root))
 	}
 	for _, credential := range protected {
 		credential = filepath.Clean(credential)

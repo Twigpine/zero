@@ -126,3 +126,27 @@ func TestReadWorkspaceFileRejectsPostResolutionSwap(t *testing.T) {
 		})
 	}
 }
+
+// workspace_symbol needs the path only to choose a language server.
+func TestLSPNavigateWorkspaceSymbolAnchor(t *testing.T) {
+	root := t.TempDir()
+	// A folder cannot be read as text on any system.
+	if err := os.Mkdir(filepath.Join(root, "anchor.zzz"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(root, "token.zzz")
+	if err := os.WriteFile(token, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_DAEMON_REMOTE_TOKEN", "")
+	t.Setenv("ZERO_DAEMON_REMOTE_TOKEN_FILE", token)
+	tool := NewScopedLSPNavigateTool(root, nil)
+	result := tool.Run(context.Background(), map[string]any{"op": "workspace_symbol", "path": "anchor.zzz", "query": "Run"})
+	if result.Status != StatusOK || !strings.Contains(result.Output, "No language server available") {
+		t.Fatalf("unreadable anchor: %s %q", result.Status, result.Output)
+	}
+	result = tool.Run(context.Background(), map[string]any{"op": "workspace_symbol", "path": "token.zzz", "query": "Run"})
+	if result.Status != StatusError || !strings.Contains(result.Output, "holds the remote bridge token") {
+		t.Fatalf("token as anchor: %s %q", result.Status, result.Output)
+	}
+}

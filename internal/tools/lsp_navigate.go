@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -85,7 +86,10 @@ func (tool lspNavigateTool) Run(ctx context.Context, args map[string]any) Result
 	}
 
 	text, readErr := readWorkspaceFile(absPath, tool.workspaceRoot)
-	if readErr != nil {
+	// workspace_symbol only needs the path to pick a language server, so an
+	// unreadable file does not stop it. The token file does.
+	var protected *protectedCredentialError
+	if readErr != nil && (op != lsp.NavWorkspaceSymbol || errors.As(readErr, &protected)) {
 		return errorResult("Error: lsp_navigate could not read " + relPath + ": " + readErr.Error())
 	}
 
