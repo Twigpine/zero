@@ -247,8 +247,8 @@ func (secrets serverSecrets) hideCut(text string) string {
 	}
 }
 
-// cutReadings returns text as it is and as replaceEscaped reads it. An escape that
-// was cut off says nothing yet, so it is left out.
+// cutReadings returns text as it is and as replaceEscaped reads it. An escape or a
+// terminal sequence that was cut off says nothing yet, so it is left out.
 func cutReadings(text string) []reading {
 	starts := make([]int, len(text)+1)
 	for at := range starts {
@@ -261,6 +261,9 @@ func cutReadings(text string) []reading {
 			plain, starts = plain[:cut[2]], starts[:cut[2]+1]
 		}
 		plain, starts = withoutEscapes(plain, starts)
+		if cut := cutSequence.FindStringIndex(plain); cut != nil {
+			plain, starts = plain[:cut[0]], starts[:cut[0]+1]
+		}
 		uncolored, from := withoutColorsFrom(plain, starts)
 		readings = append(readings, reading{plain, starts}, reading{uncolored, from})
 	}
@@ -288,12 +291,7 @@ func (secrets serverSecrets) hideInSchema(schema map[string]any) {
 			}
 		case "default":
 			// The model sends a default back, so a hidden one would be a wrong value.
-			found := false
-			hideValue(item, func(text string) string {
-				found = found || secrets.hide(text) != text
-				return text
-			})
-			if found {
+			if secrets.in(item) {
 				delete(schema, key)
 			}
 		case "enum", "const", "examples":
@@ -317,6 +315,29 @@ func (secrets serverSecrets) hideInSchema(schema map[string]any) {
 			}
 		}
 	}
+}
+
+// in reports whether a decoded JSON value contains one of the values.
+func (secrets serverSecrets) in(value any) bool {
+	switch value := value.(type) {
+	case string:
+		return secrets.hide(value) != value
+	case float64:
+		// A long number is rounded, so its digits are not those of the value.
+		return secrets.in(strconv.FormatFloat(value, 'f', -1, 64)) || slices.ContainsFunc(secrets, func(secret string) bool {
+			number, err := strconv.ParseFloat(secret, 64)
+			return err == nil && number == value
+		})
+	case []any:
+		return slices.ContainsFunc(value, secrets.in)
+	case map[string]any:
+		for key, item := range value {
+			if secrets.in(key) || secrets.in(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hideResult removes the values from everything a tool result can show.

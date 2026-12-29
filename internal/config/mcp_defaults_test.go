@@ -1,6 +1,7 @@
 package config
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -450,6 +451,42 @@ func TestResolveMCPUserEnvFromOverridesDefault(t *testing.T) {
 	}
 	if got := cfg.Servers["memlawb"].EnvFrom["MEMLAWB_PASSPHRASE"]; got != "work-passphrase" {
 		t.Fatalf("user credential reference did not survive the merge: %q", got)
+	}
+}
+
+func TestResolveMCPUserEnvReplacesInheritedReferences(t *testing.T) {
+	const passphrase, key = "MEMLAWB_PASSPHRASE", "MEMLAWB_API_KEY"
+	for name, test := range map[string]struct {
+		user, project string
+		want          map[string]string
+	}{
+		"both":             {user: `"env":{"MEMLAWB_PASSPHRASE":"p","MEMLAWB_API_KEY":"k"}`, want: map[string]string{}},
+		"one":              {user: `"env":{"MEMLAWB_API_KEY":"k"}`, want: map[string]string{passphrase: MemlawbPassphraseCredential}},
+		"another variable": {user: `"env":{"MEMLAWB_URL":"u"}`, want: map[string]string{passphrase: MemlawbPassphraseCredential, key: MemlawbAPIKeyCredential}},
+		"both kinds":       {user: `"env":{"MEMLAWB_API_KEY":"k"},"envFrom":{"MEMLAWB_API_KEY":"work-key"}`, want: map[string]string{key: "work-key"}},
+		// A repo must not take the user's stored values out of use.
+		"project": {project: `"env":{"MEMLAWB_API_KEY":"k"}`, want: map[string]string{passphrase: MemlawbPassphraseCredential, key: MemlawbAPIKeyCredential}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			options := ResolveOptions{UserConfigPath: filepath.Join(dir, "user.json"), ProjectConfigPath: filepath.Join(dir, "project.json")}
+			for path, server := range map[string]string{options.UserConfigPath: test.user, options.ProjectConfigPath: test.project} {
+				if err := os.WriteFile(path, []byte(`{"mcp":{"servers":{"memlawb":{`+server+`}}}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := ResolveMCP(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Servers["memlawb"].EnvFrom; !maps.Equal(got, test.want) {
+				t.Errorf("envFrom = %v, want %v", got, test.want)
+			}
+		})
+	}
+	given := map[string]string{"TOKEN": "stored"}
+	if got := ReferencesWithoutEnv(given, map[string]string{"TOKEN": "typed"}); len(got) != 0 || got == nil || len(given) != 1 {
+		t.Errorf("ReferencesWithoutEnv = %#v, and its argument is now %v", got, given)
 	}
 }
 

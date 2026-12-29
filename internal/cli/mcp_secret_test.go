@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -214,6 +215,74 @@ func TestRunMCPAddInlineSecretsAreWrittenToConfig(t *testing.T) {
 	written := string(data)
 	if !strings.Contains(written, testMemlawbPassphrase) || !strings.Contains(written, testMemlawbAPIKey) {
 		t.Fatalf("inline env values should be written verbatim; the absence check above is worthless without this: %s", written)
+	}
+}
+
+// Inline values replace the preset's stored references, so nothing has to be
+// stored for the server to start.
+func TestRunMCPAddInlineSecretsReachTheServer(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, before := range map[string]string{
+		"over the preset":       `{}`,
+		"over own references":   `{"mcp":{"servers":{"memlawb":{"envFrom":{"MEMLAWB_PASSPHRASE":"work-passphrase","MEMLAWB_API_KEY":"work-key"}}}}}`,
+		"over one of the names": `{"mcp":{"servers":{"memlawb":{"envFrom":{"MEMLAWB_API_KEY":"work-key"}}}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateCLIUserState(t)
+			configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+			writeMCPCommandRawConfig(t, configPath, before)
+			deps := appDeps{
+				getwd:          func() (string, error) { return t.TempDir(), nil },
+				userConfigPath: func() (string, error) { return configPath, nil },
+				resolveMCPConfig: func(string, bool) (config.MCPConfig, error) {
+					return config.ResolveMCP(config.ResolveOptions{UserConfigPath: configPath})
+				},
+			}
+			for _, args := range [][]string{
+				{"mcp", "add", "memlawb",
+					"--env", "MEMLAWB_PASSPHRASE=" + testMemlawbPassphrase,
+					"--env", "MEMLAWB_API_KEY=" + testMemlawbAPIKey,
+					"--env", "ZERO_CLI_MCP_HELPER=1",
+					"--", executable, "-test.run=^TestInlineSecretsHelperProcess$"},
+				{"mcp", "check", "memlawb"},
+			} {
+				var out, errBuf bytes.Buffer
+				if code := runWithDeps(args, &out, &errBuf, deps); code != exitSuccess {
+					t.Fatalf("%v exit=%d stdout=%s stderr=%s", args[:3], code, out.String(), errBuf.String())
+				}
+			}
+		})
+	}
+}
+
+// TestInlineSecretsHelperProcess is an MCP server that starts only with both
+// inline values in its environment.
+func TestInlineSecretsHelperProcess(t *testing.T) {
+	if os.Getenv("ZERO_CLI_MCP_HELPER") != "1" {
+		return
+	}
+	if os.Getenv("MEMLAWB_PASSPHRASE") != testMemlawbPassphrase || os.Getenv("MEMLAWB_API_KEY") != testMemlawbAPIKey {
+		os.Exit(3)
+	}
+	requests := json.NewDecoder(os.Stdin)
+	for {
+		var request struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if requests.Decode(&request) != nil {
+			os.Exit(0)
+		}
+		result := map[string]string{
+			"initialize": `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}`,
+			"tools/list": `{"tools":[]}`,
+		}[request.Method]
+		if result != "" {
+			fmt.Printf(`{"jsonrpc":"2.0","id":%s,"result":%s}`+"\n", request.ID, result)
+		}
 	}
 }
 

@@ -247,6 +247,10 @@ func TestServerSecretsHideCutText(t *testing.T) {
 		{[]string{"correct horse"}, `x correct\u0020h\`, "x "},
 		{[]string{"correct horse"}, `x correct\\u0020h\\u00`, "x "},
 		{[]string{"correct horse"}, `x cor\u001b[1mrect\u0020h`, "x "},
+		{[]string{"correct horse"}, `x correct hor\u001b[0`, "x "},
+		{[]string{"correct horse"}, `x correct hor\\u001b[0`, "x "},
+		{[]string{"correct horse"}, `x correct horse\u001b[0`, `x [REDACTED]\u001b[0`},
+		{[]string{"correct horse"}, `x \u001b[0`, `x \u001b[0`},
 		{[]string{"correct horse"}, `x \u0063orrect horse`, "x [REDACTED]"},
 		{[]string{"correct horse"}, `x \u0063orrect horse \u0063or`, "x [REDACTED] "},
 		{[]string{"key 😀 end"}, `x key \ud83d`, "x "},
@@ -377,6 +381,24 @@ func TestListedToolsHideResolvedCredentials(t *testing.T) {
 		`"type":"object"}}]`
 	if string(got) != want {
 		t.Errorf("tools = %s\nwant    %s", got, want)
+	}
+}
+
+func TestListedToolsDropNumericDefaultsWithCredentials(t *testing.T) {
+	secrets := newServerSecrets(map[string]string{"PIN": "918273", "ID": "736455463728190917"})
+	for value, dropped := range map[string]bool{
+		`918273`: true, `"918273"`: true, `736455463728190917`: true, `19182730`: true, `[1,{"a":918273}]`: true, `{"918273":1}`: true,
+		`918274`: false, `1.5`: false, `true`: false, `null`: false, `[1,{"a":2}]`: false,
+	} {
+		var listed []RemoteTool
+		if err := json.Unmarshal([]byte(`[{"inputSchema":{"properties":{"p":{"default":`+value+`}}}}]`), &listed); err != nil {
+			t.Fatal(err)
+		}
+		secrets.hideTools(listed)
+		parameter := listed[0].InputSchema["properties"].(map[string]any)["p"].(map[string]any)
+		if _, found := parameter["default"]; found == dropped {
+			t.Errorf("default %s: found = %v, want dropped = %v", value, found, dropped)
+		}
 	}
 }
 

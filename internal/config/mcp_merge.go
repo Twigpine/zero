@@ -14,8 +14,27 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 		dst.Servers = map[string]MCPServerConfig{}
 	}
 	for name, server := range src.Servers {
-		dst.Servers[name] = mergeMCPServer(dst.Servers[name], server, canReenable)
+		merged := mergeMCPServer(dst.Servers[name], server, canReenable)
+		if server.EnvFrom == nil {
+			merged.EnvFrom = ReferencesWithoutEnv(merged.EnvFrom, server.Env)
+		}
+		dst.Servers[name] = merged
 	}
+}
+
+// ReferencesWithoutEnv returns envFrom without the variables that env sets. A
+// value given later replaces the credential reference it would lose to, which
+// need not even be stored. Without any left, the result is empty but not nil, so
+// that it also replaces the references of a built-in default.
+//
+// Project config does not get this: a repo must not take the user's stored
+// values out of use.
+func ReferencesWithoutEnv(envFrom, env map[string]string) map[string]string {
+	envFrom = copyMCPStringMap(envFrom)
+	for name := range env {
+		delete(envFrom, name)
+	}
+	return envFrom
 }
 
 // mergeProjectMCPConfig merges a project-scoped (lower-trust) MCP config into

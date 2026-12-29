@@ -963,6 +963,7 @@ func overlayMCPServer(existing config.MCPServerConfig, next config.MCPServerConf
 	existing.Command = next.Command
 	existing.Args = append([]string{}, next.Args...)
 	existing.Env = cloneStringMap(next.Env)
+	existing.EnvFrom = config.ReferencesWithoutEnv(existing.EnvFrom, next.Env)
 	existing.URL = next.URL
 	existing.Headers = cloneStringMap(next.Headers)
 	if strings.TrimSpace(next.Auth) != "" {
