@@ -123,6 +123,22 @@ func Prepare(ctx context.Context, options Options) (Result, error) {
 
 	repoDir := filepath.Join(baseDir, "zero-worktree-"+repoKey(primaryRoot))
 	target := filepath.Join(repoDir, name)
+	if strings.TrimSpace(options.Name) == "" {
+		// Nobody asked for this name, so a worktree that has it belongs to another
+		// run. Creating the directory claims the name; git accepts an empty one.
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			return Result{}, fmt.Errorf("create worktree directory: %w", err)
+		}
+		for err = os.Mkdir(target, 0o700); errors.Is(err, fs.ErrExist); err = os.Mkdir(target, 0o700) {
+			name = defaultWorktreeName(now())
+			target = filepath.Join(repoDir, name)
+		}
+		if err != nil {
+			return Result{}, fmt.Errorf("create worktree directory: %w", err)
+		}
+		// Only removes it while it is empty, so not once the worktree is there.
+		defer func() { _ = os.Remove(target) }()
+	}
 	result := Result{
 		Name:         name,
 		Path:         target,
