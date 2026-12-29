@@ -18,12 +18,15 @@ const defaultMaxCheckpointBytes = 5 << 20 // 5 MiB
 
 // CheckpointFile records the before-mutation state of one workspace file.
 type CheckpointFile struct {
-	Path    string `json:"path"`
-	Blob    string `json:"blob,omitempty"`    // sha256 of prior content, "" if absent/skipped
-	Absent  bool   `json:"absent,omitempty"`  // file did not exist before (restore -> delete)
-	Skipped bool   `json:"skipped,omitempty"` // exceeded size cap; not recoverable
-	Bytes   int    `json:"bytes,omitempty"`
-	Mode    uint32 `json:"mode,omitempty"` // unix permission bits of the prior file; 0 if unknown (restore preserves existing mode)
+	Path string `json:"path"`
+	// Resolved is where Path led at the time, relative to the workspace root and
+	// without symlinks. Empty in older checkpoints.
+	Resolved string `json:"resolved,omitempty"`
+	Blob     string `json:"blob,omitempty"`    // sha256 of prior content, "" if absent/skipped
+	Absent   bool   `json:"absent,omitempty"`  // file did not exist before (restore -> delete)
+	Skipped  bool   `json:"skipped,omitempty"` // exceeded size cap; not recoverable
+	Bytes    int    `json:"bytes,omitempty"`
+	Mode     uint32 `json:"mode,omitempty"` // unix permission bits of the prior file; 0 if unknown (restore preserves existing mode)
 }
 
 // CheckpointPayload is the payload of an EventSessionCheckpoint event. It indexes
@@ -110,6 +113,13 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if !CheckpointsEnabled() || len(paths) == 0 {
 		return CheckpointPayload{}, false
 	}
+	root := workspaceRoot
+	if absolute, err := filepath.Abs(root); err == nil {
+		root = absolute
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	capBytes := int64(maxCheckpointBytes())
 	files := make([]CheckpointFile, 0, len(paths))
 	for _, rel := range paths {
@@ -118,11 +128,14 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 		// restore path uses (EvalSymlinks-resolved, no "../" escape). A target that
 		// does not resolve inside the workspace is Skipped — never read into a blob,
 		// and never recorded as Absent (which would delete it on rewind).
-		abs, ok := resolveWithinWorkspace(workspaceRoot, rel)
+		abs, ok := resolveWithinWorkspace(root, rel)
 		if !ok {
 			entry.Skipped = true
 			files = append(files, entry)
 			continue
+		}
+		if resolved, err := filepath.Rel(root, abs); err == nil {
+			entry.Resolved = resolved
 		}
 		info, statErr := os.Stat(abs)
 		if statErr != nil {
@@ -171,13 +184,6 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	}
 	if len(files) == 0 {
 		return CheckpointPayload{}, false
-	}
-	root := workspaceRoot
-	if absolute, err := filepath.Abs(root); err == nil {
-		root = absolute
-	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
 	}
 	return CheckpointPayload{Tool: tool, WorkspaceRoot: root, Files: files}, true
 }
