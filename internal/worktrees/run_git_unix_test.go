@@ -109,7 +109,7 @@ func TestACancelledCommandKillsTheWholeProcessGroup(t *testing.T) {
 	// only checked the return would pass against a cancel aimed at the direct
 	// child alone.
 	alive := false
-	for attempt := 0; attempt < 50; attempt++ {
+	for range 50 {
 		if err := syscall.Kill(grandchild, 0); err != nil {
 			alive = false
 			break

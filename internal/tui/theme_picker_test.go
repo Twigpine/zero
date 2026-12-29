@@ -136,7 +136,7 @@ func TestThemePickerPreviewIsContained(t *testing.T) {
 	updated, _ := m.Update(testKey(tea.KeyEnter))
 	m = updated.(model)
 
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		updated, _ = m.Update(testKey(tea.KeyDown))
 		m = updated.(model)
 	}

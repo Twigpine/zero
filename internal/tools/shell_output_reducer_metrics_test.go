@@ -21,7 +21,7 @@ func commandReducerCorpus() []commandReducerCorpusCase {
 	pytestLines := []string{"output:"}
 	vitestLines := []string{"output:", " RUN  v3.2.4 /workspace"}
 	jestLines := []string{"output:"}
-	for index := 0; index < 24; index++ {
+	for index := range 24 {
 		goLines = append(goLines, fmt.Sprintf("ok  \texample.test/pkg%d\t0.01s", index))
 		cargoTestLines = append(cargoTestLines, fmt.Sprintf("test module::case_%02d ... ok", index))
 		cargoCheckLines = append(cargoCheckLines, fmt.Sprintf("    Checking dependency_%02d v1.0.%d", index, index))

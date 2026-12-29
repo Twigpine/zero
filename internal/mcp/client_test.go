@@ -1432,7 +1432,7 @@ func TestStdioClientCourtesyReplySurvivesFullWriteQueue(t *testing.T) {
 
 	const extra = 8
 	n := writeQueueCapacity + extra
-	for i := 0; i < n; i++ {
+	for i := range n {
 		frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"roots/list","params":{}}`+"\n", i+100)
 		if _, err := inWriter.Write([]byte(frame)); err != nil {
 			t.Fatalf("write server request %d: %v", i, err)
@@ -1477,7 +1477,7 @@ func TestStdioClientCourtesyReplySurvivesFullWriteQueue(t *testing.T) {
 			}
 			seen[id] = true
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if !seen[i+100] {
 				t.Fatalf("missing courtesy reply for id %d after output resumed", i+100)
 			}
@@ -1489,7 +1489,7 @@ func TestStdioClientCourtesyReplySurvivesFullWriteQueue(t *testing.T) {
 
 func TestWriterLoopExitsOnRepeatedClose(t *testing.T) {
 	before := runtime.NumGoroutine()
-	for i := 0; i < 25; i++ {
+	for range 25 {
 		inReader, inWriter := io.Pipe()
 		outReader, outWriter := io.Pipe()
 		copied := make(chan struct{})
@@ -1714,7 +1714,7 @@ func TestStdioClientCourtesyOverflowIsBounded(t *testing.T) {
 	client.dispatchMu.Unlock()
 
 	flood := writeQueueCapacity + courtesyOverflowCap + 64
-	for i := 0; i < flood; i++ {
+	for i := range flood {
 		frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"roots/list","params":{}}`+"\n", i+100)
 		if _, err := inWriter.Write([]byte(frame)); err != nil {
 			t.Fatalf("write server request %d: %v", i, err)
@@ -1741,7 +1741,7 @@ func TestStdioClientCourtesyOverflowIsBounded(t *testing.T) {
 }
 
 func TestWriterLoopCloseBeforeScheduleDoesNotHang(t *testing.T) {
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		client := &Client{
 			writer: newMessageWriter(io.Discard),
 		}
