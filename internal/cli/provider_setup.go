@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/aimlapi"
@@ -486,10 +487,24 @@ func validateProviderSetupBaseURL(profile config.ProviderProfile) error {
 		return nil
 	}
 	parsed, err := url.Parse(profile.BaseURL)
-	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Hostname() == "" || !validPort(parsed.Port()) || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid base URL for provider %s: want a full URL such as http://localhost:8080/v1", profile.Name)
 	}
+	// Requests append their path to the end of this string.
+	if strings.ContainsAny(profile.BaseURL, "?#") {
+		return fmt.Errorf("invalid base URL for provider %s: want a URL without a query or fragment", profile.Name)
+	}
 	return nil
+}
+
+// validPort reports whether a URL's port can be dialed. Without one, the
+// scheme's default is used.
+func validPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && number > 0
 }
 
 func sameProviderSetupBaseURL(left string, right string) bool {

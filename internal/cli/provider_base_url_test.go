@@ -33,6 +33,11 @@ func TestProviderCommandsRefuseUnusableBaseURL(t *testing.T) {
 		{"other scheme", "ollama", "ftp://localhost/v1", "want a full URL"},
 		{"no host", "custom-anthropic-compatible", "http:///v1", "want a full URL"},
 		{"port without a host", "ollama", "http://:8080/v1", "want a full URL"},
+		{"port out of range", "ollama", "http://127.0.0.1:65536/v1", "want a full URL"},
+		{"port zero", "ollama", "http://127.0.0.1:0/v1", "want a full URL"},
+		{"query", "ollama", "http://localhost:8080/v1?key=x", "without a query or fragment"},
+		{"empty query", "custom-anthropic-compatible", "http://localhost:8080?", "without a query or fragment"},
+		{"fragment", "mistral", "https://proxy.example/v1#main", "without a query or fragment"},
 	}
 	for command, prefix := range commands {
 		for _, tc := range cases {
