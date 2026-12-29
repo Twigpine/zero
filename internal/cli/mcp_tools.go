@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -43,11 +46,12 @@ func registerMCPToolsForWorkspace(ctx context.Context, workspaceRoot string, reg
 
 func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot string, registry *tools.Registry, deps appDeps, autonomy mcp.PermissionAutonomy, trustRoot string, options mcp.RegisterOptions) (mcpToolRuntime, trustSkip, error) {
 	excludeProject, trustCheckErrored := resolveTrust(trustRoot)
+	project := settingsRoot(workspaceRoot, trustRoot)
 	skip := trustSkip{
-		excludedProjectConfig: excludeProject && projectMCPConfigExists(workspaceRoot),
+		excludedProjectConfig: excludeProject && projectMCPConfigExists(project),
 		trustCheckErrored:     trustCheckErrored,
 	}
-	cfg, err := deps.resolveMCPConfig(workspaceRoot, excludeProject)
+	cfg, err := deps.resolveMCPConfig(project, excludeProject)
 	if err != nil {
 		return nil, skip, err
 	}
@@ -61,8 +65,26 @@ func registerMCPToolsForWorkspaceWithOptions(ctx context.Context, workspaceRoot 
 	options.PermissionStore = store
 	options.Autonomy = autonomy
 	options.WorkspaceRoot = workspaceRoot
+	options.ClientFactory = mcpClientFactory(project, excludeProject, options)
 	runtime, err := deps.registerMCPTools(ctx, registry, cfg, options)
 	return runtime, skip, err
+}
+
+// mcpClientFactory starts MCP servers so that they find the settings in project. It changes
+// them only here, because the approvals of the user belong to a server as it is configured.
+func mcpClientFactory(project string, excludeProject bool, options mcp.RegisterOptions) func(context.Context, mcp.Server) (mcp.ToolClient, error) {
+	return func(ctx context.Context, server mcp.Server) (mcp.ToolClient, error) {
+		server.Command, server.Args = commandFromSettings(project, cmp.Or(options.WorkspaceRoot, project), server.Command, server.Args)
+		env := map[string]string{}
+		maps.Copy(env, server.Env)
+		// Windows does not see a difference between names in upper and lower case.
+		maps.DeleteFunc(env, func(name, _ string) bool {
+			return runtime.GOOS == "windows" && strings.EqualFold(name, settingsDirEnv)
+		})
+		env[settingsDirEnv] = settingsDir(project, excludeProject)
+		server.Env = env
+		return mcp.ConnectWithOptions(ctx, server, mcp.ConnectOptions{Execution: options.Execution, WorkspaceRoot: options.WorkspaceRoot})
+	}
 }
 
 // skipDefaultMCPServer answers mcp.RegisterOptions.SkipDefault for a headless
