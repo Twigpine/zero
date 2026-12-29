@@ -303,11 +303,13 @@ func (flow *authorizationFlow) authorizationURL(redirectURI string) (string, err
 	return oauth.BuildAuthorizationURL(configFor(flow.config, flow.metadata), pkceToOAuth(flow.pkce), flow.state, redirectURI, nil)
 }
 
+var errCallbackState = errors.New("OAuth callback state mismatch: possible CSRF")
+
 // parseCallback validates the redirect query and returns the authorization
 // code. It rejects a mismatched state (CSRF) and surfaces provider errors.
 func (flow *authorizationFlow) parseCallback(values url.Values) (string, error) {
 	if got := values.Get("state"); got != flow.state {
-		return "", errors.New("OAuth callback state mismatch: possible CSRF, login aborted")
+		return "", errCallbackState
 	}
 	if providerErr := strings.TrimSpace(values.Get("error")); providerErr != "" {
 		description := strings.TrimSpace(values.Get("error_description"))
@@ -558,6 +560,13 @@ func Login(ctx context.Context, options LoginOptions) (StoredToken, error) {
 			return
 		}
 		code, parseErr := flow.parseCallback(r.URL.Query())
+		if errors.Is(parseErr, errCallbackState) {
+			// Not an answer to this login: any page in the browser can send one.
+			// Keep waiting for the real callback.
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "This request does not belong to the login that is waiting. You may close this window.")
+			return
+		}
 		if parseErr != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, "Authorization failed. You may close this window.")

@@ -1050,7 +1050,7 @@ func TestCreateBranch(t *testing.T) {
 	t.Run("FailsVisiblyWhenSuffixNamespaceExhausted", func(t *testing.T) {
 		root := t.TempDir()
 		results := []CommandResult{{Stdout: root + "\n"}}
-		for i := 0; i < 9; i++ {
+		for range 9 {
 			results = append(results, CommandResult{Stdout: "abc1234\n"}) // every candidate exists
 		}
 		runner := &fakeRunner{results: results}
@@ -1131,7 +1131,6 @@ func TestCreateBranch(t *testing.T) {
 		{"RejectsTab", "feat\ture"},
 		{"RejectsNewline", "feat\nure"},
 	} {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			runner := &fakeRunner{results: []CommandResult{

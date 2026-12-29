@@ -355,7 +355,7 @@ func TestGrepToolMakesHeadLimitTruncationVisible(t *testing.T) {
 func TestGrepToolStopsAfterHeadLimitInContentMode(t *testing.T) {
 	root := t.TempDir()
 	var builder strings.Builder
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		builder.WriteString("needle ")
 		builder.WriteString(strings.Repeat("x", 8))
 		builder.WriteString("\n")
@@ -388,7 +388,7 @@ func TestGrepToolStopsAfterHeadLimitInContentMode(t *testing.T) {
 func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 	root := t.TempDir()
 	var builder strings.Builder
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		builder.WriteString("needle\n")
 	}
 	writeTestFile(t, filepath.Join(root, "notes.txt"), builder.String())
