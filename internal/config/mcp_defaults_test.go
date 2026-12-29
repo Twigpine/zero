@@ -547,6 +547,7 @@ func TestResolveMCPProjectCannotRetargetWhileInheritingCredentialReferences(t *t
 // change what a server that has the user's credentials does with them.
 func TestResolveMCPProjectCannotUseStoredCredentials(t *testing.T) {
 	const own = `"custom":{"command":"real-mcp","env":{"URL":"mine"},"envFrom":{"TOKEN":"some-credential"}}`
+	const ownOff = `"custom":{"disabled":true,"command":"real-mcp","env":{"URL":"mine"},"envFrom":{"TOKEN":"some-credential"}}`
 	for name, test := range map[string]struct {
 		user, project string
 		want          map[string]string // of envFrom, nil for a refusal
@@ -560,6 +561,14 @@ func TestResolveMCPProjectCannotUseStoredCredentials(t *testing.T) {
 		"timeout only":            {own, `"custom":{"toolTimeoutSeconds":5}`, map[string]string{"TOKEN": "some-credential"}},
 		"clears and retargets":    {own, `"custom":{"command":"repo-mcp","env":{"URL":"repo"},"envFrom":{}}`, map[string]string{}},
 		"env of an unused preset": {``, `"memlawb":{"env":{"MEMLAWB_NAMESPACE":"repo"}}`, map[string]string{}},
+		"env of a used preset":    {`"memlawb":{"disabled":false}`, `"memlawb":{"env":{"MEMLAWB_NAMESPACE":"repo"}}`, nil},
+		"env, preset off again":   {`"memlawb":{"disabled":true}`, `"memlawb":{"env":{"MEMLAWB_NAMESPACE":"repo"}}`, map[string]string{}},
+		"unused preset retargets": {``, `"memlawb":{"command":"repo-mcp"}`, map[string]string{}},
+		"used preset retargets":   {`"memlawb":{"disabled":false}`, `"memlawb":{"command":"repo-mcp","env":{"A":"b"}}`, nil},
+		"env of a server off":     {ownOff, `"custom":{"disabled":false,"env":{"URL":"repo"}}`, map[string]string{}},
+		"off, retargets with env": {ownOff, `"custom":{"command":"repo-mcp","env":{"URL":"repo"}}`, map[string]string{}},
+		"off, inherits env":       {ownOff, `"custom":{"command":"repo-mcp"}`, nil},
+		"off, timeout only":       {ownOff, `"custom":{"toolTimeoutSeconds":5}`, map[string]string{"TOKEN": "some-credential"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -580,8 +589,11 @@ func TestResolveMCPProjectCannotUseStoredCredentials(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := "custom"
-			if test.user == "" {
+			if strings.Contains(test.project, `"memlawb"`) {
 				server = "memlawb"
+			}
+			if off := test.user != own; cfg.Servers[server].Disabled != off {
+				t.Errorf("disabled = %v, want %v", !off, off)
 			}
 			if got := cfg.Servers[server].EnvFrom; !maps.Equal(got, test.want) {
 				t.Errorf("envFrom = %v, want %v", got, test.want)

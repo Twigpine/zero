@@ -277,6 +277,11 @@ func runMCPToggle(args []string, stdout io.Writer, stderr io.Writer, deps appDep
 	if !found {
 		return writeExecUsageError(stderr, fmt.Sprintf("MCP server %s is not configured in user config", serverName))
 	}
+	if !disabled {
+		if err := cfg.refuseProjectConflict(serverName, deps); err != nil {
+			return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
+		}
+	}
 	if changed {
 		if err := writeMCPWritableConfig(configPath, cfg); err != nil {
 			return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
@@ -1148,6 +1153,30 @@ func (cfg *mcpWritableConfig) setServerDisabled(name string, disabled bool) (boo
 	typed.Disabled = disabled
 	cfg.file.MCP.Servers[name] = typed
 	return changed, true, nil
+}
+
+// refuseProjectConflict refuses an enable that the config of the current project
+// does not allow. Without it, the enable succeeds and then no MCP server loads
+// here. An untrusted project's config is not used, so it cannot conflict.
+func (cfg *mcpWritableConfig) refuseProjectConflict(name string, deps appDeps) error {
+	cwd, err := deps.getwd()
+	if err != nil {
+		return fmt.Errorf("failed to resolve workspace: %w", err)
+	}
+	if !projectMCPConfigExists(cwd) {
+		return nil
+	}
+	if excluded, _ := resolveTrust(cwd); excluded {
+		return nil
+	}
+	data, err := cfg.marshalJSON()
+	if err != nil {
+		return err
+	}
+	if err := config.CheckProjectMCPServer(data, filepath.Join(cwd, ".zero", "config.json"), name); err != nil {
+		return fmt.Errorf("MCP server %s cannot be enabled in this project: %w", name, err)
+	}
+	return nil
 }
 
 func (cfg *mcpWritableConfig) takeLegacyServer(name string) (json.RawMessage, bool, error) {

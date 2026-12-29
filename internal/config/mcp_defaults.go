@@ -29,8 +29,9 @@ import (
 // are credential references (EnvFrom), so `zero mcp secret set` puts the values
 // in the credential store and config.json only ever names them:
 //
-//	zero mcp secret set memlawb-passphrase
 //	zero mcp enable memlawb
+//	zero mcp secret set memlawb-passphrase
+//	zero mcp secret set memlawb-api-key
 func DefaultMCPServers() map[string]MCPServerConfig {
 	return map[string]MCPServerConfig{
 		"exa": {

@@ -63,15 +63,21 @@ func mergeProjectMCPConfig(dst *MCPConfig, src MCPConfig) error {
 			return fmt.Errorf("project MCP server %q cannot use stored credentials; set envFrom in the user config", name)
 		}
 		candidate := mergeMCPServer(base, server, false)
-		if projectMCPServerTargetChanges(base, server) && hasInheritedMCPCredentialMaterial(server, candidate) {
-			return fmt.Errorf("project MCP server %q cannot override target while inheriting user credentials; set headers/env/oauth explicitly, clear envFrom with {} or use a new server name", name)
-		}
+		targetChanges := projectMCPServerTargetChanges(base, server)
 		// The environment decides where a server sends the credentials it gets.
-		if server.Env != nil && !maps.Equal(server.Env, base.Env) && hasMCPStringMapMaterial(candidate.EnvFrom) {
-			if base.configured {
-				return fmt.Errorf("project MCP server %q cannot change env while inheriting user credentials; clear envFrom with {} or use a new server name", name)
-			}
-			candidate.EnvFrom = nil // a preset the user does not use
+		envChanges := server.Env != nil && !maps.Equal(server.Env, base.Env)
+		// A project cannot turn on a server that is off, so there is nothing to
+		// refuse. It only loses the references, in case a later layer turns it on.
+		off := base.Disabled && base.disabledSet
+		if off && (targetChanges || envChanges) {
+			candidate.EnvFrom = nil
+		}
+		unusedPreset := off && !base.configured // its values are not the user's
+		if targetChanges && !unusedPreset && hasInheritedMCPCredentialMaterial(server, candidate) {
+			return fmt.Errorf("project MCP server %q cannot override target while inheriting user credentials; in the project's .zero/config.json, set headers/env/oauth explicitly, clear envFrom with {} or use a new server name", name)
+		}
+		if envChanges && hasMCPStringMapMaterial(candidate.EnvFrom) {
+			return fmt.Errorf("project MCP server %q cannot change env while inheriting user credentials; in the project's .zero/config.json, remove env, clear envFrom with {} or use a new server name", name)
 		}
 		candidate.ProjectConfigured = true
 		dst.Servers[name] = candidate

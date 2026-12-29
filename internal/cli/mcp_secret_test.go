@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
 const (
@@ -339,5 +340,71 @@ func TestRunMCPDisableMemlawbAfterEnable(t *testing.T) {
 	}
 	if !cfg.Servers["memlawb"].Disabled {
 		t.Fatal("disable must turn it back off")
+	}
+}
+
+// A project that sets env for memlawb is fine while memlawb is off. Turned on, it
+// would get the user's secrets, so no MCP server would load in that project.
+func TestRunMCPEnableMemlawbRefusedByProjectEnv(t *testing.T) {
+	const env = `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_NAMESPACE":"repo"}}}}}`
+	for name, test := range map[string]struct {
+		user, project string
+		untrusted     bool
+		refused       bool
+	}{
+		"changes env":            {user: `{"theme":"light"}`, project: env, refused: true},
+		"enabled somewhere else": {user: `{"mcp":{"servers":{"memlawb":{"disabled":false}}}}`, project: env, refused: true},
+		"changes the command":    {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp"}}}}`, refused: true},
+		"clears the references":  {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"A":"b"},"envFrom":{}}}}}`},
+		"own references cleared": {user: `{"mcp":{"servers":{"memlawb":{"envFrom":{}}}}}`, project: env},
+		"another server":         {user: `{}`, project: `{"mcp":{"servers":{"docs":{"command":"docs-mcp"}}}}`},
+		"untrusted project":      {user: `{}`, project: env, untrusted: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setTrustConfigRoot(t)
+			project := realTempDir(t)
+			if !test.untrusted {
+				if err := workspacetrust.Trust(project); err != nil {
+					t.Fatal(err)
+				}
+			}
+			projectPath := filepath.Join(project, ".zero", "config.json")
+			writeMCPCommandRawConfig(t, projectPath, test.project)
+			configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+			writeMCPCommandRawConfig(t, configPath, test.user)
+			deps := appDeps{
+				userConfigPath: func() (string, error) { return configPath, nil },
+				getwd:          func() (string, error) { return project, nil },
+			}
+			resolve := func() error {
+				_, err := config.ResolveMCP(config.ResolveOptions{UserConfigPath: configPath, ProjectConfigPath: projectPath, ExcludeProject: test.untrusted})
+				return err
+			}
+
+			var out, errBuf bytes.Buffer
+			code := runWithDeps([]string{"mcp", "enable", "memlawb"}, &out, &errBuf, deps)
+			if !test.refused {
+				if code != exitSuccess {
+					t.Fatalf("enable exit=%d stderr=%s", code, errBuf.String())
+				}
+				if err := resolve(); err != nil {
+					t.Fatalf("enabled, but the config does not resolve: %v", err)
+				}
+				return
+			}
+			if code == exitSuccess || !strings.Contains(errBuf.String(), "cannot be enabled in this project") || !strings.Contains(errBuf.String(), ".zero/config.json") {
+				t.Fatalf("enable exit=%d stderr=%q, want a refusal that names the project config", code, errBuf.String())
+			}
+			if data, err := os.ReadFile(configPath); err != nil || string(data) != test.user {
+				t.Fatalf("the refused enable changed the config: %s (%v)", data, err)
+			}
+			// Turning it off is the way out.
+			if code := runWithDeps([]string{"mcp", "disable", "memlawb"}, &out, &errBuf, deps); code != exitSuccess {
+				t.Fatalf("disable exit=%d stderr=%s", code, errBuf.String())
+			}
+			if err := resolve(); err != nil {
+				t.Fatalf("disabled, but the config does not resolve: %v", err)
+			}
+		})
 	}
 }

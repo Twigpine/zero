@@ -755,10 +755,10 @@ Commands:
   secret set <name> Store a secret an MCP server references by name (envFrom)
   tools             Inspect configured MCP tools
 
-Memory (memlawb): store the two secrets, then turn it on.
+Memory (memlawb): turn it on, then store the two secrets.
+  zero mcp enable memlawb
   zero mcp secret set memlawb-passphrase
   zero mcp secret set memlawb-api-key
-  zero mcp enable memlawb
 `)
 	return err
 }

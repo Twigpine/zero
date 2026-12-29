@@ -214,14 +214,7 @@ func ResolveMCP(options ResolveOptions) (MCPConfig, error) {
 		if err != nil {
 			return MCPConfig{}, err
 		}
-		// User config is higher-trust than project config: it may re-enable a
-		// server the user disabled (a user-level disable is sticky, but the user
-		// scope itself may lift it).
-		mergeMCPConfig(&cfg.MCP, fileConfig.MCP, true)
-		// Reconcile config written against a default Zero has since retired,
-		// here while the user layer is the only one merged — so a carried-over
-		// disable counts as a user-level decision the project layer cannot lift.
-		migrateRetiredDefaultMCPServers(&cfg.MCP)
+		mergeUserMCPConfig(&cfg.MCP, fileConfig.MCP)
 	}
 	// Drop the project layer when the workspace is untrusted, so a cloned repo's
 	// ./.zero/config.json cannot register (and spawn) MCP servers. Fail-closed:
@@ -237,6 +230,40 @@ func ResolveMCP(options ResolveOptions) (MCPConfig, error) {
 	}
 	mergeMCPConfig(&cfg.MCP, options.Overrides.MCP, true)
 	return cfg.MCP, nil
+}
+
+// mergeUserMCPConfig merges the user's MCP config over the built-in defaults.
+func mergeUserMCPConfig(dst *MCPConfig, user MCPConfig) {
+	// User config is higher-trust than project config: it may re-enable a
+	// server the user disabled (a user-level disable is sticky, but the user
+	// scope itself may lift it).
+	mergeMCPConfig(dst, user, true)
+	// Reconcile config written against a default Zero has since retired,
+	// here while the user layer is the only one merged — so a carried-over
+	// disable counts as a user-level decision the project layer cannot lift.
+	migrateRetiredDefaultMCPServers(dst)
+}
+
+// CheckProjectMCPServer reports why the project config cannot be used together
+// with userConfig, the content a user config is about to get, because of what the
+// project sets for the named server. ResolveMCP would fail for every server then.
+// A project config that is missing or cannot be read is not reported.
+func CheckProjectMCPServer(userConfig []byte, projectConfigPath, name string) error {
+	project, err := loadConfigFile(projectConfigPath)
+	if err != nil {
+		return nil
+	}
+	server, ok := project.MCP.Servers[name]
+	if !ok {
+		return nil
+	}
+	var user FileConfig
+	if err := json.Unmarshal(userConfig, &user); err != nil {
+		return err
+	}
+	merged := MCPConfig{Servers: DefaultMCPServers()}
+	mergeUserMCPConfig(&merged, user.MCP)
+	return mergeProjectMCPConfig(&merged, MCPConfig{Servers: map[string]MCPServerConfig{name: server}})
 }
 
 func loadConfigFile(path string) (FileConfig, error) {
