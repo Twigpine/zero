@@ -137,7 +137,9 @@ func TestExecutorRecordsStartedChildErrorExitCode(t *testing.T) {
 			}}}, nil
 		},
 		RunChild: func(context.Context, string, []string, func(streamjson.Event)) (ChildRunResult, error) {
-			return ChildRunResult{ExitCode: 7, Started: true}, os.ErrPermission
+			return ChildRunResult{ExitCode: 7, Started: true, Events: []streamjson.Event{
+				{Type: streamjson.EventUsage, RunID: "run_1", TotalTokens: ptrInt(17)},
+			}}, os.ErrPermission
 		},
 	}
 
@@ -160,6 +162,17 @@ func TestExecutorRecordsStartedChildErrorExitCode(t *testing.T) {
 	stopPayload := eventPayload(t, stopEvents[0])
 	requirePayloadString(t, stopPayload, "status", "error")
 	requirePayloadInt(t, stopPayload, "exitCode", 7)
+	requirePayloadBool(t, stopPayload, "usageRolledUp", true)
+
+	// The tokens it used before it failed are stored for the report and the card.
+	usageEvents := eventsOfType(events, sessions.EventUsage)
+	if len(usageEvents) != 1 {
+		t.Fatalf("usage events = %#v", events)
+	}
+	usagePayload := eventPayload(t, usageEvents[0])
+	requirePayloadInt(t, usagePayload, "totalTokens", 17)
+	requirePayloadString(t, usagePayload, "runId", "run_1")
+	requirePayloadString(t, stopPayload, "runId", "run_1")
 }
 
 func TestOutputToolRollsUpCompletedBackgroundUsageOnce(t *testing.T) {
