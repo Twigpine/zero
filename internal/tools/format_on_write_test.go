@@ -2,12 +2,16 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/execution"
 )
 
 // gofmt ships with the Go toolchain, so it is the one formatter guaranteed to
@@ -652,4 +656,31 @@ func registerFormatterCommand(t *testing.T, extension, binaryName string) {
 		}
 		delete(formatterCommands, extension)
 	})
+}
+
+// A minimal image can have a formatter but no shell to hold its process group.
+func TestFormatOnWriteFormatsWithoutAnAnchorShell(t *testing.T) {
+	requireGofmt(t)
+	t.Setenv("ZERO_FORMAT_ON_WRITE", "1")
+	const written = "package a\nfunc  f( ) { }\n"
+	for name, test := range map[string]struct {
+		err  error
+		want string
+	}{
+		"no shell":        {fmt.Errorf("%w among /bin/sh", execution.ErrNoAnchorShell), "package a\n\nfunc f() {}\n"},
+		"another failure": {errors.New("injected failure"), written},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := runInProcessTree
+			runInProcessTree = func(context.Context, *exec.Cmd) error { return test.err }
+			t.Cleanup(func() { runInProcessTree = prior })
+			target := filepath.Join(t.TempDir(), "a.go")
+			if err := os.WriteFile(target, []byte(written), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := maybeFormatWrittenFile(context.Background(), target, written).Content; got != test.want {
+				t.Errorf("content = %q, want %q", got, test.want)
+			}
+		})
+	}
 }

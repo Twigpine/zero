@@ -15,6 +15,10 @@ import (
 	"syscall"
 )
 
+// ErrNoAnchorShell means that the command was not started, because this system
+// has no shell to hold its process group.
+var ErrNoAnchorShell = errors.New("execution: no shell for the process-group anchor")
+
 // RunCommand runs a context-bound command in a retained process tree and
 // prevents inherited output handles from blocking Wait indefinitely.
 func RunCommand(ctx context.Context, command *exec.Cmd) (err error) {

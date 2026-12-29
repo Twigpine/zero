@@ -149,7 +149,24 @@ func formatOnWriteEnabled() bool {
 	return value != "" && value != "0" && !strings.EqualFold(value, "false")
 }
 
+// runInProcessTree is replaced in tests.
+var runInProcessTree = execution.RunCommand
+
 var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, arguments []string, directory string) error {
+	formatter := formatterCommand(ctx, binaryPath, arguments, directory)
+	// The binary may be a wrapper that runs the formatter as a child (npm's
+	// prettier.cmd does). Killing the wrapper alone leaves the child to rewrite
+	// the file after the caller has restored it and reported its content.
+	err := runInProcessTree(ctx, formatter)
+	if errors.Is(err, execution.ErrNoAnchorShell) {
+		// A system without a shell cannot run a wrapper script either, so
+		// stopping the formatter itself is enough there.
+		return formatterCommand(ctx, binaryPath, arguments, directory).Run()
+	}
+	return err
+}
+
+func formatterCommand(ctx context.Context, binaryPath string, arguments []string, directory string) *exec.Cmd {
 	formatter := exec.CommandContext(ctx, binaryPath, arguments...)
 	formatter.Dir = directory
 	formatter.Stdin = strings.NewReader("")
@@ -158,10 +175,7 @@ var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, argum
 	// sandbox strips from shell commands while preserving PATH, HOME, and the
 	// platform variables a formatter needs to start.
 	formatter.Env = sandbox.ScrubSensitiveEnv(os.Environ())
-	// The binary may be a wrapper that runs the formatter as a child (npm's
-	// prettier.cmd does). Killing the wrapper alone leaves the child to rewrite
-	// the file after the caller has restored it and reported its content.
-	return execution.RunCommand(ctx, formatter)
+	return formatter
 }
 
 var readFormattedFile = readRootedFile
