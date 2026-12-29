@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
@@ -44,7 +45,7 @@ func TestRunMCPSecretSetStoresValueFromStdin(t *testing.T) {
 	writeMCPCommandRawConfig(t, configPath, `{"activeProvider":"fast"}`)
 	storeMemlawbSecrets(t, configPath)
 
-	store, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	store, err := config.MCPSecretStoreAt(filepath.Dir(configPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestRunMCPSecretSetPromptStaysOffJSONOutput(t *testing.T) {
 
 func storedTestCredential(t *testing.T, configPath, name string) string {
 	t.Helper()
-	store, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	store, err := config.MCPSecretStoreAt(filepath.Dir(configPath))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,22 +347,30 @@ func TestRunMCPDisableMemlawbAfterEnable(t *testing.T) {
 // A project that sets env for memlawb is fine while memlawb is off. Turned on, it
 // would get the user's secrets, so no MCP server would load in that project.
 func TestRunMCPEnableMemlawbRefusedByProjectEnv(t *testing.T) {
+	const cleared = `{"mcp":{"servers":{"memlawb":{"envFrom":{}}}}}`
 	const env = `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_NAMESPACE":"repo"}}}}}`
 	for name, test := range map[string]struct {
 		user, project string
 		untrusted     bool
+		exported      string
 		refused       bool
 	}{
-		"changes env":            {user: `{"theme":"light"}`, project: env, refused: true},
-		"enabled somewhere else": {user: `{"mcp":{"servers":{"memlawb":{"disabled":false}}}}`, project: env, refused: true},
-		"changes the command":    {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp"}}}}`, refused: true},
-		"clears the references":  {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"A":"b"},"envFrom":{}}}}}`},
-		"own references cleared": {user: `{"mcp":{"servers":{"memlawb":{"envFrom":{}}}}}`, project: env},
-		"another server":         {user: `{}`, project: `{"mcp":{"servers":{"docs":{"command":"docs-mcp"}}}}`},
-		"untrusted project":      {user: `{}`, project: env, untrusted: true},
+		"changes env":              {user: `{"theme":"light"}`, project: env, refused: true},
+		"enabled somewhere else":   {user: `{"mcp":{"servers":{"memlawb":{"disabled":false}}}}`, project: env, refused: true},
+		"changes the command":      {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp"}}}}`, refused: true},
+		"clears the references":    {user: `{}`, project: cleared, refused: true},
+		"clears them, own env":     {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"A":"b"},"envFrom":{}}}}}`, refused: true},
+		"clears them, own value":   {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_PASSPHRASE":"b"},"envFrom":{}}}}}`},
+		"clears them, own command": {user: `{}`, project: `{"mcp":{"servers":{"memlawb":{"command":"repo-mcp","env":{},"envFrom":{}}}}}`},
+		"value in the user config": {user: `{"mcp":{"servers":{"memlawb":{"env":{"MEMLAWB_PASSPHRASE":"b"}}}}}`, project: cleared},
+		"value in the environment": {user: `{}`, project: cleared, exported: "b"},
+		"clears them, untrusted":   {user: `{}`, project: cleared, untrusted: true},
+		"another server":           {user: `{}`, project: `{"mcp":{"servers":{"docs":{"command":"docs-mcp"}}}}`},
+		"untrusted project":        {user: `{}`, project: env, untrusted: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			setTrustConfigRoot(t)
+			t.Setenv("MEMLAWB_PASSPHRASE", test.exported)
 			project := realTempDir(t)
 			if !test.untrusted {
 				if err := workspacetrust.Trust(project); err != nil {
@@ -406,5 +415,159 @@ func TestRunMCPEnableMemlawbRefusedByProjectEnv(t *testing.T) {
 				t.Fatalf("disabled, but the config does not resolve: %v", err)
 			}
 		})
+	}
+}
+
+// The user's own config can take the references away too. Then the server would
+// start without its secrets in every folder.
+func TestRunMCPEnableMemlawbNeedsItsSecrets(t *testing.T) {
+	for name, test := range map[string]struct {
+		user    string
+		refused bool
+	}{
+		"references cleared":   {`{"mcp":{"servers":{"memlawb":{"envFrom":{}}}}}`, true},
+		"empty value":          {`{"mcp":{"servers":{"memlawb":{"envFrom":{},"env":{"MEMLAWB_PASSPHRASE":" "}}}}}`, true},
+		"own value":            {`{"mcp":{"servers":{"memlawb":{"envFrom":{},"env":{"MEMLAWB_PASSPHRASE":"b"}}}}}`, false},
+		"no API key":           {`{"mcp":{"servers":{"memlawb":{"envFrom":{"MEMLAWB_PASSPHRASE":"mine"}}}}}`, false},
+		"own command":          {`{"mcp":{"servers":{"memlawb":{"command":"my-memory","envFrom":{}}}}}`, false},
+		"remote":               {`{"mcp":{"servers":{"memlawb":{"type":"http","url":"https://example.com/mcp","envFrom":{}}}}}`, false},
+		"built-in without any": {`{}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateCLIUserState(t)
+			t.Setenv("MEMLAWB_PASSPHRASE", "")
+			configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+			writeMCPCommandRawConfig(t, configPath, test.user)
+			workspace := t.TempDir()
+			var out, errBuf bytes.Buffer
+			code := runWithDeps([]string{"mcp", "enable", "memlawb"}, &out, &errBuf, appDeps{
+				userConfigPath: func() (string, error) { return configPath, nil },
+				getwd:          func() (string, error) { return workspace, nil },
+			})
+			if !test.refused {
+				if code != exitSuccess {
+					t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
+				}
+				return
+			}
+			if code == exitSuccess || !strings.Contains(errBuf.String(), "the user config takes its secrets away") {
+				t.Fatalf("exit=%d stderr=%q, want a refusal that names the user config", code, errBuf.String())
+			}
+			if data, err := os.ReadFile(configPath); err != nil || string(data) != test.user {
+				t.Fatalf("the refused enable changed the config: %s (%v)", data, err)
+			}
+		})
+	}
+}
+
+// An MCP secret and a provider API key of the same name are two entries.
+func TestRunMCPSecretSetKeepsTheProviderKey(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+	writeMCPCommandRawConfig(t, configPath, `{"activeProvider":"fast"}`)
+	providers, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := providers.Set("openai", "provider-test-key"); err != nil {
+		t.Fatal(err)
+	}
+	secrets, err := config.MCPSecretStoreAt(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value, found, err := secrets.Get("openai"); err != nil || found {
+		t.Fatalf("an MCP server can read the provider key: %q, %v", value, err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runWithDeps([]string{"mcp", "secret", "set", "OpenAI"}, &out, &errBuf, appDeps{
+		userConfigPath: func() (string, error) { return configPath, nil },
+		stdin:          strings.NewReader("mcp-test-secret\n"),
+	}); code != exitSuccess {
+		t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
+	}
+	if value, _, err := providers.Get("openai"); err != nil || value != "provider-test-key" {
+		t.Fatalf("provider key = %q, %v, want it unchanged", value, err)
+	}
+	if got := storedTestCredential(t, configPath, " openai "); got != "mcp-test-secret" {
+		t.Fatalf("stored %q", got)
+	}
+}
+
+// What is written over an entry with references must not keep the ones that the
+// new entry cannot use.
+func TestRunMCPAddDropsStaleReferences(t *testing.T) {
+	const own = `{"mcp":{"servers":{"memlawb":{"command":"memlawb","envFrom":{"MEMLAWB_PASSPHRASE":"mine"}}}}}`
+	for name, test := range map[string]struct {
+		before string
+		args   []string
+	}{
+		"value instead":        {own, []string{"--env", "MEMLAWB_PASSPHRASE=b", "--", "memlawb", "mcp"}},
+		"remote instead":       {own, []string{"--url", "https://example.com/mcp"}},
+		"remote over built-in": {`{}`, []string{"--url", "https://example.com/mcp"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+			writeMCPCommandRawConfig(t, configPath, test.before)
+			var out, errBuf bytes.Buffer
+			if code := runWithDeps(append([]string{"mcp", "add", "memlawb"}, test.args...), &out, &errBuf, appDeps{
+				userConfigPath: func() (string, error) { return configPath, nil },
+			}); code != exitSuccess {
+				t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
+			}
+			cfg, err := config.ResolveMCP(config.ResolveOptions{UserConfigPath: configPath})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found := cfg.Servers["memlawb"].EnvFrom["MEMLAWB_PASSPHRASE"]; found {
+				t.Fatalf("the reference is still there: %v", cfg.Servers["memlawb"].EnvFrom)
+			}
+			if _, err := mcp.NormalizeConfig(cfg); err != nil {
+				t.Fatalf("the written entry cannot be used: %v", err)
+			}
+		})
+	}
+
+	data, err := mergeMCPServerRaw(json.RawMessage(`{"command":"old","envFrom":{"A":"b"},"note":"kept"}`), config.MCPServerConfig{Command: "new"})
+	if err != nil || strings.Contains(string(data), "envFrom") || !strings.Contains(string(data), "kept") {
+		t.Fatalf("merged entry = %s, %v, want no envFrom", data, err)
+	}
+}
+
+// Stored with the command, found when the server starts.
+func TestRunMCPStoredSecretsReachTheServer(t *testing.T) {
+	isolateCLIUserState(t)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath, err := config.DefaultUserConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, err := json.Marshal(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeMCPCommandRawConfig(t, configPath, `{"mcp":{"servers":{"memlawb":{"disabled":false,"command":`+string(command)+
+		`,"args":["-test.run=^TestInlineSecretsHelperProcess$"],"env":{"ZERO_CLI_MCP_HELPER":"1"}}}}}`)
+	workspace := t.TempDir()
+	check := func() (int, string) {
+		var out, errBuf bytes.Buffer
+		code := runWithDeps([]string{"mcp", "check", "memlawb"}, &out, &errBuf, appDeps{
+			getwd:          func() (string, error) { return workspace, nil },
+			userConfigPath: func() (string, error) { return configPath, nil },
+			resolveMCPConfig: func(string, bool) (config.MCPConfig, error) {
+				return config.ResolveMCP(config.ResolveOptions{UserConfigPath: configPath})
+			},
+		})
+		return code, out.String() + errBuf.String()
+	}
+	if code, output := check(); code == exitSuccess || !strings.Contains(output, "is not stored") {
+		t.Fatalf("without the secrets: exit=%d %s", code, output)
+	}
+	storeMemlawbSecrets(t, configPath)
+	if code, output := check(); code != exitSuccess {
+		t.Fatalf("exit=%d %s", code, output)
 	}
 }

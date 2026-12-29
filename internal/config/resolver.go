@@ -244,11 +244,23 @@ func mergeUserMCPConfig(dst *MCPConfig, user MCPConfig) {
 	migrateRetiredDefaultMCPServers(dst)
 }
 
-// CheckProjectMCPServer reports why the project config cannot be used together
-// with userConfig, the content a user config is about to get, because of what the
-// project sets for the named server. ResolveMCP would fail for every server then.
-// A project config that is missing or cannot be read is not reported.
-func CheckProjectMCPServer(userConfig []byte, projectConfigPath, name string) error {
+// CheckMCPServerEnable reports why the named server could not start with
+// userConfig, the content a user config is about to get, and the project config.
+// projectConfigPath is empty when no project config is used. One that is missing
+// or cannot be read is not reported.
+func CheckMCPServerEnable(userConfig []byte, projectConfigPath, name string) error {
+	var user FileConfig
+	if err := json.Unmarshal(userConfig, &user); err != nil {
+		return err
+	}
+	merged := MCPConfig{Servers: DefaultMCPServers()}
+	mergeUserMCPConfig(&merged, user.MCP)
+	if lacksDefaultSecrets(name, merged.Servers[name]) {
+		return fmt.Errorf("MCP server %s cannot be enabled: the user config takes its secrets away. Remove envFrom from its entry there, or set them in env", name)
+	}
+	if projectConfigPath == "" {
+		return nil
+	}
 	project, err := loadConfigFile(projectConfigPath)
 	if err != nil {
 		return nil
@@ -257,13 +269,14 @@ func CheckProjectMCPServer(userConfig []byte, projectConfigPath, name string) er
 	if !ok {
 		return nil
 	}
-	var user FileConfig
-	if err := json.Unmarshal(userConfig, &user); err != nil {
-		return err
+	// ResolveMCP would fail for every server then.
+	if err := mergeProjectMCPConfig(&merged, MCPConfig{Servers: map[string]MCPServerConfig{name: server}}); err != nil {
+		return fmt.Errorf("MCP server %s cannot be enabled in this project: %w", name, err)
 	}
-	merged := MCPConfig{Servers: DefaultMCPServers()}
-	mergeUserMCPConfig(&merged, user.MCP)
-	return mergeProjectMCPConfig(&merged, MCPConfig{Servers: map[string]MCPServerConfig{name: server}})
+	if lacksDefaultSecrets(name, merged.Servers[name]) {
+		return fmt.Errorf("MCP server %s cannot be enabled in this project: the project's .zero/config.json takes its secrets away. Remove envFrom and env from its entry there, or set the secrets in env", name)
+	}
+	return nil
 }
 
 func loadConfigFile(path string) (FileConfig, error) {

@@ -278,7 +278,7 @@ func runMCPToggle(args []string, stdout io.Writer, stderr io.Writer, deps appDep
 		return writeExecUsageError(stderr, fmt.Sprintf("MCP server %s is not configured in user config", serverName))
 	}
 	if !disabled {
-		if err := cfg.refuseProjectConflict(serverName, deps); err != nil {
+		if err := cfg.refuseUnusableEnable(serverName, deps); err != nil {
 			return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 		}
 	}
@@ -396,7 +396,7 @@ func runMCPSecretSet(args []string, stdout io.Writer, stderr io.Writer, deps app
 	if err != nil {
 		return writeAppError(stderr, "failed to resolve user config: "+err.Error(), exitCrash)
 	}
-	store, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	store, err := config.MCPSecretStoreAt(filepath.Dir(configPath))
 	if err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 	}
@@ -944,6 +944,10 @@ func (cfg *mcpWritableConfig) upsertServer(name string, server config.MCPServerC
 		}
 	}
 	mergedServer := overlayMCPServer(existingServer, server)
+	if strings.TrimSpace(server.URL) != "" {
+		// A remote server has no environment, and with references it is refused.
+		mergedServer.EnvFrom = nil
+	}
 	cfg.file.MCP.Servers[name] = mergedServer
 	data, err := mergeMCPServerRaw(existingRaw, mergedServer)
 	if err != nil {
@@ -1004,7 +1008,7 @@ func mergeMCPServerRaw(existing json.RawMessage, server config.MCPServerConfig) 
 	if merged == nil {
 		merged = map[string]json.RawMessage{}
 	}
-	for _, key := range []string{"type", "command", "args", "env", "url", "headers", "auth", "disabled"} {
+	for _, key := range []string{"type", "command", "args", "env", "envFrom", "url", "headers", "auth", "disabled"} {
 		delete(merged, key)
 	}
 	var typedRaw map[string]json.RawMessage
@@ -1155,28 +1159,26 @@ func (cfg *mcpWritableConfig) setServerDisabled(name string, disabled bool) (boo
 	return changed, true, nil
 }
 
-// refuseProjectConflict refuses an enable that the config of the current project
-// does not allow. Without it, the enable succeeds and then no MCP server loads
-// here. An untrusted project's config is not used, so it cannot conflict.
-func (cfg *mcpWritableConfig) refuseProjectConflict(name string, deps appDeps) error {
+// refuseUnusableEnable refuses an enable after which the server could not start
+// here: the config of the current project does not allow it, and then no MCP
+// server loads, or a built-in server is left without its secrets. An untrusted
+// project's config is not used, so it does not count.
+func (cfg *mcpWritableConfig) refuseUnusableEnable(name string, deps appDeps) error {
 	cwd, err := deps.getwd()
 	if err != nil {
 		return fmt.Errorf("failed to resolve workspace: %w", err)
 	}
-	if !projectMCPConfigExists(cwd) {
-		return nil
-	}
-	if excluded, _ := resolveTrust(cwd); excluded {
-		return nil
+	projectPath := ""
+	if projectMCPConfigExists(cwd) {
+		if excluded, _ := resolveTrust(cwd); !excluded {
+			projectPath = filepath.Join(cwd, ".zero", "config.json")
+		}
 	}
 	data, err := cfg.marshalJSON()
 	if err != nil {
 		return err
 	}
-	if err := config.CheckProjectMCPServer(data, filepath.Join(cwd, ".zero", "config.json"), name); err != nil {
-		return fmt.Errorf("MCP server %s cannot be enabled in this project: %w", name, err)
-	}
-	return nil
+	return config.CheckMCPServerEnable(data, projectPath, name)
 }
 
 func (cfg *mcpWritableConfig) takeLegacyServer(name string) (json.RawMessage, bool, error) {
@@ -1349,8 +1351,10 @@ func writeMCPSecretHelp(w io.Writer) error {
 	_, err := fmt.Fprint(w, `Usage:
   zero mcp secret set <name> [flags]
 
-Stores a secret in Zero's credential store under <name>. The value is read from
-standard input, or prompted for (hidden) when stdin is a terminal, so it never
+Stores a secret for MCP servers in Zero's credential store under <name>. Provider
+API keys are kept apart: a secret named openai does not replace the key of the
+provider openai, and envFrom cannot name that key. The value is read from standard
+input, or prompted for (hidden) when stdin is a terminal, so it never
 appears in argv or shell history. An MCP server entry then references it by name:
 
   "envFrom": { "MEMLAWB_PASSPHRASE": "memlawb-passphrase" }

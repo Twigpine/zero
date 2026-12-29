@@ -224,10 +224,48 @@ func TestStdioErrorsHideResolvedCredentials(t *testing.T) {
 			if strings.Contains(shown, "correct horse") || strings.Contains(shown, "battery") || strings.Contains(shown, "second horse") {
 				t.Fatalf("error shows the credential: %q", shown[max(0, len(shown)-200):])
 			}
+			for _, text := range errorChain(fmt.Errorf("connect: %w", err)) {
+				if strings.Contains(text, "correct horse") || strings.Contains(text, "battery") || strings.Contains(text, "second horse") {
+					t.Fatalf("an error in the chain shows the credential: %q", text[max(0, len(text)-200):])
+				}
+			}
 			if !strings.HasPrefix(channel, "stdout") && channel != "stderr-cut" && !strings.Contains(err.Error(), "bad passphrase") {
 				t.Fatalf("error = %q, want the rest of the server's message", err)
 			}
 		})
+	}
+}
+
+// errorChain returns the text of err and of every error it unwraps to.
+func errorChain(err error) []string {
+	if err == nil {
+		return nil
+	}
+	texts := []string{err.Error()}
+	switch err := err.(type) {
+	case interface{ Unwrap() error }:
+		texts = append(texts, errorChain(err.Unwrap())...)
+	case interface{ Unwrap() []error }:
+		for _, inner := range err.Unwrap() {
+			texts = append(texts, errorChain(inner)...)
+		}
+	}
+	return texts
+}
+
+func TestHiddenErrorStillMatchesButDoesNotUnwrap(t *testing.T) {
+	secrets := newServerSecrets(map[string]string{"HELPER_SECRET": "correct horse"})
+	remote := &statusError{message: "bad passphrase correct horse"}
+	err := fmt.Errorf("call: %w", secrets.hideError(errors.Join(remote, context.DeadlineExceeded)))
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("errors.Is no longer tells a timeout: %v", err)
+	}
+	var inner *statusError
+	if errors.As(err, &inner) {
+		t.Errorf("errors.As returns the error with the credential: %v", inner)
+	}
+	if chain := strings.Join(errorChain(err), "\n"); strings.Contains(chain, "correct horse") || !strings.Contains(chain, "bad passphrase") {
+		t.Errorf("chain = %q", chain)
 	}
 }
 

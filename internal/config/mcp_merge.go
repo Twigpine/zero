@@ -16,12 +16,27 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 		dst.Servers = map[string]MCPServerConfig{}
 	}
 	for name, server := range src.Servers {
-		merged := mergeMCPServer(dst.Servers[name], server, canReenable)
+		base := dst.Servers[name]
+		if replacesTransport(base, server) {
+			// Nothing else of the built-in server fits the new one.
+			base = MCPServerConfig{Disabled: base.Disabled, disabledSet: base.disabledSet}
+		}
+		merged := mergeMCPServer(base, server, canReenable)
 		if server.EnvFrom == nil {
 			merged.EnvFrom = ReferencesWithoutEnv(merged.EnvFrom, server.Env)
 		}
 		dst.Servers[name] = merged
 	}
+}
+
+// replacesTransport reports whether server makes a remote server of a built-in
+// one that is a command, or the other way round.
+func replacesTransport(base, server MCPServerConfig) bool {
+	builtIn := !base.configured && (base.Command != "" || base.URL != "")
+	if !builtIn || strings.TrimSpace(server.Type+server.URL+server.Command) == "" {
+		return false
+	}
+	return (mcpServerTransportKind(base) == "stdio") != (mcpServerTransportKind(server) == "stdio")
 }
 
 // ReferencesWithoutEnv returns envFrom without the variables that env sets. A
@@ -58,7 +73,7 @@ func mergeProjectMCPConfig(dst *MCPConfig, src MCPConfig) error {
 	}
 	for name, server := range src.Servers {
 		base := dst.Servers[name]
-		// The credential store also holds provider keys, so a repo cannot name one.
+		// These are the user's secrets, so a repo cannot name one.
 		if hasMCPStringMapMaterial(server.EnvFrom) {
 			return fmt.Errorf("project MCP server %q cannot use stored credentials; set envFrom in the user config", name)
 		}

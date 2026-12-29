@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"reflect"
 	"strings"
 
@@ -204,4 +205,28 @@ func inheritsRetiredTransport(entry MCPServerConfig) bool {
 		strings.TrimSpace(entry.URL) == "" &&
 		strings.TrimSpace(entry.Command) == "" &&
 		len(entry.Args) == 0
+}
+
+// lacksDefaultSecrets reports whether server still runs the command of the
+// built-in server called name, but gets none of the secrets that one refers to.
+// They may also come from Zero's own environment. Some of them are enough,
+// because a memlawb of one's own needs no API key.
+func lacksDefaultSecrets(name string, server MCPServerConfig) bool {
+	preset := DefaultMCPServers()[name]
+	if len(preset.EnvFrom) == 0 || mcpServerTransportKind(server) != "stdio" || strings.TrimSpace(server.Command) != preset.Command {
+		return false
+	}
+	for variable := range preset.EnvFrom {
+		if os.Getenv(variable) != "" {
+			return false
+		}
+		for _, given := range []map[string]string{server.EnvFrom, server.Env} {
+			for key, value := range given {
+				if sameEnvName(key, variable) && strings.TrimSpace(value) != "" {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

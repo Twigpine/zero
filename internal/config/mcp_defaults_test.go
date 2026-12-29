@@ -639,3 +639,32 @@ func TestMCPServerConfigKeepsCredentialReferencesWhenWritten(t *testing.T) {
 		})
 	}
 }
+
+// A built-in command given a URL becomes a remote server, and the other way
+// round. What is left of the built-in one would make the config unusable.
+func TestUserConfigReplacesTheTransportOfADefault(t *testing.T) {
+	for name, test := range map[string]struct {
+		server, user string
+		want         MCPServerConfig
+	}{
+		"remote memlawb":   {"memlawb", `{"type":"http","url":"https://example.com/mcp","disabled":false}`, MCPServerConfig{Type: "http", URL: "https://example.com/mcp"}},
+		"only a URL":       {"memlawb", `{"url":"https://example.com/mcp"}`, MCPServerConfig{URL: "https://example.com/mcp", Disabled: true}},
+		"exa as a command": {"exa", `{"command":"my-exa"}`, MCPServerConfig{Command: "my-exa"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(`{"mcp":{"servers":{"`+test.server+`":`+test.user+`}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ResolveMCP(ResolveOptions{UserConfigPath: path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Servers[test.server]
+			if got.Type != test.want.Type || got.URL != test.want.URL || got.Command != test.want.Command ||
+				got.Disabled != test.want.Disabled || len(got.Args)+len(got.Env)+len(got.EnvFrom) != 0 {
+				t.Fatalf("resolved %#v, want only what the user set", got)
+			}
+		})
+	}
+}
