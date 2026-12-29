@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -484,9 +485,14 @@ func TestResolveMCPUserEnvReplacesInheritedReferences(t *testing.T) {
 			}
 		})
 	}
-	given := map[string]string{"TOKEN": "stored"}
-	if got := ReferencesWithoutEnv(given, map[string]string{"TOKEN": "typed"}); len(got) != 0 || got == nil || len(given) != 1 {
-		t.Errorf("ReferencesWithoutEnv = %#v, and its argument is now %v", got, given)
+	given := map[string]string{" TOKEN ": "stored", "Key": "stored", "OTHER": "stored"}
+	got := ReferencesWithoutEnv(given, map[string]string{"TOKEN": "typed", " KEY": "typed"})
+	want := map[string]string{"Key": "stored", "OTHER": "stored"}
+	if runtime.GOOS == "windows" { // one variable for both spellings
+		delete(want, "Key")
+	}
+	if !maps.Equal(got, want) || len(given) != 3 {
+		t.Errorf("ReferencesWithoutEnv = %v, want %v, and its argument is now %v", got, want, given)
 	}
 }
 

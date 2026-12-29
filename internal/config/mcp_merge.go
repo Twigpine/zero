@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"maps"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -32,9 +34,16 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 func ReferencesWithoutEnv(envFrom, env map[string]string) map[string]string {
 	envFrom = copyMCPStringMap(envFrom)
 	for name := range env {
-		delete(envFrom, name)
+		maps.DeleteFunc(envFrom, func(reference, _ string) bool { return sameEnvName(reference, name) })
 	}
 	return envFrom
+}
+
+// sameEnvName compares names as the server's environment has them: without the
+// space around them, and on Windows without case.
+func sameEnvName(left, right string) bool {
+	left, right = strings.TrimSpace(left), strings.TrimSpace(right)
+	return left == right || runtime.GOOS == "windows" && strings.EqualFold(left, right)
 }
 
 // mergeProjectMCPConfig merges a project-scoped (lower-trust) MCP config into
