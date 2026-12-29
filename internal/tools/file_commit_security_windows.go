@@ -16,6 +16,9 @@ import (
 	"github.com/Twigpine/zero/internal/pathjail"
 )
 
+// openWithoutWaiting has nothing to add here: a folder cannot hold a FIFO.
+const openWithoutWaiting = 0
+
 // fileSecurity is the access control an overwrite carries from the file it
 // replaces to the file that takes its name.
 //

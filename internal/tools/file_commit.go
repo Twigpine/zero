@@ -293,9 +293,13 @@ func commitRootedFileOverwrite(root *os.Root, absolutePath, relativePath, publis
 // anything else the staged file was given has changed on the observed file since
 // it was read. Publishing then would undo that change, such as access that was
 // taken away from someone. As with the identity below, a change between this
-// check and the rename is still missed.
+// check and the rename is still missed. A macOS ACL is not compared, because
+// the new file does not get it in any case.
+//
+// The name may hold something else by now. Opening a FIFO would wait for its
+// other end, so the open does not block.
 func verifyCarriedMetadata(root *os.Root, path string, flags int, observedInfo os.FileInfo, observed *fileSecurity) error {
-	file, err := root.OpenFile(path, flags, 0)
+	file, err := root.OpenFile(path, flags|openWithoutWaiting, 0)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errFileChangedDuringWrite, err)
 	}

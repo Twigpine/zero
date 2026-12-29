@@ -10,6 +10,7 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -332,5 +333,45 @@ func TestFileSecurityComparesOwnerGroupAndAttributes(t *testing.T) {
 	slices.Reverse(reordered.attributes)
 	if !observed.equal(reordered) {
 		t.Error("the order of the attributes matters")
+	}
+}
+
+// Something else can take the name while the new file is staged. Opening a FIFO
+// waits for its other end, which would hang the write.
+func TestMetadataCheckDoesNotWaitForAFIFO(t *testing.T) {
+	for name, flags := range map[string]int{"read": os.O_RDONLY, "write": os.O_WRONLY, "both": os.O_RDWR} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "a.txt")
+			if err := os.WriteFile(path, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			// Renamed and not removed, so that the FIFO cannot get the same inode.
+			if err := os.Rename(path, filepath.Join(dir, "old.txt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- verifyCarriedMetadata(root, "a.txt", flags, info, nil) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, errFileChangedDuringWrite) {
+					t.Errorf("error = %v, want %v", err, errFileChangedDuringWrite)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("still waiting for the other end of the FIFO")
+			}
+		})
 	}
 }

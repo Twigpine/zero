@@ -5,9 +5,13 @@ package tools
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/Twigpine/zero/internal/pathjail"
 )
+
+// openWithoutWaiting is the open flag that keeps a FIFO from blocking.
+const openWithoutWaiting = syscall.O_NONBLOCK
 
 // createSideFile creates the side file an overwrite or a create stages its
 // bytes in. The mode is the kernel's exclusive-create mode, so an overwrite's
