@@ -726,6 +726,7 @@ func TestRunProvidersUseReportsUnrelatedConfigError(t *testing.T) {
 }
 
 func TestRunProvidersUseCaseVariantOverrideDoesNotHideProjectProvider(t *testing.T) {
+	setCLIUserConfigRoot(t)
 	t.Setenv(config.ActiveProviderEnv, "WORK")
 	configPath := providersUseOverrideConfig(t)
 	workspace := t.TempDir()
@@ -734,6 +735,9 @@ func TestRunProvidersUseCaseVariantOverrideDoesNotHideProjectProvider(t *testing
 		Name: "WORK", ProviderKind: config.ProviderKindOpenAICompatible,
 		BaseURL: "https://project.example/v1", Model: "project-model",
 	}}})
+	if err := workspacetrust.Trust(workspace); err != nil {
+		t.Fatal(err)
+	}
 	deps := providerSetupDeps(configPath)
 	deps.getwd = func() (string, error) { return workspace, nil }
 	deps.getenv = os.Getenv

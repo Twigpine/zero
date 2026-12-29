@@ -205,6 +205,9 @@ func resolveActiveProviderWithoutProviderCommand(deps appDeps, configPath string
 	if err != nil {
 		return "", err
 	}
+	// A project's rows only count where they are in use, as in resolveConfig.
+	excludeProject, _ := resolveTrust(workspaceRoot)
+	options.TrustProjectProviders = !excludeProject
 	options.UserConfigPath = configPath
 	options.ProviderCommand = ""
 	resolved, err := config.Resolve(options)
