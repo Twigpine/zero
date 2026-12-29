@@ -271,3 +271,39 @@ func TestApplyPatchUsesRenameHeadersForAnAmbiguousDiffLine(t *testing.T) {
 		t.Fatal("contradicting names were accepted")
 	}
 }
+
+// With --no-prefix a leading a/ or b/ is a real folder. The files without it are
+// there too, so taking it for a prefix would move or change the wrong one.
+func TestApplyPatchKeepsRealFoldersInNoPrefixRename(t *testing.T) {
+	for _, hunk := range []string{"", "--- a/old.txt\n+++ b/new.txt\n@@ -1 +1 @@\n-a/old.txt\n+changed\n"} {
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, "a"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"old.txt", "a/old.txt"} {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(name+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		patch := "diff --git a/old.txt b/new.txt\nrename from a/old.txt\nrename to b/new.txt\n" + hunk
+		result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": patch})
+		if result.Status != StatusOK {
+			t.Fatalf("result = %s %q", result.Status, result.Output)
+		}
+		want := "a/old.txt\n"
+		if hunk != "" {
+			want = "changed\n"
+		}
+		if got, err := os.ReadFile(filepath.Join(root, "b", "new.txt")); err != nil || string(got) != want {
+			t.Fatalf("b/new.txt = %q, %v, want %q", got, err, want)
+		}
+		if got, err := os.ReadFile(filepath.Join(root, "old.txt")); err != nil || string(got) != "old.txt\n" {
+			t.Fatalf("old.txt = %q, %v, want it untouched", got, err)
+		}
+	}
+	for _, headers := range []string{"rename from a/old.txt\nrename to new.txt\n", "rename from old.txt\nrename to b/new.txt\n", "rename from a/other.txt\nrename to b/new.txt\n"} {
+		if _, err := prepareApplyPatchArguments(map[string]any{"patch": "diff --git a/old.txt b/new.txt\n" + headers}); err == nil {
+			t.Fatalf("contradicting names were accepted: %q", headers)
+		}
+	}
+}

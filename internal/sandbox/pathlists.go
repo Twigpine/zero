@@ -178,21 +178,63 @@ func newProtectedPathCache(roots []string) *protectedPathCache {
 	return cache
 }
 
-// resolveExistingPrefix resolves the links in the part of path that exists and
-// keeps the missing rest as written.
+// resolveExistingPrefix returns where a file created under path would end up: it
+// resolves the links in the part that exists, also a link to something missing,
+// and keeps the missing rest as written.
 func resolveExistingPrefix(path string) string {
+	path = followLinks(path)
 	rest := ""
-	for current := filepath.Clean(path); ; {
+	for current := path; ; {
 		if resolved, err := filepath.EvalSymlinks(current); err == nil {
 			return filepath.Join(resolved, rest)
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return filepath.Clean(path)
+			return path
 		}
 		rest = filepath.Join(filepath.Base(current), rest)
 		current = parent
 	}
+}
+
+// followLinks resolves the links in path one name at a time. EvalSymlinks gives
+// up when the last one leads nowhere.
+func followLinks(path string) string {
+	const maxLinks = 40
+	separator := string(filepath.Separator)
+	split := func(path string) (string, []string) {
+		volume := filepath.VolumeName(path)
+		return volume + separator, strings.Split(path[len(volume):], separator)
+	}
+	path = filepath.Clean(path)
+	current, pending := split(path)
+	for links := 0; len(pending) > 0; {
+		name := pending[0]
+		pending = pending[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+			continue
+		}
+		next := filepath.Join(current, name)
+		target, err := os.Readlink(next)
+		if err != nil {
+			current = next
+			continue
+		}
+		target = filepath.FromSlash(target)
+		if links++; links > maxLinks {
+			return path
+		}
+		names := strings.Split(target, separator)
+		if filepath.IsAbs(target) {
+			current, names = split(target)
+		}
+		pending = append(names, pending...)
+	}
+	return current
 }
 
 // denied reports whether path targets one of the protected credential files.

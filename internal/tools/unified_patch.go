@@ -39,6 +39,9 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 	diffOldPath, diffNewPath := "", ""
 	diffOperands := ""
 	diffPathsOK := false
+	// noPrefix is set when the rename or copy headers show that a leading a/ or b/
+	// in this file's headers is a real folder.
+	noPrefix := false
 	diffHeaderLine := 0
 	// git's header-only forms: "deleted file mode" / "new file mode" after a
 	// "diff --git" line with no ---/+++ pair describe an empty file.
@@ -230,6 +233,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			diffOldPath, diffNewPath, diffPathsOK = sandbox.DiffGitPaths(diffOperands)
 			diffOldPath, diffNewPath = filepath.ToSlash(diffOldPath), filepath.ToSlash(diffNewPath)
 			diffHeaderLine = lineNumber
+			noPrefix = false
 			if diffPathsOK {
 				diffPath = diffNewPath
 			} else {
@@ -263,7 +267,7 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 			if pendingFrom == "" {
 				return nil, fmt.Errorf("invalid unified diff at line %d: missing source path", lineNumber)
 			}
-			if diffHeaderLine != 0 && diffPathsOK && pendingFrom != diffOldPath {
+			if diffHeaderLine != 0 && diffPathsOK && pendingFrom != diffOldPath && !strings.HasPrefix(diffOperands, pendingFrom+" ") {
 				return nil, fmt.Errorf("invalid unified diff at line %d: %s source disagrees with diff --git source from line %d", lineNumber, pendingHeader, diffHeaderLine)
 			}
 		case strings.HasPrefix(raw, "rename to "), strings.HasPrefix(raw, "copy to "):
@@ -283,13 +287,14 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 				return nil, fmt.Errorf("invalid unified diff at line %d: mismatched %s from/%s to headers", lineNumber, pendingHeader, toHeader)
 			}
 			if diffHeaderLine != 0 {
-				matches := pendingFrom == diffOldPath && to == diffNewPath
-				if !diffPathsOK {
-					// Git does not quote ordinary spaces in diff --git operands.
-					// Extended headers delimit those paths, allowing their exact
-					// concatenation, with or without a/ and b/, to resolve the
-					// ambiguity.
-					matches = diffOperands == pendingFrom+" "+to || diffOperands == "a/"+pendingFrom+" b/"+to
+				matches := diffPathsOK && pendingFrom == diffOldPath && to == diffNewPath
+				if !matches {
+					// Git does not quote ordinary spaces in diff --git operands,
+					// and with --no-prefix a folder named a or b looks like a
+					// prefix. Extended headers delimit the paths, so their exact
+					// concatenation settles both.
+					noPrefix = diffOperands == pendingFrom+" "+to
+					matches = noPrefix || diffOperands == "a/"+pendingFrom+" b/"+to
 					if matches {
 						diffOldPath, diffNewPath, diffPathsOK = pendingFrom, to, true
 					}
@@ -311,6 +316,9 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 				return nil, fmt.Errorf("invalid unified diff at line %d: path in --- header cannot be interpreted exactly", lineNumber)
 			}
 			oldPath = stripPatchPrefix(path)
+			if noPrefix && filepath.ToSlash(path) == diffOldPath {
+				oldPath = diffOldPath
+			}
 			newPath = ""
 			if oldPath == "" {
 				return nil, fmt.Errorf("invalid unified diff at line %d: missing path in --- header", lineNumber)
@@ -321,6 +329,9 @@ func parseUnifiedPatch(patch string) ([]structuredPatchOperation, error) {
 				return nil, fmt.Errorf("invalid unified diff at line %d: path in +++ header cannot be interpreted exactly", lineNumber)
 			}
 			newPath = stripPatchPrefix(path)
+			if noPrefix && filepath.ToSlash(path) == diffNewPath {
+				newPath = diffNewPath
+			}
 			if newPath == "" {
 				return nil, fmt.Errorf("invalid unified diff at line %d: missing path in +++ header", lineNumber)
 			}

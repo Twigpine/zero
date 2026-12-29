@@ -65,8 +65,11 @@ func ProtectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error
 
 // protectedRootRead is the equivalent for callers that already hold the root,
 // notably structured and staged unified patches.
+//
+// Only a regular file is returned. The open does not wait, so a FIFO put in the
+// file's place is refused instead of holding up the tool call.
 func protectedRootRead(root *os.Root, relative, absolute, workspaceRoot string) (*os.File, os.FileInfo, error) {
-	file, err := root.Open(relative)
+	file, err := root.OpenFile(relative, os.O_RDONLY|openNonblocking, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -79,6 +82,10 @@ func protectedRootRead(root *os.Root, relative, absolute, workspaceRoot string) 
 	if exclusions.FileHandleExcluded(absolute, file, info) {
 		file.Close()
 		return nil, nil, protectedCredentialErr(absolute, "readable")
+	}
+	if !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, fmt.Errorf("%s is not a regular file", relative)
 	}
 	return file, info, nil
 }

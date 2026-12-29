@@ -21,9 +21,6 @@ func readRootedFile(root *os.Root, relativePath string) ([]byte, os.FileInfo, er
 			_ = file.Close()
 		}
 	}()
-	if !openedInfo.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%s is not a regular file", relativePath)
-	}
 	content, err := io.ReadAll(file)
 	if err != nil {
 		return nil, nil, err

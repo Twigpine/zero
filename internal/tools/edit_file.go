@@ -81,10 +81,6 @@ func (tool editFileTool) RunWithOptions(ctx context.Context, args map[string]any
 	if err != nil {
 		return errorResult("Error reading " + relativePath + ": " + err.Error())
 	}
-	if !readInfo.Mode().IsRegular() {
-		readFile.Close()
-		return errorResult("Error reading " + relativePath + ": " + relativePath + " is not a regular file")
-	}
 	contentBytes, err := io.ReadAll(readFile)
 	readFile.Close()
 	if err != nil {
