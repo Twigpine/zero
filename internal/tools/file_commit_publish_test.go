@@ -420,7 +420,7 @@ func TestCreateWithoutHardLinksReportsAnEmptyFileItLeaves(t *testing.T) {
 	fileWriteStat = func(*os.File) (os.FileInfo, error) { return nil, errors.New("injected stat failure") }
 	t.Cleanup(func() { fileWriteStat = prior })
 	result := createWithoutHardLinks(t, root)
-	if result.Status != StatusError || !strings.Contains(result.Output, "injected stat failure") || !strings.Contains(result.Output, "an empty file was left there") {
+	if result.Status != StatusError || !strings.Contains(result.Output, "injected stat failure") || !strings.Contains(result.Output, "an empty file was left there; check that it is still empty, then remove it or write again with overwrite") {
 		t.Fatalf("create = %s: %s", result.Status, result.Output)
 	}
 	assertOnlyFile(t, root, "created.txt", "")

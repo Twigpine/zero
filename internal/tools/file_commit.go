@@ -257,7 +257,7 @@ func publishRootedCreateOverClaim(root *os.Root, tempName, relativePath string) 
 	claimInfo, statErr := fileWriteStat(claim)
 	if err := errors.Join(statErr, claim.Close()); err != nil {
 		// Without its identity the file cannot be removed safely.
-		return fmt.Errorf("creating %s: %w (an empty file was left there)", relativePath, err)
+		return fmt.Errorf("creating %s: %w (an empty file was left there; check that it is still empty, then remove it or write again with overwrite)", relativePath, err)
 	}
 	if fileWriteBeforePublish != nil {
 		fileWriteBeforePublish(filepath.Join(root.Name(), relativePath))
