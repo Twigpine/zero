@@ -399,33 +399,77 @@ func FrontmatterValue(frontmatter string, key string) string {
 		}
 		value := strings.TrimSpace(trimmed[len(prefix):])
 		block := isBlockMarker(value)
-		openQuote := value != "" && strings.ContainsRune(`"'`, rune(value[0])) &&
-			(len(value) == 1 || value[len(value)-1] != value[0])
-		// Text on the line of the key stays as it is written.
-		words := []string{value}
-		if block {
-			words = nil
+		var words []string
+		var quote byte // the one that is still open
+		if !block && value != "" && !strings.HasPrefix(value, "#") {
+			// Text on the line of the key stays as it is written.
+			words = append(words, value)
+			quote = openQuote(value, 0)
 		}
 		for _, next := range lines[index+1:] {
 			if strings.TrimSpace(next) != "" && indentation(next) <= top {
 				break
 			}
-			if !block && !openQuote && strings.HasPrefix(strings.TrimSpace(next), "#") {
+			next = strings.TrimSpace(next)
+			if !block && quote == 0 && strings.HasPrefix(next, "#") {
 				continue // a comment; in a block or in quotes it is text
+			}
+			if !block && (quote != 0 || len(words) == 0) {
+				quote = openQuote(next, quote)
 			}
 			words = append(words, strings.Fields(next)...)
 		}
-		if !block && len(words) > 1 && strings.HasPrefix(value, "#") {
-			words = words[1:] // a comment on the line of the key, with the value below it
+		if block || len(words) > 0 {
+			value = strings.Join(words, " ")
 		}
-		value = strings.TrimSpace(strings.Join(words, " "))
 		if block {
 			// Quotes in a block are part of the text.
 			return value
 		}
-		return strings.Trim(value, `"'`)
+		return unquote(value)
 	}
 	return ""
+}
+
+// openQuote returns the quote that is still open after text, or 0. open is the one
+// that was open before it; without one, text is the start of a value.
+func openQuote(text string, open byte) byte {
+	if open == 0 {
+		if text == "" || text[0] != '"' && text[0] != '\'' {
+			return 0
+		}
+		open, text = text[0], text[1:]
+	}
+	// At the end, \" and '' are part of the text.
+	if open == '"' {
+		rest, closed := strings.CutSuffix(text, `"`)
+		if closed && (len(rest)-len(strings.TrimRight(rest, `\`)))%2 == 0 {
+			return 0
+		}
+	} else if (len(text)-len(strings.TrimRight(text, "'")))%2 == 1 {
+		return 0
+	}
+	return open
+}
+
+var (
+	doubleQuoted = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, " ")
+	singleQuoted = strings.NewReplacer("''", "'")
+)
+
+func unquote(value string) string {
+	if len(value) > 1 && value[0] == value[len(value)-1] {
+		switch inner := value[1 : len(value)-1]; value[0] {
+		case '"':
+			return strings.TrimSpace(doubleQuoted.Replace(inner))
+		case '\'':
+			return singleQuoted.Replace(inner)
+		}
+	}
+	if value != "" && value[0] != '"' && value[0] != '\'' {
+		return value // quotes inside plain text are part of it
+	}
+	return strings.Trim(value, `"'`)
 }
 
 func indentation(line string) int {
