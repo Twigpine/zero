@@ -38,6 +38,9 @@ const (
 	UpdatePlan              = "plan"
 	UpdateAvailableCommands = "available_commands_update"
 	UpdateCurrentMode       = "current_mode_update"
+
+	// ZERO extension: the turn ended with a saved spec that waits for review.
+	UpdateZeroSpecReviewRequired = "_zero/spec_review_required"
 )
 
 // ---- initialize ----
@@ -356,6 +359,17 @@ type AvailableCommandsUpdate struct {
 type CurrentModeUpdate struct {
 	SessionUpdate string `json:"sessionUpdate"`
 	CurrentModeID string `json:"currentModeId"`
+}
+
+// SpecReviewUpdate names the spec that a turn in spec-draft mode has saved. ZERO
+// does not wait for an answer: to approve it, a client sets another mode and sends
+// the spec as the next prompt.
+type SpecReviewUpdate struct {
+	SessionUpdate string `json:"sessionUpdate"`
+	SpecID        string `json:"specId"`
+	SpecTitle     string `json:"specTitle"`
+	SpecFilePath  string `json:"specFilePath"`
+	RelativePath  string `json:"relativePath"`
 }
 
 // ---- permissions ----

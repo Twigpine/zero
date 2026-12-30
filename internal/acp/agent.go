@@ -24,6 +24,7 @@ import (
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/specmode"
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/usage"
 	"github.com/Twigpine/zero/internal/zeroruntime"
@@ -637,10 +638,20 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 			if result.Name == "update_plan" {
 				a.emitPlan(registry, note)
 			}
+			if update, ok := specReviewUpdate(result); ok {
+				note.send(update)
+			}
 		},
 		OnPermissionRequest: func(ctx context.Context, req agent.PermissionRequest) (agent.PermissionDecision, error) {
 			return a.requestPermission(ctx, sess.id, req)
 		},
+	}
+
+	if mode == agent.PermissionModeSpecDraft {
+		// The registry is built for this turn, so submit_spec is gone again with
+		// the next one in another mode.
+		specmode.RegisterDraftTools(registry, sess.cwd, nil)
+		opts.SystemPrompt = specmode.DraftSystemPrompt
 	}
 
 	if a.deps.TurnSessions != nil {
@@ -822,7 +833,7 @@ func (a *Agent) handleSetMode(_ context.Context, params json.RawMessage) (any, e
 	// "this door is closed over ACP".
 	mode := agent.NormalizePermissionMode(agent.PermissionMode(p.ModeID))
 	switch mode {
-	case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan:
+	case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan, agent.PermissionModeSpecDraft:
 		if err := a.updateMode(sess, mode); err != nil {
 			return nil, err
 		}
@@ -863,7 +874,7 @@ func (a *Agent) handleSetConfigOption(_ context.Context, params json.RawMessage)
 		// between two paths that are meant to be the same contract.
 		mode := agent.NormalizePermissionMode(agent.PermissionMode(p.Value))
 		switch mode {
-		case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan:
+		case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan, agent.PermissionModeSpecDraft:
 			if err := a.updateMode(sess, mode); err != nil {
 				return nil, err
 			}
@@ -923,12 +934,12 @@ func (a *Agent) updateMode(sess *acpSession, mode agent.PermissionMode) error {
 
 // restoredPermissionMode maps a persisted mode onto the modes ACP offers. A
 // session written before modes were persisted has none and keeps the historical
-// auto default. A stored value outside the three is never allowed to come back
+// auto default. A stored value outside these is never allowed to come back
 // weaker than ask, and unsafe can never be reached because ACP refuses to set
 // it in the first place.
 func restoredPermissionMode(saved string) agent.PermissionMode {
 	switch mode := agent.PermissionMode(strings.TrimSpace(saved)); mode {
-	case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan:
+	case agent.PermissionModeAuto, agent.PermissionModeAsk, agent.PermissionModePlan, agent.PermissionModeSpecDraft:
 		return mode
 	case "":
 		return agent.PermissionModeAuto
@@ -950,16 +961,18 @@ func (a *Agent) handleCancel(_ context.Context, params json.RawMessage) {
 // ---- advertising helpers ----
 
 func (a *Agent) modeState(s *acpSession) *SessionModeState {
-	// auto/ask/plan are offered over ACP; Unsafe is gated to the operator (see
-	// handleSetMode) so a client can't grant itself no-prompt host access. Plan
-	// only narrows what a client can do (read-only, no write/shell tools), so
-	// unlike Unsafe there is no elevation risk in letting a client select it.
+	// auto/ask/plan/spec-draft are offered over ACP; Unsafe is gated to the
+	// operator (see handleSetMode) so a client can't grant itself no-prompt host
+	// access. Plan and spec-draft only narrow what a client can do (no write or
+	// shell tools; spec-draft can save its spec), so unlike Unsafe there is no
+	// elevation risk in letting a client select them.
 	return &SessionModeState{
 		CurrentModeID: string(s.currentMode()),
 		AvailableModes: []SessionMode{
 			{ID: string(agent.PermissionModeAuto), Name: "Auto", Description: "Run safe tools automatically; ask before risky ones."},
 			{ID: string(agent.PermissionModeAsk), Name: "Ask", Description: "Ask before every tool that changes state."},
 			{ID: string(agent.PermissionModePlan), Name: "Plan", Description: "Read-only planning; write and shell tools are hidden."},
+			{ID: string(agent.PermissionModeSpecDraft), Name: "Spec draft", Description: "Read-only drafting that ends with a saved spec to review."},
 		},
 	}
 }
@@ -1031,6 +1044,7 @@ func (a *Agent) configOptions(s *acpSession) []SessionConfigOption {
 			{Value: string(agent.PermissionModeAuto), Name: "Auto", Description: "Run safe tools automatically; ask before risky ones."},
 			{Value: string(agent.PermissionModeAsk), Name: "Ask", Description: "Ask before every tool that changes state."},
 			{Value: string(agent.PermissionModePlan), Name: "Plan", Description: "Read-only planning; write and shell tools are hidden."},
+			{Value: string(agent.PermissionModeSpecDraft), Name: "Spec draft", Description: "Read-only drafting that ends with a saved spec to review."},
 		},
 	}}
 }
