@@ -103,6 +103,10 @@ zero exec --output-format stream-json < turns.jsonl
   </tr>
 </table>
 
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a8aa2198fb8d1b966a07807e8c5535a8>)
+
 ## Why Zero
 
 - **Use the model you want.** Bring OpenAI, Anthropic, Gemini, Groq, OpenRouter,
