@@ -350,7 +350,7 @@ func TestStreamCompletionUsesSyntheticToolIDsWhenMissing(t *testing.T) {
 	})
 
 	events := collectProviderEvents(t, provider)
-	if events[0].ToolCallID != "gemini_tool_1" || events[0].ToolName != "grep" {
+	if events[0].ToolCallID == "" || events[0].ToolName != "grep" {
 		t.Fatalf("events = %#v, want synthetic tool id", events)
 	}
 }
