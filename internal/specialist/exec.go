@@ -810,7 +810,9 @@ func (executor Executor) runBuiltArgs(ctx context.Context, built BuildArgsResult
 	if err != nil {
 		exitCode := run.exitCodeOr(-1)
 		summary := SummarizeStream(run.Events, exitCode)
-		executor.recordSpecialistStop(accounting, summary, "error", summary.ExitCode, err, false)
+		// What the child used before it failed was used all the same.
+		rolledUp := executor.rollUpSpecialistUsage(accounting, summary)
+		executor.recordSpecialistStop(accounting, summary, "error", summary.ExitCode, err, rolledUp)
 		// Carry the child session id even on a post-start failure so a caller (the
 		// swarm launcher -> FailWithSession) can still make the failed member
 		// drillable; the session exists once the child has started.

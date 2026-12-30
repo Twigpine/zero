@@ -578,6 +578,7 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 	// has no card, so its rows are kept — otherwise the failed delegation vanishes
 	// on resume (M10).
 	specialistToolCalls := map[string]bool{}
+	specialistTokens := map[[2]string]int{} // by child session and run
 	for _, event := range events {
 		if event.Type == sessions.EventSpecialistStart {
 			if id := payloadString(sessionPayload(event), "toolCallId"); id != "" {
@@ -714,9 +715,17 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 				info.startedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				rows = append(rows, transcriptRow{kind: rowSpecialist, specialistInfo: info})
 			}
+		case sessions.EventUsage:
+			// A specialist's usage is stored just before its Stop. Zero's own usage
+			// has no child session.
+			if child := payloadString(payload, "childSessionId"); child != "" {
+				tokens, _ := payload["totalTokens"].(float64)
+				specialistTokens[[2]string{child, payloadString(payload, "runId")}] = int(tokens)
+			}
 		case sessions.EventSpecialistStop:
 			info := specialistInfoFromPayload(payload)
 			if info != nil {
+				info.tokenCount = specialistTokens[[2]string{info.childSessionID, payloadString(payload, "runId")}]
 				info.completedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				// Reconcile: update the existing Start row with the same
 				// childSessionID instead of appending a duplicate. On resume
