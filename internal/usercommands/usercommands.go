@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/skills"
 )
 
 // Command is a user-defined slash command parsed from a markdown file.
@@ -118,14 +120,15 @@ func validCommandName(name string) bool {
 
 func parseCommand(name, path string, project bool, raw string) Command {
 	cmd := Command{Name: name, Path: path, Project: project}
+	raw = strings.TrimPrefix(raw, "\xEF\xBB\xBF") // a byte order mark is not part of the text
 	body := strings.ReplaceAll(raw, "\r\n", "\n")
 	if fm, remainder, ok := splitFrontmatter(body); ok {
 		body = remainder
-		cmd.Description = frontmatterValue(fm, "description")
-		cmd.Model = frontmatterValue(fm, "model")
-		cmd.Agent = frontmatterValue(fm, "agent")
+		cmd.Description = skills.FrontmatterValue(fm, "description")
+		cmd.Model = skills.FrontmatterValue(fm, "model")
+		cmd.Agent = skills.FrontmatterValue(fm, "agent")
 		if cmd.Agent == "" {
-			cmd.Agent = frontmatterValue(fm, "mode")
+			cmd.Agent = skills.FrontmatterValue(fm, "mode")
 		}
 	}
 	cmd.Template = strings.TrimSpace(body)
@@ -182,8 +185,6 @@ func Expand(template, args string) string {
 	return b.String()
 }
 
-// --- frontmatter helpers (self-contained; mirror internal/skills) ------------
-
 func splitFrontmatter(normalized string) (string, string, bool) {
 	if !strings.HasPrefix(normalized, "---\n") {
 		return "", "", false
@@ -198,15 +199,4 @@ func splitFrontmatter(normalized string) (string, string, bool) {
 		}
 	}
 	return "", "", false
-}
-
-func frontmatterValue(frontmatter, key string) string {
-	prefix := strings.ToLower(key) + ":"
-	for _, line := range strings.Split(frontmatter, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
-			return strings.Trim(strings.TrimSpace(trimmed[len(prefix):]), `"'`)
-		}
-	}
-	return ""
 }

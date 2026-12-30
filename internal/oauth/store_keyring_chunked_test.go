@@ -394,7 +394,7 @@ func assertNoStrayChunks(t *testing.T, kr *fakeKR, manifest keyringManifest) {
 	t.Helper()
 	for _, family := range []string{keyringChunkFamilyA, keyringChunkFamilyB} {
 		count := manifest.counts[family]
-		for index := 0; index < keyringMaxChunks; index++ {
+		for index := range keyringMaxChunks {
 			account := keyringAccount + "." + family + "." + strconv.Itoa(index)
 			_, exists := kr.data[keyringService+"/"+account]
 			if family == manifest.live {

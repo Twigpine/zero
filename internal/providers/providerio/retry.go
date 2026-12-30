@@ -591,17 +591,8 @@ func preSendBackoff(ctx context.Context, attempt int) bool {
 // exponential from preSendBackoffBase (500ms, 1s, 2s, ...), capped at maxBackoff.
 // The exponent is clamped so a large attempt count cannot overflow.
 func preSendBackoffWait(attempt int) time.Duration {
-	exponent := attempt - 1
-	if exponent > 5 {
-		exponent = 5
-	}
-	if exponent < 0 {
-		exponent = 0
-	}
-	wait := preSendBackoffBase * time.Duration(1<<exponent)
-	if wait > maxBackoff {
-		wait = maxBackoff
-	}
+	exponent := max(min(attempt-1, 5), 0)
+	wait := min(preSendBackoffBase*time.Duration(1<<exponent), maxBackoff)
 	return wait
 }
 
@@ -611,13 +602,7 @@ func preSendBackoffWait(attempt int) time.Duration {
 func backoffWait(attempt int, retryAfter time.Duration) time.Duration {
 	wait := retryAfter
 	if wait <= 0 {
-		exponent := attempt - 1
-		if exponent > 5 {
-			exponent = 5
-		}
-		if exponent < 0 {
-			exponent = 0
-		}
+		exponent := max(min(attempt-1, 5), 0)
 		wait = retryBackoffBase * time.Duration(1<<exponent)
 	}
 	if wait > maxBackoff {

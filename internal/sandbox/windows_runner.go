@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -165,8 +166,12 @@ type WindowsSandboxCommandArgsOptions struct {
 	WorkspaceRoots    []string
 	PermissionProfile PermissionProfile
 	Env               []string
-	SandboxLevel      WindowsSandboxLevel
-	Command           []string
+	// ConfiguredEnv lists the entries of Env that can be secrets. Other programs
+	// can read the arguments of a process, so only their names are passed there and
+	// the runner takes the values from its own environment.
+	ConfiguredEnv []string
+	SandboxLevel  WindowsSandboxLevel
+	Command       []string
 }
 
 type WindowsSandboxCommandConfig struct {
@@ -210,7 +215,18 @@ func BuildWindowsSandboxCommandArgs(options WindowsSandboxCommandArgsOptions) ([
 	if err != nil {
 		return nil, fmt.Errorf("marshal windows sandbox permission profile: %w", err)
 	}
-	envJSON, err := json.Marshal(envListToMap(options.Env))
+	env := envListToMap(options.Env)
+	var ownEnvNames []string
+	for _, entry := range options.ConfiguredEnv {
+		name, _, _ := strings.Cut(entry, "=")
+		for key := range env {
+			if strings.EqualFold(key, name) {
+				delete(env, key)
+				ownEnvNames = append(ownEnvNames, key)
+			}
+		}
+	}
+	envJSON, err := json.Marshal(env)
 	if err != nil {
 		return nil, fmt.Errorf("marshal windows sandbox environment: %w", err)
 	}
@@ -224,6 +240,15 @@ func BuildWindowsSandboxCommandArgs(options WindowsSandboxCommandArgsOptions) ([
 	for _, root := range workspaceRoots {
 		args = append(args, "--workspace-root", root)
 	}
+	if len(ownEnvNames) > 0 {
+		sort.Strings(ownEnvNames)
+		// JSON, because a name can start with "--" like a flag.
+		namesJSON, err := json.Marshal(ownEnvNames)
+		if err != nil {
+			return nil, fmt.Errorf("marshal windows sandbox environment names: %w", err)
+		}
+		args = append(args, "--own-env-json", string(namesJSON))
+	}
 	args = append(args, "--")
 	args = append(args, options.Command...)
 	return args, nil
@@ -233,6 +258,7 @@ func ParseWindowsSandboxCommandArgs(args []string) (WindowsSandboxCommandConfig,
 	var config WindowsSandboxCommandConfig
 	var profileJSON string
 	var envJSON string
+	var ownEnvNames []string
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
 		switch arg {
@@ -276,6 +302,15 @@ func ParseWindowsSandboxCommandArgs(args []string) (WindowsSandboxCommandConfig,
 			}
 			envJSON = strings.TrimSpace(value)
 			index = next
+		case "--own-env-json":
+			value, next, err := nextWindowsSandboxFlagValue(args, index)
+			if err != nil {
+				return WindowsSandboxCommandConfig{}, err
+			}
+			if err := json.Unmarshal([]byte(value), &ownEnvNames); err != nil {
+				return WindowsSandboxCommandConfig{}, fmt.Errorf("invalid --own-env-json: %w", err)
+			}
+			index = next
 		case "--windows-sandbox-level":
 			value, next, err := nextWindowsSandboxFlagValue(args, index)
 			if err != nil {
@@ -308,6 +343,16 @@ func ParseWindowsSandboxCommandArgs(args []string) (WindowsSandboxCommandConfig,
 	if err := json.Unmarshal([]byte(envJSON), &config.Env); err != nil {
 		return WindowsSandboxCommandConfig{}, fmt.Errorf("invalid --env-json: %w", err)
 	}
+	for _, name := range ownEnvNames {
+		value, ok := os.LookupEnv(name)
+		if !ok {
+			return WindowsSandboxCommandConfig{}, fmt.Errorf("--own-env-json names %s, which is not set for the runner", name)
+		}
+		if config.Env == nil {
+			config.Env = map[string]string{}
+		}
+		config.Env[name] = value
+	}
 	if config.SandboxLevel == "" {
 		config.SandboxLevel = WindowsSandboxLevelRestrictedToken
 	}
@@ -336,7 +381,7 @@ func windowsRestrictedTokenCommandPlan(execRequest SandboxExecutionRequest, poli
 	if err != nil {
 		return CommandPlan{}, err
 	}
-	childEnv := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendWindowsRestrictedToken, execRequest.WorkspaceRoot, spec.sensitiveEnvKeys)
+	childEnv := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendWindowsRestrictedToken, execRequest.WorkspaceRoot, spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	childEnv = sandboxRuntimeEnvironment(childEnv, execRequest.PermissionProfile.Runtime)
 	// The unelevated enforcement tier maps to the runner's unelevated level: same
 	// restricted token, but the runner applies the workspace ACL plan itself instead
@@ -351,6 +396,7 @@ func windowsRestrictedTokenCommandPlan(execRequest SandboxExecutionRequest, poli
 		WorkspaceRoots:    []string{execRequest.WorkspaceRoot},
 		PermissionProfile: execRequest.PermissionProfile,
 		Env:               childEnv,
+		ConfiguredEnv:     spec.ConfiguredEnv,
 		SandboxLevel:      level,
 		Command:           append([]string{spec.Name}, spec.Args...),
 	})

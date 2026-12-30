@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -53,10 +54,11 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		if _, err := store.Create(sessions.CreateInput{SessionID: "parent"}); err != nil {
 			t.Fatal(err)
 		}
+		background := false
 		add := func(sessionID string, after time.Duration, kind sessions.EventType, child, name, description, status string) {
 			t.Helper()
 			now = now.Add(after)
-			payload := map[string]any{"childSessionId": child, "specialist": name, "description": description}
+			payload := map[string]any{"childSessionId": child, "specialist": name, "description": description, "background": background}
 			if status != "" {
 				payload["status"] = status
 			}
@@ -84,8 +86,18 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		add("parent", 10*time.Second, begin, "session-1", "worker", "write the docs", "")
 		add("parent", 7*time.Second, end, "session-1", "worker", "write the docs", "success")
 		add("parent", 3*time.Second, end, "session-1", "worker", "write the tests", "success")
+		// session-4 is resumed while its first run is in the background, and that run ends first.
+		background = true
+		add("parent", 0, begin, "session-4", "worker", "index the code", "")
+		background = false
+		add("parent", time.Minute, begin, "session-4", "worker", "add the links", "")
+		background = true
+		add("parent", 10*time.Second, end, "session-4", "worker", "index the code", "success")
+		background = false
+		add("parent", 5*time.Second, end, "session-4", "worker", "add the links", "success")
 		checkStored("parent", "✓ worker · fix the parser · 2m5s", "✗ explorer · find the callers", "✗ explorer · read the log",
-			"✓ worker · write the tests · 20s", "✓ worker · write the docs · 7s")
+			"✓ worker · write the tests · 20s", "✓ worker · write the docs · 7s",
+			"✓ worker · index the code · 1m10s", "✓ worker · add the links · 15s")
 
 		// A fork gives all copied events the time of the fork.
 		now = now.Add(time.Hour)
@@ -95,8 +107,54 @@ func TestFinishedSpecialistCardsShowTheirOwnRun(t *testing.T) {
 		add("fork", 0, begin, "session-1", "worker", "check the docs", "")
 		add("fork", 5*time.Second, end, "session-1", "worker", "check the docs", "success")
 		checkStored("fork", "✓ worker · fix the parser", "✗ explorer · find the callers", "✗ explorer · read the log",
-			"✓ worker · write the tests", "✓ worker · write the docs", "✓ worker · check the docs · 5s")
+			"✓ worker · write the tests", "✓ worker · write the docs", "✓ worker · index the code", "✓ worker · add the links",
+			"✓ worker · check the docs · 5s")
 	})
+}
+
+// A failed specialist shows the exit code of its run, and none when there is
+// none.
+func TestFailedSpecialistCardShowsItsExitCode(t *testing.T) {
+	labels := func(m model) []string {
+		t.Helper()
+		got := []string{}
+		for _, line := range strings.Split(plainRender(t, m.transcriptView()), "\n") {
+			if _, label, ok := strings.Cut(line, "│   error"); ok {
+				label, _, _ = strings.Cut("error"+label, " ·")
+				got = append(got, label)
+			}
+		}
+		return got
+	}
+	want := []string{"error (exit code 7)", "error"}
+
+	run := sidebarTestModel()
+	run.activeRunID = 1
+	for _, msg := range []any{
+		specialistStartMsg{runID: 1, name: "worker", description: "fix the parser", childSessionID: "call-1"},
+		specialistCompleteMsg{runID: 1, toolCallID: "call-1", childSessionID: "session-1", status: specialistError, exitCode: 7, errorMsg: "stopped"},
+		specialistStartMsg{runID: 1, name: "explorer", description: "read the log", childSessionID: "call-2"},
+		specialistCompleteMsg{runID: 1, toolCallID: "call-2", status: specialistError, errorMsg: "no such model"},
+	} {
+		updated, _ := run.Update(msg)
+		run = updated.(model)
+	}
+	if got := labels(run); !slices.Equal(got, want) {
+		t.Errorf("run: labels = %q, want %q", got, want)
+	}
+
+	stored := sidebarTestModel()
+	events := []sessions.Event{}
+	for _, payload := range []string{
+		`{"childSessionId":"session-1","specialist":"worker","status":"error","exitCode":7}`,
+		`{"childSessionId":"session-2","specialist":"explorer","status":"error","exitCode":-1}`,
+	} {
+		events = append(events, sessions.Event{Type: sessions.EventSpecialistStop, Payload: json.RawMessage(payload)})
+	}
+	stored.transcript = append(stored.transcript, transcriptRowsFromSessionEvents(events)...)
+	if got := labels(stored); !slices.Equal(got, want) {
+		t.Errorf("stored session: labels = %q, want %q", got, want)
+	}
 }
 
 func TestSpecialistTrackerStartAndComplete(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/tools"
@@ -41,7 +42,7 @@ func projectMCPConfigExists(workspaceRoot string) bool {
 	if workspaceRoot == "" {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(workspaceRoot, ".zero", "config.json"))
+	data, err := fsutil.ReadTextFile(filepath.Join(workspaceRoot, ".zero", "config.json"))
 	if err != nil {
 		return false
 	}
@@ -388,6 +389,7 @@ func runMCPCheck(ctx context.Context, args []string, stdout io.Writer, stderr io
 	mcpRuntime, err := deps.registerMCPTools(ctx, registry, scoped, mcp.RegisterOptions{
 		PermissionStore: store,
 		Autonomy:        mcp.AutonomyLow,
+		ClientFactory:   mcpClientFactory(cwd, mcpExcludeProject, mcp.RegisterOptions{}),
 	})
 	if err != nil {
 		closeMCPRuntime(stderr, mcpRuntime)
@@ -646,7 +648,7 @@ func readMCPWritableConfig(path string) (mcpWritableConfig, error) {
 	if path == "" {
 		return mcpWritableConfig{}, fmt.Errorf("config path is required")
 	}
-	data, err := os.ReadFile(path)
+	data, err := fsutil.ReadTextFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			cfg := mcpWritableConfig{}

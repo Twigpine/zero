@@ -131,7 +131,7 @@ func TestRecorderConcurrent(t *testing.T) {
 	r := NewRecorder("s", "r", "")
 	r.Start()
 	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

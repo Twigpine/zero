@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/zeroruntime"
@@ -208,6 +210,48 @@ func TestAgentCanCompleteGoalWithoutAnotherContinuation(t *testing.T) {
 	// Background title/recap/sweep commands may still be returned; none should
 	// have changed the settled goal back to active.
 	_ = nextCmd
+}
+
+// The implementation of an approved spec is continued like any conversation, so a
+// goal in it needs the goal tools, and a new prompt the full number of
+// continuations.
+func TestGoalWorksInASpecImplementation(t *testing.T) {
+	store := testSessionStore(t)
+	session, err := store.Create(sessions.CreateInput{SessionID: "impl", SessionKind: sessions.SessionKindSpecImpl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.CreateGoal(session.SessionID, "Finish the spec", 0); err != nil {
+		t.Fatal(err)
+	}
+	session, _, reserved, err := store.ReserveGoalContinuation(session.SessionID)
+	if err != nil || !reserved || session.Goal.ContinuationCount != 1 {
+		t.Fatalf("SETUP: goal = %#v, reserved = %v, err = %v", session.Goal, reserved, err)
+	}
+	m := newModel(context.Background(), Options{
+		Provider: &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{
+			{
+				{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "goal_done", ToolName: "update_goal"},
+				{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: "goal_done", ArgumentsFragment: `{"status":"complete"}`},
+				{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: "goal_done"},
+				{Type: zeroruntime.StreamEventDone},
+			},
+			textScript("done"),
+		}},
+		Registry:     tools.NewRegistry(),
+		SessionStore: store,
+	})
+	m.activeSession = session
+	m.input.SetValue("go on")
+	updated, cmd := m.Update(testKey(tea.KeyEnter))
+	running := updated.(model)
+	if running.activeSession.Goal.ContinuationCount != 0 {
+		t.Fatalf("continuations after a new prompt = %d, want 0", running.activeSession.Goal.ContinuationCount)
+	}
+	updated, _ = running.Update(execCmd(cmd))
+	if goal := updated.(model).activeSession.Goal; goal == nil || goal.Status != sessions.GoalStatusComplete {
+		t.Fatalf("goal = %#v, want complete", goal)
+	}
 }
 
 func TestGoalBudgetStopsAutomaticContinuation(t *testing.T) {
