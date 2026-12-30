@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -74,6 +75,14 @@ var fileWriteRemove = func(root *os.Root, name string) error {
 	return root.Remove(name)
 }
 
+// fileWriteSync flushes a new file to disk before the write is reported.
+// Tests replace it to exercise a failure and to check the order.
+var fileWriteSync = func(file *os.File) error { return file.Sync() }
+
+// fileWriteSyncDirectory flushes the directory entry after publication. Tests
+// replace it to exercise a failure and to check the order.
+var fileWriteSyncDirectory = syncRootedDirectory
+
 // commitRootedFileContents binds an overwrite to the file identity and bytes
 // that the caller observed, opening every component through an already-open
 // *os.Root descriptor rather than re-resolving the absolute path. Because the
@@ -92,7 +101,9 @@ var fileWriteRemove = func(root *os.Root, name string) error {
 // replaced. A failure at any point before the publish removes the side file
 // and leaves the observed bytes standing — the caller's file outlives a write
 // that could not complete, and no partial state is ever visible at the path
-// itself.
+// itself. The bytes are synced to disk before the publish, so that a power loss
+// does not leave the name on a file whose bytes never arrived. The directory is
+// synced after it, as best effort.
 //
 // A final-component symlink keeps main's behaviour: the link stays a link and
 // the resolved file is what is replaced. A hard link is detached by the rename
@@ -194,13 +205,12 @@ func commitRootedFileCreate(root *os.Root, relativePath, content string) error {
 	if err != nil {
 		return err
 	}
-	if err := publishRootedCreate(root, tempName, relativePath); err != nil {
-		if errors.Is(err, errFilePublishedWithCleanupFailure) {
-			return err
-		}
+	err = publishRootedCreate(root, tempName, relativePath)
+	if err != nil && !errors.Is(err, errFilePublishedWithCleanupFailure) {
 		return errors.Join(err, removeWriteSideFile(root, tempName))
 	}
-	return nil
+	_ = fileWriteSyncDirectory(root, filepath.Dir(relativePath))
+	return err
 }
 
 // publishRootedCreate hands the staged side file to a name that must not
@@ -281,7 +291,22 @@ func commitRootedFileOverwrite(root *os.Root, absolutePath, relativePath, publis
 		renameErr := fmt.Errorf("writing %s: atomic replacement refused: %w", relativePath, err)
 		return errors.Join(renameErr, removeWriteSideFile(root, tempName))
 	}
+	_ = fileWriteSyncDirectory(root, filepath.Dir(publishPath))
 	return nil
+}
+
+// syncRootedDirectory asks for the names in a directory to be written to disk.
+// Callers ignore its error: the file is already in place, so the write must not
+// be reported as failed. Windows cannot sync a directory handle.
+func syncRootedDirectory(root *os.Root, relativePath string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	directory, err := root.Open(relativePath)
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 // verifyRootedPublishTarget refuses to replace anything but the exact object
@@ -326,9 +351,9 @@ func resolveRootedFinalPath(root *os.Root, relativePath string) (string, error) 
 }
 
 // writeRootedSideFile writes content to a fresh side file beside the target,
-// relative to the root handle, and leaves it closed and ready to publish. The
-// caller owns removing the side file when the publish that follows does not
-// commit.
+// relative to the root handle, and leaves it synced, closed and ready to
+// publish. The caller owns removing the side file when the publish that follows
+// does not commit.
 //
 // umaskDerived selects the permission contract. A create asks the kernel for
 // 0o644 and remembers what the process umask actually granted; the bytes are
@@ -378,7 +403,10 @@ func writeRootedSideFile(root *os.Root, relativePath string, mode os.FileMode, u
 		if err := fileWriteApplyAttributes(temp, attributes); err != nil {
 			return err
 		}
-		return temp.Chmod(granted.Perm())
+		if err := temp.Chmod(granted.Perm()); err != nil {
+			return err
+		}
+		return fileWriteSync(temp)
 	}()
 	closeErr := temp.Close()
 	if writeErr != nil || closeErr != nil {
