@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/Twigpine/zero/internal/fsutil"
 )
 
 // Skill is a single discovered skill. Name and Description come from the
@@ -329,10 +331,11 @@ func load(dir string) ([]Skill, []DuplicateName, error) {
 }
 
 // parseSkill splits optional `---`-delimited frontmatter from the markdown body.
-// Frontmatter is a simple line parser for `name:`/`description:` keys (no YAML
+// Frontmatter is a simple parser for `name:`/`description:` keys (no YAML
 // dependency). Without frontmatter, Name defaults to the directory name and
 // Description is empty.
 func parseSkill(dirName string, path string, raw string) Skill {
+	raw = strings.TrimPrefix(raw, fsutil.ByteOrderMark)
 	body := raw
 	name := dirName
 	description := ""
@@ -340,10 +343,10 @@ func parseSkill(dirName string, path string, raw string) Skill {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	if frontmatter, remainder, ok := splitFrontmatter(normalized); ok {
 		body = remainder
-		if parsedName := frontmatterValue(frontmatter, "name"); parsedName != "" {
+		if parsedName := FrontmatterValue(frontmatter, "name"); parsedName != "" {
 			name = parsedName
 		}
-		description = frontmatterValue(frontmatter, "description")
+		description = FrontmatterValue(frontmatter, "description")
 	}
 
 	return Skill{
@@ -377,18 +380,119 @@ func splitFrontmatter(normalized string) (string, string, bool) {
 	return "", "", false
 }
 
-// frontmatterValue reads a single `key: value` pair from the frontmatter block.
-// Matching is case-insensitive on the key; the first occurrence wins.
-func frontmatterValue(frontmatter string, key string) string {
+// FrontmatterValue reads the text of a top-level key from a frontmatter block as
+// one line. Matching is case-insensitive on the key; the first occurrence wins.
+// A value may continue on the more indented lines below its key, either as plain
+// or quoted text or after a YAML block marker such as `>-` or `|`.
+func FrontmatterValue(frontmatter string, key string) string {
 	prefix := strings.ToLower(key) + ":"
-	for line := range strings.SplitSeq(frontmatter, "\n") {
+	lines := strings.Split(frontmatter, "\n")
+	top := -1
+	for index, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
-			value := strings.TrimSpace(trimmed[len(prefix):])
-			return strings.Trim(value, `"'`)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
 		}
+		if top < 0 {
+			top = indentation(line)
+		}
+		// A more indented line belongs to the key above it.
+		if indentation(line) > top || !strings.HasPrefix(strings.ToLower(trimmed), prefix) {
+			continue
+		}
+		value := strings.TrimSpace(trimmed[len(prefix):])
+		block := isBlockMarker(value)
+		var words []string
+		var quote byte // the one that is still open
+		if !block && value != "" && !strings.HasPrefix(value, "#") {
+			// Text on the line of the key stays as it is written.
+			words = append(words, value)
+			quote = openQuote(value, 0)
+		}
+		for _, next := range lines[index+1:] {
+			if strings.TrimSpace(next) != "" && indentation(next) <= top {
+				break
+			}
+			next = strings.TrimSpace(next)
+			if !block && quote == 0 && strings.HasPrefix(next, "#") {
+				continue // a comment; in a block or in quotes it is text
+			}
+			if !block && (quote != 0 || len(words) == 0) {
+				quote = openQuote(next, quote)
+			}
+			if next != "" {
+				words = append(words, next)
+			}
+		}
+		if block || len(words) > 0 {
+			value = strings.Join(words, " ")
+		}
+		if block {
+			// Quotes in a block are part of the text.
+			return value
+		}
+		return unquote(value)
 	}
 	return ""
+}
+
+// openQuote returns the quote that is still open after text, or 0. open is the one
+// that was open before it; without one, text is the start of a value.
+func openQuote(text string, open byte) byte {
+	if open == 0 {
+		if text == "" || text[0] != '"' && text[0] != '\'' {
+			return 0
+		}
+		open, text = text[0], text[1:]
+	}
+	for index := 0; index < len(text); index++ {
+		switch {
+		case open == '"' && text[index] == '\\':
+			index++ // the next character is escaped
+		case text[index] != open:
+		case open == '\'' && index+1 < len(text) && text[index+1] == open:
+			index++ // two are one that belongs to the text
+		default:
+			return 0
+		}
+	}
+	return open
+}
+
+var (
+	doubleQuoted = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\n`, " ")
+	singleQuoted = strings.NewReplacer("''", "'")
+)
+
+func unquote(value string) string {
+	if len(value) > 1 && value[0] == value[len(value)-1] {
+		switch inner := value[1 : len(value)-1]; value[0] {
+		case '"':
+			return strings.TrimSpace(doubleQuoted.Replace(inner))
+		case '\'':
+			return singleQuoted.Replace(inner)
+		}
+	}
+	if value != "" && value[0] != '"' && value[0] != '\'' {
+		return value // quotes inside plain text are part of it
+	}
+	return strings.Trim(value, `"'`)
+}
+
+func indentation(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
+}
+
+// isBlockMarker reports whether value is the header of a YAML block scalar: `>`
+// or `|`, then optional indentation and chomping indicators and a comment.
+func isBlockMarker(value string) bool {
+	words := strings.Fields(value)
+	if len(words) == 0 || len(words) > 1 && words[1][0] != '#' {
+		return false
+	}
+	marker := words[0]
+	return strings.ContainsRune(">|", rune(marker[0])) &&
+		strings.Trim(marker[1:], "+-123456789") == ""
 }
 
 func envValue(env map[string]string, key string) string {

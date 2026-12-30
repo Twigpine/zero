@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/installtxn"
 )
 
@@ -62,6 +63,9 @@ type InstallResult struct {
 	ManifestPath string `json:"manifestPath"`
 	Hash         string `json:"hash"`
 	Source       string `json:"source"`
+	// Enabled is the installed state. It is false when the manifest ships
+	// disabled or when the plugin was already installed and disabled.
+	Enabled      bool   `json:"enabled"`
 	Updated      bool   `json:"updated"`
 	PreviousHash string `json:"previousHash,omitempty"`
 }
@@ -100,7 +104,7 @@ func Install(ctx context.Context, options InstallOptions) (InstallResult, error)
 	}
 
 	manifestPath := filepath.Join(pluginDir, manifestFileName)
-	data, err := os.ReadFile(manifestPath)
+	data, err := fsutil.ReadTextFile(manifestPath)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("read %s: %w", manifestFileName, err)
 	}
@@ -172,6 +176,20 @@ func Install(ctx context.Context, options InstallOptions) (InstallResult, error)
 	}
 
 	target := filepath.Join(dir, id)
+	enabled := parsed.Enabled
+	disabled, err := installedDisabled(target)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	if enabled && disabled {
+		// The commit replaces the whole tree, and with it the "enabled": false
+		// that `plugins disable` wrote. Carry it over, and record the hash of the
+		// tree that is really published: recovery matches trees against it.
+		if hash, err = disableStaged(staged); err != nil {
+			return InstallResult{}, fmt.Errorf("keep plugin disabled: %w", err)
+		}
+		enabled = false
+	}
 	lock[id] = LockEntry{Source: source, Hash: hash}
 	if err := installtxn.CommitDir(target, staged, func() error {
 		return writeLock(dir, lock)
@@ -186,12 +204,55 @@ func Install(ctx context.Context, options InstallOptions) (InstallResult, error)
 		ManifestPath: filepath.Join(target, manifestFileName),
 		Hash:         hash,
 		Source:       source,
+		Enabled:      enabled,
 	}
 	if existed {
 		result.Updated = previous.Hash != hash
 		result.PreviousHash = previous.Hash
 	}
 	return result, nil
+}
+
+// installedDisabled reports whether the plugin installed at target is disabled
+// in its manifest. A plugin that is not there, or whose manifest does not parse
+// and so never loads, has no state to keep: installing over it is the repair.
+func installedDisabled(target string) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(target, manifestFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read installed %s: %w", manifestFileName, err)
+	}
+	_, disabled, err := toggleEnabledManifest(raw, true)
+	if err != nil {
+		return false, nil
+	}
+	return disabled, nil
+}
+
+// disableStaged sets "enabled": false in the staged manifest and returns the
+// hash of the resulting tree.
+func disableStaged(staged string) (string, error) {
+	dir, err := os.OpenRoot(staged)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	raw, perm, err := readManifest(dir, manifestFileName)
+	if err != nil {
+		return "", err
+	}
+	data, changed, err := toggleEnabledManifest(raw, false)
+	if err != nil {
+		return "", err
+	}
+	if changed {
+		if err := publishManifest(dir, manifestFileName, data, perm); err != nil {
+			return "", err
+		}
+	}
+	return hashRootedTree(dir)
 }
 
 // Remove deletes an installed plugin directory and its lockfile entry. It errors

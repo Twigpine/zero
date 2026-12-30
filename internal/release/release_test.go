@@ -574,9 +574,23 @@ func TestRepoHelperOverridesMatchLockfileExactly(t *testing.T) {
 	if raw == nil {
 		t.Skip("package.json has no overrides")
 	}
-	var overrides map[string]map[string]string
-	if err := json.Unmarshal(raw, &overrides); err != nil {
-		t.Fatalf("parse overrides as helper -> dependency -> version: %v", err)
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("parse overrides: %v", err)
+	}
+	// "" holds the overrides that apply to every package.
+	overrides := map[string]map[string]string{"": {}}
+	for name, entry := range entries {
+		var version string
+		if json.Unmarshal(entry, &version) == nil {
+			overrides[""][name] = version
+			continue
+		}
+		var nested map[string]string
+		if err := json.Unmarshal(entry, &nested); err != nil {
+			t.Fatalf("parse override %s as a version or as dependency -> version: %v", name, err)
+		}
+		overrides[name] = nested
 	}
 	lockBytes, err := os.ReadFile(filepath.Join(rootDir, "package-lock.json"))
 	if err != nil {
@@ -592,6 +606,22 @@ func TestRepoHelperOverridesMatchLockfileExactly(t *testing.T) {
 	}
 	for helper, dependencies := range overrides {
 		for name, want := range dependencies {
+			if helper == "" {
+				copies := 0
+				for path, locked := range lock.Packages {
+					if path != "node_modules/"+name && !strings.HasSuffix(path, "/node_modules/"+name) {
+						continue
+					}
+					copies++
+					if want != locked.Version {
+						t.Errorf("override %s is %q, want the exact version %q locked at %s", name, want, locked.Version, path)
+					}
+				}
+				if copies == 0 {
+					t.Errorf("override %s matches no locked package", name)
+				}
+				continue
+			}
 			// npm nests a dependency under its helper only when the
 			// hoisted copy is a different version.
 			locked, ok := lock.Packages["node_modules/"+helper+"/node_modules/"+name]

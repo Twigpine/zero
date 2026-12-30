@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -302,7 +300,7 @@ func (m model) resolveResumeSession(args string) (*sessions.Metadata, error) {
 	if session == nil {
 		return nil, fmt.Errorf("zero session not found: %s", args)
 	}
-	if !sessions.IsResumableKind(session.SessionKind) {
+	if !sessions.IsResumableByID(session.SessionKind) {
 		return nil, fmt.Errorf("zero session is not resumable: %s", args)
 	}
 	return session, nil
@@ -503,23 +501,9 @@ func (m model) latestResumableInWorkspace() (*sessions.Metadata, error) {
 }
 
 // sessionMatchesWorkspace reports whether a session recorded in sessionCwd
-// belongs to the current workspaceCwd. A session with no recorded Cwd (older
-// runs) or an unknown current workspace is kept visible rather than filtered out,
-// so the scoping never hides history it can't confidently place elsewhere. On
-// Windows the comparison is case-insensitive, since the filesystem is and the
-// same workspace can be spelled with different casing (C:\Proj vs c:\proj).
+// belongs to the current workspaceCwd, by the same rule as `zero exec --resume`.
 func sessionMatchesWorkspace(sessionCwd, workspaceCwd string) bool {
-	sessionCwd = strings.TrimSpace(sessionCwd)
-	workspaceCwd = strings.TrimSpace(workspaceCwd)
-	if sessionCwd == "" || workspaceCwd == "" {
-		return true
-	}
-	a := filepath.Clean(sessionCwd)
-	b := filepath.Clean(workspaceCwd)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
+	return sessions.BelongsToFolder(sessionCwd, workspaceCwd)
 }
 
 func (m model) sessionHasResumableContent(sessionID string) bool {
@@ -578,6 +562,7 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 	// has no card, so its rows are kept — otherwise the failed delegation vanishes
 	// on resume (M10).
 	specialistToolCalls := map[string]bool{}
+	specialistTokens := map[[2]string]int{} // by child session and run
 	for _, event := range events {
 		if event.Type == sessions.EventSpecialistStart {
 			if id := payloadString(sessionPayload(event), "toolCallId"); id != "" {
@@ -714,9 +699,17 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 				info.startedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				rows = append(rows, transcriptRow{kind: rowSpecialist, specialistInfo: info})
 			}
+		case sessions.EventUsage:
+			// A specialist's usage is stored just before its Stop. Zero's own usage
+			// has no child session.
+			if child := payloadString(payload, "childSessionId"); child != "" {
+				tokens, _ := payload["totalTokens"].(float64)
+				specialistTokens[[2]string{child, payloadString(payload, "runId")}] = int(tokens)
+			}
 		case sessions.EventSpecialistStop:
 			info := specialistInfoFromPayload(payload)
 			if info != nil {
+				info.tokenCount = specialistTokens[[2]string{info.childSessionID, payloadString(payload, "runId")}]
 				info.completedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				// Reconcile: update the existing Start row with the same
 				// childSessionID instead of appending a duplicate. On resume
@@ -1009,6 +1002,9 @@ func specialistInfoFromPayload(payload map[string]any) *specialistInfo {
 	}
 	if errMsg := payloadString(payload, "error"); errMsg != "" {
 		info.errorMsg = errMsg
+	}
+	if exitCode, ok := payload["exitCode"].(float64); ok {
+		info.exitCode = int(exitCode)
 	}
 	return info
 }
