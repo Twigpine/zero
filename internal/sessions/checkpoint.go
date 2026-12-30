@@ -9,12 +9,17 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
+
+	"github.com/Twigpine/zero/internal/securefile"
 )
 
 // CheckpointsDir is the per-session subdirectory holding content-addressed blobs.
 const CheckpointsDir = "checkpoints"
 
 const defaultMaxCheckpointBytes = 5 << 20 // 5 MiB
+
+const checkpointRootSecretFile = ".checkpoint-root.secret"
 
 // CheckpointFile records the before-mutation state of one workspace file.
 type CheckpointFile struct {
@@ -35,8 +40,11 @@ type CheckpointPayload struct {
 	Tool string `json:"tool"`
 	// WorkspaceRoot is the folder Files are relative to. A session can be resumed
 	// in another folder than the one it started in. Empty in older checkpoints.
-	WorkspaceRoot string           `json:"workspaceRoot,omitempty"`
-	Files         []CheckpointFile `json:"files"`
+	WorkspaceRoot string `json:"workspaceRoot,omitempty"`
+	// WorkspaceBinding is WorkspaceRoot sealed under a key of this store, because
+	// the event log can be edited.
+	WorkspaceBinding []byte           `json:"workspaceBinding,omitempty"`
+	Files            []CheckpointFile `json:"files"`
 }
 
 // CheckpointsEnabled reports whether checkpoint capture is enabled (default on;
@@ -113,12 +121,26 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if !CheckpointsEnabled() || len(paths) == 0 {
 		return CheckpointPayload{}, false
 	}
-	root := workspaceRoot
-	if absolute, err := filepath.Abs(root); err == nil {
-		root = absolute
+	if strings.TrimSpace(workspaceRoot) == "" {
+		return CheckpointPayload{}, false
 	}
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
+	absoluteRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return CheckpointPayload{}, false
+	}
+	verifiedRoot, err := filepath.EvalSymlinks(filepath.Clean(absoluteRoot))
+	if err != nil {
+		return CheckpointPayload{}, false
+	}
+	if info, err := os.Stat(verifiedRoot); err != nil || !info.IsDir() {
+		return CheckpointPayload{}, false
+	}
+	// The event log is user-editable JSONL, so seal the locally verified root
+	// under a store-local key. Do this before writing any blobs: if the key is
+	// unavailable, fail before creating content no checkpoint event can reference.
+	workspaceBinding, err := store.checkpointRootCrypter().Seal([]byte(verifiedRoot))
+	if err != nil {
+		return CheckpointPayload{}, false
 	}
 	capBytes := int64(maxCheckpointBytes())
 	files := make([]CheckpointFile, 0, len(paths))
@@ -128,13 +150,13 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 		// restore path uses (EvalSymlinks-resolved, no "../" escape). A target that
 		// does not resolve inside the workspace is Skipped — never read into a blob,
 		// and never recorded as Absent (which would delete it on rewind).
-		abs, ok := resolveWithinWorkspace(root, rel)
+		abs, ok := resolveWithinWorkspace(verifiedRoot, rel)
 		if !ok {
 			entry.Skipped = true
 			files = append(files, entry)
 			continue
 		}
-		if resolved, err := filepath.Rel(root, abs); err == nil {
+		if resolved, err := filepath.Rel(verifiedRoot, abs); err == nil {
 			entry.Resolved = resolved
 		}
 		info, statErr := os.Stat(abs)
@@ -191,7 +213,16 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if len(files) == 0 {
 		return CheckpointPayload{}, false
 	}
-	return CheckpointPayload{Tool: tool, WorkspaceRoot: root, Files: files}, true
+	return CheckpointPayload{
+		Tool:             tool,
+		WorkspaceRoot:    verifiedRoot,
+		WorkspaceBinding: workspaceBinding,
+		Files:            files,
+	}, true
+}
+
+func (store *Store) checkpointRootCrypter() *securefile.Crypter {
+	return securefile.NewCrypter(filepath.Join(store.RootDir, checkpointRootSecretFile))
 }
 
 // writeBlob stores content under its sha256 (content-addressed, deduplicated) and

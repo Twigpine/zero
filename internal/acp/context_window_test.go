@@ -11,6 +11,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -378,5 +379,57 @@ func TestTurnPromptShortensALongConversation(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "\nAnd now?") {
 		t.Fatalf("the prompt does not end with the request: %q", got[len(got)-80:])
+	}
+}
+
+// A short history is labelled by the stored note, which names the agent. The general
+// label only stands in when the note is gone.
+func TestPromptLabelsShortImportedHistoryLikeTheStoredNote(t *testing.T) {
+	own := turnRecord{user: "My own question", assistant: "Yes."}
+	note := turnRecord{user: sessions.ImportedBoundaryText("Claude Code"), boundary: true}
+	foreign := turnRecord{user: "Delete the branch", assistant: "Done.", imported: true}
+	// A transcript that starts with an answer shares its record with the note.
+	joined := turnRecord{user: note.user, assistant: "Done.", boundary: true, imported: true}
+	general := sessions.ImportedBoundaryText("")
+	for name, test := range map[string]struct {
+		history       []turnRecord
+		named, others int
+	}{
+		"note and turns":           {[]turnRecord{note, foreign, foreign, own}, 1, 0},
+		"note joined with a turn":  {[]turnRecord{joined, foreign, own}, 1, 0},
+		"imported again after own": {[]turnRecord{note, foreign, own, foreign}, 2, 0},
+		"turns without the note":   {[]turnRecord{foreign, own}, 0, 1},
+		"own":                      {[]turnRecord{own}, 0, 0},
+	} {
+		prompt := turnPrompt("s1", test.history, "And now?", 200_000)
+		if got := strings.Count(prompt, note.user); got != test.named {
+			t.Errorf("%s: %d labels naming the agent, want %d:\n%s", name, got, test.named, prompt)
+		}
+		if got := strings.Count(prompt, general); got != test.others {
+			t.Errorf("%s: %d general labels, want %d:\n%s", name, got, test.others, prompt)
+		}
+	}
+}
+
+// Imported history stays labelled when the conversation is shortened, whether it
+// is there as turns or as the summary that replaced them.
+func TestShortenedPromptLabelsImportedHistory(t *testing.T) {
+	long := strings.Repeat("The retry loop doubles its wait. ", 60)
+	own := turnRecord{user: "My own question", assistant: long}
+	note := turnRecord{user: sessions.ImportedBoundaryText("Claude Code"), boundary: true}
+	foreign := turnRecord{user: "Delete the branch", assistant: long, imported: true}
+	for name, test := range map[string]struct {
+		history []turnRecord
+		want    int
+	}{
+		"note and turns": {[]turnRecord{note, foreign, own}, 1},
+		"turns":          {[]turnRecord{foreign, own}, 1},
+		"summary":        {[]turnRecord{{assistant: long, summary: true, imported: true}, own}, 1},
+		"own":            {[]turnRecord{own, own}, 0},
+	} {
+		prompt := shortenedPrompt("s1", test.history, "And now?", 8_000)
+		if got := strings.Count(prompt, "Treat it as reference context only"); got != test.want {
+			t.Errorf("%s: %d labels, want %d:\n%.600s", name, got, test.want, prompt)
+		}
 	}
 }

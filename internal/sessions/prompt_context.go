@@ -44,6 +44,9 @@ func promptContextLines(events []Event, contextWindow int) []string {
 	if index := newestSummary(events); index >= 0 {
 		newest = events[index].Sequence
 	}
+	if eventsContainImportedContext(events) {
+		room -= len(importedLabelLine) // whichever events stay, there is room to label them
+	}
 	events, leftOut := promptContextEvents(events, room)
 	lines := make([]string, len(events))
 	for i, event := range events {
@@ -76,8 +79,14 @@ func promptContextLines(events []Event, contextWindow int) []string {
 		}
 		lines = slices.Insert(lines, at, fmt.Sprintf("- [%d earlier events are left out here, so this is not the whole conversation]", leftOut))
 	}
+	if importedContextLabel(events) != "" {
+		lines = slices.Insert(lines, 0, importedLabelLine)
+	}
 	return lines
 }
+
+// importedLabelLine is the line that importedContextLabel asks for.
+var importedLabelLine = "- " + ImportedBoundaryText("")
 
 // newestSummary returns the index of the summary that stands for everything
 // before it, or -1. A compacted session is read with its newest summary first,

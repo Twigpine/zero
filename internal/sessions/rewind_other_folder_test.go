@@ -91,7 +91,7 @@ func TestRewindUsesCheckpointsWithoutARecordedFolder(t *testing.T) {
 	if !ok {
 		t.Fatal("no snapshot")
 	}
-	payload.WorkspaceRoot, payload.Files[0].Resolved = "", ""
+	payload.WorkspaceRoot, payload.WorkspaceBinding, payload.Files[0].Resolved = "", nil, ""
 	if _, err := store.AppendEvent("s", AppendEventInput{Type: EventSessionCheckpoint, Payload: payload}); err != nil {
 		t.Fatal(err)
 	}

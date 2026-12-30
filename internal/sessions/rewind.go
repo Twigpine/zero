@@ -44,6 +44,11 @@ func (store *Store) RestoreToSequence(sessionID, workspaceRoot string, targetSeq
 // lets ApplyRewind run restore/truncate/prune/marker atomically under one lock.
 func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, targetSeq int) (RestoreReport, error) {
 	report := RestoreReport{TargetSequence: targetSeq}
+	metadata, err := store.readMetadata(sessionID)
+	if err != nil {
+		return report, err
+	}
+	imported := IsImportedSession(metadata)
 	checkpoints, err := store.sortedCheckpointsAfter(sessionID, targetSeq)
 	if err != nil {
 		return report, err
@@ -61,8 +66,12 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 			// caller asked for. Corruption is a hard error.
 			return report, fmt.Errorf("decode checkpoint payload seq %d: %w", ev.Sequence, err)
 		}
+		checkpointRoot, err := store.trustedCheckpointRoot(payload, workspaceRoot, imported)
+		if err != nil {
+			return report, fmt.Errorf("checkpoint seq %d: %w", ev.Sequence, err)
+		}
 		otherFolder := payload.WorkspaceRoot != "" &&
-			(!sameFolder(payload.WorkspaceRoot, workspaceRoot) || isRedirected(payload.WorkspaceRoot))
+			(!sameFolder(payload.WorkspaceRoot, checkpointRoot) || isRedirected(payload.WorkspaceRoot))
 		for _, f := range payload.Files {
 			// The file that was changed, also when a link in Path leads elsewhere now.
 			target := f.Path
@@ -74,7 +83,7 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 				// may never have touched. The file it did change can only be
 				// restored if it is inside this workspace too.
 				changed := filepath.Join(payload.WorkspaceRoot, target)
-				inside, ok := pathInside(workspaceRoot, changed)
+				inside, ok := pathInside(checkpointRoot, changed)
 				if !ok {
 					if !restored[changed] {
 						restored[changed] = true
@@ -99,8 +108,8 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 			// per-component O_NOFOLLOW), which is platform-specific; tracked for
 			// the CLI/TUI rewind-wiring work. The narrow window plus the
 			// workspace-write-access precondition make this low-risk here.
-			abs, ok := resolveWithinWorkspace(workspaceRoot, target)
-			if ok && f.Resolved != "" && !isAt(workspaceRoot, target, abs) {
+			abs, ok := resolveWithinWorkspace(checkpointRoot, target)
+			if ok && f.Resolved != "" && !isAt(checkpointRoot, target, abs) {
 				// A folder on the way was replaced by a link after the checkpoint, so
 				// this is another file now.
 				ok = false
@@ -151,6 +160,36 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 		}
 	}
 	return report, nil
+}
+
+// trustedCheckpointRoot returns the folder in which a checkpoint may be restored.
+// For an imported session that is the folder sealed when the checkpoint was made,
+// because the one recorded in the session comes from another program. For a
+// session of ours it is the caller's workspace: files that were changed elsewhere
+// are left alone there.
+func (store *Store) trustedCheckpointRoot(payload CheckpointPayload, requestedRoot string, imported bool) (string, error) {
+	boundRoot := strings.TrimSpace(payload.WorkspaceRoot)
+	if len(payload.WorkspaceBinding) > 0 {
+		verified, err := store.checkpointRootCrypter().Open(payload.WorkspaceBinding)
+		if err != nil {
+			return "", fmt.Errorf("verify local workspace binding: %w", err)
+		}
+		verifiedRoot := strings.TrimSpace(string(verified))
+		if verifiedRoot == "" || boundRoot == "" || !sessionWorkspacePathEqual(verifiedRoot, boundRoot) {
+			return "", fmt.Errorf("workspace root does not match its verified local binding")
+		}
+		if imported {
+			return verifiedRoot, nil
+		}
+	} else if imported {
+		return "", fmt.Errorf("has no verified local workspace binding; refusing to rewind imported session")
+	}
+
+	requestedRoot = strings.TrimSpace(requestedRoot)
+	if requestedRoot == "" {
+		return "", fmt.Errorf("has no trusted workspace root")
+	}
+	return requestedRoot, nil
 }
 
 // pathInside returns path relative to root, and false when it is not below root.
