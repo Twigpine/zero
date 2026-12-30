@@ -163,7 +163,7 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 // it runs with the given --calling-session-id and --tag. The exec preflight and
 // PrepareExec both ask this, so they cannot disagree.
 //
-// Any kind IsResumableKind accepts is resumable. A child session is hidden from
+// Any kind IsResumableByID accepts is resumable. A child session is hidden from
 // user-facing resume, but the Task tool continues a specialist by resuming the
 // child it created, so refusing every child made Task resume fail every time.
 // A child is resumable only when the resume names the child's recorded parent
@@ -171,7 +171,7 @@ func PrepareExec(options PrepareExecOptions) (PreparedExec, error) {
 // both. A plain `zero exec --resume <id>` passes neither and is still refused,
 // and side sessions such as /btw are never children, so they stay out too.
 func ExecResumable(session Metadata, callingSessionID string, tag string) bool {
-	if IsResumableKind(session.SessionKind) {
+	if IsResumableByID(session.SessionKind) {
 		return true
 	}
 	if session.SessionKind != SessionKindChild {
