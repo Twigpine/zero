@@ -208,16 +208,13 @@ func runHooks(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) i
 			return writeAppError(stderr, "failed to resolve workspace: "+err.Error(), exitCrash)
 		}
 		result, err := deps.loadHooks(hooks.LoadOptions{Cwd: cwd})
-		incomplete := false
-		if err != nil {
-			if !errors.Is(err, hooks.ErrInvalidConfig) {
-				return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
-			}
-			// The loader returns the valid layers and diagnostics alongside
-			// ErrInvalidConfig. Reporting commands must still show that partial
-			// state instead of exiting before the operator can see what broke.
-			incomplete = true
+		if err != nil && !errors.Is(err, hooks.ErrInvalidConfig) {
+			return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 		}
+		// The loader returns the valid layers and diagnostics alongside
+		// ErrInvalidConfig. Reporting commands must still show that partial
+		// state instead of exiting before the operator can see what broke.
+		incomplete := err != nil || result.Incomplete()
 		if options.json {
 			payload := struct {
 				Hooks       hooks.Config       `json:"hooks"`
@@ -234,8 +231,11 @@ func runHooks(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) i
 			return exitSuccess
 		}
 		output := redaction.RedactString(hooks.FormatList(result.Config, result.Diagnostics), redaction.Options{})
-		if incomplete {
+		switch {
+		case err != nil:
 			output += "\nHook policy is incomplete: " + redaction.ErrorMessage(err, redaction.Options{})
+		case incomplete:
+			output += "\nHook policy is incomplete."
 		}
 		if _, err := fmt.Fprintln(stdout, output); err != nil {
 			return exitCrash

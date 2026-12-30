@@ -240,7 +240,7 @@ func ResolveMCP(options ResolveOptions) (MCPConfig, error) {
 }
 
 func loadConfigFile(path string) (FileConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1152,6 +1152,14 @@ func normalizeProvider(profile ProviderProfile, env map[string]string, options n
 	default:
 		return ProviderProfile{}, providerError(profile, "unknown provider kind %q for provider %s", profile.ProviderKind, profile.Name)
 	}
+}
+
+// ValidateProviderProfile reports why Resolve would refuse profile, so a command
+// that saves one can say so before it writes a config that no later command can
+// load.
+func ValidateProviderProfile(profile ProviderProfile) error {
+	_, err := normalizeProvider(profile, nil, normalizeOptions{})
+	return err
 }
 
 func applyCatalogDescriptor(profile *ProviderProfile, descriptor providercatalog.Descriptor, explicitBaseURL bool) {

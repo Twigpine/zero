@@ -21,7 +21,8 @@ import (
 
 // protectedReadOpen opens path through the workspace root and verifies the
 // identity obtained from that same handle before any content is consumed. Like
-// protectedRootRead it returns only a regular file and does not wait on a FIFO.
+// protectedRootRead it refuses folders, pipes, sockets and devices, and does not
+// wait on a FIFO.
 func protectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error) {
 	rootPath, relative, err := rootedPathWithin([]string{workspaceRoot}, path)
 	if err != nil {
@@ -58,9 +59,9 @@ func protectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error
 		file.Close()
 		return nil, nil, fmt.Errorf("%s is a directory", path)
 	}
-	if !info.Mode().IsRegular() {
+	if err := checkIsFile(path, info); err != nil {
 		file.Close()
-		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+		return nil, nil, err
 	}
 	return file, info, nil
 }
@@ -75,8 +76,8 @@ func ProtectedReadOpen(path, workspaceRoot string) (*os.File, os.FileInfo, error
 // protectedRootRead is the equivalent for callers that already hold the root,
 // notably structured and staged unified patches.
 //
-// Only a regular file is returned. The open does not wait, so a FIFO put in the
-// file's place is refused instead of holding up the tool call.
+// Folders, pipes, sockets and devices are refused. The open does not wait, so a
+// FIFO put in the file's place does not hold up the tool call.
 func protectedRootRead(root *os.Root, relative, absolute, workspaceRoot string) (*os.File, os.FileInfo, error) {
 	file, err := root.OpenFile(relative, os.O_RDONLY|openNonblocking, 0)
 	if err != nil {
@@ -92,9 +93,13 @@ func protectedRootRead(root *os.Root, relative, absolute, workspaceRoot string) 
 		file.Close()
 		return nil, nil, protectedCredentialErr(absolute, "readable")
 	}
-	if !info.Mode().IsRegular() {
+	if info.IsDir() {
 		file.Close()
-		return nil, nil, fmt.Errorf("%s is not a regular file", relative)
+		return nil, nil, fmt.Errorf("%s is a directory", relative)
+	}
+	if err := checkIsFile(relative, info); err != nil {
+		file.Close()
+		return nil, nil, err
 	}
 	return file, info, nil
 }

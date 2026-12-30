@@ -497,6 +497,9 @@ func commandHelpLinesForGroup(group commandGroup) []string {
 		}
 		lines = append(lines, "  "+formatCommandHelpLine(command))
 	}
+	if group == commandGroupSession {
+		lines = append(lines, "  "+reviewCommandUsage+" - "+reviewCommandDescription)
+	}
 	return lines
 }
 

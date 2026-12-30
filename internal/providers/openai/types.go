@@ -1,6 +1,10 @@
 package openai
 
-import "strconv"
+import (
+	"strconv"
+
+	"github.com/Twigpine/zero/internal/zeroruntime"
+)
 
 type chatCompletionRequest struct {
 	Model               string           `json:"model"`
@@ -77,9 +81,10 @@ type toolFunction struct {
 }
 
 type streamChunk struct {
-	Choices []streamChoice `json:"choices"`
-	Usage   *usage         `json:"usage"`
-	Error   *apiError      `json:"error"`
+	Choices []streamChoice            `json:"choices"`
+	Usage   *usage                    `json:"usage"`
+	Error   *apiError                 `json:"error"`
+	Model   zeroruntime.ReportedModel `json:"model"`
 }
 
 type streamChoice struct {
@@ -88,7 +93,7 @@ type streamChoice struct {
 }
 
 type streamDelta struct {
-	Content          string                `json:"content"`
+	Content          streamContent         `json:"content"`
 	ReasoningContent string                `json:"reasoning_content"`
 	Reasoning        string                `json:"reasoning"`
 	ToolCalls        []streamToolCallDelta `json:"tool_calls"`

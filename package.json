@@ -19,8 +19,8 @@
     "tuistory": "^0.10.0"
   },
   "overrides": {
+    "@hono/node-server": "2.1.8",
     "tuistory": {
-      "@hono/node-server": "2.1.8",
       "zod": "4.6.7"
     }
   },

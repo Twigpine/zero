@@ -138,15 +138,12 @@ func backendLifecycleSnapshot(deps appDeps) (zerocommands.BackendLifecycleSnapsh
 	}
 
 	hookResult, err := deps.loadHooks(hooks.LoadOptions{Cwd: cwd})
-	hooksIncomplete := false
-	if err != nil {
-		if !errors.Is(err, hooks.ErrInvalidConfig) {
-			return zerocommands.BackendLifecycleSnapshot{}, err
-		}
-		// Keep the available layers and mark the snapshot as partial rather than
-		// hiding every configured backend behind one broken hooks.json.
-		hooksIncomplete = true
+	if err != nil && !errors.Is(err, hooks.ErrInvalidConfig) {
+		return zerocommands.BackendLifecycleSnapshot{}, err
 	}
+	// Keep the available layers and mark the snapshot as partial rather than
+	// hiding every configured backend behind one broken hooks.json.
+	hooksIncomplete := err != nil || hookResult.Incomplete()
 	pluginResult, err := deps.loadPlugins(plugins.LoadOptions{Cwd: cwd})
 	if err != nil {
 		return zerocommands.BackendLifecycleSnapshot{}, err

@@ -33,7 +33,7 @@ func TestEditFileRefusesAFIFOWithAWriter(t *testing.T) {
 	}()
 	select {
 	case result := <-done:
-		if result.Status != StatusError || !strings.Contains(result.Output, "not a regular file") {
+		if result.Status != StatusError || !strings.Contains(result.Output, errNotFile.Error()) {
 			t.Fatalf("result = %s %q", result.Status, result.Output)
 		}
 	case <-time.After(5 * time.Second):
@@ -78,7 +78,7 @@ func TestReadBackDoesNotWaitForAFIFO(t *testing.T) {
 			}
 			select {
 			case result := <-done:
-				if result.Status != StatusError || !strings.Contains(result.Output, "not a regular file") {
+				if result.Status != StatusError || !strings.Contains(result.Output, errNotFile.Error()) {
 					t.Fatalf("result = %s %q", result.Status, result.Output)
 				}
 			case <-time.After(5 * time.Second):
@@ -102,7 +102,7 @@ func TestReadToolsDoNotWaitForAFIFO(t *testing.T) {
 			go func() { done <- tool.Run(context.Background(), map[string]any{"path": "pipe.go"}) }()
 			select {
 			case result := <-done:
-				if result.Status != StatusError || !strings.Contains(result.Output, "not a regular file") {
+				if result.Status != StatusError || !strings.Contains(result.Output, errNotFile.Error()) {
 					t.Fatalf("result = %s %q", result.Status, result.Output)
 				}
 			case <-time.After(5 * time.Second):

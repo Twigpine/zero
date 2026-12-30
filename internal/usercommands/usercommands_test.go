@@ -43,6 +43,16 @@ func TestLoadParsesFrontmatterAndBody(t *testing.T) {
 	}
 }
 
+func TestLoadReadsDescriptionInYAMLBlock(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, ".zero", "commands"), "release.md", "---\ndescription: >-\n  Cut a release\n  from main\nagent: worker\n---\nGo.")
+
+	cmds := Load(DefaultPaths(root, ""))
+	if len(cmds) != 1 || cmds[0].Description != "Cut a release from main" || cmds[0].Agent != "worker" {
+		t.Fatalf("commands = %#v", cmds)
+	}
+}
+
 func TestLoadProjectOverridesUser(t *testing.T) {
 	root := t.TempDir()
 	userCfg := t.TempDir()

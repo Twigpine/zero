@@ -961,6 +961,29 @@ func TestResumePickerExcludesSubRunSessions(t *testing.T) {
 	}
 }
 
+// An implementation that was left halfway can be continued by its id, though the
+// picker does not list it. A draft and a specialist run cannot.
+func TestResumeByIDContinuesASpecImplementation(t *testing.T) {
+	store := testSessionStore(t)
+	m := newModel(context.Background(), Options{SessionStore: store})
+	for kind, want := range map[sessions.SessionKind]bool{
+		sessions.SessionKindSpecImpl:  true,
+		sessions.SessionKindSpecDraft: false,
+		sessions.SessionKindChild:     false,
+	} {
+		session, err := store.Create(sessions.CreateInput{Title: "Run " + string(kind), SessionKind: kind})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.resolveResumeSession(session.SessionID); (err == nil) != want {
+			t.Errorf("/resume of a %s session: %v, want accepted = %v", kind, err, want)
+		}
+		if strings.Contains(m.resumeText(), session.Title) {
+			t.Errorf("the picker lists a %s session", kind)
+		}
+	}
+}
+
 func TestResumeLatestHydratesNewestSession(t *testing.T) {
 	store := testSessionStore(t)
 	older, err := store.Create(sessions.CreateInput{Title: "Older"})
