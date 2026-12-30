@@ -32,3 +32,26 @@ func TestConfigWithByteOrderMark(t *testing.T) {
 		t.Fatalf("after the change: %d turns, %d providers, %v", cfg.MaxTurns, len(cfg.Providers), err)
 	}
 }
+
+func TestSavedProvidersWithByteOrderMark(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(fsutil.ByteOrderMark+content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(`{"providers":[{"name":"One","provider":"openai-compatible","baseURL":"https://example.com/v1","model":"m"}]}`)
+	if err := preflightUserConfig(path); err != nil {
+		t.Errorf("preflightUserConfig: %v", err)
+	}
+	if name, err := ResolvePersistedProviderName(path, "one"); err != nil || name != "One" {
+		t.Errorf("ResolvePersistedProviderName = %q, %v", name, err)
+	}
+
+	write(`{"providers":[{"provider":"openai-compatible","baseURL":"https://example.com/v1","model":"m"}]}`)
+	if _, name, err := RepairUnnamedProvider(path, "fixed"); err != nil || name != "fixed" {
+		t.Errorf("RepairUnnamedProvider = %q, %v", name, err)
+	}
+}
