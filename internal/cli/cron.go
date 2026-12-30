@@ -29,6 +29,10 @@ func runCronWith(store *cron.Store, now func() time.Time, args []string, stdout 
 		return exitUsage
 	}
 	sub, rest := args[0], args[1:]
+	// Before the subcommands, which would take --help for a job id.
+	if helpRequested(rest) {
+		sub = "help"
+	}
 	switch sub {
 	case "-h", "--help", "help":
 		writeCronHelp(stdout)
