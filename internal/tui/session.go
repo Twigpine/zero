@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -503,23 +501,9 @@ func (m model) latestResumableInWorkspace() (*sessions.Metadata, error) {
 }
 
 // sessionMatchesWorkspace reports whether a session recorded in sessionCwd
-// belongs to the current workspaceCwd. A session with no recorded Cwd (older
-// runs) or an unknown current workspace is kept visible rather than filtered out,
-// so the scoping never hides history it can't confidently place elsewhere. On
-// Windows the comparison is case-insensitive, since the filesystem is and the
-// same workspace can be spelled with different casing (C:\Proj vs c:\proj).
+// belongs to the current workspaceCwd, by the same rule as `zero exec --resume`.
 func sessionMatchesWorkspace(sessionCwd, workspaceCwd string) bool {
-	sessionCwd = strings.TrimSpace(sessionCwd)
-	workspaceCwd = strings.TrimSpace(workspaceCwd)
-	if sessionCwd == "" || workspaceCwd == "" {
-		return true
-	}
-	a := filepath.Clean(sessionCwd)
-	b := filepath.Clean(workspaceCwd)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
+	return sessions.BelongsToFolder(sessionCwd, workspaceCwd)
 }
 
 func (m model) sessionHasResumableContent(sessionID string) bool {
