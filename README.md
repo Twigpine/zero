@@ -314,6 +314,7 @@ Common slash commands:
 |---|---|
 | `/model`, `/provider` | switch the active model/provider |
 | `/spec`, `/plan` | draft and review a plan before building |
+| `/review [target]` | review your uncommitted changes, a branch, a commit or a pull request; your own `/review` command or skill wins over it |
 | `/image` | attach an image for vision-capable models |
 | `/resume`, `/rewind` | continue or roll back local sessions |
 | `/new` | start a fresh session in place (previous session stays on disk) |
