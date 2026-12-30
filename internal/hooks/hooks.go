@@ -79,6 +79,14 @@ type Diagnostic struct {
 	FieldPath string         `json:"fieldPath,omitempty"`
 }
 
+// text is the message with the field that it is about.
+func (diagnostic Diagnostic) text() string {
+	if diagnostic.FieldPath == "" {
+		return diagnostic.Message
+	}
+	return diagnostic.FieldPath + ": " + diagnostic.Message
+}
+
 type Paths struct {
 	UserConfigPath    string `json:"userConfigPath"`
 	ProjectConfigPath string `json:"projectConfigPath"`
@@ -89,6 +97,18 @@ type LoadResult struct {
 	Config      Config       `json:"config"`
 	Diagnostics []Diagnostic `json:"diagnostics"`
 	Paths       Paths        `json:"paths"`
+}
+
+// Incomplete reports whether a hooks file, or a definition in one, was left out
+// because it could not be read. LoadConfig returns no error for a definition
+// left out while hooks are turned off, so reports ask here.
+func (result LoadResult) Incomplete() bool {
+	for _, diagnostic := range result.Diagnostics {
+		if diagnostic.Kind != DiagnosticDuplicate {
+			return true
+		}
+	}
+	return false
 }
 
 type ResolvePathOptions struct {
@@ -218,7 +238,8 @@ func ResolvePaths(options ResolvePathOptions) (Paths, error) {
 // LoadConfig merges the user and project hook layers. It returns the partial
 // result together with ErrInvalidConfig when an existing layer cannot be read,
 // parsed, or validated; a missing file is the documented default and is not an
-// error.
+// error. An invalid definition is no error either while hooks are turned off: it
+// stays in the diagnostics.
 func LoadConfig(options LoadOptions) (LoadResult, error) {
 	paths, err := ResolvePaths(ResolvePathOptions{Cwd: options.Cwd, Env: options.Env})
 	if err != nil {
@@ -247,23 +268,25 @@ func LoadConfig(options LoadOptions) (LoadResult, error) {
 
 	paths.UserConfigPath = userConfigPath
 	paths.ProjectConfigPath = projectConfigPath
+	config := mergeLayers(layers, &diagnostics)
+	result := LoadResult{Config: config, Diagnostics: diagnostics, Paths: paths}
 	for _, diagnostic := range diagnostics {
 		// A malformed or unreadable layer means the policy it contained is
 		// unknown. Do not merge past it and run with a partial policy.
 		switch diagnostic.Kind {
-		case DiagnosticIO, DiagnosticJSON, DiagnosticSchema:
-			return LoadResult{
-				Config:      mergeLayers(layers, &diagnostics),
-				Diagnostics: diagnostics,
-				Paths:       paths,
-			}, fmt.Errorf("%w: %s: %s", ErrInvalidConfig, diagnostic.Path, diagnostic.Message)
+		case DiagnosticSchema:
+			// With hooks turned off, no definition runs, so a broken one leaves
+			// nothing unknown. A bad "enabled" does.
+			if !config.Enabled && diagnostic.FieldPath != "enabled" && diagnostic.FieldPath != "" {
+				continue
+			}
+		case DiagnosticIO, DiagnosticJSON:
+		default:
+			continue
 		}
+		return result, fmt.Errorf("%w: %s: %s", ErrInvalidConfig, diagnostic.Path, diagnostic.text())
 	}
-	return LoadResult{
-		Config:      mergeLayers(layers, &diagnostics),
-		Diagnostics: diagnostics,
-		Paths:       paths,
-	}, nil
+	return result, nil
 }
 
 // WriteConfig durably publishes config at path. It takes the same
@@ -610,7 +633,11 @@ func FormatList(config Config, diagnostics []Diagnostic) string {
 	if len(diagnostics) > 0 {
 		lines = append(lines, "Hook diagnostics:")
 		for _, diagnostic := range diagnostics {
-			lines = append(lines, fmt.Sprintf("  [%s] %s", diagnostic.Kind, diagnostic.Message))
+			text := diagnostic.text()
+			if diagnostic.Path != "" {
+				text = diagnostic.Path + ": " + text
+			}
+			lines = append(lines, fmt.Sprintf("  [%s] %s", diagnostic.Kind, text))
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -815,7 +842,7 @@ func readLayer(source ConfigSource, path string, diagnostics *[]Diagnostic) (hoo
 	if err == nil {
 		path = resolved
 	}
-	data, err := os.ReadFile(path)
+	data, err := fsutil.ReadTextFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// os.ReadFile follows symlinks, so a dangling hooks.json symlink (or a
@@ -839,6 +866,13 @@ func readLayer(source ConfigSource, path string, diagnostics *[]Diagnostic) (hoo
 	config, err := normalizeConfig(raw)
 	if err != nil {
 		*diagnostics = append(*diagnostics, toDiagnostic(err, source, path))
+		// The definitions are lost, but whether the file turns hooks on or off
+		// still counts.
+		if obj, ok := raw.(map[string]any); ok {
+			if enabled, ok := obj["enabled"].(bool); ok {
+				return hookLayer{source: source, path: path, config: Config{Enabled: enabled}, enabledSet: true}, true
+			}
+		}
 		return hookLayer{}, false
 	}
 	return hookLayer{source: source, path: path, config: config, enabledSet: enabledSet, hookEnabledSet: hookEnabledSet}, true
@@ -868,7 +902,7 @@ func readSingleConfig(path string) (Config, error) {
 	layer, ok := readLayer(SourceProject, path, &diagnostics)
 	if len(diagnostics) > 0 {
 		diagnostic := diagnostics[0]
-		return Config{}, fmt.Errorf("invalid Zero hook config at %s: %s", diagnostic.Path, diagnostic.Message)
+		return Config{}, fmt.Errorf("invalid Zero hook config at %s: %s", diagnostic.Path, diagnostic.text())
 	}
 	if !ok {
 		return Config{Enabled: true, Hooks: []Definition{}}, nil

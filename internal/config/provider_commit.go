@@ -86,7 +86,7 @@ func runProviderProfileOperation(path string, allowMissing bool, allowInvalidInp
 
 	cfg := FileConfig{}
 	exists := false
-	if data, readErr := os.ReadFile(path); readErr == nil {
+	if data, readErr := readConfigFile(path); readErr == nil {
 		exists = true
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)

@@ -291,6 +291,12 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 	if spillPath, ok := resolveSpillReadPath(requestedPath); ok {
 		return spillPath, spillPath, nil
 	}
+	// "../lib/x" may be in a folder that the user added.
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if absolute, relative, err := resolveScopedReadPathForGOOS(goos, workspaceRoot, scope, anchored); err == nil {
+			return absolute, relative, nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		absolute, relative, err := resolveWorkspacePath(workspaceRoot, requestedPath)
 		if err != nil {
@@ -325,8 +331,8 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 }
 
 // resolveScopedPath is resolveWorkspacePath generalized to a scope: relative
-// paths resolve against the workspace root only; an absolute path resolves
-// against the first root that contains it. The workspace root's error is
+// paths resolve against the workspace root; an absolute path, or a relative one
+// that leaves the workspace, resolves against the first root that contains it. The workspace root's error is
 // returned when no root matches so messages stay stable. Prefix symlinks
 // outside a root are resolved per root (macOS /var aliasing); symlinks INSIDE
 // a root stay visible to the single-root checks, so a write target may resolve
@@ -340,6 +346,12 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 // sandbox.Scope.validate this does not prefer traversal blocks — the
 // engine layer reports those with full fidelity before tools run.
 func resolveScopedPath(workspaceRoot string, scope PathScope, requestedPath string) (string, string, error) {
+	// "../lib/x" may be in a folder that the user added.
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if absolute, relative, err := resolveScopedPath(workspaceRoot, scope, anchored); err == nil {
+			return absolute, relative, nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		return resolveWorkspacePath(workspaceRoot, requestedPath)
 	}
@@ -380,6 +392,12 @@ func resolveScopedPath(workspaceRoot string, scope PathScope, requestedPath stri
 // sandbox.Scope.validate this does not prefer traversal blocks — the
 // engine layer reports those with full fidelity before tools run.
 func resolveScopedTargetPath(workspaceRoot string, scope PathScope, requestedPath string) (string, string, error) {
+	// "../lib/x" may be in a folder that the user added.
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if absolute, relative, err := resolveScopedTargetPath(workspaceRoot, scope, anchored); err == nil {
+			return absolute, relative, nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		return resolveWorkspaceTargetPath(workspaceRoot, requestedPath)
 	}
@@ -417,6 +435,11 @@ func resolveScopedTargetPath(workspaceRoot string, scope PathScope, requestedPat
 // inside a DIFFERENT granted root — mirroring sandbox.Scope.validate's
 // documented widening.
 func recheckScopedWriteTarget(workspaceRoot string, scope PathScope, requestedPath string) error {
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if recheckScopedWriteTarget(workspaceRoot, scope, anchored) == nil {
+			return nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		return recheckWorkspaceWriteTarget(workspaceRoot, requestedPath)
 	}

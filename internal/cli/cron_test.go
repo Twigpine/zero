@@ -2,6 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +78,81 @@ func TestCronAddRejectsBadExpr(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "minute") {
 		t.Fatalf("error should name the bad field, got %q", errb.String())
+	}
+}
+
+// A job added in one folder has to run there, wherever `cron run` is started.
+func TestCronJobRunsInTheFolderItWasAddedFrom(t *testing.T) {
+	added := t.TempDir()
+	if err := os.Mkdir(filepath.Join(added, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absolute := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no --cwd", want: added},
+		{name: "relative --cwd", args: []string{"--cwd", "sub"}, want: filepath.Join(added, "sub")},
+		{name: "absolute --cwd", args: []string{"--cwd=" + absolute}, want: absolute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testCronStore(t)
+			now := func() time.Time { return time.Date(2026, 6, 9, 8, 0, 0, 0, time.UTC) }
+			var out, errb bytes.Buffer
+			t.Chdir(added)
+			args := append([]string{"add", "0 9 * * *", "--prompt", "p", "--run-now"}, tc.args...)
+			if code := runCronWith(store, now, args, &out, &errb); code != 0 {
+				t.Fatalf("add exit=%d err=%s", code, errb.String())
+			}
+
+			t.Chdir(t.TempDir())
+			var got string
+			exec := func(args []string, _, _ io.Writer) int {
+				if i := slices.Index(args, "--cwd"); i >= 0 {
+					got = args[i+1]
+				}
+				return 0
+			}
+			if code := cronRun(store, now, []string{"--once"}, &out, &errb, exec); code != 0 {
+				t.Fatalf("run exit=%d err=%s", code, errb.String())
+			}
+			if got != tc.want {
+				t.Fatalf("job ran with --cwd %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCronAddRejectsMissingFolder(t *testing.T) {
+	store := testCronStore(t)
+	var out, errb bytes.Buffer
+	missing := filepath.Join(t.TempDir(), "gone")
+	if code := runCronWith(store, time.Now, []string{"add", "0 9 * * *", "--prompt", "p", "--cwd", missing}, &out, &errb); code != exitUsage {
+		t.Fatalf("add exit=%d, want %d", code, exitUsage)
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("job was stored: %+v", jobs)
+	}
+}
+
+func TestCronAddRejectsFolderThatExecWouldTrim(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows drops a trailing space from folder names")
+	}
+	dir := filepath.Join(t.TempDir(), "repo ")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	store := testCronStore(t)
+	var out, errb bytes.Buffer
+	if code := runCronWith(store, time.Now, []string{"add", "0 9 * * *", "--prompt", "p"}, &out, &errb); code != exitUsage {
+		t.Fatalf("add exit=%d, want %d", code, exitUsage)
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("job was stored: %+v", jobs)
 	}
 }
 
@@ -152,5 +232,40 @@ func TestCronResumeRejectsImpossibleSchedule(t *testing.T) {
 	}
 	if j.Status != cron.StatusPaused {
 		t.Fatalf("job must remain paused after a rejected resume, got %q", j.Status)
+	}
+}
+
+func TestCronSubcommandsShowHelp(t *testing.T) {
+	store := testCronStore(t)
+	run := func(args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		code := runCronWith(store, time.Now, args, &out, &errb)
+		return code, out.String(), errb.String()
+	}
+	for _, args := range [][]string{
+		{"add"}, {"add", "0 9 * * *", "--prompt", "p"}, {"list"}, {"rm"}, {"pause"}, {"resume"}, {"run"}, {"run", "--once"},
+	} {
+		for _, flag := range []string{"--help", "-h"} {
+			code, stdout, stderr := run(append(args[:len(args):len(args)], flag)...)
+			if code != exitSuccess || !strings.Contains(stdout, "zero cron add <cron-expr>") || stderr != "" {
+				t.Errorf("cron %v %s: exit=%d stdout=%q stderr=%q", args, flag, code, stdout, stderr)
+			}
+		}
+	}
+	if jobs, _ := store.List(); len(jobs) != 0 {
+		t.Fatalf("asking for help stored a job: %+v", jobs)
+	}
+
+	// In a prompt it is only text.
+	for _, prompt := range []string{"help", "--help"} {
+		if code, _, stderr := run("add", "0 9 * * *", "--prompt="+prompt); code != exitSuccess {
+			t.Fatalf("add exit=%d err=%s", code, stderr)
+		}
+	}
+	if code, stdout, stderr := run("add", "0 9 * * *", "--prompt", "help"); code != exitSuccess || !strings.Contains(stdout, "Added cron job") {
+		t.Fatalf("add exit=%d out=%s err=%s", code, stdout, stderr)
+	}
+	if jobs, _ := store.List(); len(jobs) != 3 {
+		t.Fatalf("stored %d jobs, want 3", len(jobs))
 	}
 }
