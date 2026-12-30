@@ -803,7 +803,7 @@ func upsertProviderLocked(path string, profile ProviderProfile, setActive bool) 
 	}
 
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -889,7 +889,7 @@ func EnsureCatalogProvider(path string, catalogID string) (result EnsuredProvide
 	defer func() { err = errors.Join(err, unlock()) }()
 
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return EnsuredProvider{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -956,7 +956,7 @@ func MarkProviderAPIKeyStored(path string, provider string) (err error) {
 		return fmt.Errorf("provider name is required")
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -997,7 +997,7 @@ func SetActiveProvider(path string, name string) (result FileConfig, err error) 
 		return FileConfig{}, fmt.Errorf("provider name is required")
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1046,7 +1046,7 @@ func SetActiveProviderModel(path string, name string, model string) (result File
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1123,7 +1123,7 @@ func RemoveProvider(path string, name string) (result FileConfig, err error) {
 		return FileConfig{}, fmt.Errorf("provider name is required")
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1213,7 +1213,7 @@ func RenameProvider(path string, oldName string, newName string) (result FileCon
 		return FileConfig{}, fmt.Errorf("provider names are required")
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1316,7 +1316,7 @@ func EditProvider(path string, edit ProviderEdit) (result FileConfig, err error)
 		newName = oldName
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1444,7 +1444,7 @@ func SetProviderModel(path string, name string, model string) (result FileConfig
 		return FileConfig{}, fmt.Errorf("model is required")
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -1485,7 +1485,7 @@ func SetFavoriteModels(path string, models []string) (result FileConfig, err err
 	defer func() { err = errors.Join(err, unlock()) }()
 
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1520,7 +1520,7 @@ func SetRecentModels(path string, entries []RecentModelEntry) (result FileConfig
 	defer func() { err = errors.Join(err, unlock()) }()
 
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1552,7 +1552,7 @@ func SetRecapsEnabled(path string, enabled bool) (result FileConfig, err error) 
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1584,7 +1584,7 @@ func SetTheme(path string, theme string) (result FileConfig, err error) {
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1610,7 +1610,7 @@ func UserNotify(path string) (NotifyConfig, error) {
 	if path == "" {
 		return NotifyConfig{}, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return NotifyConfig{}, nil
@@ -1703,7 +1703,7 @@ func UpdateNotify(path string, merge func(current NotifyConfig) NotifyConfig) (r
 	// Read the raw file and edit only the notify member. A missing file starts
 	// from an empty object so a first-time write does not need a pre-seeded
 	// config.
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return NotifyConfig{}, fmt.Errorf("read config %s: %w", path, err)
@@ -1738,7 +1738,7 @@ func SetPet(path string, pet string) (result FileConfig, err error) {
 	defer func() { err = errors.Join(err, unlock()) }()
 	cfg := FileConfig{}
 	data := []byte("{}")
-	if existing, err := os.ReadFile(path); err == nil {
+	if existing, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(existing, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1777,7 +1777,7 @@ func SetSTTModel(path string, provider STTProviderKind, model string) (result Fi
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1822,7 +1822,7 @@ func SetSTTLocalEngine(path, binary, serverBinary, modelPath string, streaming b
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}
@@ -1868,7 +1868,7 @@ func SetSTTProvider(path string, provider STTProviderKind) (result FileConfig, e
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
 	cfg := FileConfig{}
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := readConfigFile(path); err == nil {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 		}

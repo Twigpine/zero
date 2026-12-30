@@ -83,7 +83,7 @@ func (executor Executor) recordSpecialistStop(input specialistAccountingInput, s
 	// Hold accountingMu only for the deduped append so a slow lifecycle hook cannot
 	// stall concurrent specialist stop/usage accounting.
 	accountingMu.Lock()
-	_, _ = appendSpecialistEventOnce(store, input.ParentSessionID, sessions.EventSpecialistStop, payload, input.ChildSessionID, summary.RunID)
+	_, _ = appendSpecialistEventOnce(store, input.ParentSessionID, sessions.EventSpecialistStop, payload, input, summary.RunID)
 	accountingMu.Unlock()
 	executor.dispatchSpecialistStopHook(store, input, payload, summary.RunID)
 }
@@ -96,8 +96,8 @@ func (executor Executor) recordSpecialistStop(input specialistAccountingInput, s
 const specialistStopHookEvent sessions.EventType = "specialist_stop_hook"
 
 // dispatchSpecialistStopHook runs the specialistStop hook at most once per
-// child/run. The claim follows the accounting equivalence rules (an empty runId
-// is a catch-all for the same child), so concurrent or sequential finishers -
+// child/run. The claim follows the accounting equivalence rules
+// (sameSpecialistRun), so concurrent or sequential finishers -
 // Task.onExit, a TaskOutput poll in another process, a recovered TaskStop - share
 // one durable claim. Swarm members have no parent session (nothing durable to
 // key on), so they fall back to this bridge's in-process claim, which mirrors
@@ -116,20 +116,20 @@ func (executor Executor) dispatchSpecialistStopHook(store *sessions.Store, input
 	started := !input.LaunchFailed
 	parentSessionID := strings.TrimSpace(input.ParentSessionID)
 	if parentSessionID == "" || !sessions.ValidSessionID(parentSessionID) {
-		if started && hooks.claimInProcessStopDispatch(input.ChildSessionID, runID) {
+		if started && hooks.claimInProcessStopDispatch(input.ChildSessionID, input.Background, runID) {
 			executor.dispatchLifecycleHook("specialistStop", input, payload)
 		}
 		return
 	}
-	if recorded, ok := recordedStopChildStarted(store, parentSessionID, input.ChildSessionID, runID); ok {
+	if recorded, ok := recordedStopChildStarted(store, parentSessionID, input, runID); ok {
 		started = recorded
 	}
-	claimed, err := appendSpecialistEventOnce(store, parentSessionID, specialistStopHookEvent, stopHookClaimPayload(input, runID, started), input.ChildSessionID, runID)
+	claimed, err := appendSpecialistEventOnce(store, parentSessionID, specialistStopHookEvent, stopHookClaimPayload(input, runID, started), input, runID)
 	if err != nil {
 		// The durable ledger is unavailable. Keep the hook advisory but bounded to
 		// a single dispatch in this process rather than dropping it or risking an
 		// unbounded duplicate.
-		if started && hooks.claimInProcessStopDispatch(input.ChildSessionID, runID) {
+		if started && hooks.claimInProcessStopDispatch(input.ChildSessionID, input.Background, runID) {
 			executor.dispatchLifecycleHook("specialistStop", input, payload)
 		}
 		return
@@ -139,7 +139,7 @@ func (executor Executor) dispatchSpecialistStopHook(store *sessions.Store, input
 	}
 	// Take the in-process claim even for an ineligible stop: this bridge has
 	// settled the decision, and a later fallback must not re-decide it.
-	if hooks.claimInProcessStopDispatch(input.ChildSessionID, runID) && started {
+	if hooks.claimInProcessStopDispatch(input.ChildSessionID, input.Background, runID) && started {
 		executor.dispatchLifecycleHook("specialistStop", input, payload)
 	}
 }
@@ -148,9 +148,9 @@ func (executor Executor) dispatchSpecialistStopHook(store *sessions.Store, input
 // child/run equivalence rules and reports its childStarted eligibility flag.
 // ok is false when no stop event exists yet or it predates the flag, in which
 // case the caller keeps its locally known eligibility.
-func recordedStopChildStarted(store *sessions.Store, parentSessionID, childSessionID, runID string) (started bool, ok bool) {
+func recordedStopChildStarted(store *sessions.Store, parentSessionID string, input specialistAccountingInput, runID string) (started bool, ok bool) {
 	store = accountingStore(store)
-	childSessionID = strings.TrimSpace(childSessionID)
+	childSessionID := strings.TrimSpace(input.ChildSessionID)
 	if childSessionID == "" {
 		return false, false
 	}
@@ -167,7 +167,7 @@ func recordedStopChildStarted(store *sessions.Store, parentSessionID, childSessi
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			continue
 		}
-		if !specialistPayloadMatches(payload, childSessionID, runID) {
+		if !specialistPayloadMatches(payload, childSessionID, input.Background, runID) {
 			continue
 		}
 		if started, ok := payload["childStarted"].(bool); ok {
@@ -257,7 +257,7 @@ func appendSpecialistUsageRollup(store *sessions.Store, input specialistAccounti
 	payload["usageEvents"] = summary.Usage.Events
 	// Atomic check+append under the session lock so the TaskOutput poll and the
 	// onExit path cannot both pass the existence check and double-count usage.
-	return appendSpecialistEventOnce(store, input.ParentSessionID, sessions.EventUsage, payload, input.ChildSessionID, summary.RunID)
+	return appendSpecialistEventOnce(store, input.ParentSessionID, sessions.EventUsage, payload, input, summary.RunID)
 }
 
 func appendSpecialistSessionEvent(store *sessions.Store, parentSessionID string, eventType sessions.EventType, payload map[string]any) (sessions.Event, error) {
@@ -270,10 +270,9 @@ func appendSpecialistSessionEvent(store *sessions.Store, parentSessionID string,
 }
 
 // specialistEventMatcher returns a predicate reporting whether a "record once"
-// specialist event of eventType has already been written for this child/run. The
-// catch-all runId rules mirror the dedup the accounting paths depend on.
-func specialistEventMatcher(eventType sessions.EventType, childSessionID, runID string) func([]sessions.Event) bool {
-	childSessionID = strings.TrimSpace(childSessionID)
+// specialist event of eventType has already been written for this child/run.
+func specialistEventMatcher(eventType sessions.EventType, input specialistAccountingInput, runID string) func([]sessions.Event) bool {
+	childSessionID := strings.TrimSpace(input.ChildSessionID)
 	runID = strings.TrimSpace(runID)
 	return func(events []sessions.Event) bool {
 		if childSessionID == "" {
@@ -287,7 +286,7 @@ func specialistEventMatcher(eventType sessions.EventType, childSessionID, runID 
 			if err := json.Unmarshal(event.Payload, &payload); err != nil {
 				continue
 			}
-			if specialistPayloadMatches(payload, childSessionID, runID) {
+			if specialistPayloadMatches(payload, childSessionID, input.Background, runID) {
 				return true
 			}
 		}
@@ -298,20 +297,34 @@ func specialistEventMatcher(eventType sessions.EventType, childSessionID, runID 
 // specialistPayloadMatches applies the shared "same specialist stop" identity to
 // one event payload. The accounting dedup (specialistEventMatcher) and the
 // durable stop-hook claim both use it, so the audit event and the hook side
-// effect can never disagree about what counts as a repeat. An already-recorded
-// event with NO runId is a catch-all for this child (e.g. the immediate stop
-// written when a PID couldn't be registered) and matches a later event that
-// carries a runId - otherwise the same child gets two stop/usage events. A query
-// without a runId likewise matches any recorded run.
-func specialistPayloadMatches(payload map[string]any, childSessionID, runID string) bool {
+// effect can never disagree about what counts as a repeat.
+func specialistPayloadMatches(payload map[string]any, childSessionID string, background bool, runID string) bool {
 	if specialistPayloadString(payload, "source") != specialistAccountingSource {
 		return false
 	}
 	if specialistPayloadString(payload, "childSessionId") != childSessionID && specialistPayloadString(payload, "taskId") != childSessionID {
 		return false
 	}
-	existingRunID := specialistPayloadString(payload, "runId")
-	return runID == "" || existingRunID == "" || existingRunID == runID
+	if recorded, _ := payload["background"].(bool); recorded != background {
+		return false
+	}
+	return sameSpecialistRun(background, specialistPayloadString(payload, "runId"), runID)
+}
+
+// sameSpecialistRun reports whether two run IDs of one child, both from the
+// background or both from the foreground, belong to the same run.
+//
+// A child has at most one background run, because a resume is always in the
+// foreground. Several finishers can observe that run, and some do not know its
+// ID (e.g. the immediate stop written when a PID couldn't be registered), so a
+// missing ID matches any other. A child can have many foreground runs. Each
+// reports its own end once, so a missing ID there is a run that ended before it
+// got one, and never a repeat of another run.
+func sameSpecialistRun(background bool, recordedRunID, runID string) bool {
+	if background && (recordedRunID == "" || runID == "") {
+		return true
+	}
+	return runID != "" && recordedRunID == runID
 }
 
 // appendSpecialistEventOnce atomically records a "record once" specialist event:
@@ -319,7 +332,7 @@ func specialistPayloadMatches(payload map[string]any, childSessionID, runID stri
 // store's lock so concurrent stop/usage callers (even cross-process) cannot both
 // pass an existence check and each write a duplicate. Returns appended=false when
 // an equivalent event was already present.
-func appendSpecialistEventOnce(store *sessions.Store, parentSessionID string, eventType sessions.EventType, payload map[string]any, childSessionID, runID string) (bool, error) {
+func appendSpecialistEventOnce(store *sessions.Store, parentSessionID string, eventType sessions.EventType, payload map[string]any, input specialistAccountingInput, runID string) (bool, error) {
 	parentSessionID = strings.TrimSpace(parentSessionID)
 	if parentSessionID == "" || !sessions.ValidSessionID(parentSessionID) {
 		return false, nil
@@ -328,7 +341,7 @@ func appendSpecialistEventOnce(store *sessions.Store, parentSessionID string, ev
 	_, appended, err := store.AppendEventUnlessExists(
 		parentSessionID,
 		sessions.AppendEventInput{Type: eventType, Payload: payload},
-		specialistEventMatcher(eventType, childSessionID, runID),
+		specialistEventMatcher(eventType, input, runID),
 	)
 	return appended, err
 }

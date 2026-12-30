@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/specmode"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 func TestRunSpecApproveCreatesImplementationSession(t *testing.T) {
@@ -52,6 +54,47 @@ func TestRunSpecApproveCreatesImplementationSession(t *testing.T) {
 	}
 	if !strings.Contains(string(events[0].Payload), "Keep changes focused.") || !strings.Contains(string(events[0].Payload), "# Goal") {
 		t.Fatalf("implementation prompt missing approved spec context: %s", string(events[0].Payload))
+	}
+}
+
+// The command that approve prints has to work: it used to be refused because the
+// implementation is no ordinary session.
+func TestRunSpecApproveNextCommandStartsTheImplementation(t *testing.T) {
+	isolateCLIUserState(t)
+	_, deps, seeded := seedSpecDraft(t)
+	store := sessions.NewStore(sessions.StoreOptions{}) // the one exec reads
+	draft, err := store.Create(sessions.CreateInput{
+		SessionKind: sessions.SessionKindSpecDraft, Title: seeded.Title, Cwd: seeded.Cwd, ModelID: seeded.ModelID, Provider: seeded.Provider,
+		SpecID: seeded.SpecID, SpecFilePath: seeded.SpecFilePath, SpecStatus: sessions.SpecStatusDraft,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &capturingImageProvider{}
+	deps.newSessionStore = func() *sessions.Store { return store }
+	deps.stdin = strings.NewReader("")
+	deps.getwd = func() (string, error) { return draft.Cwd, nil }
+	deps.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) { return execResolvedConfig(), nil }
+	deps.newProvider = func(config.ProviderProfile) (zeroruntime.Provider, error) { return provider, nil }
+
+	var stdout, stderr bytes.Buffer
+	if code := runWithDeps([]string{"spec", "approve", draft.SessionID}, &stdout, &stderr, deps); code != exitSuccess {
+		t.Fatalf("approve exit = %d stderr=%s", code, stderr.String())
+	}
+	_, next, ok := strings.Cut(stdout.String(), "Next: zero ")
+	command, message, hasMessage := strings.Cut(strings.TrimSpace(next), ` "`)
+	if !ok || !hasMessage {
+		t.Fatalf("no next command in %q", stdout.String())
+	}
+	args := append(strings.Fields(command), strings.TrimSuffix(message, `"`))
+	stderr.Reset()
+	if code := runWithDeps(args, &stdout, &stderr, deps); code != exitSuccess {
+		t.Fatalf("%q exit = %d stderr=%s", args, code, stderr.String())
+	}
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if !strings.Contains(provider.prompt, "Implement the following approved spec") || !strings.Contains(provider.prompt, "Add review flow.") {
+		t.Fatalf("prompt = %q, want the approved spec", provider.prompt)
 	}
 }
 

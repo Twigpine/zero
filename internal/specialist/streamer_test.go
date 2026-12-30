@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Twigpine/zero/internal/streamjson"
 	"github.com/Twigpine/zero/internal/tools"
 )
 
@@ -91,6 +92,9 @@ func TestBuildFinalResultErrorIncludesDiagnostics(t *testing.T) {
 			t.Fatalf("error output missing %q:\n%s", want, result.Output)
 		}
 	}
+	if got := result.Meta["exit_code"]; got != "3" {
+		t.Fatalf("exit_code = %q, want 3", got)
+	}
 }
 
 // A child terminated by a signal (exit code -1) must surface the signal + an
@@ -104,6 +108,11 @@ func TestBuildFinalResultSurfacesKillSignal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseStream returned error: %v", err)
 	}
+	exitCode := 3
+	reported := append(events, streamjson.Event{Type: streamjson.EventRunEnd, RunID: "run_1", Status: "error", ExitCode: &exitCode})
+	if got, ok := BuildFinalResult(reported, "", -1, "signal: killed").Meta["exit_code"]; ok {
+		t.Fatalf("exit_code = %q, want none when the child was killed after its run_end", got)
+	}
 	result := BuildFinalResult(events, "", -1, "signal: killed")
 	if result.Status != tools.StatusError {
 		t.Fatalf("Status = %s, want error", result.Status)
@@ -114,6 +123,9 @@ func TestBuildFinalResultSurfacesKillSignal(t *testing.T) {
 		if !strings.Contains(result.Output, want) {
 			t.Fatalf("kill output missing %q:\n%s", want, result.Output)
 		}
+	}
+	if got, ok := result.Meta["exit_code"]; ok {
+		t.Fatalf("exit_code = %q, want none for a signaled child", got)
 	}
 	if strings.Contains(result.Output, "Subagent failed (exit") {
 		t.Fatalf("signaled child should not show the opaque exit line:\n%s", result.Output)

@@ -10,6 +10,13 @@ import (
 // verifies that the rooted path still names that object after the read. Root.Open
 // binds symlink containment to use rather than relying on a pathname pre-check.
 func readRootedFile(root *os.Root, relativePath string) ([]byte, os.FileInfo, error) {
+	info, err := root.Stat(relativePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkIsFile(relativePath, info); err != nil {
+		return nil, nil, err
+	}
 	file, err := root.Open(relativePath)
 	if err != nil {
 		return nil, nil, err

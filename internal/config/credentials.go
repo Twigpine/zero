@@ -166,7 +166,7 @@ func clearProviderKeyStoredWhere(path string, matches func(string) bool) (cleare
 	// wrong. Reporting success after a failed unlock would claim a state the
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -230,7 +230,7 @@ func MigratePlaintextProviderKeys(path string, store APIKeySetter) (count int, e
 	// wrong. Reporting success after a failed unlock would claim a state the
 	// next mutation cannot reproduce.
 	defer func() { err = errors.Join(err, unlock()) }()
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil

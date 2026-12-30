@@ -36,7 +36,7 @@ type specialistInfo struct {
 	status         specialistStatus
 	startedAt      time.Time
 	completedAt    time.Time
-	exitCode       int
+	exitCode       int // 0 or less when there is none, e.g. the child did not start
 	errorMsg       string
 	toolCount      int // number of tool calls made by this specialist
 	tokenCount     int // total tokens consumed
@@ -95,6 +95,17 @@ func (t *specialistTracker) incrementToolCount(childSessionID string) {
 	for index := range t.specialists {
 		if t.specialists[index].childSessionID == childSessionID {
 			t.specialists[index].toolCount++
+			return
+		}
+	}
+}
+
+// addTokens adds tokens to the running total for the specialist with
+// childSessionID. Unknown specialists are ignored.
+func (t *specialistTracker) addTokens(childSessionID string, tokens int) {
+	for index := range t.specialists {
+		if t.specialists[index].childSessionID == childSessionID {
+			t.specialists[index].tokenCount += tokens
 			return
 		}
 	}
@@ -283,7 +294,7 @@ func (m model) renderSpecialistCard(info specialistInfo, width int) string {
 	// Body line: "  status · N tool calls · M,NNN tokens".
 	toolLabel := "tool calls"
 	statusLabel := specialistStatusString(info.status)
-	if info.status == specialistError {
+	if info.status == specialistError && info.exitCode > 0 {
 		statusLabel = fmt.Sprintf("error (exit code %d)", info.exitCode)
 	}
 	// The token total is only populated when usage was bridged from the child; omit
@@ -466,7 +477,10 @@ func renderSpecialistSummary(specialists []specialistInfo, spinnerView string) s
 			summary += "s"
 		}
 	}
-	summary += " · " + formatTokenCount(totalTokens) + " tokens"
+	// Like the cards: a child that has not reported usage has no "0 tokens".
+	if totalTokens > 0 {
+		summary += " · " + formatTokenCount(totalTokens) + " tokens"
+	}
 	// summary is "  " + spinnerView + " N specialists ...". The spinner sits
 	// at byte offset 2 (after the 2-space indent), so the muted tail must skip
 	// both the indent and the spinner's bytes to avoid splitting a multi-byte
