@@ -1,12 +1,10 @@
 name: Release Artifacts
 
 on:
+  # No ref input: a run from main could then execute any commit with write access
+  # to main's cache, which release builds can restore. To package another
+  # revision, dispatch the workflow at that branch or tag.
   workflow_dispatch:
-    inputs:
-      ref:
-        description: Git ref to package. Defaults to the workflow branch.
-        required: false
-        type: string
   push:
     tags:
       - 'v*'
@@ -32,23 +30,16 @@ jobs:
 
     steps:
       - name: Checkout
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.ref == '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-
-      - name: Checkout requested ref
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.ref != '' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          # Build releases from source, not from files another job cached.
+          cache: false
 
       - name: Test
         run: go test ./...
@@ -92,11 +83,11 @@ jobs:
           if-no-files-found: error
 
   # Do not check out or execute project code in the signing job. Only the
-  # protected release environment has the private key. An arbitrary dispatch
-  # ref is useful for a test build but must never be signed as the tag.
+  # protected release environment has the private key. Dispatching at a branch
+  # is useful for a test build, but only a version tag is ever signed.
   sign-release:
     needs: package
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.ref }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     environment: release-signing
     permissions:

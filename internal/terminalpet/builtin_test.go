@@ -248,7 +248,7 @@ func TestBuiltinAnimationCoversEveryState(t *testing.T) {
 	}
 
 	var clicks []State
-	for index := 0; index < 5; index++ {
+	for index := range 5 {
 		state, ok := animation.ClickAnimation(index)
 		if !ok {
 			t.Fatal("built-in companions should have click animations")
@@ -302,7 +302,7 @@ func TestBuiltinFramesDrawTheCharacterWithHeadroom(t *testing.T) {
 	// Mid-hop the hat rises into the headroom instead of being cut off at
 	// the top edge: the picture's first row stays clear.
 	highest := 208
-	for phase := 0; phase < 23; phase++ {
+	for phase := range 23 {
 		hop := animation.Frame(Jumping, phase)
 		if top, _ := opaqueRows(hop); top < highest {
 			highest = top

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -615,6 +616,14 @@ type model struct {
 	// catalog descriptor ID), so /model shows each provider's real current models —
 	// the same list the provider-setup wizard discovers — not the static catalog.
 	modelPickerLiveByProvider map[string][]providermodeldiscovery.Model
+	// Discovery errors and generations belong to the provider lookup, not the
+	// active model, so concurrent results cannot clear another account's status.
+	modelPickerErrorsByProvider map[string]string
+	// modelPickerDiscoveryGeneration numbers refresh requests; the map records
+	// the newest request per discovery key so a refresh of one account cannot
+	// discard another account's still-pending result.
+	modelPickerDiscoveryGeneration int
+	modelPickerDiscoveryRequests   map[string]int
 	// ollamaContextWindowByModel holds context-window sizes fetched from a local
 	// Ollama daemon's native /api/show endpoint (keyed by model name), for
 	// custom/local models that have no curated-catalog entry and whose
@@ -846,6 +855,7 @@ type specialistCompleteMsg struct {
 	toolCallID     string
 	childSessionID string
 	status         specialistStatus
+	exitCode       int
 	errorMsg       string
 }
 
@@ -864,13 +874,15 @@ type swarmSessionsMsg struct {
 	sessions map[string]string
 }
 
-// specialistProgressMsg carries a live tool-call progress update from the
-// specialist child process, sent via OnToolProgress → runtimeMessageSink.
+// specialistProgressMsg carries a live progress update from the specialist child
+// process, sent via OnToolProgress → runtimeMessageSink: a tool call, or the
+// tokens of one model request.
 type specialistProgressMsg struct {
 	runID      int
 	toolCallID string
 	toolName   string
 	detail     string
+	tokens     int
 }
 
 type mcpCommandOrigin int
@@ -2324,6 +2336,10 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.noBlockingModal() {
 				return m, readClipboardImageCmd()
 			}
+		case keyCtrl(msg, 'r'):
+			if m.picker != nil && m.picker.kind == pickerModel {
+				return m.modelPickerDiscoveryCmds()
+			}
 		case keyCtrl(msg, 'f'):
 			if m.picker != nil && m.picker.kind == pickerModel {
 				if m.modelPickerIsLoading() {
@@ -3263,7 +3279,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Reconcile: complete by the tool call ID, then rewrite the tracker
 		// entry's childSessionID to the real session ID so subchat.enter can
 		// find the child session's events in the store.
-		m.specialists.complete(msg.toolCallID, msg.status, 0, msg.errorMsg, m.now())
+		m.specialists.complete(msg.toolCallID, msg.status, msg.exitCode, msg.errorMsg, m.now())
 		// Read the entry first: a resumed specialist has the session ID of its
 		// earlier run, which has an entry of its own.
 		info, ok := m.specialists.getBySessionID(msg.toolCallID)
@@ -3290,9 +3306,12 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.runID != m.activeRunID {
 			return m, nil
 		}
-		// Each progress message is one specialist tool call (OnToolProgress fires only
-		// for EventToolCall); bump the card's tool-call counter so it stops showing a
-		// permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
+		if msg.tokens > 0 {
+			m.specialists.addTokens(msg.toolCallID, msg.tokens)
+			return m, nil
+		}
+		// Every other progress message is one specialist tool call; bump the card's
+		// tool-call counter so it stops showing a permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
@@ -3474,7 +3493,24 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case setupOAuthDeviceMsg:
 		return m.applySetupOAuthDeviceCode(msg)
 	case modelPickerModelsDiscoveredMsg:
-		return m.applyModelPickerModelsDiscovered(msg), nil
+		requested, tracked := m.modelPickerDiscoveryRequests[modelPickerDiscoveryKey(msg.endpointKey, msg.providerID)]
+		if tracked && msg.generation < requested {
+			// A registered request for the same account supersedes every older
+			// result for it, including the unregistered startup warm-up, whose
+			// generation 0 is older than any registered request. A key with no
+			// registered request accepts its result.
+			// Honor an explicit list request using current state without letting
+			// an older response overwrite the newer discovery or its loading flag.
+			if msg.showList {
+				m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.modelListText()})
+			}
+			return m, nil
+		}
+		m = m.applyModelPickerModelsDiscovered(msg)
+		if msg.showList {
+			m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.modelListText()})
+		}
+		return m, nil
 	case tea.ColorProfileMsg:
 		m.petColorProfile = msg.Profile
 		return m, nil
@@ -5396,6 +5432,11 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.providerText()})
 		return m, nil
 	case commandModel:
+		if arg := strings.ToLower(strings.TrimSpace(command.text)); arg == "list" || arg == "ls" {
+			if next, cmd := m.modelListDiscoveryCmd(); cmd != nil {
+				return next, cmd
+			}
+		}
 		if strings.TrimSpace(command.text) == "" {
 			if m.pending {
 				m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: pickerBusyText(command.name)})
@@ -5637,6 +5678,9 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		if next, cmd, handled := m.handleSkillCommand(command.text); handled {
 			return next, cmd
 		}
+		if next, cmd, handled := m.handleReviewCommand(command.text); handled {
+			return next, cmd
+		}
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{
 			kind: actionAppendError,
 			text: "unknown command: " + command.text,
@@ -5810,7 +5854,7 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 			text: "session create error: " + err.Error(),
 		})
 	} else {
-		if m.activeLoopID == "" && sessions.IsResumableKind(m.activeSession.SessionKind) &&
+		if m.activeLoopID == "" && sessions.IsResumableByID(m.activeSession.SessionKind) &&
 			m.activeSession.Goal != nil && m.activeSession.Goal.Status == sessions.GoalStatusActive {
 			if updated, resetErr := m.sessionStore.ResetGoalContinuations(m.activeSession.SessionID); resetErr != nil {
 				m = m.appendGoalError("reset automatic continuation count: " + resetErr.Error())
@@ -6182,7 +6226,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
-			sessions.IsResumableKind(m.activeSession.SessionKind)
+			sessions.IsResumableByID(m.activeSession.SessionKind)
 		if goalAwareRun {
 			options.Registry = m.goalRegistry()
 		}
@@ -6555,13 +6599,21 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 
 		options.OnToolProgress = func(toolCallID string, event streamjson.Event) {
-			if event.Type == streamjson.EventToolCall && m.runtimeMessageSink != nil {
+			if m.runtimeMessageSink == nil {
+				return
+			}
+			switch event.Type {
+			case streamjson.EventToolCall:
 				m.runtimeMessageSink(specialistProgressMsg{
 					runID:      runID,
 					toolCallID: toolCallID,
 					toolName:   event.Name,
 					detail:     toolCallSummary(event),
 				})
+			case streamjson.EventUsage:
+				if event.TotalTokens != nil && *event.TotalTokens > 0 {
+					m.runtimeMessageSink(specialistProgressMsg{runID: runID, toolCallID: toolCallID, tokens: *event.TotalTokens})
+				}
 			}
 		}
 
@@ -6620,12 +6672,14 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 				if sid, ok := result.Meta["session_id"]; ok && sid != "" {
 					childSessionID = sid
 				}
+				exitCode, _ := strconv.Atoi(result.Meta["exit_code"])
 				if m.runtimeMessageSink != nil {
 					m.runtimeMessageSink(specialistCompleteMsg{
 						runID:          runID,
 						toolCallID:     result.ToolCallID,
 						childSessionID: childSessionID,
 						status:         status,
+						exitCode:       exitCode,
 						errorMsg:       result.Output,
 					})
 				}

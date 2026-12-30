@@ -370,7 +370,7 @@ func TestAForeignWindowsPathIsComparedWithoutResolverIO(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Skip(err)
 		}
-		if !SameWorkspace(link, target) {
+		if !sameDir(link, target) {
 			t.Errorf("a symlinked local workspace no longer matches its target")
 		}
 	}

@@ -58,6 +58,7 @@ func (o *openAIRealtimeTranscriber) SampleRate() int { return openAIRealtimeSamp
 
 func (o *openAIRealtimeTranscriber) StreamTranscribe(ctx context.Context, chunks <-chan []byte, onPartial func(string, bool)) (string, error) {
 	conn, _, err := websocket.Dial(ctx, o.cfg.BaseURL, &websocket.DialOptions{
+		HTTPClient: providerio.SameOriginClient(nil),
 		HTTPHeader: http.Header{
 			"Authorization": {"Bearer " + o.cfg.APIKey},
 			"OpenAI-Beta":   {"realtime=v1"},

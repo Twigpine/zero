@@ -2,7 +2,6 @@ package oauth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -79,20 +78,35 @@ func TestLoopbackCapturesCodeOnAuthCallbackPath(t *testing.T) {
 	}
 }
 
-func TestLoopbackRejectsStateMismatch(t *testing.T) {
+// Any page open in the browser can send a request to the callback address. One
+// without the state of this login must not end the login.
+func TestLoopbackKeepsWaitingAfterAWrongState(t *testing.T) {
 	l, err := NewLoopbackListener("expected-state")
 	if err != nil {
 		t.Fatalf("NewLoopbackListener: %v", err)
 	}
 	defer l.Close()
-	go func() {
-		_, _ = http.Get(l.RedirectURI() + "?code=x&state=WRONG")
-	}()
+	get := func(query string) int {
+		t.Helper()
+		response, err := http.Get(l.RedirectURI() + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		return response.StatusCode
+	}
+	for _, query := range []string{"", "?code=x&state=WRONG", "?code=x", "?error=access_denied&state=WRONG"} {
+		if status := get(query); status != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", query, status)
+		}
+	}
+	if status := get("?code=auth-code&state=expected-state"); status != http.StatusOK {
+		t.Errorf("the real callback: status %d", status)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, err = l.Wait(ctx)
-	if !errors.Is(err, ErrStateMismatch) {
-		t.Fatalf("Wait err = %v, want ErrStateMismatch", err)
+	if code, err := l.Wait(ctx); err != nil || code != "auth-code" {
+		t.Fatalf("Wait = %q, %v, want the code of the real callback", code, err)
 	}
 }
 

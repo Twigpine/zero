@@ -70,7 +70,29 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 		if err != nil {
 			return report, fmt.Errorf("checkpoint seq %d: %w", ev.Sequence, err)
 		}
+		otherFolder := payload.WorkspaceRoot != "" &&
+			(!sameFolder(payload.WorkspaceRoot, checkpointRoot) || isRedirected(payload.WorkspaceRoot))
 		for _, f := range payload.Files {
+			// The file that was changed, also when a link in Path leads elsewhere now.
+			target := f.Path
+			if f.Resolved != "" {
+				target = f.Resolved
+			}
+			if otherFolder {
+				// The same relative path here is a different file, which the session
+				// may never have touched. The file it did change can only be
+				// restored if it is inside this workspace too.
+				changed := filepath.Join(payload.WorkspaceRoot, target)
+				inside, ok := pathInside(checkpointRoot, changed)
+				if !ok {
+					if !restored[changed] {
+						restored[changed] = true
+						report.Skipped = append(report.Skipped, changed)
+					}
+					continue
+				}
+				f.Path, target = inside, inside
+			}
 			// Resolve/confine the target FIRST so the dedupe key below is the
 			// canonical workspace path. Defense in depth: never write/delete outside
 			// the workspace, even if a checkpoint event was tampered with (path
@@ -86,7 +108,12 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 			// per-component O_NOFOLLOW), which is platform-specific; tracked for
 			// the CLI/TUI rewind-wiring work. The narrow window plus the
 			// workspace-write-access precondition make this low-risk here.
-			abs, ok := resolveWithinWorkspace(checkpointRoot, f.Path)
+			abs, ok := resolveWithinWorkspace(checkpointRoot, target)
+			if ok && f.Resolved != "" && !isAt(checkpointRoot, target, abs) {
+				// A folder on the way was replaced by a link after the checkpoint, so
+				// this is another file now.
+				ok = false
+			}
 
 			// Process only the CLOSEST-to-target entry per RESOLVED path. We iterate
 			// closest-to-target first, so the first time we see a resolved path is
@@ -96,7 +123,7 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 			// symlink alias). Deduping on the raw path would let such an alias slip
 			// past and overwrite the closest snapshot. Unresolvable targets dedupe
 			// on their raw path (there is no canonical key for them).
-			key := f.Path
+			key := target
 			if ok {
 				key = abs
 			}
@@ -135,6 +162,11 @@ func (store *Store) restoreToSequenceLocked(sessionID, workspaceRoot string, tar
 	return report, nil
 }
 
+// trustedCheckpointRoot returns the folder in which a checkpoint may be restored.
+// For an imported session that is the folder sealed when the checkpoint was made,
+// because the one recorded in the session comes from another program. For a
+// session of ours it is the caller's workspace: files that were changed elsewhere
+// are left alone there.
 func (store *Store) trustedCheckpointRoot(payload CheckpointPayload, requestedRoot string, imported bool) (string, error) {
 	boundRoot := strings.TrimSpace(payload.WorkspaceRoot)
 	if len(payload.WorkspaceBinding) > 0 {
@@ -146,24 +178,50 @@ func (store *Store) trustedCheckpointRoot(payload CheckpointPayload, requestedRo
 		if verifiedRoot == "" || boundRoot == "" || !sessionWorkspacePathEqual(verifiedRoot, boundRoot) {
 			return "", fmt.Errorf("workspace root does not match its verified local binding")
 		}
-		return verifiedRoot, nil
-	}
-	if imported {
+		if imported {
+			return verifiedRoot, nil
+		}
+	} else if imported {
 		return "", fmt.Errorf("has no verified local workspace binding; refusing to rewind imported session")
 	}
 
-	// Native checkpoints written before WorkspaceBinding existed remain usable,
-	// but their event-supplied root gets no authority. It must either be absent or
-	// agree with the caller's trusted workspace, and restore stays under the
-	// caller-supplied root.
 	requestedRoot = strings.TrimSpace(requestedRoot)
 	if requestedRoot == "" {
 		return "", fmt.Errorf("has no trusted workspace root")
 	}
-	if boundRoot != "" && !sessionWorkspacePathEqual(boundRoot, requestedRoot) {
-		return "", fmt.Errorf("legacy workspace root does not match the requested workspace")
-	}
 	return requestedRoot, nil
+}
+
+// pathInside returns path relative to root, and false when it is not below root.
+func pathInside(root, path string) (string, bool) {
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	relative, err := filepath.Rel(resolved, path)
+	return relative, err == nil && filepath.IsLocal(relative)
+}
+
+// isAt reports whether resolved is relative itself below root, reached without a
+// symlink on the way.
+func isAt(root, relative, resolved string) bool {
+	cleanRoot, err := filepath.EvalSymlinks(root)
+	return err == nil && filepath.Join(cleanRoot, relative) == resolved
+}
+
+// isRedirected reports whether folder, recorded without symlinks, is reached
+// through one now.
+func isRedirected(folder string) bool {
+	resolved, err := filepath.EvalSymlinks(folder)
+	return err != nil || resolved != folder
+}
+
+// sameFolder compares the folders themselves, because one folder can have
+// several paths: through a symlink, or in another letter case.
+func sameFolder(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 // resolveWithinWorkspace joins rel to root and confirms the result stays inside

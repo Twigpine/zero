@@ -530,6 +530,13 @@ func IsResumableKind(kind SessionKind) bool {
 	}
 }
 
+// IsResumableByID reports whether a user can continue a session by naming its id.
+// That also covers the implementation of an approved spec: `zero spec approve`
+// tells the user to resume it. It stays out of the picker and of "latest".
+func IsResumableByID(kind SessionKind) bool {
+	return IsResumableKind(kind) || kind == SessionKindSpecImpl
+}
+
 // ListResumable returns only the sessions a user can resume as standalone
 // conversations (see IsResumableKind), newest-first like List.
 func (store *Store) ListResumable() ([]Metadata, error) {
@@ -546,15 +553,62 @@ func (store *Store) ListResumable() ([]Metadata, error) {
 	return resumable, nil
 }
 
-// LatestResumable returns the most-recently-updated resumable session, or nil
-// when none exist. Used by `/resume latest` so it lands on a real conversation
-// instead of the newest child/spec sub-run.
-func (store *Store) LatestResumable() (*Metadata, error) {
+// LatestResumable returns the most-recently-updated resumable session that
+// belongs to one of folders (to any folder without folders), or nil when none
+// exist. Used by `zero exec --resume`
+// without an id so it lands on a real conversation of this project instead of
+// another project's, or the newest child/spec sub-run.
+func (store *Store) LatestResumable(folders ...string) (*Metadata, error) {
 	resumable, err := store.ListResumable()
-	if err != nil || len(resumable) == 0 {
+	if err != nil {
 		return nil, err
 	}
-	return &resumable[0], nil
+	for i := range resumable {
+		if len(folders) == 0 {
+			return &resumable[i], nil
+		}
+		if OperationalCwd(resumable[i]) == "" {
+			continue // nobody chose this session, so do not guess that it belongs here
+		}
+		for _, folder := range folders {
+			if BelongsToFolder(OperationalCwd(resumable[i]), folder) {
+				return &resumable[i], nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// BelongsToFolder reports whether a session recorded in sessionCwd belongs to
+// folder. A session with no recorded Cwd (older runs) or an unknown folder
+// matches, so the scoping never hides history it can't confidently place
+// elsewhere. One folder can have several paths: through a symlink, or in another
+// letter case.
+//
+// An imported session's folder was written by another program, so a Windows
+// network path is only compared as text: looking it up would contact that server.
+func BelongsToFolder(sessionCwd, folder string) bool {
+	sessionCwd = strings.TrimSpace(sessionCwd)
+	folder = strings.TrimSpace(folder)
+	if sessionCwd == "" || folder == "" {
+		return true
+	}
+	a, b := filepath.Clean(sessionCwd), filepath.Clean(folder)
+	if a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b) {
+		return true
+	}
+	if isNetworkPath(sessionCwd, runtime.GOOS) {
+		return false
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// isNetworkPath reports whether a path starts like \\server\share, which on
+// Windows may be written with either slash.
+func isNetworkPath(path, goos string) bool {
+	return goos == "windows" && len(path) >= 2 && strings.ContainsRune(`\/`, rune(path[0])) && strings.ContainsRune(`\/`, rune(path[1]))
 }
 
 func (store *Store) Fork(parentSessionID string, input ForkInput) (Metadata, error) {

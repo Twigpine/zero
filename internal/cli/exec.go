@@ -218,6 +218,9 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if options.trustRoot != "" {
 		trustRoot = options.trustRoot
 	}
+	// --resume without an id continues the latest session of the folder this was
+	// started in. A named worktree can have sessions of its own.
+	resumeFolders := []string{workspaceRoot}
 	if options.worktree {
 		preparedWorktree, err := deps.prepareWorktree(context.Background(), worktrees.Options{
 			Cwd:     workspaceRoot,
@@ -234,6 +237,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 		}
 		workspaceRoot = preparedWorktree.Path
+		resumeFolders = append(resumeFolders, workspaceRoot)
 		// When this run's own Prepare call took the worktree lock, its
 		// lifetime is bound to this function: release the lock once it returns
 		// so Clean can reclaim the worktree later if it goes stale. A reused
@@ -344,7 +348,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	resolved, err := deps.resolveConfig(workspaceRoot, overrides)
 	if err != nil {
 		if !options.listTools {
-			if preflightErr := preflightExecSession(options); preflightErr != nil {
+			if preflightErr := preflightExecSession(options, resumeFolders...); preflightErr != nil {
 				return writeExecFormatUsageError(stdout, stderr, options.outputFormat, preflightErr.Error())
 			}
 			if _, _, promptErr := resolveExecPrompt(options, workspaceRoot, deps.stdin); promptErr != nil {
@@ -435,7 +439,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		}
 		return exitSuccess
 	}
-	if err := preflightExecSession(options); err != nil {
+	if err := preflightExecSession(options, resumeFolders...); err != nil {
 		return writeExecFormatUsageError(stdout, stderr, options.outputFormat, err.Error())
 	}
 
@@ -589,6 +593,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 			TaskID:           options.initSessionID,
 			Resume:           options.resume,
 			ResumeLatest:     options.resumeLatest,
+			ResumeFolders:    resumeFolders,
 			Fork:             options.fork,
 		})
 		if err != nil {
@@ -1394,7 +1399,7 @@ func resolveAgentContextWindow(ctx context.Context, registry modelregistry.Regis
 	if window := modelContextWindow(registry, profile.Model); window > 0 {
 		return window
 	}
-	if window := discoveredModelContextWindow(ctx, profile); window > 0 {
+	if window := discoveredModelContextWindow(ctx, profile, providermodeldiscovery.Options{}); window > 0 {
 		return window
 	}
 	return modelregistry.AgentContextWindow(0)
@@ -1403,7 +1408,9 @@ func resolveAgentContextWindow(ctx context.Context, registry modelregistry.Regis
 // discoveredModelContextWindow asks the provider, and then the remote catalog, for
 // the active model's context window. Returns 0 when the provider isn't catalogued
 // or neither of them reports a window.
-func discoveredModelContextWindow(ctx context.Context, profile config.ProviderProfile) int {
+// options carries transport overrides (HTTP client, catalog URLs); the credential
+// resolvers are always derived here from the authenticated profile.
+func discoveredModelContextWindow(ctx context.Context, profile config.ProviderProfile, options providermodeldiscovery.Options) int {
 	descriptor, ok := providercatalog.Get(strings.TrimSpace(profile.CatalogID))
 	if !ok {
 		return 0
@@ -1418,9 +1425,17 @@ func discoveredModelContextWindow(ctx context.Context, profile config.ProviderPr
 	if strings.TrimSpace(authed.APIKey) == "" && strings.TrimSpace(authed.APIKeyEnv) != "" {
 		authed.APIKey = strings.TrimSpace(os.Getenv(authed.APIKeyEnv))
 	}
+	if providercatalog.NormalizeID(descriptor.ID) == "chatgpt" {
+		// ChatGPT discovery is a live account probe that fails without the stored
+		// OAuth bearer, so a keyless subscription profile needs the same login the
+		// runtime provider uses; a profile with its own key keeps that key instead.
+		resolver, loginKey := oauthLoginForProfile(authed)
+		options.OAuthResolver = resolver
+		options.CodexAccountResolver = providers.CodexAccountResolverForLogin(loginKey)
+	}
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return providermodeldiscovery.DiscoverContextWindow(dctx, descriptor, authed, providermodeldiscovery.Options{})
+	return providermodeldiscovery.DiscoverContextWindow(dctx, descriptor, authed, options)
 }
 
 // execReasoningEffort returns the effort level to send for a run, and a notice

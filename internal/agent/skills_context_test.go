@@ -6,25 +6,48 @@ import (
 	"testing"
 )
 
-func TestSkillsContextCapsLongList(t *testing.T) {
-	// 60 skills with realistic trigger-rich descriptions (~180 chars each, under
-	// the 200-rune truncation) total well past the 4096-byte list budget, so the
-	// overflow summary must kick in while the block stays bounded.
+func longSkillList(count int) []SkillInfo {
+	// Realistic trigger-rich descriptions, under the 200-rune truncation.
 	longDesc := strings.Repeat("use when the request touches deployments, release notes, or verification; ", 2) + "number "
-	skills := make([]SkillInfo, 0, 60)
-	for i := 0; i < 60; i++ {
+	skills := make([]SkillInfo, 0, count)
+	for i := range count {
 		n := strconv.Itoa(i)
 		skills = append(skills, SkillInfo{Name: "skill-" + n, Description: longDesc + n})
 	}
-	got := skillsContext(Options{Skills: skills})
+	return skills
+}
+
+// 60 long descriptions are well past the budget. The first ones are listed with
+// their description, and the others still by name.
+func TestSkillsContextListsEveryNameWhenDescriptionsDoNotFit(t *testing.T) {
+	got := skillsContext(Options{Skills: longSkillList(60)})
+	if len(got) > skillsContextListBudget+1000 {
+		t.Fatalf("skills block should stay bounded near the %d-byte budget, got %d bytes:\n%s", skillsContextListBudget, len(got), got)
+	}
+	if !strings.Contains(got, "- skill-0: use when") || !strings.Contains(got, "- skill-15: use when") {
+		t.Fatalf("expected the first skills with their descriptions, got:\n%s", got)
+	}
+	for i := 40; i < 60; i++ {
+		if !strings.Contains(got, "- skill-"+strconv.Itoa(i)+"\n") {
+			t.Fatalf("skill-%d is not listed by name:\n%s", i, got)
+		}
+	}
+	if strings.Contains(got, "more (call skill") {
+		t.Fatalf("no skill should be left out:\n%s", got)
+	}
+}
+
+func TestSkillsContextCapsLongList(t *testing.T) {
+	// The names of 1000 skills alone are past the budget, so the overflow summary
+	// must kick in while the block stays bounded.
+	got := skillsContext(Options{Skills: longSkillList(1000)})
 	if len(got) > skillsContextListBudget+1000 {
 		t.Fatalf("skills block should stay bounded near the %d-byte budget, got %d bytes:\n%s", skillsContextListBudget, len(got), got)
 	}
 	if !strings.Contains(got, "more (call skill") {
 		t.Fatalf("expected an overflow summary line, got:\n%s", got)
 	}
-	// The first skill is always listed regardless of budget.
-	if !strings.Contains(got, "- skill-0:") {
+	if !strings.Contains(got, "- skill-0\n") {
 		t.Fatalf("expected the first skill to always be listed, got:\n%s", got)
 	}
 }

@@ -379,7 +379,7 @@ func (provider *Provider) emitChunk(
 		state.answered = true
 	}
 	for _, choice := range chunk.Choices {
-		if choice.Delta.Content != "" || choice.Delta.reasoningText() != "" || len(choice.Delta.ToolCalls) > 0 {
+		if choice.Delta.Content.text != "" || choice.Delta.reasoningText() != "" || len(choice.Delta.ToolCalls) > 0 {
 			state.answered = true
 		}
 		if reasoning := choice.Delta.reasoningText(); reasoning != "" {
@@ -389,8 +389,8 @@ func (provider *Provider) emitChunk(
 			})
 		}
 		state.reasoning.WriteString(choice.Delta.ReasoningContent)
-		if choice.Delta.Content != "" {
-			state.emitContent(ctx, events, choice.Delta.Content)
+		if choice.Delta.Content.text != "" {
+			state.emitContent(ctx, events, choice.Delta.Content.text)
 		}
 		for _, toolCall := range choice.Delta.ToolCalls {
 			state.applyDelta(ctx, toolCall, events)
@@ -404,6 +404,10 @@ func (provider *Provider) emitChunk(
 		}
 	}
 
+	if m := zeroruntime.SanitizeResolvedModel(string(chunk.Model)); m != "" {
+		state.resolvedModel = m
+	}
+
 	if chunk.Usage != nil {
 		sendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type: zeroruntime.StreamEventUsage,
@@ -413,6 +417,8 @@ func (provider *Provider) emitChunk(
 				CachedInputTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
 				CacheWriteTokens:  chunk.Usage.PromptTokensDetails.CacheWriteTokens,
 				ReasoningTokens:   chunk.Usage.CompletionTokensDetails.ReasoningTokens,
+				ResolvedModel:     zeroruntime.ResolvedModelAttribution(provider.model, state.resolvedModel),
+				ModelReported:     state.resolvedModel != "",
 			},
 		})
 	}
@@ -422,7 +428,10 @@ func (delta streamDelta) reasoningText() string {
 	if delta.ReasoningContent != "" {
 		return delta.ReasoningContent
 	}
-	return delta.Reasoning
+	if delta.Reasoning != "" {
+		return delta.Reasoning
+	}
+	return delta.Content.thinking
 }
 
 // reasoningBlocks keeps the reasoning_content of a response with tool calls. DeepSeek
