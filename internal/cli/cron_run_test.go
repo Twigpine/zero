@@ -199,3 +199,38 @@ func TestExtractStreamJSONError(t *testing.T) {
 		t.Fatalf("no error event should yield empty, got %q", got)
 	}
 }
+
+func TestCronRunRefusesUnknownIDs(t *testing.T) {
+	now := time.Date(2026, 6, 9, 9, 0, 0, 0, time.UTC)
+	store := cron.NewStore(cron.StoreOptions{RootDir: t.TempDir(), Now: func() time.Time { return now }})
+	due, _ := store.Add(cron.Job{Expr: "0 9 * * *", Prompt: "fire me", Status: cron.StatusActive, NextRunAt: now.Add(-time.Minute)})
+	paused, _ := store.Add(cron.Job{Expr: "0 9 * * *", Prompt: "paused", Status: cron.StatusPaused, NextRunAt: now.Add(-time.Minute)})
+
+	fx := &fakeExec{}
+	run := func(args ...string) (int, string) {
+		var out, errb bytes.Buffer
+		code := cronRun(store, func() time.Time { return now }, args, &out, &errb, fx.run)
+		return code, errb.String()
+	}
+
+	code, stderr := run("--once", due.ID, "job_typo", "job_gone")
+	if code != exitUsage || !strings.Contains(stderr, `"job_typo"`) || !strings.Contains(stderr, `"job_gone"`) {
+		t.Fatalf("run with unknown ids = %d %q, want %d and both ids", code, stderr, exitUsage)
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("no job may fire when an id is unknown, got %v", fx.calls)
+	}
+
+	// The scheduler loop would run forever, so it must refuse before it starts.
+	if code, stderr := run("job_typo"); code != exitUsage || !strings.Contains(stderr, `"job_typo"`) {
+		t.Fatalf("run without --once = %d %q, want %d", code, stderr, exitUsage)
+	}
+
+	// A paused job is known, and it stays quiet.
+	if code, stderr := run("--once", due.ID, paused.ID); code != exitSuccess || stderr != "" {
+		t.Fatalf("run with known ids = %d %q", code, stderr)
+	}
+	if len(fx.calls) != 1 {
+		t.Fatalf("want only the due job to fire, got %v", fx.calls)
+	}
+}

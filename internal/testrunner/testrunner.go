@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -106,7 +107,7 @@ func Detect(root string) ([]Check, error) {
 		checks = append(checks, Check{
 			ID:        "python.pytest",
 			Name:      "Python pytest",
-			Command:   []string{"python", "-m", "pytest"},
+			Command:   []string{pythonCommand(), "-m", "pytest"},
 			Kind:      KindTest,
 			Framework: FrameworkPytest,
 		})
@@ -204,6 +205,18 @@ func detectPackageManager(root string, declared string) packageManager {
 	default:
 		return packageManager{Name: "npm", IDPrefix: "npm", Framework: FrameworkNode}
 	}
+}
+
+// pythonCommand names the interpreter to run pytest with. macOS and Debian ship
+// Python 3 as python3 only, while an active virtual environment and Windows
+// provide python, so python stays the first choice.
+func pythonCommand() string {
+	if _, err := exec.LookPath("python"); err != nil {
+		if _, err := exec.LookPath("python3"); err == nil {
+			return "python3"
+		}
+	}
+	return "python"
 }
 
 func detectsPytest(root string) bool {

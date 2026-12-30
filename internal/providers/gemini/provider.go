@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -260,10 +261,9 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 					providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallDropped})
 					continue
 				}
-				state.syntheticToolIndex++
 				// The thought signature rides on the part beside the functionCall;
 				// preserve it for replay.
-				if !provider.emitToolCall(ctx, *part.FunctionCall, part.ThoughtSignature, state.syntheticToolIndex, events) {
+				if !provider.emitToolCall(ctx, *part.FunctionCall, part.ThoughtSignature, events) {
 					state.done = true
 					return false
 				}
@@ -278,8 +278,7 @@ func (provider *Provider) emitPayload(ctx context.Context, data string, state *s
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallDropped})
 			continue
 		}
-		state.syntheticToolIndex++
-		if !provider.emitToolCall(ctx, functionCall, "", state.syntheticToolIndex, events) {
+		if !provider.emitToolCall(ctx, functionCall, "", events) {
 			state.done = true
 			return false
 		}
@@ -308,10 +307,12 @@ func (provider *Provider) emitDone(ctx context.Context, state *streamState, even
 	state.done = true
 }
 
-func (provider *Provider) emitToolCall(ctx context.Context, functionCall functionCall, signature string, syntheticIndex int, events chan<- zeroruntime.StreamEvent) bool {
+func (provider *Provider) emitToolCall(ctx context.Context, functionCall functionCall, signature string, events chan<- zeroruntime.StreamEvent) bool {
 	id := functionCall.ID
 	if id == "" {
-		id = fmt.Sprintf("gemini_tool_%d", syntheticIndex)
+		// The id must be new in the whole conversation, not only in this answer. Nine
+		// letters and digits still fit when the user switches to another provider.
+		id = rand.Text()[:9]
 	}
 	args, err := normalizeFunctionCallArgs(firstNonNil(functionCall.Args, functionCall.Arguments), functionCall.Name)
 	if err != nil {
@@ -604,14 +605,13 @@ func firstNonNil(values ...any) any {
 }
 
 type streamState struct {
-	inputTokens        int
-	outputTokens       int
-	reasoningTokens    int
-	cachedTokens       int
-	hasUsage           bool
-	syntheticToolIndex int
-	finishReason       string // normalized terminal stop reason (empty for normal stop)
-	done               bool
+	inputTokens     int
+	outputTokens    int
+	reasoningTokens int
+	cachedTokens    int
+	hasUsage        bool
+	finishReason    string // normalized terminal stop reason (empty for normal stop)
+	done            bool
 	// answered is set with the first part of an answer, also when nothing of it is
 	// shown. From then on the request must not be sent again.
 	answered bool

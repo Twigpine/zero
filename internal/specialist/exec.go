@@ -77,17 +77,22 @@ type LifecycleHooks struct {
 	// claim can be written (swarm members have no parent session) or the session
 	// store is unavailable.
 	stopMu     sync.Mutex
-	stopClaims map[string]map[string]struct{}
+	stopClaims map[stopClaimKey][]string
+}
+
+// stopClaimKey names the runs of one child that can be mistaken for each other.
+// The value in stopClaims holds the run IDs already claimed for it.
+type stopClaimKey struct {
+	childSessionID string
+	background     bool
 }
 
 // claimInProcessStopDispatch reports whether this bridge should run
 // specialistStop for the given child/run. It is the process-local fallback for
-// callers without a durable ledger; the run-ID equivalence mirrors
-// specialistPayloadMatches: an empty runId is a catch-all for both the query and
-// any recorded claim, so a later observation with a runId cannot re-fire a stop
-// that was already claimed without one. An empty child session never dedups
-// (there is nothing to key on), matching the accounting matcher.
-func (h *LifecycleHooks) claimInProcessStopDispatch(childSessionID, runID string) bool {
+// callers without a durable ledger, with the same run identity
+// (sameSpecialistRun). An empty child session never dedups (there is nothing to
+// key on), matching the accounting matcher.
+func (h *LifecycleHooks) claimInProcessStopDispatch(childSessionID string, background bool, runID string) bool {
 	if h == nil || h.Dispatch == nil {
 		return false
 	}
@@ -96,29 +101,20 @@ func (h *LifecycleHooks) claimInProcessStopDispatch(childSessionID, runID string
 		return true
 	}
 	runID = strings.TrimSpace(runID)
+	key := stopClaimKey{childSessionID: childSessionID, background: background}
 
 	h.stopMu.Lock()
 	defer h.stopMu.Unlock()
+	for _, claimed := range h.stopClaims[key] {
+		if sameSpecialistRun(background, claimed, runID) {
+			return false
+		}
+	}
 	if h.stopClaims == nil {
-		h.stopClaims = map[string]map[string]struct{}{}
+		h.stopClaims = map[stopClaimKey][]string{}
 	}
-	claims := h.stopClaims[childSessionID]
-	if claims == nil {
-		claims = map[string]struct{}{}
-		h.stopClaims[childSessionID] = claims
-	}
-	claimed := false
-	if runID == "" {
-		claimed = len(claims) > 0
-	} else {
-		_, emptyClaim := claims[""]
-		_, exactClaim := claims[runID]
-		claimed = emptyClaim || exactClaim
-	}
-	if !claimed {
-		claims[runID] = struct{}{}
-	}
-	return !claimed
+	h.stopClaims[key] = append(h.stopClaims[key], runID)
+	return true
 }
 
 type BuildArgsInput struct {
@@ -810,7 +806,9 @@ func (executor Executor) runBuiltArgs(ctx context.Context, built BuildArgsResult
 	if err != nil {
 		exitCode := run.exitCodeOr(-1)
 		summary := SummarizeStream(run.Events, exitCode)
-		executor.recordSpecialistStop(accounting, summary, "error", summary.ExitCode, err, false)
+		// What the child used before it failed was used all the same.
+		rolledUp := executor.rollUpSpecialistUsage(accounting, summary)
+		executor.recordSpecialistStop(accounting, summary, "error", summary.ExitCode, err, rolledUp)
 		// Carry the child session id even on a post-start failure so a caller (the
 		// swarm launcher -> FailWithSession) can still make the failed member
 		// drillable; the session exists once the child has started.
@@ -818,9 +816,20 @@ func (executor Executor) runBuiltArgs(ctx context.Context, built BuildArgsResult
 	}
 	summary := SummarizeStream(run.Events, run.ExitCode)
 	rolledUp := executor.rollUpSpecialistUsage(accounting, summary)
-	executor.recordSpecialistStop(accounting, summary, summary.Status, summary.ExitCode, nil, rolledUp)
+	result := BuildFinalResult(run.Events, run.Stderr, run.ExitCode, run.Signal)
+	status, exitCode := summary.Status, summary.ExitCode
+	if result.Status == tools.StatusError && (status == "success" || status == "ok") {
+		// The child reported a success, but the Task has failed: it was killed
+		// afterwards, or an error came before.
+		status = "error"
+	}
+	if strings.TrimSpace(run.Signal) != "" {
+		// The exit code it reported is not how it ended.
+		exitCode = run.ExitCode
+	}
+	executor.recordSpecialistStop(accounting, summary, status, exitCode, nil, rolledUp)
 	return ExecResult{
-		Result:    BuildFinalResult(run.Events, run.Stderr, run.ExitCode, run.Signal),
+		Result:    result,
 		SessionID: built.SessionID,
 	}, nil
 }

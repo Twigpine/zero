@@ -3,6 +3,7 @@ package worktrees
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -122,6 +123,22 @@ func Prepare(ctx context.Context, options Options) (Result, error) {
 
 	repoDir := filepath.Join(baseDir, "zero-worktree-"+repoKey(primaryRoot))
 	target := filepath.Join(repoDir, name)
+	if strings.TrimSpace(options.Name) == "" {
+		// Nobody asked for this name, so a worktree that has it belongs to another
+		// run. Creating the directory claims the name; git accepts an empty one.
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			return Result{}, fmt.Errorf("create worktree directory: %w", err)
+		}
+		for err = os.Mkdir(target, 0o700); errors.Is(err, fs.ErrExist); err = os.Mkdir(target, 0o700) {
+			name = defaultWorktreeName(now())
+			target = filepath.Join(repoDir, name)
+		}
+		if err != nil {
+			return Result{}, fmt.Errorf("create worktree directory: %w", err)
+		}
+		// Only removes it while it is empty, so not once the worktree is there.
+		defer func() { _ = os.Remove(target) }()
+	}
 	result := Result{
 		Name:         name,
 		Path:         target,
@@ -786,8 +803,12 @@ func defaultRunGit(ctx context.Context, dir string, args ...string) (CommandResu
 	return CommandResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, err
 }
 
+// defaultWorktreeName returns a name for a run that did not ask for one. Its end is
+// random, because runs can start in the same second and must not share a worktree.
 func defaultWorktreeName(now time.Time) string {
-	return "task-" + now.UTC().Format("20060102-150405")
+	end := make([]byte, 4)
+	_, _ = rand.Read(end) // never fails
+	return "task-" + now.UTC().Format("20060102-150405") + "-" + hex.EncodeToString(end)
 }
 
 func repoKey(repoRoot string) string {
