@@ -477,7 +477,7 @@ func TestOrchestrateReportsEveryTask(t *testing.T) {
 	if autonomy["explorer: look"] != "low" || autonomy["worker: fix"] != "member" {
 		t.Fatalf("autonomy = %v", autonomy)
 	}
-	want := []streamjson.EventType{streamjson.EventRunStart, streamjson.EventToolCall, streamjson.EventRunEnd}
+	want := []streamjson.EventType{streamjson.EventRunStart, streamjson.EventToolCall, streamjson.EventUsage, streamjson.EventRunEnd}
 	for _, id := range []string{"look", "search", "fix"} {
 		if !slices.Equal(seen[id], want) {
 			t.Errorf("%s progress = %v, want %v", id, seen[id], want)

@@ -20,6 +20,10 @@ func planTaskMsg(runID int, event streamjson.Event) tea.Msg {
 		return specialistStartMsg{runID: runID, name: event.Name, description: taskID, childSessionID: event.SessionID}
 	case streamjson.EventToolCall:
 		return specialistProgressMsg{runID: runID, toolCallID: event.SessionID, toolName: event.Name, detail: toolCallSummary(event)}
+	case streamjson.EventUsage:
+		if event.TotalTokens != nil && *event.TotalTokens > 0 {
+			return specialistProgressMsg{runID: runID, toolCallID: event.SessionID, tokens: *event.TotalTokens}
+		}
 	case streamjson.EventRunEnd:
 		return specialistCompleteMsg{
 			runID:          runID,

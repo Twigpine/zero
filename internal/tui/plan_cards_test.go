@@ -54,14 +54,17 @@ func TestOrchestrateTasksGetTheirOwnCards(t *testing.T) {
 	send("s1", "callers", streamjson.Event{Type: streamjson.EventRunStart, Name: "explorer"})
 	send("s2", "fix", streamjson.Event{Type: streamjson.EventRunStart, Name: "worker"})
 	send("s1", "callers", streamjson.Event{Type: streamjson.EventToolCall, Name: "grep", Args: map[string]any{"pattern": "parsePlan"}})
+	first, second := 1200, 640
+	send("s1", "callers", streamjson.Event{Type: streamjson.EventUsage, TotalTokens: &first})
+	send("s1", "callers", streamjson.Event{Type: streamjson.EventUsage, TotalTokens: &second})
 	send("s2", "fix", streamjson.Event{Type: streamjson.EventRunEnd, Status: "error", Message: "tests failed"})
 
 	callers, _ := m.specialists.getBySessionID("s1")
-	if callers.status != specialistRunning || callers.description != "callers" || callers.toolCount != 1 || callers.currentDetail != "parsePlan" {
+	if callers.status != specialistRunning || callers.description != "callers" || callers.toolCount != 1 || callers.tokenCount != 1840 || callers.currentDetail != "parsePlan" {
 		t.Errorf("callers card = %+v", callers)
 	}
 	fix, _ := m.specialists.getBySessionID("s2")
-	if fix.status != specialistError || fix.errorMsg != "tests failed" || fix.toolCount != 0 {
+	if fix.status != specialistError || fix.errorMsg != "tests failed" || fix.toolCount != 0 || fix.tokenCount != 0 {
 		t.Errorf("fix card = %+v", fix)
 	}
 	if msg := planTaskMsg(1, streamjson.Event{Type: streamjson.EventToolCall, Name: "grep"}); msg != nil {

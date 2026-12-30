@@ -205,7 +205,7 @@ func (tool *OrchestrateTool) runTask(ctx context.Context, task planTask, manifes
 	return result, err
 }
 
-// planProgress passes a child's start, tool calls and end to the caller. One
+// planProgress passes a child's start, tool calls, usage and end to the caller. One
 // child's events arrive in order on the goroutine that runs it.
 type planProgress struct {
 	task      planTask
@@ -226,7 +226,7 @@ func (p *planProgress) forward(event streamjson.Event) {
 		// Only this event names the child's session.
 		p.sessionID = event.SessionID
 		p.emit(streamjson.Event{Type: streamjson.EventRunStart, Name: p.task.agent})
-	case streamjson.EventToolCall:
+	case streamjson.EventToolCall, streamjson.EventUsage:
 		p.emit(event)
 	}
 }
