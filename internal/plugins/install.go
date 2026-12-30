@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Twigpine/zero/internal/fsutil"
 	"github.com/Twigpine/zero/internal/installtxn"
 )
 
@@ -103,7 +104,7 @@ func Install(ctx context.Context, options InstallOptions) (InstallResult, error)
 	}
 
 	manifestPath := filepath.Join(pluginDir, manifestFileName)
-	data, err := os.ReadFile(manifestPath)
+	data, err := fsutil.ReadTextFile(manifestPath)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("read %s: %w", manifestFileName, err)
 	}

@@ -240,7 +240,7 @@ func ResolveMCP(options ResolveOptions) (MCPConfig, error) {
 }
 
 func loadConfigFile(path string) (FileConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, fmt.Errorf("read config %s: %w", path, err)
 	}
