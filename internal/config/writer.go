@@ -121,7 +121,7 @@ func RepairUnnamedProvider(path string, replacement string) (result FileConfig, 
 		return FileConfig{}, "", err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, "", fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -282,7 +282,7 @@ func PreflightUserConfig(path string) error {
 	if path == "" {
 		return fmt.Errorf("config path is required")
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -522,7 +522,7 @@ func persistedProviders(path string) ([]ProviderProfile, error) {
 }
 
 func persistedFileConfig(path string) (FileConfig, error) {
-	data, err := os.ReadFile(strings.TrimSpace(path))
+	data, err := readConfigFile(strings.TrimSpace(path))
 	if err != nil {
 		return FileConfig{}, persistedProviderReadError(strings.TrimSpace(path), err)
 	}
