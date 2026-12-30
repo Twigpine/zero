@@ -34,6 +34,18 @@ func cronRun(store *cron.Store, now func() time.Time, args []string, stdout io.W
 		}
 	}
 
+	// A mistyped or removed id would otherwise wait for a job that never comes.
+	unusable := false
+	for _, id := range ids {
+		if _, err := store.Get(id); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			unusable = true
+		}
+	}
+	if unusable {
+		return exitUsage
+	}
+
 	selected := func(j cron.Job) bool {
 		if j.Status != cron.StatusActive {
 			return false
