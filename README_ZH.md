@@ -78,7 +78,7 @@ zero exec --output-format stream-json < turns.jsonl
     <td align="center"><a href="https://exa.ai/"><strong>Exa</strong></a></td>
   </tr>
   <tr>
-    <td align="center" width="150" height="80">
+    <td align="center" width="150" height="118">
       <a href="https://www.gmicloud.ai/">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gmi-cloud-logo-dark.svg">
@@ -86,7 +86,7 @@ zero exec --output-format stream-json < turns.jsonl
         </picture>
       </a>
     </td>
-    <td align="center" width="150" height="80">
+    <td align="center" width="150" height="118">
       <a href="https://vercel.com/">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vercel-logo-dark.svg">
@@ -94,6 +94,13 @@ zero exec --output-format stream-json < turns.jsonl
         </picture>
       </a>
     </td>
+    <td align="center" width="480" colspan="3" rowspan="2">
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a8aa2198fb8d1b966a07807e8c5535a8>)
+
+</td>
   </tr>
   <tr>
     <td align="center"><a href="https://www.gmicloud.ai/"><strong>GMI Cloud</strong></a></td>
