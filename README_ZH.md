@@ -78,7 +78,7 @@ zero exec --output-format stream-json < turns.jsonl
     <td align="center"><a href="https://exa.ai/"><strong>Exa</strong></a></td>
   </tr>
   <tr>
-    <td align="center" width="150" height="80">
+    <td align="center" width="150" height="118">
       <a href="https://www.gmicloud.ai/">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gmi-cloud-logo-dark.svg">
@@ -86,7 +86,7 @@ zero exec --output-format stream-json < turns.jsonl
         </picture>
       </a>
     </td>
-    <td align="center" width="150" height="80">
+    <td align="center" width="150" height="118">
       <a href="https://vercel.com/">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vercel-logo-dark.svg">
@@ -94,6 +94,13 @@ zero exec --output-format stream-json < turns.jsonl
         </picture>
       </a>
     </td>
+    <td align="center" width="480" colspan="3" rowspan="2">
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a8aa2198fb8d1b966a07807e8c5535a8>)
+
+</td>
   </tr>
   <tr>
     <td align="center"><a href="https://www.gmicloud.ai/"><strong>GMI Cloud</strong></a></td>
@@ -180,6 +187,14 @@ zero models list
 zero doctor
 ```
 
+如果升级后的 `config.json` 中有一个旧版未命名的提供商配置，请运行
+`zero providers repair-config` 进行修复。该命令会保留已保存的
+`activeProvider` 名称（未设置时回退到 `openai`）。如果已有配置行使用完全相同的
+名称，该命令会保留旧版本的字段合并规则，后出现的非空字段优先。
+通过 `--name <唯一名称>` 显式指定名称则会将旧配置行单独保留。
+对于仅大小写不同的名称冲突或多个未命名的配置行，Zero 不会猜测并合并；
+请按照错误消息中的修复指引操作。
+
 对于 API 提供商，在设置之前设置匹配的环境变量或在向导中输入密钥：
 
 ```bash
@@ -239,6 +254,7 @@ zero
 |---|---|
 | `/model`、`/provider` | 切换活动模型/提供商 |
 | `/spec`、`/plan` | 在构建之前起草和审查计划 |
+| `/review [目标]` | 审查未提交的更改、分支、提交或拉取请求；你自己的 `/review` 命令或技能优先 |
 | `/image` | 为视觉模型附加图片 |
 | `/resume`、`/rewind` | 继续或回滚本地会话 |
 | `/new` | 原地开始一个新会话（之前的会话仍保留在磁盘上） |
@@ -307,7 +323,7 @@ zero exec             一次性或脚本化智能体运行
 zero setup            首次运行提供商设置
 zero auth             支持提供商的 OAuth/登录辅助
 zero models           模型注册表和能力
-zero providers        提供商配置和检测
+zero providers        提供商配置、修复和检测
 zero doctor           设置、密钥和连接检查
 zero context          上下文预算报告
 zero repo-map         确定性仓库映射

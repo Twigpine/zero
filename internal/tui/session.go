@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
-	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/sessions"
@@ -235,7 +235,10 @@ func (m model) handleResumeCommand(args string) (model, string) {
 	m.activeSession = *session
 	m.pendingSessionTitle = ""
 	m.sessionEvents = append([]sessions.Event{}, events...)
+	// Resume replaces conversation history, not the live client. Keep its
+	// identity (including a removed row) and model until an actual provider switch.
 	if m.providerName == "" {
+		m.removedLiveRow = ""
 		m.providerName = session.Provider
 	}
 	if m.modelName == "" {
@@ -301,7 +304,7 @@ func (m model) resolveResumeSession(args string) (*sessions.Metadata, error) {
 	if session == nil {
 		return nil, fmt.Errorf("zero session not found: %s", args)
 	}
-	if !sessions.IsResumableKind(session.SessionKind) {
+	if !sessions.IsResumableByID(session.SessionKind) {
 		return nil, fmt.Errorf("zero session is not resumable: %s", args)
 	}
 	return session, nil
@@ -344,7 +347,10 @@ func (m model) formatResumeSummary(session sessions.Metadata, eventCount int) st
 		modelLine += "  (recorded: " + recorded + ")"
 	}
 	providerLine := "provider: " + displayValue(m.providerName, "none")
-	if recorded := strings.TrimSpace(session.Provider); recorded != "" && !strings.EqualFold(recorded, m.providerName) {
+	// Provider names are compared with the credential store's rule, so a
+	// recorded spelling that is a genuinely different provider (Unicode long-s)
+	// is reported as a difference rather than folded into a silent match.
+	if recorded := strings.TrimSpace(session.Provider); recorded != "" && !config.SameProviderIdentity(recorded, m.providerName) {
 		providerLine += "  (recorded: " + recorded + ")"
 	}
 	lines := []string{
@@ -502,23 +508,9 @@ func (m model) latestResumableInWorkspace() (*sessions.Metadata, error) {
 }
 
 // sessionMatchesWorkspace reports whether a session recorded in sessionCwd
-// belongs to the current workspaceCwd. A session with no recorded Cwd (older
-// runs) or an unknown current workspace is kept visible rather than filtered out,
-// so the scoping never hides history it can't confidently place elsewhere. On
-// Windows the comparison is case-insensitive, since the filesystem is and the
-// same workspace can be spelled with different casing (C:\Proj vs c:\proj).
+// belongs to the current workspaceCwd, by the same rule as `zero exec --resume`.
 func sessionMatchesWorkspace(sessionCwd, workspaceCwd string) bool {
-	sessionCwd = strings.TrimSpace(sessionCwd)
-	workspaceCwd = strings.TrimSpace(workspaceCwd)
-	if sessionCwd == "" || workspaceCwd == "" {
-		return true
-	}
-	a := filepath.Clean(sessionCwd)
-	b := filepath.Clean(workspaceCwd)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
+	return sessions.BelongsToFolder(sessionCwd, workspaceCwd)
 }
 
 func (m model) sessionHasResumableContent(sessionID string) bool {
@@ -577,6 +569,7 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 	// has no card, so its rows are kept — otherwise the failed delegation vanishes
 	// on resume (M10).
 	specialistToolCalls := map[string]bool{}
+	specialistTokens := map[[2]string]int{} // by child session and run
 	for _, event := range events {
 		if event.Type == sessions.EventSpecialistStart {
 			if id := payloadString(sessionPayload(event), "toolCallId"); id != "" {
@@ -696,6 +689,13 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 				rows = append(rows, transcriptRow{kind: rowSystem, text: summary})
 			}
 		case sessions.EventSessionFork:
+			// The events above are copies with the time of the fork, not the time
+			// at which the specialists ran.
+			for _, row := range rows {
+				if row.specialistInfo != nil {
+					row.specialistInfo.startedAt = time.Time{}
+				}
+			}
 			parentID := payloadString(payload, "parentSessionId")
 			if parentID != "" {
 				rows = append(rows, transcriptRow{kind: rowSystem, text: "forked from session: " + parentID})
@@ -703,18 +703,35 @@ func transcriptRowsFromSessionEvents(events []sessions.Event) []transcriptRow {
 		case sessions.EventSpecialistStart:
 			info := specialistInfoFromPayload(payload)
 			if info != nil {
+				info.startedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				rows = append(rows, transcriptRow{kind: rowSpecialist, specialistInfo: info})
+			}
+		case sessions.EventUsage:
+			// A specialist's usage is stored just before its Stop. Zero's own usage
+			// has no child session.
+			if child := payloadString(payload, "childSessionId"); child != "" {
+				tokens, _ := payload["totalTokens"].(float64)
+				specialistTokens[[2]string{child, payloadString(payload, "runId")}] = int(tokens)
 			}
 		case sessions.EventSpecialistStop:
 			info := specialistInfoFromPayload(payload)
 			if info != nil {
+				info.tokenCount = specialistTokens[[2]string{info.childSessionID, payloadString(payload, "runId")}]
+				info.completedAt, _ = time.Parse(time.RFC3339, event.CreatedAt)
 				// Reconcile: update the existing Start row with the same
 				// childSessionID instead of appending a duplicate. On resume
 				// this prevents two cards per specialist (running + completed).
+				// A specialist that was resumed has one Start row for each run,
+				// so take the latest one that has no Stop yet. Only the first run
+				// can be in the background, and it can still run when the specialist
+				// is resumed.
 				found := false
-				for i := range rows {
+				for i := len(rows) - 1; i >= 0; i-- {
 					if rows[i].kind == rowSpecialist && rows[i].specialistInfo != nil &&
-						rows[i].specialistInfo.childSessionID == info.childSessionID {
+						rows[i].specialistInfo.childSessionID == info.childSessionID &&
+						rows[i].specialistInfo.background == info.background &&
+						rows[i].specialistInfo.completedAt.IsZero() {
+						info.startedAt = rows[i].specialistInfo.startedAt
 						rows[i].specialistInfo = info
 						found = true
 						break
@@ -977,6 +994,7 @@ func specialistInfoFromPayload(payload map[string]any) *specialistInfo {
 		name:           payloadString(payload, "specialist"),
 		description:    payloadString(payload, "description"),
 		childSessionID: childSessionID,
+		background:     payloadBool(payload, "background"),
 	}
 	statusStr := payloadString(payload, "status")
 	switch statusStr {
@@ -991,6 +1009,9 @@ func specialistInfoFromPayload(payload map[string]any) *specialistInfo {
 	}
 	if errMsg := payloadString(payload, "error"); errMsg != "" {
 		info.errorMsg = errMsg
+	}
+	if exitCode, ok := payload["exitCode"].(float64); ok {
+		info.exitCode = int(exitCode)
 	}
 	return info
 }

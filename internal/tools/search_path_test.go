@@ -204,11 +204,7 @@ func TestFileToolsExplainLinkInAddedFolder(t *testing.T) {
 
 	below := filepath.Join(outside, "back", "sub")
 	got := NewScopedGrepTool(workspace, fixedRoots{write: []string{workspace, outside}}).Run(context.Background(), map[string]any{"pattern": "needle", "path": below})
-	if runtime.GOOS == "windows" {
-		if behind := filepath.Join(workspace, "real", "sub"); got.Status != StatusError || !strings.Contains(got.Output, "Use "+behind+" instead.") {
-			t.Errorf("grep = %s %q, want an error that names %s", got.Status, got.Output, behind)
-		}
-	} else if got.Status != StatusOK || got.Output != "real/sub/one.txt:1: needle" {
+	if got.Status != StatusOK || got.Output != "real/sub/one.txt:1: needle" {
 		t.Errorf("grep = %s %q, want the match", got.Status, got.Output)
 	}
 }

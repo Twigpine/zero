@@ -297,6 +297,7 @@ func TestCodexReplayIgnoresOrderOfAnotherMessage(t *testing.T) {
 		"text shortened": {func(message *zeroruntime.Message) { message.Content = message.Content[:4] }, plain},
 		"text extended":  {func(message *zeroruntime.Message) { message.Content += " And more." }, plain},
 		"text removed":   {func(message *zeroruntime.Message) { message.Content = "" }, []string{"function_call"}},
+		"other source":   {func(message *zeroruntime.Message) { message.Reasoning[0].Provider = apiKeyReplaySource }, plain},
 		"other provider": {func(message *zeroruntime.Message) { message.Reasoning[0].Provider = "other" }, plain},
 		"other type":     {func(message *zeroruntime.Message) { message.Reasoning[0].Type = "thinking" }, plain},
 		"unreadable":     {func(message *zeroruntime.Message) { message.Reasoning[0].Data = "{" }, plain},
@@ -306,7 +307,7 @@ func TestCodexReplayIgnoresOrderOfAnotherMessage(t *testing.T) {
 			message.ToolCalls = append([]zeroruntime.ToolCall(nil), original.ToolCalls...)
 			message.Reasoning = append([]zeroruntime.ReasoningBlock(nil), original.Reasoning...)
 			test.change(&message)
-			items, err := assistantInputItems(message)
+			items, err := assistantInputItems(message, loginReplaySource)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -144,6 +144,9 @@ func runWindowsSandboxSetup(config WindowsSandboxSetupConfig, stderr io.Writer) 
 	if err != nil {
 		return failed(err)
 	}
+	if plan, err = addWindowsGitEntries(config.commandConfig(), plan); err != nil {
+		return failed(err)
+	}
 	// Always provision the mode-INDEPENDENT infrastructure: the outbound block
 	// filters scoped to the offline-marker SID. Runtime gates network per command
 	// by whether the token carries that SID, so one setup serves both modes.
@@ -185,7 +188,7 @@ func runWindowsSandboxSetup(config WindowsSandboxSetupConfig, stderr io.Writer) 
 		stamp.RootIdentity = snapshot.rootIdentity
 		stamp.RootIdentified = snapshot.rootIdentified
 	}
-	rollback, err := applyWindowsACLPlanWithStamp(plan, stamp)
+	rollback, err := applyWindowsSetupPlan(plan, stamp)
 	if err != nil {
 		return failed(err)
 	}

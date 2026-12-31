@@ -30,7 +30,7 @@ func TestRPMRejectsNPlusOneBeforeTransportAcrossSessions(t *testing.T) {
 	clock := time.Unix(0, 0)
 	l.now = func() time.Time { return clock }
 	p := &rpmTransport{}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if _, e := rpmSessionFor(t, l, "m", p).Stream(context.Background(), CompletionRequest{}); e != nil {
 			t.Fatal(e)
 		}
@@ -54,7 +54,7 @@ func TestRPMSlidingWindow(t *testing.T) {
 	clock := time.Unix(59, 0)
 	l.now = func() time.Time { return clock }
 	s := rpmSessionFor(t, l, "m", &rpmTransport{})
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, e := s.Stream(context.Background(), CompletionRequest{}); e != nil {
 			t.Fatal(e)
 		}
@@ -73,7 +73,7 @@ func TestRPMConcurrentAdmissions(t *testing.T) {
 	var grants, unexpected atomic.Int64
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		s := rpmSessionFor(t, l, "m", p)
 		wg.Add(1)
 		go func() {
@@ -112,7 +112,7 @@ func TestRPMCancellationFailedAttemptsAndIndependentModels(t *testing.T) {
 		t.Fatalf("failed attempt refunded: %v", e)
 	}
 	_, _ = rpmSessionFor(t, l, "b", p).Stream(context.Background(), CompletionRequest{})
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_, _ = rpmSessionFor(t, l, "unlimited", p).Stream(context.Background(), CompletionRequest{})
 	}
 	if len(p.requests) != 5 {

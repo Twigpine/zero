@@ -13,6 +13,22 @@ type pathBlock struct {
 	Reason string
 }
 
+// AnchorLeavingPath gives a relative path that leaves workspaceRoot with ".." its
+// absolute form, so that it is compared with the same folders as an absolute
+// path. The root is resolved first, as the tools do: seen through a link, ".."
+// would be another folder. Every other path comes back unchanged, also one with
+// spaces around it, because the policy judges it without them.
+func AnchorLeavingPath(workspaceRoot string, path string) string {
+	if strings.TrimSpace(workspaceRoot) == "" || filepath.IsAbs(path) || strings.TrimSpace(path) != path {
+		return path
+	}
+	cleaned := filepath.Clean(path)
+	if cleaned != ".." && !strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return filepath.Join(normalizeWorkspaceRootBestEffort(workspaceRoot), cleaned)
+}
+
 func validateWorkspacePath(workspaceRoot string, requestedPath string) *pathBlock {
 	root, err := filepath.Abs(workspaceRoot)
 	if err != nil {
@@ -57,19 +73,24 @@ func validateWorkspacePath(workspaceRoot string, requestedPath string) *pathBloc
 			}
 			return &pathBlock{Code: BlockOutsideWorkspace, Path: requestedPath, Reason: err.Error()}
 		}
-		if info.Mode()&os.ModeSymlink == 0 {
+		// os.Lstat reports a Windows junction as an irregular file.
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(current)
+		resolved, err := PhysicalPath(current)
 		if err != nil {
 			return &pathBlock{Code: BlockSymlinkTraversal, Path: requestedPath, Reason: err.Error()}
 		}
-		resolvedRelative, err := filepath.Rel(root, resolved)
-		if err != nil || resolvedRelative == ".." || strings.HasPrefix(resolvedRelative, ".."+string(filepath.Separator)) || filepath.IsAbs(resolvedRelative) {
+		realRoot, err := PhysicalPath(root)
+		if err != nil {
+			return &pathBlock{Code: BlockSymlinkTraversal, Path: requestedPath, Reason: err.Error()}
+		}
+		if !pathWithinRoot(realRoot, resolved) {
+			real, _ := existingFolder(target)
 			return &pathBlock{
 				Code:   BlockSymlinkTraversal,
 				Path:   requestedPath,
-				Reason: fmt.Sprintf("%s must not traverse symlink %s", requestedPath, filepath.ToSlash(filepath.Clean(segment))),
+				Reason: fmt.Sprintf("%s must not traverse symlink %s, which leads to %s", requestedPath, filepath.ToSlash(filepath.Clean(segment)), real),
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,9 @@ var packageClearedEnvNames = []string{
 // of the run that started it.
 var packageUserStateRoot string
 
+// unusedProxy is an address of this machine that nobody listens at.
+const unusedProxy = "http://127.0.0.1:1"
+
 // TestMain runs every test in this package against a throwaway per-user root.
 //
 // THE DEFAULT HAS TO BE ISOLATED, NOT THE EXCEPTION. Tests here drive the root
@@ -70,11 +74,11 @@ var packageUserStateRoot string
 // tests that call it, and there are several hundred that do not.
 //
 // So the process starts out looking like a machine with an empty home and none
-// of the overrides above, and downloads no model list. Other variables that
-// change what Zero does rather than where it keeps its state, such as the
-// provider and its keys, are not touched here. A test that needs its own root
-// still calls isolateCLIUserState or t.Setenv, which override this for that test
-// and restore it afterwards.
+// of the overrides above, downloads no model list and reaches no other machine.
+// Other variables that change what Zero does rather than where it keeps its
+// state, such as the provider and its keys, are not touched here. A test that
+// needs its own root still calls isolateCLIUserState or t.Setenv, which override
+// this for that test and restore it afterwards.
 func TestMain(m *testing.M) {
 	// A specialist child is this binary started as "zero exec". go test itself
 	// only passes flags, so the first argument tells the two apart.
@@ -101,9 +105,9 @@ func runPackageTests(run func() int) int {
 // isolatePackageUserState points the home directories of this process at one
 // new throwaway root, removes the variables that outrank them, and keeps
 // credentials in a file under that root. It also turns the download of the
-// model list off. It returns the root and a function that removes it. In a child
-// of an isolated run it changes nothing and returns the parent's root with a
-// function that leaves it in place.
+// model list and connections to other machines off. It returns the root and a
+// function that removes it. In a child of an isolated run it changes nothing and
+// returns the parent's root with a function that leaves it in place.
 func isolatePackageUserState() (string, func(), error) {
 	if marker := os.Getenv(userStateIsolatedEnv); isLivePackageRoot(marker) {
 		return marker, func() {}, nil
@@ -142,6 +146,14 @@ func isolatePackageUserState() (string, func(), error) {
 	// That can still write when the test is over, and then its folder stays.
 	if err := os.Setenv("ZERO_DISABLE_MODELS_FETCH", "1"); err != nil {
 		return fail(fmt.Errorf("turn the model list download off: %w", err))
+	}
+	// The default MCP server is a remote one, and each run of the root command
+	// connects to it. Nobody listens at this proxy, so that fails at once. Go does
+	// not use a proxy for servers on this machine, which the tests start.
+	for name, value := range map[string]string{"HTTP_PROXY": unusedProxy, "HTTPS_PROXY": unusedProxy, "NO_PROXY": "", "no_proxy": ""} {
+		if err := os.Setenv(name, value); err != nil {
+			return fail(fmt.Errorf("turn connections to other machines off: %w", err))
+		}
 	}
 	if err := os.WriteFile(filepath.Join(root, packageRootStamp), nil, 0o600); err != nil {
 		return fail(fmt.Errorf("stamp the root: %w", err))
@@ -227,6 +239,9 @@ func TestPackageRunsAgainstAThrowawayUserState(t *testing.T) {
 	if os.Getenv("ZERO_DISABLE_MODELS_FETCH") == "" {
 		t.Error("ZERO_DISABLE_MODELS_FETCH is not set, so a test can download the model list")
 	}
+	if _, err := http.Get("https://zero.invalid"); err == nil || !strings.Contains(err.Error(), "proxyconnect") {
+		t.Errorf("a request to another machine = %v, want it to end at the unused proxy", err)
+	}
 	for name, resolve := range map[string]func() (string, error){
 		"os.UserHomeDir":   os.UserHomeDir,
 		"os.UserConfigDir": os.UserConfigDir,
@@ -256,6 +271,10 @@ func TestIsolatePackageUserStateReplacesTheHomeAndClearsTheOverrides(t *testing.
 	}
 	t.Setenv("ZERO_CRED_STORAGE", "keyring")
 	t.Setenv("ZERO_DISABLE_MODELS_FETCH", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("no_proxy", "*")
+	t.Setenv("NO_PROXY", "*")
 	t.Setenv(userStateIsolatedEnv, "")
 
 	root, cleanup, err := isolatePackageUserState()
@@ -283,6 +302,11 @@ func TestIsolatePackageUserStateReplacesTheHomeAndClearsTheOverrides(t *testing.
 	}
 	if os.Getenv("ZERO_DISABLE_MODELS_FETCH") == "" {
 		t.Error("ZERO_DISABLE_MODELS_FETCH is not set, so a test can download the model list")
+	}
+	for name, want := range map[string]string{"HTTP_PROXY": unusedProxy, "HTTPS_PROXY": unusedProxy, "NO_PROXY": "", "no_proxy": ""} {
+		if got := os.Getenv(name); got != want {
+			t.Errorf("%s = %q, want %q; a test can reach other machines", name, got, want)
+		}
 	}
 	if got := os.Getenv(userStateIsolatedEnv); got != root || !isLivePackageRoot(got) {
 		t.Errorf("%s = %q, want the live root %q; a child started by a test would isolate itself again", userStateIsolatedEnv, got, root)

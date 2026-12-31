@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/windows"
 )
@@ -21,32 +22,24 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
-	switch config.SandboxLevel {
-	case WindowsSandboxLevelRestrictedToken:
-		setupConfig := WindowsSandboxSetupConfigFromCommand(config)
-		if err := ValidateWindowsSandboxSetupMarker(setupConfig); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-		// The marker and the stamp are about intent and about the pathname. Whether
-		// the objects still carry the grant is a third question, and it is the one
-		// that decides whether this child can write its temp and cache directories.
-		// The unelevated tier below answers it by reading the descriptors and
-		// re-applying; this tier cannot repeat an elevated provisioning, so it
-		// refuses and names the action.
-		if err := ValidateWindowsSandboxLaunchGrants(setupConfig); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-	case WindowsSandboxLevelUnelevated:
-		if err := ensureWindowsUnelevatedSetup(config); err != nil {
-			fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
-			return 1
-		}
-	default:
-		fmt.Fprintf(stderr, "%s: unsupported Windows sandbox level %q\n", WindowsSandboxCommandRunnerName, config.SandboxLevel)
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
+	makeMissingGitPaths(config.PermissionProfile.FileSystem, windowsMaxLinkedTrees)
+	gitEntries, absent, err := windowsGitEntries(config)
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	plan.Entries = append(plan.Entries, gitEntries...)
+	job, err := newWindowsCommandJob(plan, absent, func() error { return ensureWindowsSetup(config) })
+	if err != nil {
+		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
+		return 1
+	}
+	defer job.close()
 	if err := ValidateWindowsNetworkPolicy(config.PermissionProfile.Network); err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
@@ -110,12 +103,42 @@ func runWindowsSandboxCommand(config WindowsSandboxCommandConfig, stderr io.Writ
 		return 1
 	}
 	defer token.Close()
-	exitCode, err := runWindowsCommandAsUser(token, config)
+	appeared := job.watch()
+	exitCode, err := runWindowsCommandAsUser(token, config, job)
+	if message := appeared(); message != "" {
+		fmt.Fprintln(stderr, message)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
 		return 1
 	}
 	return exitCode
+}
+
+// ensureWindowsSetup makes sure that the permissions for the command are there.
+func ensureWindowsSetup(config WindowsSandboxCommandConfig) error {
+	switch config.SandboxLevel {
+	case WindowsSandboxLevelRestrictedToken:
+		setupConfig := WindowsSandboxSetupConfigFromCommand(config)
+		if err := ValidateWindowsSandboxSetupMarker(setupConfig); err != nil {
+			return err
+		}
+		// The marker and the stamp are about intent and about the pathname. Whether
+		// the objects still carry the grant is a third question, and it is the one
+		// that decides whether this child can write its temp and cache directories.
+		// The unelevated tier below answers it by reading the descriptors and
+		// re-applying; this tier cannot repeat an elevated provisioning, so it
+		// refuses and names the action.
+		if err := ValidateWindowsSandboxLaunchGrants(setupConfig); err != nil {
+			return err
+		}
+		return ensureWindowsProtectedPaths(config)
+	case WindowsSandboxLevelUnelevated:
+		return ensureWindowsUnelevatedSetup(config)
+	default:
+		return fmt.Errorf("unsupported Windows sandbox level %q", config.SandboxLevel)
+	}
 }
 
 // ensureWindowsUnelevatedSetup applies the workspace ACL plan from the current
@@ -147,18 +170,21 @@ func ensureWindowsUnelevatedSetup(config WindowsSandboxCommandConfig) error {
 	if err != nil || done {
 		return err
 	}
-	if err := applyMissingWindowsACLs(plan); err != nil {
-		return fmt.Errorf("apply unelevated workspace ACLs: %w — the workspace may be on a filesystem the current user does not own; "+
-			"run `zero sandbox setup` from an elevated (Administrator) terminal, or re-run with `--sandbox forbid` to skip OS sandboxing", err)
+	if err := protectWindowsPaths(plan); err != nil {
+		return fmt.Errorf("apply unelevated workspace ACLs: %w", explainWindowsACLError(err, " — the workspace may be on a filesystem the current user does not own; "+
+			"run `zero sandbox setup` from an elevated (Administrator) terminal, or re-run with `--sandbox forbid` to skip OS sandboxing"))
 	}
 	return recordWindowsUnelevatedAppliedPlan(config.SandboxHome, applied)
 }
 
-// windowsUnelevatedSetupState returns the plan config needs and whether the
-// marker says it is already applied.
+// windowsUnelevatedSetupState returns what still has to be applied for config and
+// whether that is nothing. The marker says whether the plan was applied before.
 func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUnelevatedAppliedPlan, WindowsACLPlan, bool, error) {
 	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
 	if err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
+	}
+	if plan, err = addWindowsGitEntries(config, plan); err != nil {
 		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
 	}
 	marker, err := loadWindowsUnelevatedSetupMarker(config.SandboxHome)
@@ -167,6 +193,11 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 	}
 	if !marker.contains(applied) {
 		return applied, plan, false, nil
+	}
+	protected := windowsProtectedPathEntries(plan)
+	done, err := windowsPathsProtected(protected)
+	if err != nil {
+		return WindowsUnelevatedAppliedPlan{}, WindowsACLPlan{}, false, err
 	}
 	// The marker says this plan was applied; the runtime root has to agree. See
 	// windowsACLPlanStillApplied: it can be removed and recreated between commands
@@ -183,7 +214,34 @@ func windowsUnelevatedSetupState(config WindowsSandboxCommandConfig) (WindowsUne
 			runtimePlan.Entries = append(runtimePlan.Entries, entry)
 		}
 	}
-	return applied, runtimePlan, windowsACLPlanStillApplied(runtimePlan), nil
+	missing := WindowsACLPlan{Entries: slices.Concat(protected.Entries, runtimePlan.Entries)}
+	return applied, missing, done && windowsACLPlanStillApplied(runtimePlan), nil
+}
+
+// ensureWindowsProtectedPaths does for a setup made as administrator what
+// ensureWindowsUnelevatedSetup does with every command: it protects what was not there
+// at setup.
+func ensureWindowsProtectedPaths(config WindowsSandboxCommandConfig) error {
+	plan, err := BuildWindowsACLPlan(config)
+	if err != nil {
+		return err
+	}
+	if plan, err = addWindowsGitEntries(config, plan); err != nil {
+		return err
+	}
+	protected := windowsProtectedPathEntries(plan)
+	if done, err := windowsPathsProtected(protected); err != nil || done {
+		return err
+	}
+	lock, err := lockWindowsUnelevatedSetup(config.SandboxHome)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	if err := protectWindowsPaths(protected); err != nil {
+		return fmt.Errorf("protect paths in the workspace: %w", explainWindowsACLError(err, "; run `zero sandbox setup` again from an elevated (Administrator) terminal"))
+	}
+	return nil
 }
 
 // lockWindowsUnelevatedSetup waits until no other process is setting up under

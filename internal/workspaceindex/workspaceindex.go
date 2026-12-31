@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -181,6 +183,85 @@ func Scan(root string, options Options) (Summary, error) {
 		return summary, walkErr
 	}
 	return summary, nil
+}
+
+// RootEntries names the files and folders directly below root, a folder with a slash
+// at the end, and those of files ("docs/INSTALL.md") that exist in one of these
+// folders. What Scan skips is left out, and so is a folder with nothing else in it.
+// Only the first maxFolders folders are looked into for that; the rest are all named.
+// ignored is used like Options.Ignored, and its context ends this as it ends a Scan.
+func RootEntries(root string, ignored *Ignored, maxFolders int, files ...string) ([]string, error) {
+	cleanRoot, err := absoluteRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	if ignored == nil || ignored.root != cleanRoot {
+		ignored = LookUpIgnored(context.Background(), cleanRoot)
+	}
+	skips := func(rel string, entry fs.DirEntry) bool {
+		if isSymlink(entry) || ignored.paths[rel] {
+			return true
+		}
+		if entry.IsDir() {
+			return ShouldSkipDir(entry.Name()) || (!ignored.fromGit && IsScanOnlySkipDir(entry.Name()))
+		}
+		return ShouldSkipFile(rel)
+	}
+	// holds looks for a file in dir, or without a name for anything not skipped. It
+	// stops at the first match, because a folder can have very many entries, and when the
+	// context ends.
+	holds := func(dir, file string) bool {
+		folder, err := os.Open(filepath.Join(cleanRoot, dir))
+		if err != nil {
+			return false
+		}
+		defer folder.Close()
+		for ignored.ctx.Err() == nil {
+			children, err := folder.ReadDir(256)
+			if slices.ContainsFunc(children, func(child fs.DirEntry) bool {
+				wanted := file == "" || (child.Name() == file && !child.IsDir())
+				return wanted && !skips(path.Join(dir, child.Name()), child)
+			}) {
+				return true
+			}
+			if err != nil {
+				return false
+			}
+		}
+		return false
+	}
+	entries, err := os.ReadDir(cleanRoot)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if err := ignored.ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := entry.Name()
+		if skips(name, entry) {
+			continue
+		}
+		if entry.IsDir() {
+			// A .gitignore of "*" inside a folder ignores all of its content. git then
+			// names the content and not the folder.
+			if maxFolders--; maxFolders >= 0 && !holds(name, "") {
+				continue
+			}
+			name += "/"
+		}
+		names = append(names, name)
+	}
+	for _, file := range files {
+		if dir, base := path.Split(file); slices.Contains(names, dir) && holds(dir, base) {
+			names = append(names, file)
+		}
+	}
+	if err := ignored.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return names, nil
 }
 
 func HandleWalkError(cleanRoot string, current string, entry fs.DirEntry, walkErr error, truncated *bool) (bool, error) {

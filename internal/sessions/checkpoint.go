@@ -18,19 +18,25 @@ const defaultMaxCheckpointBytes = 5 << 20 // 5 MiB
 
 // CheckpointFile records the before-mutation state of one workspace file.
 type CheckpointFile struct {
-	Path    string `json:"path"`
-	Blob    string `json:"blob,omitempty"`    // sha256 of prior content, "" if absent/skipped
-	Absent  bool   `json:"absent,omitempty"`  // file did not exist before (restore -> delete)
-	Skipped bool   `json:"skipped,omitempty"` // exceeded size cap; not recoverable
-	Bytes   int    `json:"bytes,omitempty"`
-	Mode    uint32 `json:"mode,omitempty"` // unix permission bits of the prior file; 0 if unknown (restore preserves existing mode)
+	Path string `json:"path"`
+	// Resolved is where Path led at the time, relative to the workspace root and
+	// without symlinks. Empty in older checkpoints.
+	Resolved string `json:"resolved,omitempty"`
+	Blob     string `json:"blob,omitempty"`    // sha256 of prior content, "" if absent/skipped
+	Absent   bool   `json:"absent,omitempty"`  // file did not exist before (restore -> delete)
+	Skipped  bool   `json:"skipped,omitempty"` // exceeded size cap; not recoverable
+	Bytes    int    `json:"bytes,omitempty"`
+	Mode     uint32 `json:"mode,omitempty"` // unix permission bits of the prior file; 0 if unknown (restore preserves existing mode)
 }
 
 // CheckpointPayload is the payload of an EventSessionCheckpoint event. It indexes
 // the before-state blobs captured for one mutating tool call.
 type CheckpointPayload struct {
-	Tool  string           `json:"tool"`
-	Files []CheckpointFile `json:"files"`
+	Tool string `json:"tool"`
+	// WorkspaceRoot is the folder Files are relative to. A session can be resumed
+	// in another folder than the one it started in. Empty in older checkpoints.
+	WorkspaceRoot string           `json:"workspaceRoot,omitempty"`
+	Files         []CheckpointFile `json:"files"`
 }
 
 // CheckpointsEnabled reports whether checkpoint capture is enabled (default on;
@@ -107,6 +113,13 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if !CheckpointsEnabled() || len(paths) == 0 {
 		return CheckpointPayload{}, false
 	}
+	root := workspaceRoot
+	if absolute, err := filepath.Abs(root); err == nil {
+		root = absolute
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	capBytes := int64(maxCheckpointBytes())
 	files := make([]CheckpointFile, 0, len(paths))
 	for _, rel := range paths {
@@ -115,11 +128,14 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 		// restore path uses (EvalSymlinks-resolved, no "../" escape). A target that
 		// does not resolve inside the workspace is Skipped — never read into a blob,
 		// and never recorded as Absent (which would delete it on rewind).
-		abs, ok := resolveWithinWorkspace(workspaceRoot, rel)
+		abs, ok := resolveWithinWorkspace(root, rel)
 		if !ok {
 			entry.Skipped = true
 			files = append(files, entry)
 			continue
+		}
+		if resolved, err := filepath.Rel(root, abs); err == nil {
+			entry.Resolved = resolved
 		}
 		info, statErr := os.Stat(abs)
 		if statErr != nil {
@@ -135,6 +151,12 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 			continue
 		}
 		if info.IsDir() {
+			continue
+		}
+		// Reading a named pipe would wait until something writes to it.
+		if info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice) != 0 {
+			entry.Skipped = true
+			files = append(files, entry)
 			continue
 		}
 		// Compare sizes as int64 so a file larger than the cap is never silently
@@ -169,7 +191,7 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if len(files) == 0 {
 		return CheckpointPayload{}, false
 	}
-	return CheckpointPayload{Tool: tool, Files: files}, true
+	return CheckpointPayload{Tool: tool, WorkspaceRoot: root, Files: files}, true
 }
 
 // writeBlob stores content under its sha256 (content-addressed, deduplicated) and

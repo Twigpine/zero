@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -84,9 +85,12 @@ type model struct {
 	providerName         string
 	modelName            string
 	modelCatalog         modelregistry.Registry
-	providerProfile      config.ProviderProfile
-	savedProviders       []config.ProviderProfile
-	provider             zeroruntime.Provider
+
+	// removedLiveRow retains ownership while a deleted row's client keeps running.
+	removedLiveRow  string
+	providerProfile config.ProviderProfile
+	savedProviders  []config.ProviderProfile
+	provider        zeroruntime.Provider
 	// allowEscalation mirrors Options.AllowEscalation: it gates the per-run model
 	// switchers, and the caller gates the escalate_model tool on the same flag.
 	allowEscalation             bool
@@ -96,6 +100,8 @@ type model struct {
 	probeProviderHealth         func(context.Context, providerhealth.Options) providerhealth.Result
 	discoverProviderModels      func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
 	discoverOllamaContextWindow func(ctx context.Context, baseURL string, model string) (int, error)
+	deleteProviderKey           func(configPath, provider string) (bool, error)
+	clearProviderKeyStored      func(configPath, provider string) (bool, error)
 	registry                    *tools.Registry
 	awaitToolReadiness          func(context.Context)
 	// lspManager is created once per session and reused across prompts so gopls (and
@@ -609,6 +615,14 @@ type model struct {
 	// catalog descriptor ID), so /model shows each provider's real current models —
 	// the same list the provider-setup wizard discovers — not the static catalog.
 	modelPickerLiveByProvider map[string][]providermodeldiscovery.Model
+	// Discovery errors and generations belong to the provider lookup, not the
+	// active model, so concurrent results cannot clear another account's status.
+	modelPickerErrorsByProvider map[string]string
+	// modelPickerDiscoveryGeneration numbers refresh requests; the map records
+	// the newest request per discovery key so a refresh of one account cannot
+	// discard another account's still-pending result.
+	modelPickerDiscoveryGeneration int
+	modelPickerDiscoveryRequests   map[string]int
 	// ollamaContextWindowByModel holds context-window sizes fetched from a local
 	// Ollama daemon's native /api/show endpoint (keyed by model name), for
 	// custom/local models that have no curated-catalog entry and whose
@@ -840,6 +854,7 @@ type specialistCompleteMsg struct {
 	toolCallID     string
 	childSessionID string
 	status         specialistStatus
+	exitCode       int
 	errorMsg       string
 }
 
@@ -858,13 +873,15 @@ type swarmSessionsMsg struct {
 	sessions map[string]string
 }
 
-// specialistProgressMsg carries a live tool-call progress update from the
-// specialist child process, sent via OnToolProgress → runtimeMessageSink.
+// specialistProgressMsg carries a live progress update from the specialist child
+// process, sent via OnToolProgress → runtimeMessageSink: a tool call, or the
+// tokens of one model request.
 type specialistProgressMsg struct {
 	runID      int
 	toolCallID string
 	toolName   string
 	detail     string
+	tokens     int
 }
 
 type mcpCommandOrigin int
@@ -893,6 +910,11 @@ type mcpCommandResultMsg struct {
 type doctorCommandResultMsg struct {
 	id   int
 	text string
+}
+
+type searchCommandResultMsg struct {
+	rowID string
+	text  string
 }
 
 type sandboxSetupCommandResultMsg struct {
@@ -1127,6 +1149,8 @@ func newModel(ctx context.Context, options Options) model {
 		probeProviderHealth:         options.ProbeProviderHealth,
 		discoverProviderModels:      options.DiscoverProviderModels,
 		discoverOllamaContextWindow: options.DiscoverOllamaContextWindow,
+		deleteProviderKey:           deleteProviderKey,
+		clearProviderKeyStored:      config.ClearProviderKeyStoredCaseVariants,
 		registry:                    registry,
 		awaitToolReadiness:          options.AwaitToolReadiness,
 		sessionStore:                sessionStore,
@@ -2002,9 +2026,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.dictation.active() && !wasConfirmingCancel {
 				return m.cancelDictation()
 			}
-			// Subchat view exits on Esc (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			// Subchat view exits on Esc (returns to main chat), a detailed view over it first.
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -2027,8 +2051,7 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.transcriptDetailed {
-				m.transcriptDetailed = false
-				return m, nil
+				return m.toggleDetailedTranscript(), nil
 			}
 			// Esc on an ask-user prompt: from the "type my own" free-text it steps
 			// back to the selector for that question; otherwise it cancels the
@@ -2156,8 +2179,9 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Enter on file suggestions inserts the @file token for continued
 			// composing. Command suggestions execute only when the selected command
 			// is self-contained; commands that require a value are inserted so the
-			// user can finish the argument first.
-			if m.suggestionsActive() {
+			// user can finish the argument first. A file picker without rows has
+			// nothing to insert, so Enter sends the message.
+			if m.suggestionsActive() && (!m.suggestionsAreFiles || len(m.suggestions) > 0) {
 				return m.chooseSuggestion()
 			}
 			// Timing-based paste protection: under Termux, context-menu paste
@@ -2274,6 +2298,10 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// nothing for this to react to.
 			if m.noBlockingModal() {
 				return m, readClipboardImageCmd()
+			}
+		case keyCtrl(msg, 'r'):
+			if m.picker != nil && m.picker.kind == pickerModel {
+				return m.modelPickerDiscoveryCmds()
 			}
 		case keyCtrl(msg, 'f'):
 			if m.picker != nil && m.picker.kind == pickerModel {
@@ -2404,8 +2432,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case keyIs(msg, tea.KeyUp):
 			// ArrowUp exits subchat view (returns to main chat).
-			if m.subchat.active {
-				m.chatScrollOffset = m.subchat.exit()
+			if m.subchat.active && !m.transcriptDetailed {
+				m = m.returnToScrollPlace(m.subchat.exit())
 				m = m.clearHover() // bodyY numbering differs between subchat and the parent transcript
 				return m, nil
 			}
@@ -3207,14 +3235,15 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Reconcile: complete by the tool call ID, then rewrite the tracker
 		// entry's childSessionID to the real session ID so subchat.enter can
 		// find the child session's events in the store.
-		m.specialists.complete(msg.toolCallID, msg.status, 0, msg.errorMsg, m.now())
+		m.specialists.complete(msg.toolCallID, msg.status, msg.exitCode, msg.errorMsg, m.now())
+		// Read the entry first: a resumed specialist has the session ID of its
+		// earlier run, which has an entry of its own.
+		info, ok := m.specialists.getBySessionID(msg.toolCallID)
 		if msg.childSessionID != "" && msg.childSessionID != msg.toolCallID {
 			m.specialists.reconcileSessionID(msg.toolCallID, msg.childSessionID)
+			info.childSessionID = msg.childSessionID
 		}
-		if info, ok := m.specialists.getBySessionID(msg.childSessionID); ok {
-			if info.childSessionID == "" {
-				info.childSessionID = msg.toolCallID
-			}
+		if ok {
 			cardRow := transcriptRow{
 				kind:           rowSpecialist,
 				runID:          msg.runID,
@@ -3233,9 +3262,12 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.runID != m.activeRunID {
 			return m, nil
 		}
-		// Each progress message is one specialist tool call (OnToolProgress fires only
-		// for EventToolCall); bump the card's tool-call counter so it stops showing a
-		// permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
+		if msg.tokens > 0 {
+			m.specialists.addTokens(msg.toolCallID, msg.tokens)
+			return m, nil
+		}
+		// Every other progress message is one specialist tool call; bump the card's
+		// tool-call counter so it stops showing a permanent "0 tool calls" (M18). The tracker is still keyed by the tool-call
 		// id at this point (reconciled to the session id only on completion).
 		m.specialists.incrementToolCount(msg.toolCallID)
 		m.specialists.setCurrentTool(msg.toolCallID, msg.toolName, msg.detail)
@@ -3376,6 +3408,8 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.setDoctorStatusRow(msg.text)
 		}
 		return m, nil
+	case searchCommandResultMsg:
+		return m.showSearchResult(msg), nil
 	case sandboxSetupCommandResultMsg:
 		if msg.id == 0 || msg.id == m.sandboxSetupSeq {
 			m.sandboxSetupInFlight = false
@@ -3415,7 +3449,24 @@ func (m model) updateModel(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case setupOAuthDeviceMsg:
 		return m.applySetupOAuthDeviceCode(msg)
 	case modelPickerModelsDiscoveredMsg:
-		return m.applyModelPickerModelsDiscovered(msg), nil
+		requested, tracked := m.modelPickerDiscoveryRequests[modelPickerDiscoveryKey(msg.endpointKey, msg.providerID)]
+		if tracked && msg.generation < requested {
+			// A registered request for the same account supersedes every older
+			// result for it, including the unregistered startup warm-up, whose
+			// generation 0 is older than any registered request. A key with no
+			// registered request accepts its result.
+			// Honor an explicit list request using current state without letting
+			// an older response overwrite the newer discovery or its loading flag.
+			if msg.showList {
+				m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.modelListText()})
+			}
+			return m, nil
+		}
+		m = m.applyModelPickerModelsDiscovered(msg)
+		if msg.showList {
+			m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.modelListText()})
+		}
+		return m, nil
 	case tea.ColorProfileMsg:
 		m.petColorProfile = msg.Profile
 		return m, nil
@@ -4080,9 +4131,11 @@ func (m model) chatViewportHeight() int {
 
 // resetChatScrollToBottom snaps the viewport to the tail for a real submission
 // and, if a full-file reload is pending, records the same intent so completion
-// cannot restore the reader's pre-submission position.
+// cannot restore the reader's pre-submission position. The answer goes to the
+// main chat, so its saved place behind an open child session is reset as well.
 func (m model) resetChatScrollToBottom() model {
 	m.chatScrollOffset = 0
+	m.subchat.parentPlace = scrollPlace{}
 	if m.fileView.loading {
 		m.fileView.preservedScrollOffset = 0
 	}
@@ -4098,22 +4151,23 @@ func (m model) chatScrollMetrics() (int, int) {
 }
 
 func (m model) chatTranscriptViewport() (transcriptViewport, bool) {
+	_, viewport, ok := m.chatTranscriptLayout()
+	return viewport, ok
+}
+
+// chatTranscriptLayout measures the rows of the view on screen.
+func (m model) chatTranscriptLayout() (transcriptBodyLayout, transcriptViewport, bool) {
 	if !m.altScreen || m.height <= 0 {
-		return transcriptViewport{}, false
+		return transcriptBodyLayout{}, transcriptViewport{}, false
 	}
-	width := m.chatColumnWidth()
+	header, items, width := m.transcriptHitTestSource()
+	footer := m.footerView(width)
 	if m.transcriptDetailed {
-		items := m.transcriptBodyItems(width, "", true)
-		body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-		header := detailedTranscriptHeader(width) + "\n" + zeroTheme.line.Render(strings.Repeat("-", width))
-		footer := m.detailedTranscriptFooter(width)
-		frame := m.scrollableTranscriptFrame(header, footer)
-		return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+		footer = m.detailedTranscriptFooter(width)
 	}
-	items := m.transcriptBodyItems(width, "", false)
 	body := measureTranscriptBodyItems(items, m.transcriptBodyHeights)
-	frame := m.scrollableTranscriptFrame(m.pinnedTitleBar(width), m.footerView(width))
-	return transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
+	frame := m.scrollableTranscriptFrame(header, footer)
+	return body, transcriptViewportForLayout(body, frame, m.chatScrollOffset), true
 }
 
 // syncChatScroll pins the viewport to what the user is reading. The scroll offset
@@ -5024,11 +5078,11 @@ func (m model) choosePicker() (tea.Model, tea.Cmd) {
 		// The row's owner label is derived from the same decision, so it always
 		// names the provider used here.
 		if owner := m.modelPickerSwitchOwner(item); owner != "" {
-			// A model from another saved provider: switch provider + model together.
+			// A model from another saved provider row: switch provider + model together.
 			m, text, _, cmd, switchPersistErr = m.switchProviderModel(owner, item.Value)
 		} else {
 			// Apply against the active provider instead of attempting an
-			// unresolvable provider switch.
+			// unresolvable or self-directed provider switch.
 			m, text, switchPersistErr = m.handleModelCommand(item.Value)
 		}
 		if m.providerName != previousProvider || m.modelName != previousModel {
@@ -5325,6 +5379,11 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.providerText()})
 		return m, nil
 	case commandModel:
+		if arg := strings.ToLower(strings.TrimSpace(command.text)); arg == "list" || arg == "ls" {
+			if next, cmd := m.modelListDiscoveryCmd(); cmd != nil {
+				return next, cmd
+			}
+		}
 		if strings.TrimSpace(command.text) == "" {
 			if m.pending {
 				m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: pickerBusyText(command.name)})
@@ -5378,8 +5437,7 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 	case commandDoctor:
 		return m.startDoctorCommand(command.text)
 	case commandSearch:
-		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: m.searchText(command.text)})
-		return m, nil
+		return m.startSearchCommand(command.text)
 	case commandResume:
 		if m.pending {
 			m.transcript = reduceTranscript(m.transcript, transcriptAction{
@@ -5569,6 +5627,9 @@ func (m model) dispatchCommand(command parsedCommand) (tea.Model, tea.Cmd) {
 		if next, cmd, handled := m.handleSkillCommand(command.text); handled {
 			return next, cmd
 		}
+		if next, cmd, handled := m.handleReviewCommand(command.text); handled {
+			return next, cmd
+		}
 		m.transcript = reduceTranscript(m.transcript, transcriptAction{
 			kind: actionAppendError,
 			text: "unknown command: " + command.text,
@@ -5742,7 +5803,7 @@ func (m model) launchPromptInternal(prompt string, peer *peermsg.InboundMessage)
 			text: "session create error: " + err.Error(),
 		})
 	} else {
-		if m.activeLoopID == "" && sessions.IsResumableKind(m.activeSession.SessionKind) &&
+		if m.activeLoopID == "" && sessions.IsResumableByID(m.activeSession.SessionKind) &&
 			m.activeSession.Goal != nil && m.activeSession.Goal.Status == sessions.GoalStatusActive {
 			if updated, resetErr := m.sessionStore.ResetGoalContinuations(m.activeSession.SessionID); resetErr != nil {
 				m = m.appendGoalError("reset automatic continuation count: " + resetErr.Error())
@@ -6114,7 +6175,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 		options.Registry = cloneToolRegistry(m.registry)
 		goalAwareRun := !runOptions.specDraft && m.activeLoopID == "" &&
-			sessions.IsResumableKind(m.activeSession.SessionKind)
+			sessions.IsResumableByID(m.activeSession.SessionKind)
 		if goalAwareRun {
 			options.Registry = m.goalRegistry()
 		}
@@ -6487,13 +6548,21 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		}
 
 		options.OnToolProgress = func(toolCallID string, event streamjson.Event) {
-			if event.Type == streamjson.EventToolCall && m.runtimeMessageSink != nil {
+			if m.runtimeMessageSink == nil {
+				return
+			}
+			switch event.Type {
+			case streamjson.EventToolCall:
 				m.runtimeMessageSink(specialistProgressMsg{
 					runID:      runID,
 					toolCallID: toolCallID,
 					toolName:   event.Name,
 					detail:     toolCallSummary(event),
 				})
+			case streamjson.EventUsage:
+				if event.TotalTokens != nil && *event.TotalTokens > 0 {
+					m.runtimeMessageSink(specialistProgressMsg{runID: runID, toolCallID: toolCallID, tokens: *event.TotalTokens})
+				}
 			}
 		}
 
@@ -6552,12 +6621,14 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 				if sid, ok := result.Meta["session_id"]; ok && sid != "" {
 					childSessionID = sid
 				}
+				exitCode, _ := strconv.Atoi(result.Meta["exit_code"])
 				if m.runtimeMessageSink != nil {
 					m.runtimeMessageSink(specialistCompleteMsg{
 						runID:          runID,
 						toolCallID:     result.ToolCallID,
 						childSessionID: childSessionID,
 						status:         status,
+						exitCode:       exitCode,
 						errorMsg:       result.Output,
 					})
 				}
@@ -6598,7 +6669,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		options.OnUsage = func(event zeroruntime.Usage) {
 			usageEvents = append(usageEvents, event)
 			usageModelIDs = append(usageModelIDs, usageModelID)
-			payload := usage.EventUsagePayload(event)
+			payload := usage.EventUsagePayload(m.providerProfile.CatalogID, event)
 			// AND ON THE PERSISTED EVENT TOO, not only the in-memory record: the
 			// report reconstructs cost from the payload, falling back to the
 			// session-wide model, so an escalated run would be priced entirely at

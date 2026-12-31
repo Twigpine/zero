@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/aimlapi"
@@ -53,8 +55,17 @@ func runProvidersAdd(args []string, stdout io.Writer, stderr io.Writer, deps app
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
+	if err := config.PreflightProviderWrite(configPath, profile.Name); err != nil {
+		return writeAppError(stderr, err.Error(), exitCrash)
+	}
 	// Persist with the key moved into the encrypted credential store (capture flip);
 	// the local profile keeps the key for the verification build below.
+	//
+	// Fail-soft capture: the preflight above rules out a validation failure
+	// AFTER the store write, but a config write that fails for another reason
+	// (permissions, disk full) still leaves a store entry with no apiKeyStored
+	// marker. Atomic capture+publish for this path is #894's transaction, not
+	// the OpenRouter-style PublishProviderCredential rollback this PR wires.
 	cfg, err := config.UpsertProvider(configPath, config.SecureProviderProfile(profile, configPath), options.setActive)
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
@@ -457,7 +468,52 @@ func providerProfileForAdd(options providerAddOptions) (config.ProviderProfile, 
 		CustomHeaders: mergeProviderHeaders(catalogHeaders, options.customHeaders),
 		Model:         firstNonEmptyCLI(options.model, descriptor.DefaultModel),
 	}
+	if strings.TrimSpace(options.baseURL) != "" {
+		if err := validateProviderSetupBaseURL(profile); err != nil {
+			return config.ProviderProfile{}, err
+		}
+	}
 	return profile, nil
+}
+
+// validateProviderSetupBaseURL refuses a base URL override that would leave a
+// saved provider unusable: one the config resolver rejects, which makes every
+// later command fail, or one that is not an http(s) URL.
+func validateProviderSetupBaseURL(profile config.ProviderProfile) error {
+	if err := config.ValidateProviderProfile(profile); err != nil {
+		switch profile.ProviderKind {
+		case config.ProviderKindOpenAI:
+			return fmt.Errorf("%w; for another endpoint use the custom-openai-compatible provider", err)
+		case config.ProviderKindAnthropic:
+			return fmt.Errorf("%w; for another endpoint use the custom-anthropic-compatible provider", err)
+		}
+		return err
+	}
+	switch profile.ProviderKind {
+	case config.ProviderKindOpenAICompatible, config.ProviderKindAnthropicCompat:
+	default:
+		// The resolver only accepts the official endpoint for the other kinds.
+		return nil
+	}
+	parsed, err := url.Parse(profile.BaseURL)
+	if err != nil || parsed.Hostname() == "" || !validPort(parsed.Port()) || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("invalid base URL for provider %s: want a full URL such as http://localhost:8080/v1", profile.Name)
+	}
+	// Requests append their path to the end of this string.
+	if strings.ContainsAny(profile.BaseURL, "?#") {
+		return fmt.Errorf("invalid base URL for provider %s: want a URL without a query or fragment", profile.Name)
+	}
+	return nil
+}
+
+// validPort reports whether a URL's port can be dialed. Without one, the
+// scheme's default is used.
+func validPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && number > 0
 }
 
 func sameProviderSetupBaseURL(left string, right string) bool {
@@ -534,7 +590,11 @@ func providerKindForDescriptor(descriptor providercatalog.Descriptor) config.Pro
 }
 
 func firstAPIFormat(descriptor providercatalog.Descriptor) string {
-	if descriptor.Transport == providercatalog.TransportOpenAI || descriptor.Transport == providercatalog.TransportOpenAICompatible {
+	switch descriptor.Transport {
+	case providercatalog.TransportOpenAI:
+		// The model decides. A format here would replace the one that the user chose.
+		return ""
+	case providercatalog.TransportOpenAICompatible:
 		return string(providercatalog.APIFormatOpenAIChatCompletions)
 	}
 	if len(descriptor.SupportedAPIFormats) == 0 {

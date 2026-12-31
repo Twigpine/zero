@@ -87,7 +87,7 @@ func driveLoopbackCallback(authURL string) error {
 	}
 	callbackURL := parsed.Query().Get("redirect_uri") + "?code=auth-code&state=" + url.QueryEscape(parsed.Query().Get("state"))
 	go func() {
-		for attempt := 0; attempt < 20; attempt++ {
+		for range 20 {
 			response, requestErr := http.Get(callbackURL)
 			if requestErr == nil {
 				response.Body.Close()

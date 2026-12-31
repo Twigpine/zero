@@ -41,6 +41,7 @@ import (
 	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/update"
 	"github.com/Twigpine/zero/internal/verify"
+	"github.com/Twigpine/zero/internal/workspacetrust"
 	"github.com/Twigpine/zero/internal/worktrees"
 	"github.com/Twigpine/zero/internal/zerogit"
 	"github.com/Twigpine/zero/internal/zeroruntime"
@@ -143,16 +144,13 @@ func defaultAppDeps() appDeps {
 		exportActiveProvider: config.SetActiveProviderEnv,
 		getenv:               os.Getenv,
 		resolveConfig: func(workspaceRoot string, overrides config.Overrides) (config.ResolvedConfig, error) {
-			options, err := config.DefaultResolveOptions(workspaceRoot)
+			project := settingsRoot(workspaceRoot, overrides.WorktreeSource)
+			options, err := config.DefaultResolveOptions(project)
 			if err != nil {
 				return config.ResolvedConfig{}, err
 			}
 			if options.ProjectConfigPath != "" {
-				trustRoot := workspaceRoot
-				if overrides.WorktreeSource != "" {
-					trustRoot = overrides.WorktreeSource
-				}
-				excludeProject, _ := resolveTrust(trustRoot)
+				excludeProject, _ := resolveTrust(project)
 				options.TrustProjectProviders = !excludeProject
 			}
 			options.Overrides = overrides
@@ -502,6 +500,8 @@ func runWithDeps(args []string, stdout io.Writer, stderr io.Writer, deps appDeps
 		return runCron(args[1:], stdout, stderr, deps)
 	case "repo-info", "repoinfo":
 		return runRepoInfo(args[1:], stdout, stderr, deps)
+	case "kept-backups":
+		return runKeptBackups(args[1:], stdout, stderr, deps)
 	case "serve":
 		return runServe(args[1:], stdout, stderr, deps)
 	case "acp":
@@ -833,6 +833,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		Backend:          sandboxBackend,
 		Scope:            scope,
 		SensitiveEnvKeys: providerSensitiveEnvKeys(resolved),
+		MissingSettings:  workspacetrust.EndWithoutSettings,
 	})
 	executionRunner.SetPreparer(sandboxEngine)
 	// The interactive TUI is not worktree-reassigned.
@@ -875,15 +876,17 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		return writeAppError(stderr, err.Error(), 1)
 	}
 	criticalMCPConfig, optionalMCPConfig := splitMCPStartupConfig(mcpConfig)
+	mcpOptions := mcp.RegisterOptions{
+		PermissionStore: mcpPermissionStore,
+		Autonomy:        mcp.AutonomyLow,
+		Execution:       executionRunner,
+		WorkspaceRoot:   workspaceRoot,
+		SecretValues:    mcpTokenStore.CredentialMaterial,
+	}
+	mcpOptions.ClientFactory = mcpClientFactory(workspaceRoot, mcpExcludeProject, mcpOptions)
 	mcpRuntime := mcpToolRuntime(noopMCPRuntime{})
 	if len(criticalMCPConfig.Servers) > 0 {
-		runtime, registerErr := deps.registerMCPTools(context.Background(), registry, criticalMCPConfig, mcp.RegisterOptions{
-			PermissionStore: mcpPermissionStore,
-			Autonomy:        mcp.AutonomyLow,
-			Execution:       executionRunner,
-			WorkspaceRoot:   workspaceRoot,
-			SecretValues:    mcpTokenStore.CredentialMaterial,
-		})
+		runtime, registerErr := deps.registerMCPTools(context.Background(), registry, criticalMCPConfig, mcpOptions)
 		if registerErr != nil {
 			closeMCPRuntime(stderr, runtime)
 			return writeAppError(stderr, redaction.ErrorMessage(registerErr, redaction.Options{}), 1)
@@ -958,13 +961,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			context.Background(),
 			registry,
 			optionalMCPConfig,
-			mcp.RegisterOptions{
-				PermissionStore: mcpPermissionStore,
-				Autonomy:        mcp.AutonomyLow,
-				Execution:       executionRunner,
-				WorkspaceRoot:   workspaceRoot,
-				SecretValues:    mcpTokenStore.CredentialMaterial,
-			},
+			mcpOptions,
 			deps.registerMCPTools,
 			func() {
 				registerToolSearchIfEligible(registry, resolved.Tools.DeferThreshold, permissionMode, nil, nil)
@@ -992,7 +989,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// notice when project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot), hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
@@ -1067,7 +1064,9 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			var stdout, stderr bytes.Buffer
 			exitCode := runMCPWithContext(ctx, args, &stdout, &stderr, deps)
 			nextConfig := lastKnownMCPConfig
-			if refreshed, err := deps.resolveMCPConfig(workspaceRoot, mcpExcludeProject); err == nil {
+			// A command can have ended the trust since the start of the session.
+			excludeProject, _ := resolveTrust(workspaceRoot)
+			if refreshed, err := deps.resolveMCPConfig(workspaceRoot, excludeProject); err == nil {
 				lastKnownMCPConfig = refreshed
 				nextConfig = refreshed
 			}
@@ -1326,7 +1325,7 @@ func (r *agentToolRuntime) attachLifecycleHooks(dispatcher *hooks.Dispatcher) {
 }
 
 func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot string, maxTeamSize int) (*agentToolRuntime, error) {
-	paths, err := specialist.DefaultPaths(workspaceRoot)
+	paths, err := specialist.DefaultPaths(settingsRoot(workspaceRoot, trustRoot))
 	if err != nil {
 		return nil, err
 	}
@@ -1343,6 +1342,16 @@ func registerSpecialistTools(registry *tools.Registry, workspaceRoot, trustRoot 
 	specialists, unavailable := specialistSummaries(load)
 	lifecycleHooks := &specialist.LifecycleHooks{}
 	executor := specialist.Executor{LoadOptions: load, LifecycleHooks: lifecycleHooks}
+	executor.Load = func(options specialist.LoadOptions) (specialist.LoadResult, error) {
+		// A command can have ended the trust since the start of the session.
+		excludeProject, _ := resolveTrust(trustRoot)
+		options.Paths, options.IncludeProject = paths, options.IncludeProject && !excludeProject
+		return specialist.Load(options)
+	}
+	// A new profile is part of the work, so it goes into the workspace.
+	if executor.LoadOptions.Paths, err = specialist.DefaultPaths(workspaceRoot); err != nil {
+		return nil, err
+	}
 	if trustRoot != workspaceRoot {
 		executor.TrustRoot = trustRoot
 	}
@@ -1512,6 +1521,7 @@ Commands:
   usage      Summarize token usage and estimated cost
   cron       Schedule agent jobs (foreground, file-backed)
   repo-info  Characterize the current repository (local git only)
+  kept-backups  List and remove copies a recovery pass retained
   serve      Run Zero protocol servers
   acp        Serve the Agent Client Protocol over stdio (editor backend)
   help       Show this help
@@ -1781,7 +1791,7 @@ Flags:
                                     Select text, JSON, or schema-versioned JSONL output
                                     ("debug" is accepted as a stream-json alias)
       --prompt <prompt>              Provide prompt text as a flag
-      --resume [id]                  Resume a session; omit id to use the latest
+      --resume [id]                  Resume a session; omit id to use the latest one of this folder
       --fork <id>                    Fork an existing session into a new session
       --trust-root <path>            Directory to check workspace trust against in specialist child runs
       --calling-session-id <id>      Parent session id for specialist child runs

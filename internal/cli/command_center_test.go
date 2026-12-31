@@ -13,6 +13,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/oauth"
 	"github.com/Twigpine/zero/internal/providerhealth"
+	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/zerocommands"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -248,7 +249,7 @@ func TestRunProvidersCatalogJSONIncludesDescriptors(t *testing.T) {
 	if openai.Name != "OpenAI" ||
 		openai.Transport != "openai" ||
 		openai.DefaultBaseURL != "https://api.openai.com/v1" ||
-		openai.DefaultModel != "gpt-4.1" ||
+		openai.DefaultModel != "gpt-6.2-sol" ||
 		!openai.RequiresAuth ||
 		openai.Local {
 		t.Fatalf("unexpected OpenAI catalog descriptor: %#v", openai)
@@ -345,6 +346,35 @@ func TestRunProvidersAddWritesCatalogProfile(t *testing.T) {
 	output := stdout.String()
 	if !strings.Contains(output, "Added provider fast") || !strings.Contains(output, configPath) {
 		t.Fatalf("unexpected add output: %q", output)
+	}
+}
+
+// A new model or key must not move the provider back to the other API.
+func TestProviderSetupKeepsTheChosenAPI(t *testing.T) {
+	for _, args := range [][]string{
+		{"providers", "add", "openai", "--model", "gpt-4.1-mini"},
+		{"setup", "openai", "--model", "gpt-4.1-mini"},
+	} {
+		configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+		if _, err := config.UpsertProvider(configPath, config.ProviderProfile{
+			Name: "openai", CatalogID: "openai", ProviderKind: config.ProviderKindOpenAI, BaseURL: config.OpenAIBaseURL,
+			APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4.1", APIFormat: "responses",
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runWithDeps(args, &stdout, &stderr, providerSetupDeps(configPath)); code != exitSuccess {
+			t.Fatalf("%v: exit code %d: %s", args, code, stderr.String())
+		}
+		cfg := readFileConfig(t, configPath)
+		if len(cfg.Providers) != 1 || cfg.Providers[0].Model != "gpt-4.1-mini" || cfg.Providers[0].APIFormat != "responses" {
+			t.Errorf("%v saved %+v", args, cfg.Providers)
+		}
+		// The first-run setup goes on with the profile that it returns.
+		result, err := saveSetupProvider(providerSetupDeps(configPath), tui.SetupSelection{CatalogID: "openai", Model: "gpt-4.1-mini"}, setupSaveOptions{})
+		if err != nil || result.Provider.APIFormat != "responses" {
+			t.Errorf("the session goes on with %+v, err = %v", result.Provider, err)
+		}
 	}
 }
 

@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -25,6 +27,10 @@ import (
 )
 
 const doctorStatusRowID = "doctor/status"
+
+// searchCommandSeq numbers the searches of the process, not of one model: a BTW
+// conversation and its parent both start searches, and their rows must differ.
+var searchCommandSeq atomic.Uint64
 
 func (m model) startDoctorCommand(args string) (model, tea.Cmd) {
 	connectivity, fix, help, err := parseDoctorCommandArgs(args)
@@ -230,17 +236,78 @@ func (m model) setDoctorStatusRow(text string) model {
 	return m
 }
 
-func (m model) searchText(query string) string {
+// startSearchCommand runs the search outside Update, because it can take seconds
+// with many stored sessions. Each search has its own row, so several can run.
+func (m model) startSearchCommand(query string) (model, tea.Cmd) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return "Search\nusage: /search <query>"
+		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: "Search\nusage: /search <query>"})
+		return m, nil
 	}
-	result, err := zsearch.Sessions(query, zsearch.Options{
+	rowID := fmt.Sprintf("search/%d", searchCommandSeq.Add(1))
+	m.transcript = appendTranscriptRow(m.transcript, transcriptRow{
+		kind: rowSystem,
+		id:   rowID,
+		// A row that is printed above the live view cannot be replaced any more.
+		waiting: true,
+		text:    fmt.Sprintf("Searching local sessions for %q...", redaction.RedactString(query, redaction.Options{})),
+	})
+	options := zsearch.Options{
 		Store:        m.sessionStore,
 		Limit:        5,
 		ContextChars: 120,
 		Now:          m.now,
-	})
+	}
+	return m, func() tea.Msg {
+		return searchCommandResultMsg{rowID: rowID, text: searchText(query, options)}
+	}
+}
+
+// searchRowIndex returns -1 when /clear or a session change removed the row.
+func (m model) searchRowIndex(rowID string) int {
+	return slices.IndexFunc(m.transcript, func(row transcriptRow) bool { return row.id == rowID })
+}
+
+// showSearchResult drops the result of a search whose row is gone, so that it
+// does not turn up in a cleared transcript or in another session.
+func (m model) showSearchResult(msg searchCommandResultMsg) model {
+	index := m.searchRowIndex(msg.rowID)
+	if index < 0 {
+		return m
+	}
+	_, window, before := m.transcriptHitTestLayout()
+	// A compaction may be reading the old rows in the background.
+	m.transcript = slices.Clone(m.transcript)
+	m.transcript[index].text = msg.text
+	m.transcript[index].waiting = false
+	_, _, after := m.transcriptHitTestLayout()
+	return m.followRowHeight(index, window.start, before, after)
+}
+
+// followRowHeight keeps the read position and the selection on their text after
+// a row got another height. All lines below the row moved by the difference.
+func (m model) followRowHeight(rowIndex int, viewportTop int, before transcriptBodyLayout, after transcriptBodyLayout) model {
+	oldRow, hadRow := before.rowSpan(rowIndex)
+	newRow, hasRow := after.rowSpan(rowIndex)
+	if !hadRow || !hasRow {
+		return m
+	}
+	gained := newRow.height - oldRow.height
+	// syncChatScroll adds all new lines to the scroll offset, which counts the
+	// lines below the viewport. New lines above the viewport must not be added.
+	if m.chatBodyLines > 0 && oldRow.startY < viewportTop {
+		m.chatBodyLines += gained
+	}
+	for _, point := range []*transcriptSelectionPoint{&m.transcriptSelection.anchor, &m.transcriptSelection.cursor} {
+		if point.bodyY >= oldRow.startY+oldRow.height {
+			point.bodyY += gained
+		}
+	}
+	return m.clearHover()
+}
+
+func searchText(query string, options zsearch.Options) string {
+	result, err := zsearch.Sessions(query, options)
 	if err != nil {
 		return "Search\nerror: " + err.Error()
 	}
@@ -439,6 +506,7 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 	if err != nil {
 		return m, "Model\nFailed to load model catalog: " + err.Error(), nil
 	}
+	registry = registry.ForProvider(m.providerProfile.CatalogID)
 	target, ok := m.resolveModelSwitchTarget(registry, args)
 	if !ok {
 		return m, "Model\nunknown Zero model " + strconv.Quote(args), nil
@@ -478,7 +546,12 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 	if err != nil {
 		return m, "Model\n" + err.Error(), nil
 	}
-	persisted, persistErr := m.persistSelectedModel(nextProfile)
+	persisted, persistedName, persistErr := m.persistSelectedModel(nextProfile)
+	if persisted {
+		// Same reconciliation switchProviderModel does: the manager and picker
+		// read models from savedProviders, not from the live profile.
+		m.savedProviders = syncSavedProviderModel(m.savedProviders, persistedName, nextProfile.Model)
+	}
 
 	m.providerProfile = nextProfile
 	m.provider = nextProvider
@@ -597,6 +670,7 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 		return m, "Model\n" + redaction.RedactString(err.Error(), redaction.Options{ExtraSecretValues: []string{target.APIKey}}), false, nil, nil
 	}
 	m.provider = next
+	m.removedLiveRow = ""
 	m.providerProfile = target
 	m.providerName = target.Name
 	m.modelName = target.Model
@@ -607,10 +681,44 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	m, resetEffort = m.reconcileEffortForModelSwitch(m.reasoningEfforts())
 	// Keep sub-agent child processes on the same provider we just switched to.
 	config.SetActiveProviderEnv(target.Name)
-	path := strings.TrimSpace(m.userConfigPath)
+	persistNote := ""
 	var persistErr error
-	if path != "" {
-		_, persistErr = config.SetActiveProviderModel(path, target.Name, target.Model)
+	persisted := false
+	if strings.TrimSpace(m.userConfigPath) != "" {
+		// Env-derived providers have no row to update, so they are skipped
+		// silently; a failure to write a row that DOES exist is surfaced rather
+		// than swallowed, since the session and config.json then disagree.
+		// Ownership, not a credential-identity probe: "config.json carries this
+		// identity" was true for a project row whose identity a DIFFERENT user
+		// row owns, and the switch then pointed activeProvider at that user row
+		// and wrote this row's model onto it — a profile with another endpoint
+		// that the user never selected.
+		owner, err := config.ProviderRowOwnershipAt(m.userConfigPath, config.ProviderProfileNames(m.savedProviders), target.Name)
+		switch {
+		case err != nil:
+			persistErr = err
+			persistNote = "\nNote: the switch applies to this session, but config.json could not be read."
+		case owner.UserBacked:
+			if cfg, err := config.SetActiveProviderModel(m.userConfigPath, owner.PersistedName, target.Model); err != nil {
+				persistErr = err
+				persistNote = "\nNote: the switch applies to this session, but config.json was not updated."
+			} else {
+				persisted = true
+				// Reconcile the in-memory list the manager and picker read from,
+				// or those surfaces keep showing the previous model until restart.
+				m.savedProviders = syncSavedProviderModel(m.savedProviders, cfg.ActiveProvider, target.Model)
+			}
+		case owner.Lookup == config.ProviderNameNotFound:
+			// The ordinary case: an environment-derived provider has no
+			// config.json row to update at all. Stay silent, same as before —
+			// only the surprising outcomes below (shadowed, ambiguous) are worth
+			// a note.
+		default:
+			// Shadowed by a listed sibling, or ambiguous: say so rather than
+			// silently writing through a row that only shares the credential
+			// identity, or picking one of several at random.
+			persistNote = "\nNote: the switch applies to this session only — " + owner.Reason + "."
+		}
 	}
 	recent := []config.RecentModelEntry{
 		{Provider: previousProviderName, Model: previousModel},
@@ -629,8 +737,12 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	// no window for this provider until /model happens to be opened separately.
 	var cmds []tea.Cmd
 	if hasDescriptor {
-		if cmd := m.modelPickerProviderDiscoveryCmd(descriptor, target); cmd != nil {
-			cmds = append(cmds, cmd)
+		// Register the request so the result passes the supersession guard even
+		// when a /model refresh has advanced the generation since this provider
+		// was last requested.
+		var discoveryCmd tea.Cmd
+		if m, discoveryCmd = m.requestProviderDiscoveryCmd(descriptor, target); discoveryCmd != nil {
+			cmds = append(cmds, discoveryCmd)
 		}
 		if cmd := m.ollamaContextWindowDiscoveryCmd(descriptor, target.BaseURL, target.Model); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -640,11 +752,12 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	if resetEffort {
 		status += " · effort auto (reset)"
 	}
-	if path != "" && persistErr == nil {
+	if persisted {
 		status += " · saved"
 	} else if persistErr != nil {
-		status += " · not saved (" + persistErr.Error() + ")"
+		status += " · not saved (" + redaction.RedactString(persistErr.Error(), redaction.Options{}) + ")"
 	}
+	status += persistNote
 	if warn := m.visionDropWarning(); warn != "" {
 		status += "\n" + warn
 	}
@@ -722,44 +835,89 @@ func oauthLoginName(profile config.ProviderProfile) (string, bool) {
 	return strings.TrimPrefix(key, oauth.KeyPrefixProvider), true
 }
 
+// activeProviderRowName is the saved-row spelling this session actually runs on.
+// A removed row keeps its identity until a provider switch. Otherwise use
+// sessionRowName: exact first, sole identity match otherwise,
+// so every "is this the provider I am on?" comparison uses one value instead of
+// each caller re-deciding what "active" means from a credential identity.
+func (m model) activeProviderRowName() string {
+	if m.removedLiveRow != "" {
+		return m.removedLiveRow
+	}
+	return sessionRowName(m.providerName, m.savedProviders)
+}
+
+// savedProviderByName resolves a provider spelling to its saved profile through
+// the ONE shared rule (config.LookupProviderName): an exact spelling wins
+// outright, a credential-identity match is accepted only when exactly one saved
+// row carries that identity, and several rows are AMBIGUOUS rather than
+// first-match.
+//
+// First-match was the defect: with saved "Target" and "target" resolved side by
+// side, a lookup for either spelling returned whichever row came first, so a
+// model chosen under one endpoint could be applied to the other. The rule also
+// stays off strings.EqualFold on purpose — EqualFold folds "s" and Unicode
+// long-s "ſ" together while the credential store keeps them separate, so folding
+// here could hand back a different provider's profile and reach its secret.
 func (m model) savedProviderByName(name string) (config.ProviderProfile, bool) {
-	name = strings.TrimSpace(name)
-	for _, profile := range m.savedProviders {
-		if strings.EqualFold(strings.TrimSpace(profile.Name), name) {
-			return profile, true
+	resolved, lookup := config.LookupProviderName(config.ProviderProfileNames(m.savedProviders), name)
+	if lookup.Resolved() {
+		for _, profile := range m.savedProviders {
+			if strings.TrimSpace(profile.Name) == resolved {
+				return profile, true
+			}
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(m.providerProfile.Name), name) {
+	if lookup == config.ProviderNameAmbiguous {
+		// Say nothing rather than guess: the caller falls back to the active
+		// provider, which is a visible outcome, instead of silently writing
+		// through one of several rows.
+		return config.ProviderProfile{}, false
+	}
+	if _, live := config.LookupProviderName([]string{m.providerProfile.Name}, name); live.Resolved() {
 		return m.providerProfile, true
 	}
 	return config.ProviderProfile{}, false
 }
 
-func (m model) persistSelectedModel(profile config.ProviderProfile) (bool, error) {
+// persistSelectedModel writes profile's model to its config.json row and
+// returns the EXACT row spelling it wrote to, so the caller can mirror the same
+// change into savedProviders with syncSavedProviderModel rather than re-deriving
+// the row from the session's spelling.
+func (m model) persistSelectedModel(profile config.ProviderProfile) (bool, string, error) {
 	path := strings.TrimSpace(m.userConfigPath)
 	if path == "" {
-		return false, nil
+		return false, "", nil
 	}
 	name := strings.TrimSpace(profile.Name)
 	if name == "" {
-		return false, nil
+		return false, "", nil
 	}
 	model := strings.TrimSpace(profile.Model)
 	if model == "" {
-		return false, nil
+		return false, "", nil
 	}
-	persisted, err := config.ProviderPersisted(path, name)
+	// Provenance, not a credential-identity probe. "config.json carries this
+	// identity" was true for a project row whose identity a DIFFERENT user row
+	// owns, and the model was then persisted onto that user row — a profile the
+	// user never selected, with its own endpoint. Ownership consults the siblings
+	// the session resolved, which is what tells those two cases apart, and
+	// PersistedName is the exact spelling SetProviderModel needs (a case
+	// difference would otherwise make the write a silent no-op).
+	owner, err := config.ProviderRowOwnershipAt(path, config.ProviderProfileNames(m.savedProviders), name)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	if !persisted {
-		// Env-derived providers have no config.json row to update.
-		return false, nil
+	if !owner.UserBacked {
+		// Project- and environment-derived rows have no config.json row of their
+		// own; the model change stays in this session.
+		return false, "", nil
 	}
-	if _, err := config.SetProviderModel(path, name, model); err != nil {
-		return false, err
+	exactName := owner.PersistedName
+	if _, err := config.SetProviderModel(path, exactName, model); err != nil {
+		return false, "", err
 	}
-	return true, nil
+	return true, exactName, nil
 }
 
 type modelSwitchTarget struct {
@@ -778,8 +936,9 @@ func (m model) resolveModelSwitchTarget(registry modelregistry.Registry, args st
 		}, true
 	}
 	if provider, ok := m.activeProviderDescriptor(); ok {
+		discovered, _ := m.discoveredModelsForActiveRoute()
 		for _, candidate := range providerModelSwitchCandidates(provider.ID, args) {
-			for _, model := range m.modelPickerLiveByProvider[provider.ID] {
+			for _, model := range discovered {
 				if strings.EqualFold(model.ID, candidate) {
 					return modelSwitchTarget{modelID: model.ID}, true
 				}

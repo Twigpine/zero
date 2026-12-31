@@ -32,10 +32,11 @@ type specialistInfo struct {
 	name           string
 	description    string
 	childSessionID string
+	background     bool // only read from stored sessions, to tell overlapping runs apart
 	status         specialistStatus
 	startedAt      time.Time
 	completedAt    time.Time
-	exitCode       int
+	exitCode       int // 0 or less when there is none, e.g. the child did not start
 	errorMsg       string
 	toolCount      int // number of tool calls made by this specialist
 	tokenCount     int // total tokens consumed
@@ -94,6 +95,17 @@ func (t *specialistTracker) incrementToolCount(childSessionID string) {
 	for index := range t.specialists {
 		if t.specialists[index].childSessionID == childSessionID {
 			t.specialists[index].toolCount++
+			return
+		}
+	}
+}
+
+// addTokens adds tokens to the running total for the specialist with
+// childSessionID. Unknown specialists are ignored.
+func (t *specialistTracker) addTokens(childSessionID string, tokens int) {
+	for index := range t.specialists {
+		if t.specialists[index].childSessionID == childSessionID {
+			t.specialists[index].tokenCount += tokens
 			return
 		}
 	}
@@ -249,44 +261,40 @@ func (m model) renderSpecialistCard(info specialistInfo, width int) string {
 	}
 
 	// Elapsed: live while running, frozen at completion once the specialist is
-	// done.
-	var elapsed time.Duration
+	// done. A stored session may lack one of the two times.
+	end := info.completedAt
 	if info.status == specialistRunning {
-		elapsed = m.now().Sub(info.startedAt)
-	} else if !info.completedAt.IsZero() {
-		elapsed = info.completedAt.Sub(info.startedAt)
-	} else {
-		elapsed = m.now().Sub(info.startedAt)
+		end = m.now()
 	}
-	elapsedStr := formatSpecialistElapsed(elapsed)
+	elapsed := ""
+	if !info.startedAt.IsZero() && !end.IsZero() {
+		elapsed = " · " + formatSpecialistElapsed(end.Sub(info.startedAt))
+	}
 
 	// Description truncation. The header reserves room for the icon, the name,
 	// the two " · " separators, the elapsed string, and a safety margin. Clamp
 	// to zero so very long names never underflow.
-	descMax := width - len(info.name) - 25
-	if descMax < 0 {
-		descMax = 0
-	}
+	descMax := max(width-len(info.name)-25, 0)
 	description := truncateRunes(info.description, descMax)
 
-	// Header line: icon + name + " · " + description + " · " + elapsed.
+	// Header line: icon + name + " · " + description + elapsed.
 	var header string
 	switch info.status {
 	case specialistRunning:
 		icon := m.spinnerGlyph()
-		header = zeroTheme.accent.Render(fmt.Sprintf("%s%s · %s · %s", icon, info.name, description, elapsedStr))
+		header = zeroTheme.accent.Render(fmt.Sprintf("%s%s · %s%s", icon, info.name, description, elapsed))
 	case specialistCompleted:
-		header = zeroTheme.green.Render(fmt.Sprintf("✓ %s · %s · %s", info.name, description, elapsedStr))
+		header = zeroTheme.green.Render(fmt.Sprintf("✓ %s · %s%s", info.name, description, elapsed))
 	case specialistError:
-		header = zeroTheme.red.Render(fmt.Sprintf("✗ %s · %s · %s", info.name, description, elapsedStr))
+		header = zeroTheme.red.Render(fmt.Sprintf("✗ %s · %s%s", info.name, description, elapsed))
 	default:
-		header = zeroTheme.accent.Render(fmt.Sprintf("• %s · %s · %s", info.name, description, elapsedStr))
+		header = zeroTheme.accent.Render(fmt.Sprintf("• %s · %s%s", info.name, description, elapsed))
 	}
 
 	// Body line: "  status · N tool calls · M,NNN tokens".
 	toolLabel := "tool calls"
 	statusLabel := specialistStatusString(info.status)
-	if info.status == specialistError {
+	if info.status == specialistError && info.exitCode > 0 {
 		statusLabel = fmt.Sprintf("error (exit code %d)", info.exitCode)
 	}
 	// The token total is only populated when usage was bridged from the child; omit
@@ -319,10 +327,7 @@ func (m model) renderSpecialistCard(info specialistInfo, width int) string {
 
 	// Optional error detail line.
 	if info.status == specialistError && strings.TrimSpace(info.errorMsg) != "" {
-		errMax := width - 4
-		if errMax < 1 {
-			errMax = 1
-		}
+		errMax := max(width-4, 1)
 		errMsg := truncateRunes(strings.TrimSpace(info.errorMsg), errMax)
 		lines = append(lines, zeroTheme.red.Render("  "+errMsg))
 	}
@@ -472,7 +477,10 @@ func renderSpecialistSummary(specialists []specialistInfo, spinnerView string) s
 			summary += "s"
 		}
 	}
-	summary += " · " + formatTokenCount(totalTokens) + " tokens"
+	// Like the cards: a child that has not reported usage has no "0 tokens".
+	if totalTokens > 0 {
+		summary += " · " + formatTokenCount(totalTokens) + " tokens"
+	}
 	// summary is "  " + spinnerView + " N specialists ...". The spinner sits
 	// at byte offset 2 (after the 2-space indent), so the muted tail must skip
 	// both the indent and the spinner's bytes to avoid splitting a multi-byte

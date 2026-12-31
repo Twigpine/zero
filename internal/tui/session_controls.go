@@ -46,6 +46,9 @@ type CompactResult struct {
 	BeforeTokens int
 	AfterTokens  int
 	Summary      string
+	// recorded says that the session has a new compaction event, so the transcript
+	// has to be rebuilt. Compacted only says that the context got shorter.
+	recorded bool
 }
 
 type compactResultMsg struct {
@@ -717,6 +720,10 @@ func (m model) runCompact() tea.Cmd {
 		if err != nil {
 			return compactResultMsg{err: err}
 		}
+		if !result.recorded {
+			// The rows that were added in the meantime must stay.
+			return compactResultMsg{result: result}
+		}
 		return compactResultMsg{
 			result:             result,
 			activeSession:      next.activeSession,
@@ -1028,6 +1035,7 @@ func (m model) compactActiveSession() (model, CompactResult, error) {
 		BeforeTokens: beforeTokens,
 		AfterTokens:  estimateTranscriptTokens(m.transcript),
 		Summary:      summaryResult.SummaryText,
+		recorded:     true,
 	}, nil
 }
 
@@ -1157,9 +1165,10 @@ func (m model) recordUsageEvent(modelID string, event zeroruntime.Usage) (model,
 	m.lastUsage = normalized
 	m.lastUsageSeen = true
 	if _, err := m.usageTracker.Record(usage.RecordInput{
-		ModelID: modelID,
-		Usage:   runtimeUsage,
-		Source:  "tui",
+		ModelID:   modelID,
+		CatalogID: m.providerProfile.CatalogID,
+		Usage:     runtimeUsage,
+		Source:    "tui",
 	}); err != nil {
 		if isUnpricedUsageError(err) {
 			m.unpricedRequests++

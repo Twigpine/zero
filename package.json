@@ -1,6 +1,6 @@
 {
   "name": "@twigpine/zero",
-  "version": "0.15.1",
+  "version": "0.16.0",
   "description": "Zero — a fast, multi-provider terminal coding agent.",
   "type": "module",
   "module": "bin/zero.js",
@@ -19,8 +19,8 @@
     "tuistory": "^0.10.0"
   },
   "overrides": {
+    "@hono/node-server": "2.1.8",
     "tuistory": {
-      "@hono/node-server": "2.1.8",
       "zod": "4.6.7"
     }
   },

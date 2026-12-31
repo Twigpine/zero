@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -126,7 +125,7 @@ func (tool lspNavigateTool) Run(ctx context.Context, args map[string]any) Result
 // readWorkspaceFile reads an already-confined absolute path (resolved by
 // resolveScopedReadPath). Returns "" + error when the file can't be read.
 func readWorkspaceFile(absPath string) (string, error) {
-	data, err := os.ReadFile(absPath)
+	data, err := readFile(absPath)
 	if err != nil {
 		return "", err
 	}

@@ -53,7 +53,10 @@ func windowsACLPlanStillApplied(plan WindowsACLPlan) bool {
 		if err != nil {
 			return false
 		}
-		if !windowsPathCarriesGrant(entry.Path, entry.Capability, required) {
+		// Setup leaves the right to delete out where the user deletes through the
+		// folder, and it refuses to delete a folder that has to stay in place. The
+		// child can write without it.
+		if !windowsPathCarriesGrant(entry.Path, entry.Capability, required&^windows.DELETE) {
 			return false
 		}
 	}

@@ -9,27 +9,22 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // A command that finds another one doing the setup waits for it, and then uses
 // what it did instead of doing it all over again.
 func TestEnsureWindowsUnelevatedSetupWaitsForTheRunningOne(t *testing.T) {
 	config := testWindowsUnelevatedCommandConfig(t)
-	protected := filepath.Join(config.WorkspaceRoots[0], ".git")
-	if err := os.Mkdir(protected, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	applied, plan, err := buildWindowsUnelevatedAppliedPlan(config)
+	root := config.WorkspaceRoots[0]
+	applied, _, err := buildWindowsUnelevatedAppliedPlan(config)
 	if err != nil {
 		t.Fatalf("buildWindowsUnelevatedAppliedPlan: %v", err)
 	}
-	// The running setup only does the grants, which have to be there for the marker
-	// to count. The missing deny on .git shows whether the setup was done again.
-	grants := WindowsACLPlan{}
-	for _, entry := range plan.Entries {
-		if entry.Action == WindowsACLAllowWrite {
-			grants.Entries = append(grants.Entries, entry)
-		}
+	sid, err := WindowsWorkspaceCapabilitySID(config.SandboxHome, root)
+	if err != nil {
+		t.Fatalf("WindowsWorkspaceCapabilitySID: %v", err)
 	}
 	running, err := lockWindowsUnelevatedSetup(config.SandboxHome)
 	if err != nil {
@@ -50,10 +45,6 @@ func TestEnsureWindowsUnelevatedSetupWaitsForTheRunningOne(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	if _, err := applyWindowsACLPlan(grants); err != nil {
-		t.Fatalf("applyWindowsACLPlan: %v", err)
-	}
-	before := testWindowsDescriptor(t, protected).String()
 	if err := recordWindowsUnelevatedAppliedPlan(config.SandboxHome, applied); err != nil {
 		t.Fatalf("recordWindowsUnelevatedAppliedPlan: %v", err)
 	}
@@ -62,7 +53,15 @@ func TestEnsureWindowsUnelevatedSetupWaitsForTheRunningOne(t *testing.T) {
 	if err := <-finished; err != nil {
 		t.Fatalf("ensureWindowsUnelevatedSetup: %v", err)
 	}
-	if after := testWindowsDescriptor(t, protected).String(); after != before {
+	dacl, _, err := testWindowsDescriptor(t, root).DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted, err := windows.StringToSid(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if windowsHasExplicitGrant(dacl, granted) {
 		t.Fatal("the setup was done again although the marker already had it")
 	}
 }

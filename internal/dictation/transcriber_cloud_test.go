@@ -140,3 +140,30 @@ func TestCloudTranscribeStreamingUnsupported(t *testing.T) {
 		t.Errorf("want ErrStreamingUnsupported, got %v", err)
 	}
 }
+
+// The key and the recording go to the server the user chose and nowhere else.
+func TestCloudTranscribeDoesNotFollowARedirectToAnotherServer(t *testing.T) {
+	reached := make(chan string, 4)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"text":"hi"}`))
+	}))
+	defer other.Close()
+	server := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer server.Close()
+
+	for _, client := range []*http.Client{nil, server.Client()} {
+		transcriber, err := NewCloudTranscriber(CloudConfig{Provider: ProviderOpenAI, BaseURL: server.URL, APIKey: "sk-test", Model: "m", HTTPClient: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text, err := transcriber.Transcribe(context.Background(), []byte("audio")); err == nil {
+			t.Errorf("text = %q, want an error", text)
+		}
+	}
+	select {
+	case key := <-reached:
+		t.Fatalf("the other server was reached, with Authorization %q", key)
+	default:
+	}
+}

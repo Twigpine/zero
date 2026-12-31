@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -179,6 +180,118 @@ func TestBuildReportRatiosGuardNetZero(t *testing.T) {
 	}
 }
 
+func TestBuildReportPricesFromSessionModelWhenOnlyResolvedModelPresent(t *testing.T) {
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"promptTokens":     1000,
+		"completionTokens": 200,
+		"totalTokens":      1200,
+		"resolvedModel":    "deepseek/deepseek-r1:free",
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	events := []sessions.Event{{
+		SessionID: "s1", Sequence: 1, Type: sessions.EventUsage,
+		CreatedAt: "2026-06-01T09:00:00Z", Payload: payload,
+	}}
+	meta := []sessions.Metadata{{SessionID: "s1", ModelID: "gpt-4.1"}}
+	report, err := BuildReport(events, meta, &registry, 10)
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	model, err := registry.Require("gpt-4.1")
+	if err != nil {
+		t.Fatalf("Require: %v", err)
+	}
+	want, err := modelregistry.CalculateCost(model, zeroruntime.Usage{InputTokens: 1000, OutputTokens: 200})
+	if err != nil {
+		t.Fatalf("CalculateCost: %v", err)
+	}
+	if report.Total.TotalCost != want.TotalCost {
+		t.Fatalf("cost = %v, want %v (must price from session model, not resolvedModel)", report.Total.TotalCost, want.TotalCost)
+	}
+}
+
+func TestBuildReportEscalationModelPrecedenceUnchanged(t *testing.T) {
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"promptTokens":     1000,
+		"completionTokens": 200,
+		"totalTokens":      1200,
+		"model":            "gpt-4.1",
+		"resolvedModel":    "deepseek/deepseek-r1:free",
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	events := []sessions.Event{{
+		SessionID: "s1", Sequence: 1, Type: sessions.EventUsage,
+		CreatedAt: "2026-06-01T09:00:00Z", Payload: payload,
+	}}
+	meta := []sessions.Metadata{{SessionID: "s1", ModelID: "claude-sonnet-4.5"}}
+	report, err := BuildReport(events, meta, &registry, 10)
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	model, err := registry.Require("gpt-4.1")
+	if err != nil {
+		t.Fatalf("Require: %v", err)
+	}
+	want, err := modelregistry.CalculateCost(model, zeroruntime.Usage{InputTokens: 1000, OutputTokens: 200})
+	if err != nil {
+		t.Fatalf("CalculateCost: %v", err)
+	}
+	if report.Total.TotalCost != want.TotalCost {
+		t.Fatalf("cost = %v, want %v (must price payload.model, not session or resolvedModel)", report.Total.TotalCost, want.TotalCost)
+	}
+}
+
+func TestBuildReportTotalsIgnoreResolvedModelKey(t *testing.T) {
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	base := usageEvent(t, "s1", 1, "2026-06-01T09:00:00Z", 1000, 200)
+	withRM, err := json.Marshal(map[string]any{
+		"promptTokens":     1000,
+		"completionTokens": 200,
+		"totalTokens":      1200,
+		"resolvedModel":    "deepseek/deepseek-r1:free",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	eventsWith := []sessions.Event{{SessionID: "s1", Sequence: 1, Type: sessions.EventUsage, CreatedAt: base.CreatedAt, Payload: withRM}}
+	eventsWithout := []sessions.Event{base}
+	meta := []sessions.Metadata{{SessionID: "s1", ModelID: "gpt-4.1"}}
+	plain, err := BuildReport(eventsWithout, meta, &registry, 10)
+	if err != nil {
+		t.Fatalf("BuildReport plain: %v", err)
+	}
+	with, err := BuildReport(eventsWith, meta, &registry, 10)
+	if err != nil {
+		t.Fatalf("BuildReport with resolvedModel: %v", err)
+	}
+	if plain.Total != with.Total {
+		t.Fatalf("totals differ: plain %+v vs with %+v", plain.Total, with.Total)
+	}
+	if len(plain.Buckets) != len(with.Buckets) {
+		t.Fatalf("bucket count %d vs %d", len(plain.Buckets), len(with.Buckets))
+	}
+	for i := range plain.Buckets {
+		if plain.Buckets[i] != with.Buckets[i] {
+			t.Fatalf("bucket[%d] plain %+v vs with %+v", i, plain.Buckets[i], with.Buckets[i])
+		}
+	}
+}
+
 func TestBuildReportIgnoresNonUsageEvents(t *testing.T) {
 	registry, err := modelregistry.DefaultRegistry()
 	if err != nil {
@@ -196,5 +309,46 @@ func TestBuildReportIgnoresNonUsageEvents(t *testing.T) {
 	}
 	if report.Total.Requests != 1 {
 		t.Fatalf("expected non-usage event ignored, got %d requests", report.Total.Requests)
+	}
+}
+
+// What the ChatGPT login uses has no price per token, whatever the API charges for it.
+func TestReportDoesNotPriceTheLogin(t *testing.T) {
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(catalogID string) sessions.Event {
+		payload, err := json.Marshal(EventUsagePayload(catalogID, zeroruntime.Usage{InputTokens: 100_000}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sessions.Event{SessionID: "s", Type: sessions.EventUsage, CreatedAt: "2026-12-31T09:00:00Z", Payload: payload}
+	}
+	for _, test := range []struct {
+		name    string
+		session string // the provider that the session names
+		records []string
+		want    float64
+	}{
+		{"key", "openai", []string{"openai"}, 0.2},
+		{"login", "openai-compatible", []string{"chatgpt"}, 0},
+		{"switched to a key", "chatgpt", []string{"chatgpt", "openai"}, 0.2},
+		{"switched to the login", "openai", []string{"openai", "chatgpt"}, 0.2},
+		{"record without a provider after one of the login", "openai-compatible", []string{"chatgpt", ""}, 0},
+		{"older record of the login", "chatgpt", []string{""}, 0},
+		{"older record of a key", "openai", []string{""}, 0.2},
+	} {
+		events := []sessions.Event{}
+		for _, catalogID := range test.records {
+			events = append(events, record(catalogID))
+		}
+		report, err := BuildReport(events, []sessions.Metadata{{SessionID: "s", ModelID: "gpt-6.2-sol", Provider: test.session}}, &registry, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(report.Total.TotalCost-test.want) > 1e-9 || report.Total.InputTokens != 100_000*len(test.records) {
+			t.Errorf("%s: %+v, want a cost of %v", test.name, report.Total, test.want)
+		}
 	}
 }

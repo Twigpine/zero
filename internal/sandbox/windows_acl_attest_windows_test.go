@@ -125,7 +125,8 @@ func TestPlanAttestationRejectsAWeakenedCapabilityACE(t *testing.T) {
 		inheritance uint32
 		want        bool
 	}{
-		{"the grant the plan describes", full, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, true},
+		{"the grant the plan describes", full | windows.DELETE, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, true},
+		{"without the right to delete, which setup leaves out in some folders", full, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, true},
 		{"reduced to read and execute", windows.ACCESS_MASK(windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE), windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, false},
 		{"reduced to metadata only", windows.FILE_READ_ATTRIBUTES, windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT, false},
 		{"full mask that does not propagate", full, windows.NO_INHERITANCE, false},

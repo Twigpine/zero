@@ -137,6 +137,12 @@ func TestDroppedEventStreamIsOpenedAgain(t *testing.T) {
 			for {
 				select {
 				case message := <-own.messages:
+					select {
+					case <-own.drop:
+						// Both were ready, and select takes either.
+						return
+					default:
+					}
 					_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", message)
 					w.(http.Flusher).Flush()
 				case <-own.drop:

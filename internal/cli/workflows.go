@@ -308,7 +308,11 @@ func runChanges(args []string, stdout io.Writer, stderr io.Writer, deps appDeps)
 			if summary.Clean {
 				return writeExecUsageError(stderr, "no changes to commit")
 			}
+			if err := summary.ConflictError(); err != nil {
+				return writeExecUsageError(stderr, err.Error())
+			}
 
+			emitTrustNotice(stderr, providerSkip(workspaceRoot, workspaceRoot))
 			resolved, err := deps.resolveConfig(workspaceRoot, config.Overrides{})
 			if err != nil {
 				return writeExecUsageError(stderr, fmt.Sprintf("failed to resolve config: %v", err))

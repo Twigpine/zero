@@ -6,6 +6,9 @@ import (
 )
 
 func RunWindowsSandboxCommandRunner(args []string, stderr io.Writer) int {
+	if runWindowsHolder(args) {
+		return 0
+	}
 	config, err := ParseWindowsSandboxCommandArgs(args)
 	if err != nil {
 		fmt.Fprintln(stderr, WindowsSandboxCommandRunnerName+": "+err.Error())
