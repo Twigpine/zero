@@ -590,7 +590,11 @@ func providerKindForDescriptor(descriptor providercatalog.Descriptor) config.Pro
 }
 
 func firstAPIFormat(descriptor providercatalog.Descriptor) string {
-	if descriptor.Transport == providercatalog.TransportOpenAI || descriptor.Transport == providercatalog.TransportOpenAICompatible {
+	switch descriptor.Transport {
+	case providercatalog.TransportOpenAI:
+		// The model decides. A format here would replace the one that the user chose.
+		return ""
+	case providercatalog.TransportOpenAICompatible:
 		return string(providercatalog.APIFormatOpenAIChatCompletions)
 	}
 	if len(descriptor.SupportedAPIFormats) == 0 {

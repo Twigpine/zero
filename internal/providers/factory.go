@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -67,7 +68,7 @@ func New(profile config.ProviderProfile, options Options) (zeroruntime.Provider,
 		// instead of ignoring unknown parameters — so omit it for every
 		// openai-compatible profile. Official OpenAI keeps the field so
 		// multi-turn sessions still route to a cached-prefix replica.
-		return openai.New(openai.Options{
+		openaiOptions := openai.Options{
 			APIKey:                profile.APIKey,
 			BaseURL:               resolved.baseURL,
 			Model:                 resolved.apiModel,
@@ -82,7 +83,11 @@ func New(profile config.ProviderProfile, options Options) (zeroruntime.Provider,
 			ParseThinkTags:        parseThinkTagsForProfile(profile, resolved),
 			DisablePromptCacheKey: resolved.providerKind == config.ProviderKindOpenAICompatible,
 			SessionHeader:         sessionHeader,
-		})
+		}
+		if usesResponsesAPI(profile, resolved) {
+			return openai.NewResponsesProvider(openaiOptions)
+		}
+		return openai.New(openaiOptions)
 	case config.ProviderKindAnthropic, config.ProviderKindAnthropicCompat:
 		return anthropic.New(anthropic.Options{
 			APIKey:          profile.APIKey,
@@ -378,6 +383,28 @@ func defaultRegistry(registry *modelregistry.Registry) (modelregistry.Registry, 
 // provider's standard error path surfaces it.
 func isCodexCatalog(profile config.ProviderProfile, _ resolvedProfile) bool {
 	return providercatalog.NormalizeID(profile.CatalogID) == "chatgpt"
+}
+
+// openaiResponsesEnv chooses the API for OpenAI's own endpoint: a true value means
+// Responses for every model, "0", "false" or "off" means Chat Completions.
+const openaiResponsesEnv = "ZERO_OPENAI_RESPONSES"
+
+// usesResponsesAPI reports whether an API-key profile speaks the Responses API. Only
+// OpenAI's own endpoint can: compatible servers often have Chat Completions alone, so
+// they keep it whatever is configured. The setup wrote "chat-completions" as the API
+// format of every OpenAI profile, so only "responses" there is a choice.
+func usesResponsesAPI(profile config.ProviderProfile, resolved resolvedProfile) bool {
+	if resolved.providerKind != config.ProviderKindOpenAI {
+		return false
+	}
+	if baseURL := strings.TrimRight(resolved.baseURL, "/"); baseURL != "" && baseURL != config.OpenAIBaseURL {
+		return false
+	}
+	if value := strings.TrimSpace(os.Getenv(openaiResponsesEnv)); value != "" {
+		return !explicitEnvFalse(value)
+	}
+	return strings.EqualFold(strings.TrimSpace(profile.APIFormat), string(providercatalog.APIFormatOpenAIResponses)) ||
+		openai.NeedsResponses(resolved.apiModel)
 }
 
 func sessionHeaderForProfile(profile config.ProviderProfile, resolved resolvedProfile) string {

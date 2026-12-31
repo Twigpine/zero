@@ -38,9 +38,7 @@ const (
 	defaultGoogleCompactionModel    = "gemini-2.5-flash-lite"
 
 	// OpenAI shuts gpt-4.1-mini down on 2027-01-14 and names gpt-6-luna as its
-	// replacement. On Chat Completions gpt-6-luna rejects tools unless reasoning
-	// is off. A summarization request carries no tools, so it works here, but
-	// that is not enough to make it a session default.
+	// replacement.
 	defaultOpenAICompactionModel = "gpt-6-luna"
 )
 
