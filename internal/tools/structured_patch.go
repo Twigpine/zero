@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/pathjail"
@@ -489,7 +490,7 @@ func planStructuredPatch(root *os.Root, applyRoot string, operations []structure
 				}
 			}
 			if operation.kind == structuredPatchUpdate || operation.kind == structuredPatchCopy {
-				updated, err := applyStructuredPatchUpdate(change.before, from.relative, operation.chunks, operation.eofNewline)
+				updated, err := applyStructuredPatchHunks(change.before, from.relative, operation)
 				if err != nil {
 					return nil, err
 				}
@@ -524,6 +525,28 @@ func resolveStructuredPatchTarget(root, path string) (structuredPatchTarget, err
 		return structuredPatchTarget{}, err
 	}
 	return structuredPatchTarget{requested: path, absolute: absolute, relative: relative}, nil
+}
+
+// applyStructuredPatchHunks applies the hunks of an update or a copy. A BOM at
+// the start of the file is invisible, so a patch normally names line 1 without
+// it: the hunks are applied to the text behind the BOM. When the patch has a BOM
+// in its own lines, the file is taken as it is, so a patch can still remove one.
+func applyStructuredPatchHunks(content, path string, operation structuredPatchOperation) (string, error) {
+	bom := string(utf8BOM)
+	text, keepBOM := strings.CutPrefix(content, bom)
+	for _, chunk := range operation.chunks {
+		for _, line := range slices.Concat([]string{chunk.context}, chunk.old, chunk.new) {
+			keepBOM = keepBOM && !strings.HasPrefix(strings.TrimSpace(line), bom)
+		}
+	}
+	if !keepBOM {
+		bom, text = "", content
+	}
+	updated, err := applyStructuredPatchUpdate(text, path, operation.chunks, operation.eofNewline)
+	if err != nil {
+		return "", err
+	}
+	return bom + updated, nil
 }
 
 func applyStructuredPatchUpdate(content, path string, chunks []structuredPatchChunk, eofNewline eofNewlineMode) (string, error) {
