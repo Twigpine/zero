@@ -282,6 +282,7 @@ func saveSetupProvider(deps appDeps, selection tui.SetupSelection, options setup
 	if err != nil {
 		return tui.SetupResult{}, err
 	}
+	profile = config.WithSavedAPIFormat(configPath, profile)
 	committed, err := config.CommitProviderProfile(configPath, config.ProviderCommit{
 		Profile:   profile,
 		SetActive: true,

@@ -128,7 +128,7 @@ func TestReasoningOfAnotherProviderIsNotSent(t *testing.T) {
 		ToolCalls: []zeroruntime.ToolCall{{ID: "call-1", Name: "look", Arguments: "{}"}},
 		Reasoning: []zeroruntime.ReasoningBlock{
 			{Provider: "other", Type: "thinking", Text: "private", Signature: "signature"},
-			{Provider: responsesReplayProvider, Type: responsesReplayType, Data: "[]"},
+			{Provider: loginReplaySource, Type: responsesReplayType, Data: "[]"},
 		},
 	}))
 	if got, sent := handler.last[2]["reasoning_content"]; sent {

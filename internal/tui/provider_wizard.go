@@ -1294,7 +1294,7 @@ func (m model) applyProviderWizard() (model, tea.Cmd) {
 	}
 	provider := wizard.currentProvider()
 	modelChoice := wizard.currentModel()
-	profile := providerWizardProfile(provider, modelChoice.ID, wizard.apiKey, wizard.baseURL, wizard.profileName)
+	profile := config.WithSavedAPIFormat(m.userConfigPath, providerWizardProfile(provider, modelChoice.ID, wizard.apiKey, wizard.baseURL, wizard.profileName))
 	runtimeProfile := providerWizardRuntimeProfile(profile)
 	usingExistingAimlapi := aimlapiProfile(wizard.aimlapiExistingProfile)
 	preserveExistingCredentialReference := false
@@ -2334,7 +2334,11 @@ func providerWizardProviderKind(provider providercatalog.Descriptor) config.Prov
 }
 
 func providerWizardAPIFormat(provider providercatalog.Descriptor) string {
-	if provider.Transport == providercatalog.TransportOpenAI || provider.Transport == providercatalog.TransportOpenAICompatible {
+	switch provider.Transport {
+	case providercatalog.TransportOpenAI:
+		// The model decides. A format here would replace the one that the user chose.
+		return ""
+	case providercatalog.TransportOpenAICompatible:
 		return string(providercatalog.APIFormatOpenAIChatCompletions)
 	}
 	if len(provider.SupportedAPIFormats) == 0 {
