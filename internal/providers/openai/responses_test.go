@@ -65,6 +65,7 @@ func openPlainSession(t *testing.T, provider zeroruntime.Provider) zeroruntime.T
 }
 
 func TestResponsesProviderSendsReasoningBack(t *testing.T) {
+	t.Setenv("ZERO_DISABLE_PROMPT_CACHE_KEY", "")
 	server, requests, provider := startResponsesServer(t, interleavedResponse)
 	session := openPlainSession(t, provider)
 	request := codexReplayRequest()
@@ -205,6 +206,7 @@ func TestResponsesProviderServesTwoStreamsAtOnce(t *testing.T) {
 
 // The login shares the code with API keys. Its requests must not change with it.
 func TestCodexRequestIsUnchangedByTheSharedClient(t *testing.T) {
+	t.Setenv("ZERO_DISABLE_PROMPT_CACHE_KEY", "")
 	var got string
 	var header http.Header
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

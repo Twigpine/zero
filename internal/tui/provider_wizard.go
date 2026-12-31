@@ -1258,7 +1258,7 @@ func (m model) applyProviderWizard() (model, tea.Cmd) {
 	}
 	provider := wizard.currentProvider()
 	modelChoice := wizard.currentModel()
-	profile := providerWizardProfile(provider, modelChoice.ID, wizard.apiKey, wizard.baseURL, wizard.profileName)
+	profile := config.WithSavedAPIFormat(m.userConfigPath, providerWizardProfile(provider, modelChoice.ID, wizard.apiKey, wizard.baseURL, wizard.profileName))
 	runtimeProfile := providerWizardRuntimeProfile(profile)
 	usingExistingAimlapi := aimlapiProfile(wizard.aimlapiExistingProfile)
 	preserveExistingCredentialReference := false

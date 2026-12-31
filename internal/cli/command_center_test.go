@@ -13,6 +13,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/oauth"
 	"github.com/Twigpine/zero/internal/providerhealth"
+	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/zerocommands"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -368,6 +369,11 @@ func TestProviderSetupKeepsTheChosenAPI(t *testing.T) {
 		cfg := readFileConfig(t, configPath)
 		if len(cfg.Providers) != 1 || cfg.Providers[0].Model != "gpt-4.1-mini" || cfg.Providers[0].APIFormat != "responses" {
 			t.Errorf("%v saved %+v", args, cfg.Providers)
+		}
+		// The first-run setup goes on with the profile that it returns.
+		result, err := saveSetupProvider(providerSetupDeps(configPath), tui.SetupSelection{CatalogID: "openai", Model: "gpt-4.1-mini"}, setupSaveOptions{})
+		if err != nil || result.Provider.APIFormat != "responses" {
+			t.Errorf("the session goes on with %+v, err = %v", result.Provider, err)
 		}
 	}
 }

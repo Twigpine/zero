@@ -71,6 +71,7 @@ func TestCompactionModelIDCuratedDefaults(t *testing.T) {
 // for a model that outlives it.
 func TestOpenAICompactionDefaultSurvivesTheGPT41Shutdown(t *testing.T) {
 	t.Setenv(CompactionModelEnv, "")
+	t.Setenv(openaiResponsesEnv, "")
 	transport := &captureTransport{responseBody: `data: {"type":"response.output_text.delta","delta":"summary"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"r","status":"completed"}}` + "\n\n"}
 	base := config.ProviderProfile{Name: "openai", ProviderKind: config.ProviderKindOpenAI, APIKey: "test-key", Model: "gpt-4.1"}
 	factory := CompactionSummarizerFactory(base, "", func(profile config.ProviderProfile) (zeroruntime.Provider, error) {

@@ -1747,14 +1747,26 @@ func TestProviderWizardKeepsTheChosenAPI(t *testing.T) {
 	if !ok {
 		t.Fatal("no openai in the catalog")
 	}
+	t.Setenv(config.ActiveProviderEnv, "")
+	var built config.ProviderProfile
 	m := model{
 		userConfigPath: configPath,
+		newProvider: func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
+			built = profile
+			return &fakeProvider{}, nil
+		},
 		providerWizard: &providerWizardState{
 			step: providerWizardStepDone, providers: []providercatalog.Descriptor{provider},
 			models: []providerWizardModel{{ID: "gpt-4.1-mini"}}, modelSource: "live",
 		},
 	}
-	m.applyProviderWizard()
+	m, _ = m.applyProviderWizard()
+	if built.Model != "gpt-4.1-mini" || built.APIFormat != "responses" {
+		t.Errorf("built the provider from %+v", built)
+	}
+	if m.providerProfile.APIFormat != "responses" || len(m.savedProviders) != 1 || m.savedProviders[0].APIFormat != "responses" {
+		t.Errorf("the session goes on with %+v, saved %+v", m.providerProfile, m.savedProviders)
+	}
 	cfg := readProviderWizardConfigFixture(t, configPath)
 	if len(cfg.Providers) != 1 || cfg.Providers[0].Model != "gpt-4.1-mini" || cfg.Providers[0].APIFormat != "responses" {
 		t.Errorf("saved %+v", cfg.Providers)
