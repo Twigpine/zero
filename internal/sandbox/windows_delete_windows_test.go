@@ -52,6 +52,7 @@ func projectCommand(root, sandboxHome string, script string) WindowsSandboxComma
 		Root:                   root,
 		ReadOnlySubpaths:       gitMetadataWriteCarveouts(root),
 		ProtectedMetadataNames: sandboxFullyProtectedMetadataNames,
+		GitDir:                 realGitDir(root),
 	}}
 	return config
 }

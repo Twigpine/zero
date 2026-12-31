@@ -21,7 +21,7 @@ import (
 func TestSandboxedCommandCannotReplaceProtectedFilesWithFullControl(t *testing.T) {
 	protected := []string{
 		".git/config", ".git/hooks/pre-commit", ".git/hooks/more/deep/script",
-		".zero/config.json", ".zero/sub/deep/a.json", ".agents/one.md",
+		".git/worktrees/other/modules/one/config", ".zero/config.json", ".zero/sub/deep/a.json", ".agents/one.md",
 	}
 	files := append(slices.Clone(protected), ".git/HEAD", ".git/objects/ab/cdef", ".git/refs/heads/main")
 	for name, prepare := range map[string]func(t *testing.T, root string, config *WindowsSandboxCommandConfig){
@@ -121,9 +121,16 @@ func TestSandboxedCommandCannotReplaceProtectedFilesWithFullControl(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			own := strings.Contains(testWindowsDescriptor(t, filepath.Join(root, ".git")).String(), "(A;OICI;0x1301bf;;;"+plan.Entries[0].Capability+")")
-			if older := name == "set up by an older version"; own != older {
-				t.Errorf(".git has its own entry that lets a command delete: %v, want %v", own, older)
+			entry := "(A;OICI;0x1301bf;;;" + plan.Entries[0].Capability + ")"
+			// Every folder in which the user loses the right gets it when the lists are from an
+			// older version, because it need not take over what .git passes on.
+			older := name == "set up by an older version"
+			for folder, want := range map[string]bool{
+				".git": older, ".git/worktrees": older, ".git/worktrees/other": older, ".git/worktrees/other/modules": false,
+			} {
+				if list := testWindowsDescriptor(t, filepath.Join(root, folder)).String(); strings.Contains(list, entry) != want {
+					t.Errorf("%s has its own entry that lets a command delete: %v, want %v: %s", folder, !want, want, list)
+				}
 			}
 
 			// The next command finds everything in place.

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -294,6 +295,22 @@ func buildLinuxBwrapFilesystemPlan(profile PermissionProfile) linuxBwrapFilesyst
 			continue
 		}
 		args = append(args, "--bind", root.Root, root.Root)
+		// A folder can be renamed although something below it is mounted read-only, but
+		// not if it is a mount point itself. Mounting it hides what was mounted in it,
+		// so the read-only parts come after it.
+		git := protectGitDir(root.GitDir, fs, maxLinkedTrees)
+		for _, folder := range git.Folders {
+			args = append(args, "--bind", folder, folder)
+		}
+		for _, path := range git.Settings {
+			args = appendReadOnlyLinuxPathArgs(args, path)
+		}
+		for _, path := range git.Absent {
+			// The paths in ReadOnlySubpaths are mounted even if they are missing.
+			if !slices.Contains(root.ReadOnlySubpaths, path) {
+				protectedCreateTargets = append(protectedCreateTargets, path)
+			}
+		}
 		for _, subpath := range root.ReadOnlySubpaths {
 			args = appendReadOnlyLinuxPathArgs(args, subpath)
 		}

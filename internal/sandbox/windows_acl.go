@@ -184,6 +184,7 @@ type windowsWriteRootCapability struct {
 	Root                    string
 	SID                     string
 	ProtectedWriteDenyPaths []string
+	GitDir                  string
 }
 
 func windowsWriteRootCapabilities(config WindowsSandboxCommandConfig) ([]windowsWriteRootCapability, error) {
@@ -212,6 +213,7 @@ func windowsWriteRootCapabilities(config WindowsSandboxCommandConfig) ([]windows
 			Root:                    rootPath,
 			SID:                     sid,
 			ProtectedWriteDenyPaths: protected,
+			GitDir:                  root.GitDir,
 		})
 	}
 	return out, nil
