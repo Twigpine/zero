@@ -580,6 +580,13 @@ func TestLinuxHelperStartsAfterGitMountPointsAreGone(t *testing.T) {
 	if os.Getenv("ZERO_SANDBOX_REAL_SMOKE") != "1" {
 		t.Skip("set ZERO_SANDBOX_REAL_SMOKE=1 to run real sandbox smoke tests")
 	}
+	// The sandbox creates Zero's config and cache folders when they are missing.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("ZERO_OAUTH_TOKENS_PATH", "")
+	t.Setenv("ZERO_MCP_OAUTH_TOKENS_PATH", "")
 	root := t.TempDir()
 	for _, n := range []string{"hooks", "config"} {
 		if err := os.MkdirAll(filepath.Join(root, ".git", n), 0o755); err != nil {
