@@ -95,6 +95,16 @@ func TestTheRootedTraversalRefusesAJunctionAtEveryOwnedComponent(t *testing.T) {
 			if !strings.Contains(err.Error(), "redirects the directory") {
 				t.Errorf("the refusal does not name the reason: %v", err)
 			}
+			// The setup and every command open the root with this traversal too.
+			_, err = applyWindowsACLPlan(WindowsACLPlan{Entries: []WindowsACLEntry{{
+				Action: WindowsACLAllowWrite, Path: root, Capability: testWindowsTempSID,
+			}}})
+			if err == nil || !strings.Contains(err.Error(), "redirects the directory") {
+				t.Errorf("applying a grant to the runtime root: %v", err)
+			}
+			if testWindowsHasSID(t, filepath.Join(target, tail), testWindowsTempSID) {
+				t.Errorf("the grant landed inside %s", target)
+			}
 			_ = base
 		})
 	}
