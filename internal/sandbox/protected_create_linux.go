@@ -249,8 +249,11 @@ func (monitor *protectedCreateMonitor) appeared(target string) bool {
 	}
 	err := look()
 	if errors.Is(err, unix.EACCES) {
-		parent.allowUser()
-		err = look()
+		closed, opened := parent.allowUser()
+		if err = look(); opened && absent(err) {
+			// The command only closed the folder, so leave it that way.
+			_ = os.Chmod(parent.path(), closed)
+		}
 	}
 	return !absent(err)
 }
@@ -283,14 +286,17 @@ func (parent protectedCreateParent) path() string {
 	return fmt.Sprintf("/proc/self/fd/%d", parent.Fd())
 }
 
-// allowUser undoes such a chmod.
-func (parent protectedCreateParent) allowUser() {
+// allowUser undoes such a chmod. If it did, it also returns the mode that the command had
+// given the folder.
+func (parent protectedCreateParent) allowUser() (os.FileMode, bool) {
 	if parent.File == nil {
-		return
+		return 0, false
 	}
-	if info, err := parent.Stat(); err == nil && info.Mode().Perm()&0o700 != 0o700 {
-		_ = os.Chmod(parent.path(), parent.mode|0o700)
+	info, err := parent.Stat()
+	if err != nil || info.Mode().Perm()&0o700 == 0o700 {
+		return 0, false
 	}
+	return info.Mode(), os.Chmod(parent.path(), parent.mode|0o700) == nil
 }
 
 func (monitor *protectedCreateMonitor) recordViolation(target string, onViolation func()) {

@@ -93,6 +93,35 @@ func runMonitored(root, script, target string) (int, string) {
 	return code, stderr.String()
 }
 
+// To look into a folder that the command closed, the monitor opens it for a moment.
+func TestProtectedCreateMonitorLeavesTheModeThatACommandSets(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may do everything")
+	}
+	for _, before := range []os.FileMode{0o755, 0o300} {
+		for _, after := range []os.FileMode{0, 0o200, 0o500} {
+			t.Run(fmt.Sprintf("from %o to %o", before, after), func(t *testing.T) {
+				root := t.TempDir()
+				dir := filepath.Join(root, ".git")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, before); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				code, stderr := runMonitored(root, fmt.Sprintf("chmod %o .git; sleep 0.1; exit 7", after), filepath.Join(dir, "commondir"))
+				if code != 7 || stderr != "" {
+					t.Errorf("exit code %d; stderr=%s", code, stderr)
+				}
+				if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != after {
+					t.Errorf(".git after the command: %v, %v", info, err)
+				}
+			})
+		}
+	}
+}
+
 // The folder of the target is not there when the command starts, so the monitor cannot
 // open it before.
 func TestProtectedCreateMonitorStopsForAFolderThatRefusesTheUser(t *testing.T) {
