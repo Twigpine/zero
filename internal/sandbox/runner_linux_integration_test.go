@@ -580,6 +580,10 @@ func TestLinuxHelperStartsAfterGitMountPointsAreGone(t *testing.T) {
 	if os.Getenv("ZERO_SANDBOX_REAL_SMOKE") != "1" {
 		t.Skip("set ZERO_SANDBOX_REAL_SMOKE=1 to run real sandbox smoke tests")
 	}
+	backend := SelectBackend(BackendOptions{})
+	if !backend.Available || backend.Name != BackendLinuxBwrap {
+		t.Skipf("Linux sandbox backend unavailable: %s", backend.Message)
+	}
 	// The sandbox creates Zero's config and cache folders when they are missing.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -593,7 +597,7 @@ func TestLinuxHelperStartsAfterGitMountPointsAreGone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: SelectBackend(BackendOptions{})})
+	engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: backend})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	command, plan, err := engine.CommandContext(ctx, CommandSpec{Name: "/bin/sh", Args: []string{"-c", "echo ran"}, Dir: root})
@@ -607,6 +611,9 @@ func TestLinuxHelperStartsAfterGitMountPointsAreGone(t *testing.T) {
 		}
 	}
 	output, err := command.CombinedOutput()
+	if err != nil && linuxSandboxLaunchUnsupported(string(output)) {
+		t.Skipf("Linux sandbox launch is unsupported in this environment: %v\n%s", err, output)
+	}
 	if err != nil || string(output) != "ran\n" {
 		t.Errorf("err=%v output=%s", err, output)
 	}
