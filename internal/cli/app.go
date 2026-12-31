@@ -992,7 +992,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// notice when project hooks/plugins were dropped for an untrusted workspace.
 	hookDispatcher, hookSkip := newHookDispatcherWithExtra(workspaceRoot, pluginActivation.hooks, trustRoot, executionRunner)
 	specialistRuntime.attachLifecycleHooks(hookDispatcher)
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot), hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.

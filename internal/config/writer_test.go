@@ -2746,3 +2746,23 @@ func TestSetNotifySingleMemberReplacedInPlace(t *testing.T) {
 		t.Fatalf("single-member replace moved or reformatted unrelated bytes:\n got: %q\nwant: %q", string(raw), want)
 	}
 }
+
+func TestWithSavedAPIFormat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if got := WithSavedAPIFormat(path, ProviderProfile{Name: "openai"}); got.APIFormat != "" {
+		t.Errorf("without a file: %q", got.APIFormat)
+	}
+	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"openai","apiFormat":"responses"},{"name":"other","apiFormat":"chat-completions"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ name, format, want string }{
+		{"openai", "", "responses"},
+		{"openai", "chat-completions", "chat-completions"},
+		{"other", "", "chat-completions"},
+		{"new", "", ""},
+	} {
+		if got := WithSavedAPIFormat(path, ProviderProfile{Name: test.name, APIFormat: test.format}); got.APIFormat != test.want {
+			t.Errorf("%s with %q: got %q, want %q", test.name, test.format, got.APIFormat, test.want)
+		}
+	}
+}

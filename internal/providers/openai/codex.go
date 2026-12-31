@@ -2,14 +2,10 @@ package openai
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/Twigpine/zero/internal/providers/providerio"
-	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // Codex-specific headers, lifted from the openai/codex CLI's behavior. The
@@ -94,7 +90,7 @@ type CodexOptions struct {
 // only for its validated endpoint / auth / retry / timeout config; the
 // actual request body and SSE parser live in codex_responses.go.
 type CodexProvider struct {
-	inner          *Provider
+	responsesClient
 	originator     string
 	userAgent      string
 	accountID      string
@@ -152,31 +148,6 @@ func NewCodexProvider(options CodexOptions) (*CodexProvider, error) {
 	}
 	provider.inner = inner
 	return provider, nil
-}
-
-// StreamCompletion builds a Responses-API request and dispatches it via
-// the Codex-specific stream path in codex_responses.go. The request body
-// is the Responses schema (input items, tools, max_output_tokens) and
-// the response is parsed from the typed SSE event stream the Codex
-// backend emits (response.output_text.delta, response.function_call_
-// arguments.delta, response.completed, ...).
-func (p *CodexProvider) StreamCompletion(ctx context.Context, request zeroruntime.CompletionRequest) (<-chan zeroruntime.StreamEvent, error) {
-	responsesReq, err := p.buildResponsesRequest(request)
-	if err != nil {
-		return nil, fmt.Errorf("encode codex request: %w", err)
-	}
-	body, err := json.Marshal(responsesReq)
-	if err != nil {
-		return nil, fmt.Errorf("encode codex request: %w", err)
-	}
-	events := make(chan zeroruntime.StreamEvent, 16)
-	go func() {
-		defer close(events)
-		providerio.RetryRefused(ctx, events, func(ctx context.Context) *zeroruntime.StreamEvent {
-			return p.streamResponses(ctx, body, events)
-		})
-	}()
-	return events, nil
 }
 
 // injectCodexHeaders is the SetRequestExtra callback installed on the wrapped

@@ -267,6 +267,7 @@ func saveSetupProvider(deps appDeps, selection tui.SetupSelection, options setup
 	if err := config.PreflightProviderWrite(configPath, profile.Name); err != nil {
 		return tui.SetupResult{}, err
 	}
+	profile = config.WithSavedAPIFormat(configPath, profile)
 	// Persist with the key moved into the encrypted credential store (capture flip);
 	// the returned profile keeps the key for this run's immediate use.
 	// Fail-soft capture with no rollback on a failed config write — see the

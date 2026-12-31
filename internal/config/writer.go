@@ -775,6 +775,23 @@ func persistedProviderReadError(path string, readErr error) error {
 	return fmt.Errorf("read config %s: %w", path, readErr)
 }
 
+// WithSavedAPIFormat fills in the API format of the provider saved under the profile's name
+// if the profile names none. UpsertProvider keeps that format in the file, so a session that
+// goes on with the profile has to use it too.
+func WithSavedAPIFormat(path string, profile ProviderProfile) ProviderProfile {
+	if strings.TrimSpace(profile.APIFormat) != "" {
+		return profile
+	}
+	// A file that cannot be read has nothing to keep. Saving the profile reports it.
+	providers, _ := persistedProviders(path)
+	for _, saved := range providers {
+		if strings.TrimSpace(saved.Name) == strings.TrimSpace(profile.Name) {
+			profile.APIFormat = saved.APIFormat
+		}
+	}
+	return profile
+}
+
 func UpsertProvider(path string, profile ProviderProfile, setActive bool) (result FileConfig, err error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
