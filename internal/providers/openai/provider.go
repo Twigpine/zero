@@ -379,7 +379,12 @@ func (provider *Provider) emitChunk(
 		state.answered = true
 	}
 	for _, choice := range chunk.Choices {
-		text := choice.Delta.answerText()
+		refusal := choice.Delta.refusalText()
+		if refusal != "" {
+			// A run would otherwise look finished. A reason of the server wins below.
+			state.finishReason = zeroruntime.FinishReasonContentFilter
+		}
+		text := choice.Delta.Content.text + refusal
 		if text != "" || choice.Delta.reasoningText() != "" || len(choice.Delta.ToolCalls) > 0 {
 			state.answered = true
 		}
@@ -425,13 +430,13 @@ func (provider *Provider) emitChunk(
 	}
 }
 
-// answerText is what the user sees: the answer, or why the model does not give one.
-func (delta streamDelta) answerText() string {
+// refusalText is why the model does not give an answer, or "".
+func (delta streamDelta) refusalText() string {
 	var refusal string
 	if len(delta.Refusal) > 0 {
 		_ = json.Unmarshal(delta.Refusal, &refusal)
 	}
-	return delta.Content.text + refusal
+	return refusal
 }
 
 func (delta streamDelta) reasoningText() string {
