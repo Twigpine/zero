@@ -249,6 +249,7 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 	if err != nil {
 		return resolvedProfile{}, err
 	}
+	catalog := registry
 	registry = registry.ForProvider(profile.CatalogID)
 
 	// baseURL resolves in this order: profile override → catalog default.
@@ -296,6 +297,10 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 
 	if providerKind == "" {
 		providerKind = config.ProviderKindOpenAI
+	}
+	// What ForProvider leaves out is only the limits. The name is the same.
+	if entry, ok := catalog.Get(model); ok {
+		model = entry.APIModel
 	}
 	if err := validateModelAllowedForProvider(profile, model); err != nil {
 		return resolvedProfile{}, err

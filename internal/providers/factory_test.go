@@ -678,6 +678,10 @@ func TestLoginDoesNotTakeTheLimitsOfTheAPI(t *testing.T) {
 		if body["model"] != modelregistry.DefaultModelID || body["max_output_tokens"] != want {
 			t.Errorf("%s: model %v, max_output_tokens %v, want %v", catalogID, body["model"], body["max_output_tokens"], want)
 		}
+		profile.Model = "openai:GPT-6.2-Sol"
+		if metadata, err := ResolveRuntimeMetadata(profile, Options{}); err != nil || metadata.APIModel != modelregistry.DefaultModelID {
+			t.Errorf("%s: %s is sent as %q, err = %v", catalogID, profile.Model, metadata.APIModel, err)
+		}
 	}
 }
 

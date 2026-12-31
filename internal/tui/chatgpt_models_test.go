@@ -278,6 +278,7 @@ func TestSubscriptionContextWindowUsesActiveAccount(t *testing.T) {
 		models: []providermodeldiscovery.Model{
 			{ID: "gpt-shared-window", ContextWindow: 111111},
 			{ID: "gpt-other-account-only", ContextWindow: 333333},
+			{ID: modelregistry.DefaultModelID, ContextWindow: 922_000},
 		},
 	})
 	m = m.applyModelPickerModelsDiscovered(modelPickerModelsDiscoveredMsg{
@@ -287,10 +288,11 @@ func TestSubscriptionContextWindowUsesActiveAccount(t *testing.T) {
 	if got := m.modelContextWindow("gpt-shared-window"); got != 222222 {
 		t.Fatalf("context window = %d, want the active account's 222222 rather than another account's entry", got)
 	}
-	// A model the active account never surfaced still learns its window from
-	// another entry, as before.
-	if got := m.modelContextWindow("gpt-other-account-only"); got != 333333 {
-		t.Fatalf("fallback context window = %d, want 333333 from the other entry", got)
+	// The window of another account may be too long for this one.
+	for _, model := range []string{"gpt-other-account-only", modelregistry.DefaultModelID} {
+		if got := m.modelContextWindow(model); got != 0 {
+			t.Errorf("context window of %s = %d, want 0, because the active account has not listed it", model, got)
+		}
 	}
 }
 

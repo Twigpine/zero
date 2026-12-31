@@ -7,6 +7,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/providercatalog"
 	"github.com/Twigpine/zero/internal/providermodeldiscovery"
 )
 
@@ -87,7 +88,8 @@ func (m model) modelContextWindow(modelName string) int {
 	// order model switching uses (discoveredModelsForActiveRoute), so a model ID
 	// shared across providers, or across two ChatGPT accounts whose catalogs are
 	// cached under their own profile keys, resolves to the account actually in
-	// use; only then fall back to other entries that surfaced the same ID.
+	// use; only then, and not for a ChatGPT login, fall back to other entries that
+	// surfaced the same ID.
 	for _, key := range m.activeDiscoveryKeys() {
 		if window := discoveredContextWindow(m.modelPickerLiveByProvider[key], trimmed); window > 0 {
 			return window
@@ -101,6 +103,10 @@ func (m model) modelContextWindow(modelName string) int {
 	// gpt-oss:20b on Ollama Cloud, which is not what the local server runs.
 	if window := m.ollamaContextWindowByModel[trimmed]; window > 0 {
 		return window
+	}
+	if providercatalog.NormalizeID(m.providerProfile.CatalogID) == "chatgpt" {
+		// The API and other accounts can have a longer window for the same model.
+		return 0
 	}
 	for _, models := range m.modelPickerLiveByProvider {
 		if window := discoveredContextWindow(models, trimmed); window > 0 {
