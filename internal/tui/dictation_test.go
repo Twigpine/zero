@@ -529,7 +529,7 @@ func TestCurrentModelLabel(t *testing.T) {
 	}
 	// Cloud provider with default model.
 	d = dictationController{cfg: config.STTConfig{Provider: config.STTProviderOpenAI}}
-	if got := d.currentModelLabel(); got != "OpenAI whisper-1" {
+	if got := d.currentModelLabel(); got != "OpenAI gpt-transcribe" {
 		t.Errorf("openai default label = %q", got)
 	}
 	// Local with a downloaded curated variant → "Local · <friendly name>".

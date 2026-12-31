@@ -21,6 +21,7 @@ package dictation
 import (
 	"bytes"
 	"fmt"
+	"strings"
 )
 
 // Batch transcription providers (config value stt.provider).
@@ -36,6 +37,20 @@ const (
 	StreamProviderDeepgram = "deepgram"
 	StreamProviderOpenAI   = "openai"
 )
+
+// Default cloud models, used when the config names none.
+const (
+	DefaultGroqModel    = "whisper-large-v3-turbo"
+	DefaultOpenAIModel  = "gpt-transcribe"
+	openAIRealtimeModel = "gpt-live-transcribe"
+)
+
+// isGPTTranscribeModel reports whether id is gpt-transcribe, gpt-live-transcribe
+// or a dated snapshot of one. They take a list of languages instead of a single
+// one, and they reject turn detection by the server.
+func isGPTTranscribeModel(id string) bool {
+	return strings.HasPrefix(id, "gpt-transcribe") || strings.HasPrefix(id, "gpt-live-transcribe")
+}
 
 // AudioFormat identifies a recorded container format, sniffed from the bytes —
 // desktop recorders produce WAV, Termux's recorder produces M4A/AAC.

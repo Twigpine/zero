@@ -23,7 +23,7 @@ type CloudConfig struct {
 	Provider string // ProviderGroq or ProviderOpenAI, for error messages
 	BaseURL  string // e.g. https://api.groq.com/openai/v1
 	APIKey   string
-	Model    string // e.g. whisper-large-v3-turbo, whisper-1
+	Model    string // e.g. whisper-large-v3-turbo, gpt-transcribe
 	// Language optionally constrains recognition (ISO-639-1). Empty = auto.
 	Language string
 
@@ -122,7 +122,11 @@ func (c *cloudTranscriber) buildMultipart(audio []byte) ([]byte, string, error) 
 		return nil, "", err
 	}
 	if c.cfg.Language != "" {
-		if err := w.WriteField("language", c.cfg.Language); err != nil {
+		field := "language"
+		if isGPTTranscribeModel(c.cfg.Model) {
+			field = "languages[]"
+		}
+		if err := w.WriteField(field, c.cfg.Language); err != nil {
 			return nil, "", err
 		}
 	}

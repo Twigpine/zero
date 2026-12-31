@@ -20,7 +20,10 @@ const openAIRealtimeSampleRate = 24000
 // (§6b, the credential-reuse streaming alternative). Reuses the OpenAI key.
 type OpenAIRealtimeConfig struct {
 	APIKey string
-	Model  string // default "gpt-4o-transcribe"
+	Model  string // default "gpt-live-transcribe"
+	// Language optionally constrains recognition (ISO-639-1). Empty = auto. Only
+	// the gpt-transcribe family gets it.
+	Language string
 	// BaseURL overrides the wss endpoint (tests point it at a fake server).
 	BaseURL string
 	// writeErrInjector, when set, is consulted before each JSON websocket write.
@@ -42,7 +45,7 @@ func NewOpenAIRealtimeTranscriber(cfg OpenAIRealtimeConfig) (Transcriber, error)
 		}
 	}
 	if cfg.Model == "" {
-		cfg.Model = "gpt-4o-transcribe"
+		cfg.Model = openAIRealtimeModel
 	}
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "wss://api.openai.com/v1/realtime?intent=transcription"
@@ -61,7 +64,6 @@ func (o *openAIRealtimeTranscriber) StreamTranscribe(ctx context.Context, chunks
 		HTTPClient: providerio.SameOriginClient(nil),
 		HTTPHeader: http.Header{
 			"Authorization": {"Bearer " + o.cfg.APIKey},
-			"OpenAI-Beta":   {"realtime=v1"},
 		},
 	})
 	if err != nil {
@@ -77,17 +79,7 @@ func (o *openAIRealtimeTranscriber) StreamTranscribe(ctx context.Context, chunks
 	}
 	defer conn.CloseNow()
 
-	// Configure a transcription-only session (pcm16 in, gpt-4o-transcribe).
-	sessionUpdate := map[string]any{
-		"type": "transcription_session.update",
-		"session": map[string]any{
-			"input_audio_format": "pcm16",
-			"input_audio_transcription": map[string]any{
-				"model": o.cfg.Model,
-			},
-		},
-	}
-	if err := o.writeJSON(ctx, conn, sessionUpdate); err != nil {
+	if err := o.writeJSON(ctx, conn, o.sessionUpdate()); err != nil {
 		// Same cancellation short-circuit as the dial above: an Esc-abort
 		// while the session update is in flight must stay context.Canceled.
 		if ctx.Err() != nil {
@@ -235,6 +227,30 @@ func (o *openAIRealtimeTranscriber) StreamTranscribe(ctx context.Context, chunks
 	}
 }
 
+// sessionUpdate configures a transcription-only session (mono PCM16 in). The
+// server must not cut the speech into turns: the gpt-transcribe family refuses
+// that, and with the older models the dictation would end at the first pause.
+// The commit sent at the end finishes it.
+func (o *openAIRealtimeTranscriber) sessionUpdate() map[string]any {
+	transcription := map[string]any{"model": o.cfg.Model}
+	if o.cfg.Language != "" && isGPTTranscribeModel(o.cfg.Model) {
+		transcription["languages"] = []string{o.cfg.Language}
+	}
+	return map[string]any{
+		"type": "session.update",
+		"session": map[string]any{
+			"type": "transcription",
+			"audio": map[string]any{
+				"input": map[string]any{
+					"format":         map[string]any{"type": "audio/pcm", "rate": openAIRealtimeSampleRate},
+					"transcription":  transcription,
+					"turn_detection": nil,
+				},
+			},
+		},
+	}
+}
+
 type realtimeEventKind int
 
 const (
@@ -269,7 +285,7 @@ func parseRealtimeEvent(data []byte) realtimeEvent {
 		return realtimeEvent{kind: realtimeCompleted, text: msg.Transcript}
 	case "input_audio_buffer.committed":
 		return realtimeEvent{kind: realtimeCommitted}
-	case "error":
+	case "error", "conversation.item.input_audio_transcription.failed":
 		return realtimeEvent{kind: realtimeError, text: msg.Error.Message}
 	}
 	return realtimeEvent{kind: realtimeOther}
