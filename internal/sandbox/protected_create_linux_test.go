@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,35 +48,63 @@ func TestProtectedCreateMonitorRemovesATargetDespiteItsMode(t *testing.T) {
 		"a folder with a closed one":     "mkdir -p .git/new/a/b; chmod 0 .git/new/a; chmod 500 .git/new; mv .git/new .git/commondir",
 		"a link to a folder of the user": "chmod 500 kept; ln -s ../kept .git/commondir; chmod 500 .git",
 	} {
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			for _, dir := range []string{".git", "kept/inside"} {
-				if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+		// The user may not read the second one, but use what is in it.
+		for _, mode := range []os.FileMode{0o755, 0o300} {
+			t.Run(fmt.Sprintf("%s, .git %o", name, mode), func(t *testing.T) {
+				root := t.TempDir()
+				for _, dir := range []string{".git", "kept/inside"} {
+					if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Chmod(filepath.Join(root, ".git"), mode); err != nil {
 					t.Fatal(err)
 				}
-			}
-			t.Cleanup(func() {
-				for _, dir := range []string{"", ".git", "kept"} {
-					_ = os.Chmod(filepath.Join(root, dir), 0o700)
+				t.Cleanup(func() {
+					for _, dir := range []string{"", ".git", "kept"} {
+						_ = os.Chmod(filepath.Join(root, dir), 0o700)
+					}
+				})
+				target := filepath.Join(root, ".git", "commondir")
+				code, stderr := runMonitored(root, script, target)
+				_ = os.Chmod(root, 0o700)
+				if _, err := os.Lstat(target); code != 1 || !os.IsNotExist(err) || strings.Contains(stderr, "could not remove") {
+					t.Errorf("exit code %d, target: %v; stderr=%s", code, err, stderr)
+				}
+				if info, err := os.Stat(filepath.Join(root, ".git")); err != nil || info.Mode().Perm() != mode {
+					t.Errorf(".git after the command: %v, %v", info, err)
+				}
+				if _, err := os.Stat(filepath.Join(root, "kept", "inside")); err != nil {
+					t.Error(err)
 				}
 			})
-			target := filepath.Join(root, ".git", "commondir")
-			var stderr bytes.Buffer
-			code := runLinuxSandboxWithProtectedCreateMonitor("/bin/sh", linuxSandboxBwrapPlan{
-				Args:                   []string{"-c", "ulimit -t 20; cd " + shellQuote(root) + "; " + script + "; while :; do :; done"},
-				ProtectedCreateTargets: []string{target},
-			}, "", &stderr)
-			_ = os.Chmod(root, 0o700)
-			if _, err := os.Lstat(target); code != 1 || !os.IsNotExist(err) || strings.Contains(stderr.String(), "could not remove") {
-				t.Errorf("exit code %d, target: %v; stderr=%s", code, err, stderr.String())
-			}
-			if info, err := os.Stat(filepath.Join(root, ".git")); err != nil || info.Mode().Perm() != 0o755 {
-				t.Errorf(".git after the command: %v, %v", info, err)
-			}
-			if _, err := os.Stat(filepath.Join(root, "kept", "inside")); err != nil {
-				t.Error(err)
-			}
-		})
+		}
+	}
+}
+
+// runMonitored runs a script until the monitor ends it. If the monitor does not, the shell
+// ends by itself.
+func runMonitored(root, script, target string) (int, string) {
+	var stderr bytes.Buffer
+	code := runLinuxSandboxWithProtectedCreateMonitor("/bin/sh", linuxSandboxBwrapPlan{
+		Args:                   []string{"-c", "ulimit -t 20; cd " + shellQuote(root) + "; " + script + "; while :; do :; done"},
+		ProtectedCreateTargets: []string{target},
+	}, "", &stderr)
+	return code, stderr.String()
+}
+
+// The folder of the target is not there when the command starts, so the monitor cannot
+// open it before.
+func TestProtectedCreateMonitorStopsForAFolderThatRefusesTheUser(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may do everything")
+	}
+	root := t.TempDir()
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "later"), 0o700) })
+	target := filepath.Join(root, "later", "commondir")
+	code, stderr := runMonitored(root, "mkdir new; echo x > new/commondir; chmod 0 new; mv new later", target)
+	if code != 1 || !strings.Contains(stderr, "could not remove "+target) {
+		t.Errorf("exit code %d; stderr=%s", code, stderr)
 	}
 }
 

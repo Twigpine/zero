@@ -129,11 +129,8 @@ func newProtectedCreateMonitor(targets []string, stderr io.Writer) (*protectedCr
 			return nil, fmt.Errorf("inspect protected metadata path %s: %w", target, err)
 		}
 		if dir := filepath.Dir(target); monitor.parents[dir].File == nil {
-			if parent, err := os.Open(dir); err == nil {
-				monitor.parents[dir] = protectedCreateParent{File: parent}
-				if info, err := parent.Stat(); err == nil {
-					monitor.parents[dir] = protectedCreateParent{File: parent, mode: info.Mode()}
-				}
+			if parent, err := openProtectedCreateParent(dir); err == nil {
+				monitor.parents[dir] = parent
 			}
 		}
 	}
@@ -235,12 +232,16 @@ func (monitor *protectedCreateMonitor) scanAndRemove(onViolation func()) {
 	}
 }
 
-// appeared reports whether a target is there.
+// appeared reports whether a target is there. It counts as there if nobody can tell: the
+// command can have made its folder and refuse the user in it.
 func (monitor *protectedCreateMonitor) appeared(target string) bool {
+	absent := func(err error) bool {
+		return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR)
+	}
 	parent := monitor.parents[filepath.Dir(target)]
 	if parent.File == nil {
 		_, err := os.Lstat(target)
-		return err == nil
+		return !absent(err)
 	}
 	look := func() error {
 		var info unix.Stat_t
@@ -251,7 +252,7 @@ func (monitor *protectedCreateMonitor) appeared(target string) bool {
 		parent.allowUser()
 		err = look()
 	}
-	return err == nil
+	return !absent(err)
 }
 
 // protectedCreateParent is a folder in which a command must not make something. The
@@ -261,13 +262,34 @@ type protectedCreateParent struct {
 	mode os.FileMode // before the command started
 }
 
+// openProtectedCreateParent opens a folder, also one that the user may not read.
+func openProtectedCreateParent(dir string) (protectedCreateParent, error) {
+	fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return protectedCreateParent{}, err
+	}
+	parent := protectedCreateParent{File: os.NewFile(uintptr(fd), dir)}
+	info, err := parent.Stat()
+	if err != nil {
+		_ = parent.Close()
+		return protectedCreateParent{}, err
+	}
+	parent.mode = info.Mode()
+	return parent, nil
+}
+
+// path is the folder itself, whatever the command does to the folders above it.
+func (parent protectedCreateParent) path() string {
+	return fmt.Sprintf("/proc/self/fd/%d", parent.Fd())
+}
+
 // allowUser undoes such a chmod.
 func (parent protectedCreateParent) allowUser() {
 	if parent.File == nil {
 		return
 	}
 	if info, err := parent.Stat(); err == nil && info.Mode().Perm()&0o700 != 0o700 {
-		_ = parent.Chmod(parent.mode | 0o700)
+		_ = os.Chmod(parent.path(), parent.mode|0o700)
 	}
 }
 
@@ -299,8 +321,7 @@ func (monitor *protectedCreateMonitor) remove(target string) {
 // in the folder or in one that it made. No link is followed out of the folder.
 func (parent protectedCreateParent) removeAll(name string) error {
 	parent.allowUser()
-	// The folders above can refuse the user as well, so not by the path.
-	root, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", parent.Fd()))
+	root, err := os.OpenRoot(parent.path())
 	if err != nil {
 		return err
 	}
@@ -323,14 +344,14 @@ func (monitor *protectedCreateMonitor) stopAndCleanup() (bool, string) {
 	close(monitor.stop)
 	<-monitor.done
 	monitor.scanAndRemove(func() {})
-	if monitor.violation.Load() {
-		for _, parent := range monitor.parents {
-			parent.allowUser()
-		}
-	}
 	for _, target := range monitor.targets {
 		if monitor.appeared(target) {
 			fmt.Fprintln(monitor.stderr, "sandbox could not remove "+target+". Delete it before you use git or Zero here.")
+		}
+	}
+	if monitor.violation.Load() {
+		for _, parent := range monitor.parents {
+			_ = os.Chmod(parent.path(), parent.mode)
 		}
 	}
 	monitor.close()
