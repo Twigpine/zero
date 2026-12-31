@@ -61,6 +61,7 @@ const (
 	responsesEventOutputItemAdded   = "response.output_item.added"
 	responsesEventContentPartAdded  = "response.content_part.added"
 	responsesEventOutputTextDelta   = "response.output_text.delta"
+	responsesEventRefusalDelta      = "response.refusal.delta"
 	responsesEventReasoningDelta    = "response.reasoning_summary_text.delta"
 	responsesEventOutputTextDone    = "response.output_text.done"
 	responsesEventFunctionArgsDelta = "response.function_call_arguments.delta"
@@ -162,7 +163,7 @@ type responsesTool struct {
 // Only the fields each event type actually carries are populated.
 type responsesEvent struct {
 	Type string `json:"type"`
-	// delta payloads (response.output_text.delta / function_call_arguments.delta)
+	// delta payloads (response.output_text.delta / refusal.delta / function_call_arguments.delta)
 	Delta string `json:"delta,omitempty"`
 	// item payloads (response.output_item.added / done)
 	ItemID string `json:"item_id,omitempty"`
@@ -759,7 +760,9 @@ func (p *responsesClient) emitParsedResponsesEvent(
 	case responsesEventOutputItemAdded:
 		p.handleOutputItemAdded(ctx, event, state, events)
 		return true
-	case responsesEventOutputTextDelta:
+	case responsesEventOutputTextDelta, responsesEventRefusalDelta:
+		// A model that will not do what it was asked says so in a refusal. That is its
+		// answer, and without it the turn would look empty and be asked again.
 		if event.Delta != "" {
 			state.emitted = true
 			state.text.WriteString(event.Delta)
