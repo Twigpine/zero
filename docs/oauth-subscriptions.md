@@ -220,7 +220,7 @@ endpoint:
       "catalogID": "custom-anthropic-compatible",
       "baseURL": "http://localhost:<port>",  // your Claude proxy
       "apiKey": "unused-by-proxy",
-      "model": "claude-sonnet-4.5"
+      "model": "claude-sonnet-5-6"
     }
   ]
 }

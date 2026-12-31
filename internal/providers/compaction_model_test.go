@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -41,8 +42,16 @@ func TestCompactionModelIDCuratedDefaults(t *testing.T) {
 	t.Setenv(config.CompactionModelEnv, "")
 
 	anthropic := config.ProviderProfile{Name: "anthropic", ProviderKind: config.ProviderKindAnthropic, Model: "claude-sonnet-4.5"}
-	if got := CompactionModelID(anthropic, ""); got != defaultAnthropicCompactionModel {
-		t.Fatalf("anthropic default = %q, want %q", got, defaultAnthropicCompactionModel)
+	if got := CompactionModelID(anthropic, ""); got != "claude-haiku-5-5" {
+		t.Fatalf("anthropic default = %q, want claude-haiku-5-5", got)
+	}
+
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry, _ := registry.Get(defaultAnthropicCompactionModel); entry.Status != modelregistry.ModelStatusActive {
+		t.Errorf("%s has status %q", defaultAnthropicCompactionModel, entry.Status)
 	}
 
 	google := config.ProviderProfile{Name: "google", ProviderKind: config.ProviderKindGoogle, Model: "gemini-2.5-pro"}

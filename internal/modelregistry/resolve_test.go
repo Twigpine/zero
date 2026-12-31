@@ -119,3 +119,18 @@ func TestEffectiveReasoningEffortUsesNameFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestNameForKeepsADotInTheVersion(t *testing.T) {
+	model := ModelEntry{ID: "claude-opus-5-5"}
+	for input, want := range map[string]string{
+		"claude-opus-5-5":           "claude-opus-5-5",
+		" claude-opus-5.5 ":         "claude-opus-5.5",
+		"opus-5.5":                  "claude-opus-5-5",
+		"opus 5.5":                  "claude-opus-5-5",
+		"anthropic:claude-opus-5-5": "claude-opus-5-5",
+	} {
+		if got := model.NameFor(input); got != want {
+			t.Errorf("NameFor(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

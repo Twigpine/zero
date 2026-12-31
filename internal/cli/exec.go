@@ -1384,7 +1384,7 @@ func resolveSelectedModel(registry modelregistry.Registry, input string) (string
 	if !ok {
 		return input, ""
 	}
-	return entry.ID, notice
+	return entry.NameFor(trimmed), notice
 }
 
 // modelContextWindow returns the longest prompt the resolved model accepts (max input

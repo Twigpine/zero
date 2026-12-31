@@ -30,7 +30,7 @@ const compactionMainSentinel = "main"
 // endpoints get NO default — their catalogs are unknowable, and a guaranteed
 // failed call per run is worse than main-model prices.
 const (
-	defaultAnthropicCompactionModel = "claude-haiku-4-5-20251001"
+	defaultAnthropicCompactionModel = "claude-haiku-5-5"
 	defaultGoogleCompactionModel    = "gemini-2.5-flash-lite"
 
 	// OpenAI shuts gpt-4.1-mini down on 2027-01-14 and names gpt-6-luna as its

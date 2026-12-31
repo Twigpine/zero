@@ -3,7 +3,7 @@
 Add `modelRPM` to the existing Zero config file:
 
 ```json
-{"modelRPM": {"gpt-6.2-sol": 30, "claude-sonnet-4.5": 15}}
+{"modelRPM": {"gpt-6.2-sol": 30, "claude-sonnet-5-6": 15}}
 ```
 
 Keys resolve through the model registry; custom IDs match exactly after trimming
@@ -14,12 +14,12 @@ editor session (`zero acp`) reads the config for every message, so there a chang
 takes effect with the next message, and requests that were already counted still
 count.
 
-When OpenAI has shut down a model that has a limit, the limit counts for the model that
+When a vendor has shut down a model that has a limit, the limit counts for the model that
 Zero uses in its place, for example that of `gpt-5` for `gpt-6.2-sol`. If several old
 models have the same replacement, the lowest limit counts. A limit for the new model
 itself goes first. Set it to zero to have none. A project config cannot raise your limit
-for the old model that way. Without a provider profile for OpenAI's own endpoint nothing
-changes.
+for the old model that way. This needs a provider profile for the vendor's own endpoint,
+otherwise nothing changes.
 
 For `zero exec`, interactive agent turns and editor sessions, admission happens
 immediately before the wrapped turn session's `Stream`. N admissions fit in any

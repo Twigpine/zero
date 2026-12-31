@@ -45,6 +45,17 @@ func (registry Registry) ResolveWithFallback(input string) (ModelEntry, string, 
 	return model, "", true
 }
 
+// NameFor returns the name to go on with after the user typed input for the model. It is
+// input itself when that only has a dot where the ID has a dash, as in claude-opus-5.5: a
+// gateway may not know the other spelling.
+func (model ModelEntry) NameFor(input string) string {
+	input = strings.TrimSpace(input)
+	if strings.ReplaceAll(input, ".", "-") == model.ID {
+		return input
+	}
+	return model.ID
+}
+
 // EffectiveReasoningEffort returns the effort to use for a model: the requested
 // value if the model supports it, otherwise the model's default (or first
 // supported, or none). It resolves the supported set through

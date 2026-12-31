@@ -159,6 +159,10 @@ func TestDefaultRegistryResolvesFuzzyMatchPatterns(t *testing.T) {
 		"sonnet 4.5": "claude-sonnet-4.5",
 		"Sonnet 4.5": "claude-sonnet-4.5",
 		"opus 4.1":   "claude-opus-4.1",
+		"Sonnet 5.6": "claude-sonnet-5-6",
+		"opus 5.6":   "claude-opus-5-6",
+		"opus5.5":    "claude-opus-5-5",
+		"haiku 5.5":  "claude-haiku-5-5",
 		"gemini pro": "gemini-2.5-pro",
 	}
 	for input, want := range cases {
@@ -175,7 +179,7 @@ func TestDefaultRegistryDeprecatedModelsRedirect(t *testing.T) {
 		t.Fatalf("DefaultRegistry returned error: %v", err)
 	}
 	cases := map[string]string{
-		"claude-haiku-3.5": "claude-haiku-4.5",
+		"claude-haiku-3.5": "claude-haiku-5-5",
 	}
 	for input, want := range cases {
 		model, notice, ok := registry.ResolveWithFallback(input)
@@ -227,8 +231,10 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 
 	// Seeded escalation chains across the concrete catalog ids.
 	chains := map[string]string{
-		"claude-haiku-4.5":      "claude-sonnet-4.5",
-		"claude-sonnet-4.5":     "claude-opus-4.1",
+		"claude-haiku-5-5":      "claude-sonnet-5-6",
+		"claude-sonnet-5-6":     "claude-opus-5-5",
+		"claude-haiku-4.5":      "claude-sonnet-5-6",
+		"claude-sonnet-4.5":     "claude-opus-5-5",
 		"gpt-6-luna":            "gpt-6.1-terra",
 		"gpt-6.1-terra":         "gpt-6.2-sol",
 		"gemini-2.5-flash-lite": "gemini-2.5-flash",
@@ -245,7 +251,7 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 	}
 
 	// Top-tier models declare no escalation target.
-	for _, topTier := range []string{"claude-opus-4.1", "gpt-6.2-sol", "gemini-2.5-pro"} {
+	for _, topTier := range []string{"claude-opus-5-6", "claude-opus-5-5", "gpt-6.2-sol", "gemini-2.5-pro"} {
 		if target, ok := registry.UpgradeTarget(topTier); ok {
 			t.Fatalf("top-tier model %q should have no upgrade target, got %q", topTier, target.ID)
 		}
@@ -256,8 +262,8 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Require(claude-haiku-4.5) returned error: %v", err)
 	}
-	if haiku.UpgradeTargetID != "claude-sonnet-4.5" {
-		t.Fatalf("claude-haiku-4.5 UpgradeTargetID = %q, want claude-sonnet-4.5", haiku.UpgradeTargetID)
+	if haiku.UpgradeTargetID != "claude-sonnet-5-6" {
+		t.Fatalf("claude-haiku-4.5 UpgradeTargetID = %q, want claude-sonnet-5-6", haiku.UpgradeTargetID)
 	}
 }
 
@@ -308,6 +314,50 @@ func TestGPT6Models(t *testing.T) {
 		plain, _ := CalculateCost(entry, zeroruntime.Usage{InputTokens: 100_000})
 		if err != nil || math.Abs(written.TotalCost-1.25*plain.TotalCost) > 1e-9 {
 			t.Errorf("%s: writing the cache costs %v, want a quarter more than %v", test.id, written.TotalCost, plain.TotalCost)
+		}
+	}
+}
+
+func TestCurrentAnthropicModels(t *testing.T) {
+	registry, err := DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		id          string
+		short, long float64 // 100,000 and 300,000 input tokens, 10,000 of them cached, and 10,000 output tokens
+	}{
+		{"claude-sonnet-5-6", 0.09*2 + 0.01*0.1 + 0.01*10, 0.29*2 + 0.01*0.1 + 0.01*10},
+		{"claude-opus-5-6", 0.09*4 + 0.01*0.2 + 0.01*20, 0.29*4 + 0.01*0.2 + 0.01*20},
+		{"claude-opus-5-5", 0.09*4 + 0.01*0.2 + 0.01*20, 0.29*4 + 0.01*0.2 + 0.01*20},
+		{"claude-haiku-5-5", 0.09*0.1 + 0.01*0.01 + 0.01*0.5, 0.29*0.5 + 0.01*0.05 + 0.01*2.5},
+	} {
+		entry, err := registry.Require(test.id)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		last := strings.LastIndexByte(test.id, '-')
+		dotted, _ := registry.Get(test.id[:last] + "." + test.id[last+1:])
+		if dotted.ID != test.id || entry.APIModel != test.id || entry.Status != ModelStatusActive {
+			t.Errorf("%s: with a dot %q, sent as %q, status %q", test.id, dotted.ID, entry.APIModel, entry.Status)
+		}
+		if limits := entry.ContextLimits; limits.PromptLimit() != 1_000_000 || limits.MaxOutputTokens != 128_000 {
+			t.Errorf("%s: limits %+v", test.id, limits)
+		}
+		if want := []ReasoningEffort{"low", "medium", "high", "xhigh", "max"}; !slices.Equal(entry.ReasoningEfforts, want) || entry.DefaultReasoningEffort != "medium" {
+			t.Errorf("%s: efforts %v, default %q", test.id, entry.ReasoningEfforts, entry.DefaultReasoningEffort)
+		}
+		for input, want := range map[int]float64{100_000: test.short, 300_000: test.long} {
+			cost, err := CalculateCost(entry, zeroruntime.Usage{InputTokens: input, CachedInputTokens: 10_000, OutputTokens: 10_000})
+			if err != nil || math.Abs(cost.TotalCost-want) > 1e-9 {
+				t.Errorf("%s: %d input tokens cost %v, want %v, err = %v", test.id, input, cost.TotalCost, want, err)
+			}
+			written, _ := CalculateCost(entry, zeroruntime.Usage{InputTokens: input, CacheWriteTokens: input})
+			plain, _ := CalculateCost(entry, zeroruntime.Usage{InputTokens: input})
+			if math.Abs(written.TotalCost-1.25*plain.TotalCost) > 1e-9 {
+				t.Errorf("%s: writing the cache costs %v, want a quarter more than %v", test.id, written.TotalCost, plain.TotalCost)
+			}
 		}
 	}
 }

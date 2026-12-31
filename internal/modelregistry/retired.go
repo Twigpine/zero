@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// retiredModel is a model that OpenAI's API stops serving.
+// retiredModel is a model that the API of its vendor stops serving.
 type retiredModel struct {
 	day     string // the first day without it, in UTC
 	current string // what Zero uses from that day on
@@ -63,16 +63,51 @@ var retiredOpenAIModels = map[string]retiredModel{
 	"gpt-4o-mini":           {"2027-01-14", "gpt-6-luna"},
 }
 
-var snapshotDate = regexp.MustCompile(`-20\d\d-\d\d-\d\d$`)
+// retiredAnthropicModels follows the table of retired models in the vendor's public
+// documentation as of 2026-12-31. Opus 5.6 costs the same as 5.5, but it refuses
+// organizations with zero data retention, so it does not stand in for another one.
+var retiredAnthropicModels = map[string]retiredModel{
+	"claude-3-sonnet":   {"2025-07-21", "claude-sonnet-5-6"},
+	"claude-3-5-sonnet": {"2025-10-28", "claude-sonnet-5-6"},
+	"claude-3-opus":     {"2026-01-05", "claude-opus-5-5"},
+	"claude-3-7-sonnet": {"2026-02-19", "claude-sonnet-5-6"},
+	"claude-3-5-haiku":  {"2026-02-19", "claude-haiku-5-5"},
+	"claude-haiku-3-5":  {"2026-02-19", "claude-haiku-5-5"}, // how Zero names it
+	"claude-3-haiku":    {"2026-04-20", "claude-haiku-5-5"},
+	"claude-sonnet-4":   {"2026-06-15", "claude-sonnet-5-6"},
+	"claude-sonnet-4-0": {"2026-06-15", "claude-sonnet-5-6"},
+	"claude-opus-4":     {"2026-06-15", "claude-opus-5-5"},
+	"claude-opus-4-0":   {"2026-06-15", "claude-opus-5-5"},
+	"claude-opus-4-1":   {"2026-08-05", "claude-opus-5-5"},
+	"claude-sonnet-4-5": {"2026-11-30", "claude-sonnet-5-6"},
+	"claude-opus-4-5":   {"2027-01-22", "claude-opus-5-5"},
+}
+
+var (
+	openAISnapshot    = regexp.MustCompile(`-20\d\d-\d\d-\d\d$`)
+	anthropicSnapshot = regexp.MustCompile(`-(?:20\d{6}|latest)$`)
+)
 
 // CurrentOpenAIModel returns the model to use in place of one that OpenAI's own API no
 // longer serves at the given time, and the day it ended. ok is false for all others. It
 // says nothing about other endpoints, Azure and proxies have days of their own.
 func CurrentOpenAIModel(model string, now time.Time) (current, ended string, ok bool) {
 	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "openai:")
-	retired, found := retiredOpenAIModels[name]
+	return currentModel(retiredOpenAIModels, name, openAISnapshot, now)
+}
+
+// CurrentAnthropicModel does the same for Anthropic's own API. The version may have a dot,
+// and the first word may be missing.
+func CurrentAnthropicModel(model string, now time.Time) (current, ended string, ok bool) {
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "anthropic:")
+	name = "claude-" + strings.TrimPrefix(strings.ReplaceAll(name, ".", "-"), "claude-")
+	return currentModel(retiredAnthropicModels, name, anthropicSnapshot, now)
+}
+
+func currentModel(table map[string]retiredModel, name string, snapshot *regexp.Regexp, now time.Time) (current, ended string, ok bool) {
+	retired, found := table[name]
 	if !found {
-		retired, found = retiredOpenAIModels[snapshotDate.ReplaceAllString(name, "")]
+		retired, found = table[snapshot.ReplaceAllString(name, "")]
 	}
 	if !found || now.UTC().Format(time.DateOnly) < retired.day {
 		return "", "", false

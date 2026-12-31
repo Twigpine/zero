@@ -344,7 +344,7 @@ Common slash commands:
 
 ```bash
 zero exec "explain internal/agent/loop.go"
-zero exec --model claude-sonnet-4.5 "refactor the config loader"
+zero exec --model claude-sonnet-5-6 "refactor the config loader"
 zero exec --use-spec "add rate limiting to the API client"
 zero exec --worktree "try the migration in an isolated worktree"
 zero exec --resume

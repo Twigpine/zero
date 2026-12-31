@@ -949,7 +949,7 @@ func (m model) resolveModelSwitchTarget(registry modelregistry.Registry, args st
 	entry, notice, ok := registry.ResolveWithFallback(args)
 	if ok {
 		return modelSwitchTarget{
-			modelID: entry.ID,
+			modelID: entry.NameFor(args),
 			entry:   &entry,
 			notice:  notice,
 		}, true

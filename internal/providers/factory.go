@@ -264,7 +264,11 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		}
 	}
 
-	if entry, ok := registry.Get(model); ok {
+	entry, registered := registry.Get(model)
+	// A gateway can serve the model of another vendor. What Zero knows about the model
+	// does not count there, and the name goes out as it is.
+	foreign := registered && providerKind == config.ProviderKindOpenAICompatible && !entry.AllowsProvider(modelregistry.ProviderOpenAICompatible)
+	if registered && !foreign {
 		modelProvider := configKind(entry.Provider)
 		// Adopt the registry entry's provider only when the caller did not pin one.
 		// (The old `|| isImplicitOpenAI(...)` clause was dead: explicitProvider==true
@@ -273,25 +277,27 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		if !explicitProvider {
 			providerKind = modelProvider
 		}
-		if providerKind == config.ProviderKindOpenAICompatible {
-			if !entry.AllowsProvider(modelregistry.ProviderOpenAICompatible) {
-				return resolvedProfile{}, fmt.Errorf("zero model %s belongs to %s, not %s", entry.ID, entry.Provider, modelregistry.ProviderOpenAICompatible)
-			}
-		} else if providerKind == config.ProviderKindAnthropicCompat {
+		if providerKind == config.ProviderKindAnthropicCompat {
 			if !entry.AllowsProvider(modelregistry.ProviderAnthropic) {
 				return resolvedProfile{}, fmt.Errorf("zero model %s belongs to %s, not %s", entry.ID, entry.Provider, providerKind)
 			}
-		} else if providerKind != modelProvider {
+		} else if providerKind != modelProvider && providerKind != config.ProviderKindOpenAICompatible {
 			return resolvedProfile{}, fmt.Errorf("zero model %s belongs to %s, not %s", entry.ID, entry.Provider, providerKind)
 		}
 		if err := validateModelAllowedForProvider(profile, entry.ID); err != nil {
 			return resolvedProfile{}, err
 		}
+		limit, compatible := entry.ContextLimits.MaxOutputTokens, providerKind == config.ProviderKindAnthropicCompat
+		if compatible {
+			// The limit is the vendor's. The server behind this URL may have a lower one.
+			limit = min(limit, modelregistry.MaxUnknownHostOutput)
+		}
 		return resolvedProfile{
-			providerKind:    providerKind,
-			apiModel:        entry.APIModel,
-			baseURL:         baseURL,
-			maxOutputTokens: entry.ContextLimits.MaxOutputTokens,
+			providerKind:      providerKind,
+			apiModel:          entry.APIModel,
+			baseURL:           baseURL,
+			maxOutputTokens:   limit,
+			outputLimitListed: compatible,
 		}, nil
 	}
 
@@ -299,7 +305,7 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		providerKind = config.ProviderKindOpenAI
 	}
 	// What ForProvider leaves out is only the limits. The name is the same.
-	if entry, ok := catalog.Get(model); ok {
+	if entry, ok := catalog.Get(model); ok && !foreign {
 		model = entry.APIModel
 	}
 	if err := validateModelAllowedForProvider(profile, model); err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -227,4 +228,17 @@ func TestSwitchProviderModelReportsPersistenceFailures(t *testing.T) {
 			t.Fatalf("status = %q, want no note for a provider with no persisted row", status)
 		}
 	})
+}
+
+// A gateway may know the name only with the dot that the user typed.
+func TestModelSwitchKeepsADotInTheVersion(t *testing.T) {
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for input, want := range map[string]string{"claude-opus-5.5": "claude-opus-5.5", "opus 5.5": "claude-opus-5-5"} {
+		if target, ok := (model{}).resolveModelSwitchTarget(registry, input); !ok || target.modelID != want {
+			t.Errorf("/model %s switches to %q, want %q", input, target.modelID, want)
+		}
+	}
 }

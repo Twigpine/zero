@@ -58,8 +58,12 @@ func DefaultModelEntries() []ModelEntry {
 		openAIModel("gpt-4o", "GPT-4o", "gpt-4o", ModelStatusDeprecated, []string{"openai:gpt-4o"}, ContextLimits{ContextWindow: 128_000, MaxOutputTokens: 16_384}, ModelCost{InputPerMillion: 2.5, CachedInputPerMillion: 1.25, OutputPerMillion: 10}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode}, "OpenAI multimodal model kept for compatibility with existing configs."),
 		openAIModel("gpt-4o-mini", "GPT-4o mini", "gpt-4o-mini", ModelStatusDeprecated, []string{"openai:gpt-4o-mini"}, ContextLimits{ContextWindow: 128_000, MaxOutputTokens: 16_384}, ModelCost{InputPerMillion: 0.15, CachedInputPerMillion: 0.075, OutputPerMillion: 0.6}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode}, "OpenAI low-cost multimodal model for lightweight sessions."),
 		openAIModel("gpt-4-turbo", "GPT-4 Turbo", "gpt-4-turbo", ModelStatusDeprecated, []string{"openai:gpt-4-turbo"}, ContextLimits{ContextWindow: 128_000, MaxOutputTokens: 4_096}, ModelCost{InputPerMillion: 10, OutputPerMillion: 30}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode}, "Deprecated OpenAI model retained for config migration and historical usage display."),
-		anthropicModel("claude-opus-4.1", "Claude Opus 4.1", "claude-opus-4-1-20250805", ModelStatusActive, []string{"anthropic:claude-opus-4.1", "opus-4.1"}, ContextLimits{ContextWindow: 200_000, MaxOutputTokens: 32_000}, ModelCost{InputPerMillion: 15, CachedInputPerMillion: 1.5, OutputPerMillion: 75}, []ModelCapability{ModelCapabilityVision, ModelCapabilityReasoning, ModelCapabilityPromptCache}, standardReasoningEfforts(), "Anthropic high-capability Opus model for deep coding and planning."),
-		anthropicModel("claude-sonnet-4.5", "Claude Sonnet 4.5", "claude-sonnet-4-5-20250929", ModelStatusActive, []string{"anthropic:claude-sonnet-4.5", "sonnet-4.5"}, ContextLimits{ContextWindow: 200_000, MaxOutputTokens: 64_000}, ModelCost{InputPerMillion: 3, CachedInputPerMillion: 0.3, OutputPerMillion: 15}, []ModelCapability{ModelCapabilityVision, ModelCapabilityReasoning, ModelCapabilityPromptCache}, standardReasoningEfforts(), "Anthropic balanced coding model for high-quality daily agent work."),
+		currentAnthropicModel("claude-sonnet-5-6", "Claude Sonnet 5.6", "sonnet-5.6", ModelCost{InputPerMillion: 2, CachedInputPerMillion: 0.1, OutputPerMillion: 10}, "Anthropic balanced coding model for high-quality daily agent work."),
+		currentAnthropicModel("claude-opus-5-6", "Claude Opus 5.6", "opus-5.6", ModelCost{InputPerMillion: 4, CachedInputPerMillion: 0.2, OutputPerMillion: 20}, "Anthropic high-capability Opus model for deep coding and planning. Not for organizations with zero data retention."),
+		currentAnthropicModel("claude-opus-5-5", "Claude Opus 5.5", "opus-5.5", ModelCost{InputPerMillion: 4, CachedInputPerMillion: 0.2, OutputPerMillion: 20}, "Anthropic high-capability Opus model, also for organizations with zero data retention."),
+		currentAnthropicModel("claude-haiku-5-5", "Claude Haiku 5.5", "haiku-5.5", ModelCost{Tiers: []ModelCostTier{{UpToInputTokens: 100_000, InputPerMillion: 0.1, CachedInputPerMillion: 0.01, CacheWritePerMillion: 0.125, OutputPerMillion: 0.5, Note: "Prompts up to 100k tokens."}, {InputPerMillion: 0.5, CachedInputPerMillion: 0.05, CacheWritePerMillion: 0.625, OutputPerMillion: 2.5, Note: "Prompts above 100k tokens."}}}, "Anthropic fast model for lightweight coding support and summaries."),
+		anthropicModel("claude-opus-4.1", "Claude Opus 4.1", "claude-opus-4-1-20250805", ModelStatusDeprecated, []string{"anthropic:claude-opus-4.1", "opus-4.1"}, ContextLimits{ContextWindow: 200_000, MaxOutputTokens: 32_000}, ModelCost{InputPerMillion: 15, CachedInputPerMillion: 1.5, OutputPerMillion: 75}, []ModelCapability{ModelCapabilityVision, ModelCapabilityReasoning, ModelCapabilityPromptCache}, standardReasoningEfforts(), "Retired Anthropic Opus model retained for migration and historical usage display."),
+		anthropicModel("claude-sonnet-4.5", "Claude Sonnet 4.5", "claude-sonnet-4-5-20250929", ModelStatusDeprecated, []string{"anthropic:claude-sonnet-4.5", "sonnet-4.5"}, ContextLimits{ContextWindow: 200_000, MaxOutputTokens: 64_000}, ModelCost{InputPerMillion: 3, CachedInputPerMillion: 0.3, OutputPerMillion: 15}, []ModelCapability{ModelCapabilityVision, ModelCapabilityReasoning, ModelCapabilityPromptCache}, standardReasoningEfforts(), "Retired Anthropic Sonnet model retained for migration and historical usage display."),
 		anthropicModel("claude-haiku-4.5", "Claude Haiku 4.5", "claude-haiku-4-5-20251001", ModelStatusActive, []string{"anthropic:claude-haiku-4.5", "haiku-4.5"}, ContextLimits{ContextWindow: 200_000, MaxOutputTokens: 64_000}, ModelCost{InputPerMillion: 1, CachedInputPerMillion: 0.1, OutputPerMillion: 5}, []ModelCapability{ModelCapabilityVision, ModelCapabilityReasoning, ModelCapabilityPromptCache}, standardReasoningEfforts(), "Anthropic fast model for lightweight coding support and summaries."),
 		anthropicModel("claude-haiku-3.5", "Claude Haiku 3.5", "claude-3-5-haiku-20241022", ModelStatusDeprecated, []string{"anthropic:claude-haiku-3.5", "haiku-3.5"}, ContextLimits{ContextWindow: 200_000, MaxOutputTokens: 8_192}, ModelCost{InputPerMillion: 0.8, CachedInputPerMillion: 0.08, OutputPerMillion: 4}, []ModelCapability{ModelCapabilityPromptCache}, nil, "Retired Anthropic Haiku model retained for migration and historical usage display."),
 		googleModel("gemini-2.5-pro", "Gemini 2.5 Pro", "gemini-2.5-pro", ModelStatusActive, []string{"google:gemini-2.5-pro", "gemini-pro"}, ContextLimits{ContextWindow: 1_048_576, MaxOutputTokens: 65_536}, ModelCost{Tiers: []ModelCostTier{{UpToInputTokens: 200_000, InputPerMillion: 1.25, CachedInputPerMillion: 0.125, OutputPerMillion: 10, Note: "Prompts up to 200k tokens."}, {InputPerMillion: 2.5, CachedInputPerMillion: 0.25, OutputPerMillion: 15, Note: "Prompts above 200k tokens."}}}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode, ModelCapabilityReasoning, ModelCapabilityLongContext}, standardReasoningEfforts(), "Google general-purpose Pro model with tiered long-context pricing."),
@@ -85,10 +89,26 @@ func decorateModelDepth(entries []ModelEntry) {
 		deprecation   *DeprecationRule
 		upgradeTarget string
 	}{
+		// Opus 5.6 refuses organizations with zero data retention, so Zero itself only
+		// moves on to 5.5.
+		"claude-sonnet-5-6": {
+			patterns:      []string{`(?i)^sonnet[^a-z0-9]*5[.\s]?6$`},
+			upgradeTarget: "claude-opus-5-5",
+		},
+		"claude-opus-5-6": {
+			patterns: []string{`(?i)^opus[^a-z0-9]*5[.\s]?6$`},
+		},
+		"claude-opus-5-5": {
+			patterns: []string{`(?i)^opus[^a-z0-9]*5[.\s]?5$`},
+		},
+		"claude-haiku-5-5": {
+			patterns:      []string{`(?i)^haiku[^a-z0-9]*5[.\s]?5$`},
+			upgradeTarget: "claude-sonnet-5-6",
+		},
 		"claude-sonnet-4.5": {
 			defaultEffort: ReasoningEffortMedium,
 			patterns:      []string{`(?i)^sonnet[^a-z0-9]*4[.\s]?5$`},
-			upgradeTarget: "claude-opus-4.1",
+			upgradeTarget: "claude-opus-5-5",
 		},
 		"claude-opus-4.1": {
 			defaultEffort: ReasoningEffortHigh,
@@ -97,7 +117,7 @@ func decorateModelDepth(entries []ModelEntry) {
 		"claude-haiku-4.5": {
 			defaultEffort: ReasoningEffortLow,
 			patterns:      []string{`(?i)^haiku[^a-z0-9]*4[.\s]?5$`},
-			upgradeTarget: "claude-sonnet-4.5",
+			upgradeTarget: "claude-sonnet-5-6",
 		},
 		"gemini-2.5-pro": {
 			defaultEffort: ReasoningEffortMedium,
@@ -118,9 +138,9 @@ func decorateModelDepth(entries []ModelEntry) {
 		},
 		"claude-haiku-3.5": {
 			deprecation: &DeprecationRule{
-				FallbackID: "claude-haiku-4.5",
+				FallbackID: "claude-haiku-5-5",
 				SoftDate:   "2025-10-01",
-				WarningMsg: "claude-haiku-3.5 is deprecated; using claude-haiku-4.5 instead",
+				WarningMsg: "claude-haiku-3.5 is deprecated; using claude-haiku-5-5 instead",
 			},
 		},
 	}
@@ -320,6 +340,19 @@ func anthropicModel(id string, displayName string, apiModel string, status Model
 		Aliases:          aliases,
 		Description:      description,
 	}
+}
+
+// currentAnthropicModel describes a model of the 5.5 and 5.6 generations. They all have
+// the same limits and think at medium effort unless told otherwise.
+func currentAnthropicModel(id string, displayName string, alias string, cost ModelCost, description string) ModelEntry {
+	entry := anthropicModel(id, displayName, id, ModelStatusActive, []string{"anthropic:" + id, "claude-" + alias, alias},
+		ContextLimits{ContextWindow: 1_000_000, MaxOutputTokens: 128_000},
+		cost,
+		[]ModelCapability{ModelCapabilityVision, ModelCapabilityReasoning, ModelCapabilityLongContext, ModelCapabilityPromptCache},
+		append(standardReasoningEfforts(), ReasoningEffortXHigh, ReasoningEffortMax), description)
+	entry.Cost.SourceLastVerified = "2026-12-31"
+	entry.DefaultReasoningEffort = ReasoningEffortMedium
+	return entry
 }
 
 func googleModel(id string, displayName string, apiModel string, status ModelStatus, aliases []string, limits ContextLimits, cost ModelCost, extraCapabilities []ModelCapability, efforts []ReasoningEffort, description string) ModelEntry {
