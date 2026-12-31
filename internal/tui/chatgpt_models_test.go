@@ -288,10 +288,15 @@ func TestSubscriptionContextWindowUsesActiveAccount(t *testing.T) {
 	if got := m.modelContextWindow("gpt-shared-window"); got != 222222 {
 		t.Fatalf("context window = %d, want the active account's 222222 rather than another account's entry", got)
 	}
-	// The window of another account may be too long for this one.
-	for _, model := range []string{"gpt-other-account-only", modelregistry.DefaultModelID} {
-		if got := m.modelContextWindow(model); got != 0 {
-			t.Errorf("context window of %s = %d, want 0, because the active account has not listed it", model, got)
+	// The window of another account, or of a model that Ollama runs, may be too long for
+	// this one.
+	m.ollamaContextWindowByModel = map[string]int{"gpt-on-ollama-too": 131072}
+	for _, catalogID := range []string{m.providerProfile.CatalogID, "chatgpt-proxy"} {
+		m.providerProfile.CatalogID = catalogID
+		for _, model := range []string{"gpt-other-account-only", modelregistry.DefaultModelID, "gpt-on-ollama-too"} {
+			if got := m.modelContextWindow(model); got != 0 {
+				t.Errorf("context window of %s with %s = %d, want 0, because the active account has not listed it", model, catalogID, got)
+			}
 		}
 	}
 }

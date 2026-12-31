@@ -402,11 +402,20 @@ func (registry Registry) Get(pattern string) (ModelEntry, bool) {
 // without a price per token. It reports them itself, so the entries for the API do not
 // count there.
 func (registry Registry) ForProvider(catalogID string) Registry {
-	switch strings.ToLower(strings.TrimSpace(catalogID)) {
-	case "chatgpt", "chatgpt-proxy":
+	if IsChatGPTLogin(catalogID) {
 		registry.without = ProviderOpenAI
 	}
 	return registry
+}
+
+// IsChatGPTLogin reports whether a provider of the provider catalog sends its requests with
+// a ChatGPT login, directly or through the local proxy.
+func IsChatGPTLogin(catalogID string) bool {
+	switch strings.ToLower(strings.TrimSpace(catalogID)) {
+	case "chatgpt", "chatgpt-proxy":
+		return true
+	}
+	return false
 }
 
 func (registry Registry) register(pattern string, entry ModelEntry) error {

@@ -7,7 +7,6 @@ import (
 
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/modelregistry"
-	"github.com/Twigpine/zero/internal/providercatalog"
 	"github.com/Twigpine/zero/internal/providermodeldiscovery"
 )
 
@@ -95,6 +94,10 @@ func (m model) modelContextWindow(modelName string) int {
 			return window
 		}
 	}
+	if modelregistry.IsChatGPTLogin(m.providerProfile.CatalogID) {
+		// The API and other accounts can have a longer window for the same model.
+		return 0
+	}
 	// A custom/local Ollama model tag has no curated-catalog entry, and its
 	// OpenAI-compatible /v1/models listing (the discoveredContextWindow source
 	// above) doesn't carry context-window metadata at all — see
@@ -103,10 +106,6 @@ func (m model) modelContextWindow(modelName string) int {
 	// gpt-oss:20b on Ollama Cloud, which is not what the local server runs.
 	if window := m.ollamaContextWindowByModel[trimmed]; window > 0 {
 		return window
-	}
-	if providercatalog.NormalizeID(m.providerProfile.CatalogID) == "chatgpt" {
-		// The API and other accounts can have a longer window for the same model.
-		return 0
 	}
 	for _, models := range m.modelPickerLiveByProvider {
 		if window := discoveredContextWindow(models, trimmed); window > 0 {
