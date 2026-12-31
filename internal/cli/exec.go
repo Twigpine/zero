@@ -359,6 +359,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot))
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", err.Error())
 	}
+	modelRegistry = modelRegistry.ForProvider(resolved.Provider.CatalogID)
 	resolved.MaxTurns = execTurnBudget(resolved)
 	var displacedMaxTurns int
 	resolved.MaxTurns, displacedMaxTurns = applyProfileTurnBudget(execProfile, options.maxTurns, resolved.MaxTurns)
@@ -799,7 +800,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		},
 		OnUsage: func(u agent.Usage) {
 			writer.usage(u)
-			payload := usage.EventUsagePayload(u)
+			payload := usage.EventUsagePayload(resolved.Provider.CatalogID, u)
 			// Attribute usage to a specific model ONLY when escalation is enabled:
 			// the model in force can change mid-run only under --allow-escalation, so
 			// the "model" key is meaningful exclusively then. Omitting it otherwise

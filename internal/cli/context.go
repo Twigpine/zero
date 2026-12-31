@@ -45,7 +45,7 @@ func runContext(args []string, stdout io.Writer, stderr io.Writer, deps appDeps)
 		WorkspaceRoot:  workspaceRoot,
 		Provider:       resolved.Provider,
 		Registry:       registry,
-		ContextWindow:  modelContextWindow(modelRegistry, resolved.Provider.Model),
+		ContextWindow:  modelContextWindow(modelRegistry.ForProvider(resolved.Provider.CatalogID), resolved.Provider.Model),
 		DeferThreshold: resolved.Tools.DeferThreshold,
 	})
 	if err != nil {

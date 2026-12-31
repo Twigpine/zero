@@ -34,7 +34,7 @@ jobs:
           provider: openai
           api-key-env: OPENAI_API_KEY
           api-key: ${{ secrets.OPENAI_API_KEY }}
-          model: gpt-4.1
+          model: gpt-6.2-sol
 ```
 
 > The `provider`, `api-key-env`, and `api-key` trio is how you stay

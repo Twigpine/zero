@@ -158,6 +158,7 @@ func resolveCapabilities(profile config.ProviderProfile, options Options) (zeror
 	if err != nil {
 		return zeroruntime.ProviderCapabilities{}, err
 	}
+	registry = registry.ForProvider(profile.CatalogID)
 	if entry, ok := registry.Get(strings.TrimSpace(profile.Model)); ok {
 		caps.ContextWindow = entry.ContextLimits.PromptLimit()
 		caps.SupportsVision = entry.Supports(modelregistry.ModelCapabilityVision)
@@ -248,6 +249,8 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 	if err != nil {
 		return resolvedProfile{}, err
 	}
+	catalog := registry
+	registry = registry.ForProvider(profile.CatalogID)
 
 	// baseURL resolves in this order: profile override → catalog default.
 	// The catalog default makes the chatgpt Codex backend Just Work when a
@@ -294,6 +297,10 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 
 	if providerKind == "" {
 		providerKind = config.ProviderKindOpenAI
+	}
+	// What ForProvider leaves out is only the limits. The name is the same.
+	if entry, ok := catalog.Get(model); ok {
+		model = entry.APIModel
 	}
 	if err := validateModelAllowedForProvider(profile, model); err != nil {
 		return resolvedProfile{}, err

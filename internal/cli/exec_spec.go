@@ -182,7 +182,7 @@ func runExecSpecDraft(run execSpecDraftRun) int {
 		},
 		OnUsage: func(u agent.Usage) {
 			writer.usage(u)
-			sessionRecorder.append(sessions.EventUsage, usage.EventUsagePayload(u))
+			sessionRecorder.append(sessions.EventUsage, usage.EventUsagePayload(run.resolved.Provider.CatalogID, u))
 		},
 	})
 	run.notifier.Notify(notify.Completion, notify.DefaultMessage(notify.Completion))

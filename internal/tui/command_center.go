@@ -506,6 +506,7 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 	if err != nil {
 		return m, "Model\nFailed to load model catalog: " + err.Error(), nil
 	}
+	registry = registry.ForProvider(m.providerProfile.CatalogID)
 	target, ok := m.resolveModelSwitchTarget(registry, args)
 	if !ok {
 		return m, "Model\nunknown Zero model " + strconv.Quote(args), nil

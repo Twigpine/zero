@@ -97,7 +97,7 @@ func Build(options Options) (Report, error) {
 
 	report.ContextWindow = options.ContextWindow
 	if report.ContextWindow <= 0 {
-		report.ContextWindow = contextWindowForModel(report.ModelID, report.APIModel)
+		report.ContextWindow = contextWindowForModel(provider.CatalogID, report.ModelID, report.APIModel)
 	}
 
 	categories := []Category{}
@@ -197,11 +197,12 @@ func Format(report Report) string {
 	return strings.Join(lines, "\n")
 }
 
-func contextWindowForModel(modelID string, apiModel string) int {
+func contextWindowForModel(catalogID string, modelID string, apiModel string) int {
 	registry, err := modelregistry.DefaultRegistry()
 	if err != nil {
 		return 0
 	}
+	registry = registry.ForProvider(catalogID)
 	for _, candidate := range []string{modelID, apiModel} {
 		if model, ok := registry.Get(candidate); ok {
 			return model.ContextLimits.PromptLimit()
