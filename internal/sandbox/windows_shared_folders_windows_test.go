@@ -35,6 +35,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == WindowsCommandRunnerSubcommand {
 		os.Exit(RunWindowsSandboxCommandRunner(os.Args[2:], os.Stderr))
 	}
+	// Tests call the runner many times in this process. Every call would put it into one
+	// more job, and Windows then refuses to start a command.
+	windowsJoinChildKillJob = func() (windows.Handle, error) { return 0, nil }
 	os.Exit(m.Run())
 }
 
