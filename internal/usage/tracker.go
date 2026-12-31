@@ -19,8 +19,10 @@ type Normalized struct {
 
 type RecordInput struct {
 	ModelID string
-	Usage   zeroruntime.Usage
-	Source  string
+	// CatalogID is the provider's id in the provider catalog, if it has one.
+	CatalogID string
+	Usage     zeroruntime.Usage
+	Source    string
 }
 
 type Record struct {
@@ -100,7 +102,7 @@ func NewTracker(options TrackerOptions) *Tracker {
 }
 
 func (tracker *Tracker) Record(input RecordInput) (Record, error) {
-	model, err := tracker.registry.Require(input.ModelID)
+	model, err := tracker.registry.ForProvider(input.CatalogID).Require(input.ModelID)
 	if err != nil {
 		return Record{}, err
 	}

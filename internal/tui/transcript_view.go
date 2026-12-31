@@ -6,12 +6,70 @@ import (
 )
 
 func (m model) toggleDetailedTranscript() model {
-	m.transcriptDetailed = !m.transcriptDetailed
-	m.clearSuggestions()
 	if m.fileView.active {
 		m = m.exitFileView()
+		m.chatBodyLines = 0 // it counted the lines of the file
 	}
+	m.clearSuggestions()
 	m.picker = nil
+	if m.subchat.active && m.transcriptDetailed {
+		m.transcriptDetailed = false
+		return m.returnToScrollPlace(m.subchat.childPlace)
+	}
+	// Over an open child session the detailed view still shows the main chat. It
+	// opens at the saved place there, and the session gets its own place back.
+	mainChat := m
+	if m.subchat.active {
+		m.subchat.childPlace = m.currentScrollPlace()
+		mainChat = m.returnToScrollPlace(m.subchat.parentPlace)
+		mainChat.subchat.active = false
+		mainChat = mainChat.syncChatScroll()
+	}
+	m.transcriptDetailed = !m.transcriptDetailed
+	return m.scrollToLastLineOf(mainChat)
+}
+
+// scrollToLastLineOf scrolls m until it ends at the line at which other ends.
+// Both show the rows of the main chat, but a card can have more lines in one of
+// them, so the distance from the end of the transcript is not the same.
+func (m model) scrollToLastLineOf(other model) model {
+	m.chatScrollOffset, m.chatBodyLines = other.chatScrollOffset, other.chatBodyLines
+	if other.chatScrollOffset <= 0 {
+		return m
+	}
+	otherBody, otherViewport, ok := other.chatTranscriptLayout()
+	if !ok {
+		return m
+	}
+	end := otherViewport.window().end
+	var last transcriptBodyItemSpan
+	found := false
+	for _, span := range otherBody.spans {
+		if span.startY >= end {
+			break
+		}
+		if span.rowIndex >= 0 {
+			last, found = span, true
+		}
+	}
+	if !found {
+		return m
+	}
+	body, _, _ := m.chatTranscriptLayout()
+	for _, span := range body.spans {
+		if span.rowIndex != last.rowIndex {
+			continue
+		}
+		lines := end - last.startY
+		if lines >= last.height {
+			lines += span.height - last.height
+		} else {
+			lines = minInt(lines, span.height)
+		}
+		m.chatBodyLines = body.totalLines()
+		m.chatScrollOffset = maxInt(0, m.chatBodyLines-span.startY-lines)
+		break
+	}
 	return m
 }
 

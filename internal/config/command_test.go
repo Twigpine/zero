@@ -241,10 +241,8 @@ func assertProcessTerminatedAfterMissing(t *testing.T, pidFile string, onMissing
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("read sleeper pid file: %v", err)
-		}
-		if !missingObserved {
+		// Windows refuses to open the file in the moment it is renamed into place.
+		if errors.Is(err, os.ErrNotExist) && !missingObserved {
 			missingObserved = true
 			if onMissing != nil {
 				onMissing()
@@ -552,5 +550,16 @@ func TestRunProviderCommandCountsProcessStartAgainstTheDeadline(t *testing.T) {
 	if !strings.Contains(err.Error(), "starting the command") {
 		t.Fatalf("error = %q, want the start phase to be the one that exceeded the deadline; "+
 			"anything else means process creation is outside the budget again", err.Error())
+	}
+}
+
+func TestLoadProviderCommandUnnamedExplicitActive(t *testing.T) {
+	command := writeCommand(t, commandScript{Stdout: `{"activeProvider":"openai","providers":[{"provider":"openai","model":"gpt-4o"}]}`})
+	cfg, err := LoadProviderCommand(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Providers) != 1 || cfg.Providers[0].Name != "openai" || cfg.Providers[0].Model != "gpt-4o" {
+		t.Fatalf("unexpected command config: %+v", cfg)
 	}
 }

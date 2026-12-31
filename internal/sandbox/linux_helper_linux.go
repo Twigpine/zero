@@ -43,6 +43,11 @@ func RunLinuxSandboxHelper(args []string, stderr io.Writer) int {
 		return 125
 	}
 	defer releaseGitMountPoints(mountPoints)
+	// Another sandbox can have removed its mount points since the command was planned.
+	for i, root := range config.PermissionProfile.FileSystem.WriteRoots {
+		config.PermissionProfile.FileSystem.WriteRoots[i].GitDir = realGitDir(root.Root)
+	}
+	makeMissingGitPaths(config.PermissionProfile.FileSystem, maxLinkedTrees)
 	bwrapPlan, err := buildLinuxSandboxBwrapPlan(LinuxSandboxBwrapOptions{
 		Config:     config,
 		HelperPath: helperPath,

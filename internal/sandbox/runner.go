@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/providercatalog"
@@ -33,6 +35,9 @@ type CommandSpec struct {
 	Args []string
 	Dir  string
 	Env  []string
+	// ConfiguredEnv holds entries that are set after Env is filtered. See
+	// execution.Command.
+	ConfiguredEnv []string
 	// sensitiveEnvKeys is populated by Engine from config-derived credential
 	// variable names and carried through SandboxManager to the platform plan.
 	sensitiveEnvKeys []string
@@ -126,6 +131,8 @@ func (engine *Engine) PrepareExecution(ctx context.Context, request execution.Re
 		Args: append([]string(nil), request.Command.Args...),
 		Dir:  request.WorkingDirectory,
 		Env:  append([]string(nil), request.Command.Env...),
+
+		ConfiguredEnv: append([]string(nil), request.Command.ConfiguredEnv...),
 	})
 	if err != nil {
 		return execution.PreparedCommand{}, err
@@ -178,6 +185,15 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 	// potentially version-skewed helper. Keep the helper check as defense in depth.
 	if preference != SandboxPreferenceForbid && backend.Name == BackendLinuxBwrap && backend.Available && backend.CommandWrapping && backend.NativeIsolation {
 		if err := validateLinuxBwrapPermissionProfile(profile); err != nil {
+			return CommandPlan{}, err
+		}
+	}
+	if preference != SandboxPreferenceForbid && engine.missingSettings != nil && backend.Name == BackendWindowsRestrictedToken {
+		roots := make([]string, len(profile.FileSystem.WriteRoots))
+		for i, root := range profile.FileSystem.WriteRoots {
+			roots[i] = root.Root
+		}
+		if err := engine.missingSettings(roots); err != nil {
 			return CommandPlan{}, err
 		}
 	}
@@ -271,7 +287,7 @@ func linuxSandboxHelperCommandPlan(execRequest SandboxExecutionRequest, policy P
 	if err != nil {
 		return CommandPlan{}, err
 	}
-	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendLinuxBwrap, "", spec.sensitiveEnvKeys)
+	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, BackendLinuxBwrap, "", spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	env = sandboxRuntimeEnvironment(env, execRequest.PermissionProfile.Runtime)
 	planDir := spec.Dir
 	if helper.Dir != "" {
@@ -348,7 +364,30 @@ func directCommandEnv(spec CommandSpec) []string {
 		// nil through to exec.Cmd, which would skip scrubbing entirely.
 		env = os.Environ()
 	}
-	return scrubSensitiveEnv(env, spec.sensitiveEnvKeys...)
+	return withConfiguredEnv(scrubSensitiveEnv(env, spec.sensitiveEnvKeys...), spec.ConfiguredEnv)
+}
+
+// withConfiguredEnv sets the configured entries in a filtered environment. It
+// takes values and not names, so an inherited value never comes back with them.
+func withConfiguredEnv(env []string, configured []string) []string {
+	if len(configured) == 0 {
+		return env
+	}
+	sameKey := func(a, b string) bool { return a == b }
+	if runtime.GOOS == "windows" {
+		sameKey = strings.EqualFold
+	}
+	out := make([]string, 0, len(env)+len(configured))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if !slices.ContainsFunc(configured, func(set string) bool {
+			setKey, _, _ := strings.Cut(set, "=")
+			return sameKey(key, setKey)
+		}) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, configured...)
 }
 
 func (engine *Engine) resolveCommandDir(dir string, policy Policy) (string, string, error) {
@@ -412,7 +451,7 @@ func seatbeltCommandPlanWithProfile(spec CommandSpec, workspaceRoot string, prof
 	if envBackend == "" {
 		envBackend = BackendMacOSSeatbelt
 	}
-	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, envBackend, "", spec.sensitiveEnvKeys)
+	env := sandboxEnvironmentForCommandWithSensitiveEnv(spec.Env, policy, envBackend, "", spec.sensitiveEnvKeys, spec.ConfiguredEnv)
 	env = sandboxRuntimeEnvironment(env, profile.Runtime)
 	plan := CommandPlan{
 		Backend:           backend,
@@ -435,10 +474,10 @@ func seatbeltCommandPlanWithProfile(spec CommandSpec, workspaceRoot string, prof
 }
 
 func sandboxEnvironmentForCommand(specEnv []string, policy Policy, backend BackendName, workspaceRoot string) []string {
-	return sandboxEnvironmentForCommandWithSensitiveEnv(specEnv, policy, backend, workspaceRoot, nil)
+	return sandboxEnvironmentForCommandWithSensitiveEnv(specEnv, policy, backend, workspaceRoot, nil, nil)
 }
 
-func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Policy, backend BackendName, workspaceRoot string, sensitiveEnvKeys []string) []string {
+func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Policy, backend BackendName, workspaceRoot string, sensitiveEnvKeys []string, configured []string) []string {
 	env := cloneStrings(specEnv)
 	if specEnv == nil {
 		// Preserve the caller environment for sandboxed commands. The sandbox
@@ -446,7 +485,7 @@ func sandboxEnvironmentForCommandWithSensitiveEnv(specEnv []string, policy Polic
 		// command env values still replace inherited values below.
 		env = os.Environ()
 	}
-	env = scrubSensitiveEnv(env, sensitiveEnvKeys...)
+	env = withConfiguredEnv(scrubSensitiveEnv(env, sensitiveEnvKeys...), configured)
 	pathValue := envListValue(env, "PATH", defaultPath())
 	if runtime.GOOS == "darwin" {
 		// Preserve standard user tool locations so a bare `python3`/`node`
@@ -886,8 +925,38 @@ func writeRootCarveoutDenyRules(fs FileSystemPolicy) []string {
 			}
 			out = append(out, `(deny file-write* (regex #"`+sandboxProfileRegex(regex)+`"))`)
 		}
+		out = append(out, seatbeltGitDirRules(root.GitDir, fs)...)
 	}
 	return out
+}
+
+// seatbeltGitDirRules protects a git directory. A rule is about a path, also one that
+// does not exist, so the folders above it must not be renamed.
+func seatbeltGitDirRules(gitDir string, fs FileSystemPolicy) []string {
+	git := protectGitDir(gitDir, fs, maxLinkedTrees)
+	var out []string
+	for _, folder := range git.Folders {
+		out = append(out, `(deny file-write-unlink (literal "`+sandboxProfileString(folder)+`"))`)
+	}
+	for _, path := range append(git.Settings, git.Absent...) {
+		regex := "^" + regexpQuoteMeta(filepath.Dir(path)) + "/" + seatbeltAnyCase(filepath.Base(path)) + "(/.*)?$"
+		out = append(out, `(deny file-write* (regex #"`+sandboxProfileRegex(regex)+`"))`)
+	}
+	return out
+}
+
+// seatbeltAnyCase matches a name in upper and lower case. On most Macs both are the same
+// file, but a rule is compared with the name as the command writes it.
+func seatbeltAnyCase(name string) string {
+	var out strings.Builder
+	for _, char := range name {
+		if lower, upper := unicode.ToLower(char), unicode.ToUpper(char); lower != upper {
+			out.WriteString("[" + string(lower) + string(upper) + "]")
+		} else {
+			out.WriteString(regexpQuoteMeta(string(char)))
+		}
+	}
+	return out.String()
 }
 
 func denyWriteRulesFromPaths(paths []string) []string {

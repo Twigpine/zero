@@ -6,13 +6,19 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/Twigpine/zero/internal/agent"
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/hooks"
 	"github.com/Twigpine/zero/internal/plugins"
+	"github.com/Twigpine/zero/internal/sandbox"
 	"github.com/Twigpine/zero/internal/tools"
+	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/workspacetrust"
+	"github.com/Twigpine/zero/internal/zerogit"
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 // setTrustConfigRoot redirects both the workspace-trust store and the user-level
@@ -62,9 +68,10 @@ func TestProviderConfigWorkspaceTrust(t *testing.T) {
 		"providers":[{"name":"home","model":"override"},
 			{"name":"team","provider":"openai-compatible","baseURL":"https://team.example/v1","model":"team-model"}]
 	}`)
-	check := func(source, active, homeModel string, profiles, turns, team int) {
+	worktree := t.TempDir()
+	check := func(workspace, source, active, homeModel string, profiles, turns, team int) {
 		t.Helper()
-		got, err := defaultAppDeps().resolveConfig(repo, config.Overrides{WorktreeSource: source})
+		got, err := defaultAppDeps().resolveConfig(workspace, config.Overrides{WorktreeSource: source})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,21 +82,18 @@ func TestProviderConfigWorkspaceTrust(t *testing.T) {
 			t.Errorf("active=%q home model=%q turns=%d team=%d", got.ActiveProvider, got.Providers[0].Model, got.MaxTurns, got.Swarm.MaxTeamSize)
 		}
 	}
-	check("", "home", "user-model", 1, 9, 3)
-	source := t.TempDir()
-	if err := workspacetrust.Trust(source); err != nil {
-		t.Fatal(err)
-	}
-	check(source, "team", "override", 2, 12, 6)
+	check(repo, "", "home", "user-model", 1, 9, 3)
+	check(worktree, repo, "home", "user-model", 1, 9, 3)
 	if err := workspacetrust.Trust(repo); err != nil {
 		t.Fatal(err)
 	}
-	check("", "team", "override", 2, 12, 6)
-	check(t.TempDir(), "home", "user-model", 1, 9, 3)
+	check(repo, "", "team", "override", 2, 12, 6)
+	check(worktree, repo, "team", "override", 2, 12, 6)
+	check(repo, t.TempDir(), "home", "user-model", 1, 9, 3)
 	if err := os.WriteFile(filepath.Join(root, "zero", "trust.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check("", "home", "user-model", 1, 9, 3)
+	check(repo, "", "home", "user-model", 1, 9, 3)
 }
 
 // writeMarkerHookScript writes an executable script that creates markerPath when
@@ -307,16 +311,15 @@ func TestHookGateUserHookStillRunsWhenProjectExcluded(t *testing.T) {
 
 // TestHookGateWorktreeInheritsTrust proves the worktree case: with repo trusted,
 // calling the chokepoint with a different workspaceRoot (the worktree path) but
-// trustRoot=repo loads the project hooks, so trust keys on trustRoot not
-// workspaceRoot.
+// trustRoot=repo loads the hooks of the repo, so both the trust and the config come
+// from trustRoot, not workspaceRoot.
 func TestHookGateWorktreeInheritsTrust(t *testing.T) {
 	setTrustConfigRoot(t)
 	repo := t.TempDir()
 	worktree := t.TempDir() // a distinct, never-trusted path
 	marker := filepath.Join(t.TempDir(), "ran")
 	script := writeMarkerHookScript(t, marker)
-	// The project hooks live under the worktree (that is where config is read from).
-	writeProjectHooks(t, worktree, true, hooks.Definition{
+	writeProjectHooks(t, repo, true, hooks.Definition{
 		ID: "proj.mark", Event: hooks.EventBeforeTool, Command: script, Enabled: true,
 	})
 
@@ -515,4 +518,84 @@ func nonEmptyLines(s string) []string {
 		}
 	}
 	return out
+}
+
+// Without trust the providers and limits of a project do not count. Every command that
+// would use them says so, also when it stops because there is no provider then.
+func TestIgnoredProvidersAndLimitsAreReported(t *testing.T) {
+	configRoot := setTrustConfigRoot(t)
+	project, linkedTree := t.TempDir(), t.TempDir()
+	settings := filepath.Join(project, ".zero", "config.json")
+	for content, want := range map[string]bool{
+		`{"activeProvider":"p"}`:       true,
+		`{"providers":[{"name":"p"}]}`: true,
+		`{"maxTurns":5}`:               true,
+		`{"swarm":{"maxTeamSize":2}}`:  true,
+		`{"activeProvider":" ","maxTurns":0,"modelRPM":{"m":1},"notify":{"mode":"none"}}`: false,
+		`{`: false,
+	} {
+		writeSettings(t, settings, content)
+		if got := providerSkip(linkedTree, project); got.excludedProjectConfig != want {
+			t.Errorf("%s: a notice is due: %v, want %v", content, got.excludedProjectConfig, want)
+		}
+	}
+
+	writeSettings(t, settings, `{"maxTurns":5}`)
+	deps := depsWithSandbox(t, sandbox.BackendWindowsRestrictedToken)
+	deps.getwd = func() (string, error) { return project, nil }
+	deps.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) { return execResolvedConfig(), nil }
+	deps.resolveMCPConfig = func(string, bool) (config.MCPConfig, error) { return config.MCPConfig{}, nil }
+	deps.newProvider = func(config.ProviderProfile) (zeroruntime.Provider, error) {
+		return toolThenTextProvider{toolName: "glob"}, nil
+	}
+	deps.runTUI = func(context.Context, tui.Options) int { return 0 }
+	withoutProvider := deps
+	withoutProvider.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) {
+		return config.ResolvedConfig{}, config.ErrNoActiveProvider
+	}
+	onlyInProject := deps
+	onlyInProject.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) { return config.ResolvedConfig{}, nil }
+	onlyInProject.inspectChanges = func(context.Context, zerogit.InspectOptions) (zerogit.ChangeSummary, error) {
+		return zerogit.ChangeSummary{}, nil
+	}
+	run := func(deps appDeps, args ...string) func() string {
+		return func() string {
+			var stdout, stderr bytes.Buffer
+			runWithDeps(args, &stdout, &stderr, deps)
+			return stderr.String()
+		}
+	}
+	places := map[string]func() string{
+		"interactive session":     run(deps),
+		"exec":                    run(deps, "exec", "--max-turns", "3", "go"),
+		"exec with a spec":        run(deps, "exec", "--use-spec", "--max-turns", "3", "go"),
+		"exec without a provider": run(withoutProvider, "exec", "go"),
+		"exec with no provider but the ignored one": run(onlyInProject, "exec", "go"),
+		"commit message": run(onlyInProject, "changes", "commit", "--auto"),
+		"config":         run(deps, "config"),
+		"editor": func() string {
+			workspace, err := buildACPWorkspace(context.Background(), project, execResolvedConfig(), agent.PermissionModePlan, deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.Join(workspace.Notices, "\n")
+		},
+	}
+	for _, trusted := range []bool{false, true} {
+		if trusted {
+			if err := workspacetrust.Trust(project); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for place, output := range places {
+			got := output()
+			if told := strings.Contains(got, "limits") && strings.Contains(got, "zero trust"); told == trusted {
+				t.Errorf("%s, trusted %v: %q", place, trusted, got)
+			}
+		}
+	}
+	writeSettings(t, filepath.Join(configRoot, "zero", "trust.json"), "{")
+	if got := providerSkip(project, project); !got.excludedProjectConfig || !got.trustCheckErrored {
+		t.Errorf("with a damaged trust store: %+v", got)
+	}
 }

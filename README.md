@@ -80,7 +80,7 @@ zero exec --output-format stream-json < turns.jsonl
     <td align="center"><a href="https://exa.ai/"><strong>Exa</strong></a></td>
   </tr>
   <tr>
-    <td align="center" width="150" height="80">
+    <td align="center" width="150" height="118">
       <a href="https://www.gmicloud.ai/">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/gmi-cloud-logo-dark.svg">
@@ -88,7 +88,7 @@ zero exec --output-format stream-json < turns.jsonl
         </picture>
       </a>
     </td>
-    <td align="center" width="150" height="80">
+    <td align="center" width="150" height="118">
       <a href="https://vercel.com/">
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vercel-logo-dark.svg">
@@ -96,6 +96,13 @@ zero exec --output-format stream-json < turns.jsonl
         </picture>
       </a>
     </td>
+    <td align="center" width="480" colspan="3" rowspan="2">
+
+![Exa logo](https://exa.imgix.net/site/brand/exa-mark-email.png)
+
+Sponsored by **Exa**, the search engine for AI. [Try Exa Search →](<https://exa.ai/?utm_source=github&utm_medium=readme&utm_campaign=oss_builder_grant&utm_content=oss_a8aa2198fb8d1b966a07807e8c5535a8>)
+
+</td>
   </tr>
   <tr>
     <td align="center"><a href="https://www.gmicloud.ai/"><strong>GMI Cloud</strong></a></td>
@@ -208,6 +215,14 @@ zero models list
 zero doctor
 ```
 
+If an upgraded `config.json` contains one legacy provider profile without a
+name, repair it with `zero providers repair-config`. The command preserves the
+saved `activeProvider` name (falling back to `openai`). If a row already has that
+exact name, the command preserves the field merge older releases used, with
+later nonempty fields taking precedence. An explicit `--name <unique-name>`
+keeps the legacy row separate instead. Case-only collisions and multiple
+unnamed rows are not merged by guessing; follow the error's repair guidance.
+
 For API providers, set the matching environment variable before setup or enter
 the key in the wizard:
 
@@ -314,6 +329,7 @@ Common slash commands:
 |---|---|
 | `/model`, `/provider` | switch the active model/provider |
 | `/spec`, `/plan` | draft and review a plan before building |
+| `/review [target]` | review your uncommitted changes, a branch, a commit or a pull request; your own `/review` command or skill wins over it |
 | `/image` | attach an image for vision-capable models |
 | `/resume`, `/rewind` | continue or roll back local sessions |
 | `/new` | start a fresh session in place (previous session stays on disk) |
@@ -476,7 +492,7 @@ zero exec             one-shot or scripted agent run
 zero setup            first-run provider setup
 zero auth             OAuth/login helpers for supported providers
 zero models           model registry and capabilities
-zero providers        provider profiles and detection
+zero providers        provider profiles, recovery, and detection
 zero doctor           setup, key, and connectivity checks
 zero context          context-budget report
 zero repo-map         deterministic repository map
@@ -567,6 +583,15 @@ session (background connection prewarm + request-prefix telemetry) for headless
 `zero exec` runs against official OpenAI profiles. Off by default; `0`, `false`,
 or `off` disable it. A/B-benchmark it by running the same `zero-perf-bench` suite
 with the variable unset and set.
+
+With an OpenAI API key, models from GPT-5.4 on use the Responses API, because Chat
+Completions has no tool calls while they reason. The codex and pro models use it too,
+and so does a model name that Zero does not know. The older models stay on Chat
+Completions. `ZERO_OPENAI_RESPONSES=1` selects the Responses API for every model
+and `0`, `false`, or `off` selects Chat Completions. `"apiFormat": "responses"` in
+a provider profile selects the Responses API for that profile. Other endpoints
+always use Chat Completions. The optimized turn session above is for Chat
+Completions only.
 
 Native ChatGPT Responses sessions are enabled by default. Set
 `ZERO_CHATGPT_TURN_SESSION=0`, `false`, or `off` to restore stateless HTTP/SSE

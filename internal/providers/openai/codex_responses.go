@@ -101,7 +101,7 @@ type responsesRequest struct {
 	Input              []inputItem         `json:"input"`
 	Stream             bool                `json:"stream"`
 	Store              bool                `json:"store"`
-	ParallelToolCalls  bool                `json:"parallel_tool_calls"`
+	ParallelToolCalls  bool                `json:"parallel_tool_calls,omitempty"`
 	MaxOutputTokens    int                 `json:"max_output_tokens,omitempty"`
 	Tools              []responsesTool     `json:"tools,omitempty"`
 	Reasoning          *responsesReasoning `json:"reasoning,omitempty"`
@@ -154,6 +154,7 @@ type responsesTool struct {
 	Name        string                            `json:"name"`
 	Description string                            `json:"description,omitempty"`
 	Parameters  map[string]any                    `json:"parameters,omitempty"`
+	Strict      *bool                             `json:"strict,omitempty"`
 	Format      *zeroruntime.ToolDefinitionFormat `json:"format,omitempty"`
 }
 
@@ -231,10 +232,11 @@ type itemPayload struct {
 }
 
 type responsePayload struct {
-	ID     string        `json:"id"`
-	Status string        `json:"status"`
-	Usage  *usagePayload `json:"usage,omitempty"`
-	Error  *errorPayload `json:"error,omitempty"`
+	ID     string                    `json:"id"`
+	Model  zeroruntime.ReportedModel `json:"model"`
+	Status string                    `json:"status"`
+	Usage  *usagePayload             `json:"usage,omitempty"`
+	Error  *errorPayload             `json:"error,omitempty"`
 	// IncompleteDetails says why a response.incomplete ended early.
 	IncompleteDetails *incompleteDetails `json:"incomplete_details,omitempty"`
 }
@@ -320,19 +322,21 @@ type responsesState struct {
 	// only kept here, instead of being passed on, when holdRefusal is set.
 	holdRefusal bool
 	refusal     *zeroruntime.StreamEvent
+	// replaySource goes on the recorded order, see responsesClient.replaySource.
+	replaySource string
 }
 
 func newResponsesState() *responsesState {
-	return &responsesState{toolCalls: map[string]*toolCallBuilder{}}
+	return &responsesState{toolCalls: map[string]*toolCallBuilder{}, replaySource: loginReplaySource}
 }
 
 // buildResponsesRequest converts a runtime CompletionRequest into the
 // Responses API wire format. System messages fold into a top-level
 // `instructions` field; everything else (user/assistant turns, tool
 // calls, tool results) becomes items in the `input` array.
-func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequest) (*responsesRequest, error) {
+func (p *responsesClient) buildResponsesRequest(request zeroruntime.CompletionRequest) (*responsesRequest, error) {
 	if p.inner == nil || strings.TrimSpace(p.inner.model) == "" {
-		return nil, errors.New("codex provider: model is required")
+		return nil, fmt.Errorf("%s provider: model is required", p.name())
 	}
 	req := &responsesRequest{
 		Model:             p.inner.model,
@@ -353,11 +357,11 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 				instructions = append(instructions, content)
 			}
 		case zeroruntime.MessageRoleUser:
-			req.Input = append(req.Input, p.userInputItem(msg))
+			req.Input = append(req.Input, userInputItem(msg))
 		case zeroruntime.MessageRoleAssistant:
-			items, err := assistantInputItems(msg)
+			items, err := assistantInputItems(msg, p.replaySource())
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%s provider: %w", p.name(), err)
 			}
 			req.Input = append(req.Input, items...)
 			for _, call := range msg.ToolCalls {
@@ -371,7 +375,7 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 			}
 		case zeroruntime.MessageRoleTool:
 			if msg.ToolCallID == "" {
-				return nil, fmt.Errorf("codex provider: tool message missing tool call id")
+				return nil, fmt.Errorf("%s provider: tool message missing tool call id", p.name())
 			}
 			outputType := "function_call_output"
 			callID := msg.ToolCallProviderID
@@ -388,11 +392,15 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 				Output: msg.Content,
 			})
 		default:
-			return nil, fmt.Errorf("codex provider: unsupported message role %q", msg.Role)
+			return nil, fmt.Errorf("%s provider: unsupported message role %q", p.name(), msg.Role)
 		}
 	}
 	req.Instructions = strings.Join(instructions, "\n\n")
 	for _, tool := range request.Tools {
+		if p.apiKey {
+			req.Tools = append(req.Tools, functionTool(tool))
+			continue
+		}
 		definition := tool
 		if definition.Name == "apply_patch" && definition.Type == zeroruntime.ToolDefinitionFreeform {
 			definition.Description = "The apply_patch tool edits files from a raw structured patch. Use absolute file paths in patch headers to target a granted extra write root. Do not wrap the patch in JSON."
@@ -426,6 +434,9 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 	if tier := openAIServiceTier(request.ServiceTier); tier != "" {
 		req.ServiceTier = tier
 	}
+	if p.apiKey {
+		p.usePublicFields(req)
+	}
 	return req, nil
 }
 
@@ -433,7 +444,7 @@ func (p *CodexProvider) buildResponsesRequest(request zeroruntime.CompletionRequ
 // one input_text part (and one input_image part per attached image, if
 // any). The image bytes are base64-encoded into a data: URI exactly like
 // the chat-completions transport does.
-func (p *CodexProvider) userInputItem(msg zeroruntime.Message) inputItem {
+func userInputItem(msg zeroruntime.Message) inputItem {
 	parts := []contentItem{}
 	if msg.Content != "" {
 		parts = append(parts, contentItem{Type: "input_text", Text: msg.Content})
@@ -455,14 +466,14 @@ func (p *CodexProvider) userInputItem(msg zeroruntime.Message) inputItem {
 // guarantees non-empty IDs at construction time. When the turn carries the
 // recorded order of its response, that order is used instead, together with the
 // reasoning items and message phases in it.
-func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
+func assistantInputItems(msg zeroruntime.Message, replaySource string) ([]inputItem, error) {
 	calls := make([]inputItem, 0, len(msg.ToolCalls))
 	for _, tc := range msg.ToolCalls {
 		if tc.ID == "" {
-			return nil, errors.New("codex provider: assistant tool call missing id")
+			return nil, errors.New("assistant tool call missing id")
 		}
 		if tc.Name == "" {
-			return nil, errors.New("codex provider: assistant tool call missing name")
+			return nil, errors.New("assistant tool call missing name")
 		}
 		callID := tc.ProviderCallID
 		if callID == "" {
@@ -485,7 +496,7 @@ func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
 		}
 		calls = append(calls, item)
 	}
-	if items, ok := orderedInputItems(msg, calls); ok {
+	if items, ok := orderedInputItems(msg, calls, replaySource); ok {
 		return items, nil
 	}
 	items := make([]inputItem, 0, len(calls)+1)
@@ -503,7 +514,7 @@ func assistantInputItems(msg zeroruntime.Message) ([]inputItem, error) {
 // exhausted, an error event is emitted, or ctx is cancelled. The result is the
 // error of a request that the server refused inside the stream, see
 // providerio.RetryRefused.
-func (p *CodexProvider) streamResponses(
+func (p *responsesClient) streamResponses(
 	ctx context.Context,
 	body []byte,
 	events chan<- zeroruntime.StreamEvent,
@@ -525,10 +536,16 @@ func (p *CodexProvider) streamResponses(
 		inner.oauthResolver,
 		func(request *http.Request) {
 			request.Header.Set("Content-Type", "application/json")
-			// injectCodexHeaders sets originator, chatgpt-account-id, and a
-			// branded User-Agent. It also runs on the 401-refresh retry, so
-			// per-request state (account id, fresh token) is re-derivable.
-			p.injectCodexHeaders(request)
+			if inner.userAgent != "" {
+				request.Header.Set("User-Agent", inner.userAgent)
+			}
+			// For the login this is injectCodexHeaders, which sets originator,
+			// chatgpt-account-id, and a branded User-Agent. It also runs on the
+			// 401-refresh retry, so per-request state (account id, fresh token) is
+			// re-derivable.
+			if inner.setRequestExtra != nil {
+				inner.setRequestExtra(request)
+			}
 		}, 0)
 	if err != nil {
 		// Surface ctx errors verbatim so caller-driven cancels are not
@@ -573,6 +590,7 @@ func (p *CodexProvider) streamResponses(
 	}
 
 	state := newResponsesState()
+	state.replaySource = p.replaySource()
 	state.holdRefusal = true
 	err = providerio.ScanSSEDataWithContext(streamCtx, cancelStream, response.Body, inner.streamIdleTimeout, func(data string) bool {
 		return p.emitResponsesEvent(ctx, data, state, events)
@@ -607,7 +625,7 @@ func (p *CodexProvider) streamResponses(
 // StreamEventError, redacting API keys / bearer tokens that may appear
 // in the body. Mirrors the openai provider's emitHTTPError so callers
 // see the same error shape regardless of which provider produced it.
-func (p *CodexProvider) emitResponsesHTTPError(
+func (p *responsesClient) emitResponsesHTTPError(
 	ctx context.Context,
 	response *http.Response,
 	events chan<- zeroruntime.StreamEvent,
@@ -655,7 +673,7 @@ func (p *CodexProvider) emitResponsesHTTPError(
 // in the text because context-limit recovery looks for it there. status is the
 // HTTP status the event named, or 0; a status that is only a default for the
 // classification is not reported as one that was seen.
-func (p *CodexProvider) emitProviderError(
+func (p *responsesClient) emitProviderError(
 	ctx context.Context,
 	detail errorPayload,
 	status int,
@@ -689,7 +707,7 @@ func (p *CodexProvider) emitProviderError(
 // emitResponsesEvent decodes one Responses SSE data payload and converts
 // it into zero or more runtime events. Returns false to stop the scan
 // after emitting a terminal event (error / completion-with-error).
-func (p *CodexProvider) emitResponsesEvent(
+func (p *responsesClient) emitResponsesEvent(
 	ctx context.Context,
 	data string,
 	state *responsesState,
@@ -710,7 +728,7 @@ func (p *CodexProvider) emitResponsesEvent(
 // emitParsedResponsesEvent converts one already-decoded Responses event into
 // zero or more runtime events. WebSocket sessions use this path to avoid
 // decoding each frame twice; the SSE path retains emitResponsesEvent above.
-func (p *CodexProvider) emitParsedResponsesEvent(
+func (p *responsesClient) emitParsedResponsesEvent(
 	ctx context.Context,
 	event *responsesEvent,
 	state *responsesState,
@@ -793,7 +811,7 @@ func (p *CodexProvider) emitParsedResponsesEvent(
 // tracked in case the backend ever ties text deltas to it — currently
 // text deltas carry their own item_id and the message itself is a
 // no-op for the runtime.
-func (p *CodexProvider) handleOutputItemAdded(
+func (p *responsesClient) handleOutputItemAdded(
 	ctx context.Context,
 	event *responsesEvent,
 	state *responsesState,
@@ -844,7 +862,7 @@ func (p *CodexProvider) handleOutputItemAdded(
 // to the in-flight builder and emits StreamEventToolCallDelta. The
 // Codex backend uses either `item_id` or `output_index` to attribute
 // the delta; we honor both.
-func (p *CodexProvider) handleToolInputDelta(
+func (p *responsesClient) handleToolInputDelta(
 	ctx context.Context,
 	event *responsesEvent,
 	state *responsesState,
@@ -880,7 +898,7 @@ func (p *CodexProvider) handleToolInputDelta(
 // is emitted. A finished reasoning item or assistant `message` produces no
 // event of its own; it is recorded for the next request. Other item types are
 // ignored.
-func (p *CodexProvider) handleOutputItemDone(
+func (p *responsesClient) handleOutputItemDone(
 	ctx context.Context,
 	event *responsesEvent,
 	state *responsesState,
@@ -954,7 +972,7 @@ func (p *CodexProvider) handleOutputItemDone(
 // response.completed / response.incomplete / response.failed. response.failed
 // carries an error payload that we surface as a runtime error after the usage
 // chunk, so token accounting is preserved even on a failure path.
-func (p *CodexProvider) handleTerminalResponse(
+func (p *responsesClient) handleTerminalResponse(
 	ctx context.Context,
 	event *responsesEvent,
 	state *responsesState,
@@ -968,7 +986,7 @@ func (p *CodexProvider) handleTerminalResponse(
 		if event.Type == responsesEventFailed {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 				Type:  zeroruntime.StreamEventError,
-				Error: "codex: response.failed with no error detail",
+				Error: p.name() + ": response.failed with no error detail",
 			})
 		} else {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
@@ -994,6 +1012,12 @@ func (p *CodexProvider) handleTerminalResponse(
 		if event.Response.Usage.OutputTokensDetails != nil {
 			usage.ReasoningTokens = event.Response.Usage.OutputTokensDetails.ReasoningTokens
 		}
+		requested := ""
+		if p.inner != nil {
+			requested = p.inner.model
+		}
+		usage.ResolvedModel = zeroruntime.ResolvedModelAttribution(requested, string(event.Response.Model))
+		usage.ModelReported = zeroruntime.SanitizeResolvedModel(string(event.Response.Model)) != ""
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventUsage,
 			Usage: usage,
@@ -1010,9 +1034,9 @@ func (p *CodexProvider) handleTerminalResponse(
 	// nil-payload branch above guards (M2). A response.failed with a `status` carries
 	// it in the message for context.
 	if event.Type == responsesEventFailed || event.Response.Status == "failed" {
-		msg := "codex: response.failed with no error detail"
+		msg := p.name() + ": response.failed with no error detail"
 		if status := strings.TrimSpace(event.Response.Status); status != "" {
-			msg = fmt.Sprintf("codex: response.failed (status %q) with no error detail", status)
+			msg = fmt.Sprintf("%s: response.failed (status %q) with no error detail", p.name(), status)
 		}
 		providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type:  zeroruntime.StreamEventError,
@@ -1036,7 +1060,7 @@ func (p *CodexProvider) handleTerminalResponse(
 // function call across multiple SSE events. The Codex backend may emit
 // `item_id` (the call id) or rely on `output_index` (the position in
 // the response.output array); we accept both for robustness.
-func (p *CodexProvider) toolCallKey(event *responsesEvent) string {
+func (p *responsesClient) toolCallKey(event *responsesEvent) string {
 	if event.ItemID != "" {
 		return event.ItemID
 	}
@@ -1059,10 +1083,10 @@ func (p *CodexProvider) toolCallKey(event *responsesEvent) string {
 }
 
 // redact is the same secret-stripping helper the openai provider uses
-// for its own error messages — provided as a method on CodexProvider so
+// for its own error messages — provided as a method on responsesClient so
 // the Responses stream path can call it without reaching across the
 // inner Provider.
-func (p *CodexProvider) redact(message string) string {
+func (p *responsesClient) redact(message string) string {
 	if p.inner == nil {
 		return providerio.Redact(message)
 	}
@@ -1074,12 +1098,12 @@ func (p *CodexProvider) redact(message string) string {
 // "provider error: ", "provider request error: "). A login is used whenever there is one,
 // and without one only a profile with a credential of its own has something else to
 // check. In every other case a refusal names the command that signs in again.
-func (p *CodexProvider) classifiedError(statusCode int, message string) string {
+func (p *responsesClient) classifiedError(statusCode int, message string) string {
 	if p.inner == nil {
 		return providerio.ClassifiedError(statusCode, message)
 	}
 	refused := statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
-	if refused && (p.inner.oauthResolver != nil || !providerio.HasCredential(p.inner.apiKey, p.inner.authHeaderValue, p.inner.customHeaders)) {
+	if refused && !p.apiKey && (p.inner.oauthResolver != nil || !providerio.HasCredential(p.inner.apiKey, p.inner.authHeaderValue, p.inner.customHeaders)) {
 		text := "auth error: ChatGPT did not accept your sign-in. Run `zero auth chatgpt` to sign in again, then retry."
 		if detail := p.redact(message); detail != "" {
 			text += " (provider said: " + detail + ")"

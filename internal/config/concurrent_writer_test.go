@@ -27,6 +27,15 @@ func readTestConfig(t *testing.T, path string) FileConfig {
 	return cfg
 }
 
+// waitLongForConfigLock is for tests in which many write at once, much more than real
+// commands do.
+func waitLongForConfigLock(t *testing.T) {
+	t.Helper()
+	limit := configLockTimeout
+	configLockTimeout = 2 * time.Minute
+	t.Cleanup(func() { configLockTimeout = limit })
+}
+
 func seedTestConfig(t *testing.T, path string) {
 	t.Helper()
 	if _, err := UpsertProvider(path, ProviderProfile{Name: "seed", Model: "seed-model"}, true); err != nil {
@@ -45,6 +54,7 @@ func seedTestConfig(t *testing.T, path string) {
 // zero value in exactly one of the fields, with valid JSON either way — which
 // is what made the bug silent.
 func TestConcurrentMutationsDoNotLoseUpdates(t *testing.T) {
+	waitLongForConfigLock(t)
 	path := filepath.Join(t.TempDir(), "config.json")
 	seedTestConfig(t, path)
 
@@ -147,6 +157,7 @@ func TestConcurrentMutationsDoNotLoseUpdates(t *testing.T) {
 // that contend on ONE field: every call must succeed and the file must end with
 // exactly one of the written values, never a merged or truncated document.
 func TestConcurrentSameFieldMutationsSerialize(t *testing.T) {
+	waitLongForConfigLock(t)
 	path := filepath.Join(t.TempDir(), "config.json")
 	seedTestConfig(t, path)
 
@@ -180,6 +191,7 @@ func TestConcurrentSameFieldMutationsSerialize(t *testing.T) {
 // directly: N distinct providers added at once. Each add is an independent
 // successful mutation, so all N must be present afterwards.
 func TestConcurrentProviderUpsertsAllSurvive(t *testing.T) {
+	waitLongForConfigLock(t)
 	path := filepath.Join(t.TempDir(), "config.json")
 	seedTestConfig(t, path)
 
@@ -392,5 +404,63 @@ func TestMutationErrorSurvivesUnlockFailure(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "definitely-not-configured") {
 		t.Fatalf("err = %v, want it to still name the missing provider", err)
+	}
+}
+
+func TestProviderIdentityMutationsHonorConfigLock(t *testing.T) {
+	for _, operation := range []struct {
+		name string
+		seed string
+		run  func(string) error
+	}{
+		{"repair", `{"activeProvider":"work","providers":[{"model":"gpt-4o"}]}`, func(path string) error {
+			_, _, err := RepairUnnamedProvider(path, "")
+			return err
+		}},
+		{"clear exact marker", `{"providers":[{"name":"work","apiKeyStored":true}]}`, func(path string) error {
+			_, err := ClearProviderKeyStored(path, "work")
+			return err
+		}},
+		{"clear identity marker", `{"providers":[{"name":"work","apiKeyStored":true}]}`, func(path string) error {
+			_, err := ClearProviderKeyStoredCaseVariants(path, "WORK")
+			return err
+		}},
+	} {
+		t.Run(operation.name, func(t *testing.T) {
+			for _, releaseFailure := range []bool{false, true} {
+				t.Run(fmt.Sprintf("release=%t", releaseFailure), func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "config.json")
+					if err := os.WriteFile(path, []byte(operation.seed), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					original := lockConfigFileFn
+					t.Cleanup(func() { lockConfigFileFn = original })
+					lockErr := errors.New("injected config lock failure")
+					lockConfigFileFn = func(p string) (func() error, error) {
+						if !releaseFailure {
+							return nil, lockErr
+						}
+						unlock, err := original(p)
+						if err != nil {
+							return nil, err
+						}
+						return func() error { return errors.Join(unlock(), lockErr) }, nil
+					}
+					if err := operation.run(path); !errors.Is(err, lockErr) {
+						t.Fatalf("mutation error = %v, want lock failure", err)
+					}
+					after, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !releaseFailure && string(after) != operation.seed {
+						t.Fatal("mutation wrote despite acquisition failure")
+					}
+					if releaseFailure && string(after) == operation.seed {
+						t.Fatal("mutation did not publish before release failure")
+					}
+				})
+			}
+		})
 	}
 }

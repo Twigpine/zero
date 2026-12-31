@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -18,8 +21,77 @@ import (
 // OnUsage, which dropped the token counts of every ACP session. A turn with two
 // provider requests (a tool round trip) must leave two usage events, in the shape
 // the usage report reads, next to the turn's messages.
+func TestACPPromptPersistsSanitizedResolvedModel(t *testing.T) {
+	deps := testDeps(t)
+	deps.RunAgent = func(_ context.Context, _ string, _ zeroruntime.Provider, opts agent.Options) (agent.Result, error) {
+		if opts.OnUsage == nil {
+			// Not t.Fatal: this runs on the server goroutine. The error reaches
+			// the test goroutine through the session/prompt call below.
+			return agent.Result{}, errors.New("agent.Options.OnUsage is not wired")
+		}
+		opts.OnUsage(agent.Usage{InputTokens: 5, OutputTokens: 1, ResolvedModel: "\x1b[31mx\u0085y"})
+		return agent.Result{FinalAnswer: "done"}, nil
+	}
+	h := newHarness(t, deps)
+	defer h.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var created NewSessionResult
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: t.TempDir()}, &created); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{
+		SessionID: created.SessionID, Prompt: []ContentBlock{TextBlock("sanitize model")},
+	}, &PromptResult{}); err != nil {
+		t.Fatalf("session/prompt: %v", err)
+	}
+	events, err := deps.Store.ReadEvents(created.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolved string
+	found := false
+	for _, event := range events {
+		if event.Type != sessions.EventUsage {
+			continue
+		}
+		found = true
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("payload: %v", err)
+		}
+		if err := json.Unmarshal(payload["resolvedModel"], &resolved); err != nil {
+			t.Fatalf("resolvedModel: %v", err)
+		}
+	}
+	if !found {
+		t.Fatal("missing provider_usage event")
+	}
+	if resolved != "[31mxy" {
+		t.Fatalf("resolvedModel = %q, want [31mxy", resolved)
+	}
+	path := filepath.Join(deps.Store.RootDir, created.SessionID, sessions.EventsFile)
+	rawFile, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read events.jsonl: %v", err)
+	}
+	line := string(rawFile)
+	if strings.Contains(line, `\u001b`) || strings.Contains(line, "\u001b") {
+		t.Fatalf("raw event line contains ESC escape: %q", line)
+	}
+	if strings.Contains(line, "\xc2\x85") {
+		t.Fatalf("raw event line contains U+0085 UTF-8 bytes: %q", line)
+	}
+}
+
 func TestACPPromptPersistsProviderUsage(t *testing.T) {
 	deps := testDeps(t)
+	resolve := deps.ResolveConfig
+	deps.ResolveConfig = func(cwd string, overrides config.Overrides) (config.ResolvedConfig, error) {
+		resolved, err := resolve(cwd, overrides)
+		resolved.Provider.CatalogID = "chatgpt"
+		return resolved, err
+	}
 	deps.RunAgent = func(_ context.Context, _ string, _ zeroruntime.Provider, opts agent.Options) (agent.Result, error) {
 		if opts.OnUsage == nil {
 			t.Errorf("agent.Options.OnUsage is not wired: the ACP agent drops provider token usage")
@@ -50,10 +122,11 @@ func TestACPPromptPersistsProviderUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	type usagePayload struct {
-		PromptTokens      int `json:"promptTokens"`
-		CompletionTokens  int `json:"completionTokens"`
-		TotalTokens       int `json:"totalTokens"`
-		CachedInputTokens int `json:"cachedInputTokens"`
+		PromptTokens      int    `json:"promptTokens"`
+		CompletionTokens  int    `json:"completionTokens"`
+		TotalTokens       int    `json:"totalTokens"`
+		CachedInputTokens int    `json:"cachedInputTokens"`
+		Provider          string `json:"provider"`
 	}
 	var got []usagePayload
 	messages := 0
@@ -71,8 +144,8 @@ func TestACPPromptPersistsProviderUsage(t *testing.T) {
 		}
 	}
 	want := []usagePayload{
-		{PromptTokens: 1200, CompletionTokens: 34, TotalTokens: 1234},
-		{PromptTokens: 1300, CompletionTokens: 21, TotalTokens: 1321, CachedInputTokens: 900},
+		{PromptTokens: 1200, CompletionTokens: 34, TotalTokens: 1234, Provider: "chatgpt"},
+		{PromptTokens: 1300, CompletionTokens: 21, TotalTokens: 1321, CachedInputTokens: 900, Provider: "chatgpt"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("usage events = %+v, want %+v", got, want)
@@ -290,6 +363,8 @@ var usagePayloadAllowedKeys = map[string]bool{
 	"cachedInputTokens": true,
 	"cacheWriteTokens":  true,
 	"reasoningTokens":   true,
+	"resolvedModel":     true,
+	"provider":          true,
 }
 
 func assertUsagePayloadIsTokenCountsOnly(t *testing.T, payload json.RawMessage) {

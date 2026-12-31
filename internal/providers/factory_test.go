@@ -12,7 +12,10 @@ import (
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/providercatalog"
+	"github.com/Twigpine/zero/internal/providers/openai"
 	"github.com/Twigpine/zero/internal/providers/providerio"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -642,6 +645,57 @@ func (transport *captureTransport) body() io.Reader {
 	return strings.NewReader(transport.requestBody)
 }
 
+// The login has GPT-6 models too, but its backend takes no output limit, and the limits
+// of the API are not its own.
+func TestLoginDoesNotTakeTheLimitsOfTheAPI(t *testing.T) {
+	if _, err := newOAuthStoreForTest(t); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(openaiResponsesEnv, "")
+	for catalogID, want := range map[string]any{"openai": float64(128_000), "chatgpt": nil} {
+		transport := &captureTransport{responseBody: "data: [DONE]\n\n"}
+		profile := config.ProviderProfile{Name: catalogID, CatalogID: catalogID, APIKey: "test-key", Model: modelregistry.DefaultModelID}
+		capabilities, err := resolveCapabilities(profile, Options{})
+		if err != nil || (capabilities.ContextWindow != 0) != (want != nil) {
+			t.Errorf("%s: capabilities %+v, err = %v", catalogID, capabilities, err)
+		}
+		provider, err := New(profile, Options{HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := provider.StreamCompletion(t.Context(), zeroruntime.CompletionRequest{
+			Messages: []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: "hello"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range stream {
+		}
+		var body map[string]any
+		if err := json.NewDecoder(transport.body()).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["model"] != modelregistry.DefaultModelID || body["max_output_tokens"] != want {
+			t.Errorf("%s: model %v, max_output_tokens %v, want %v", catalogID, body["model"], body["max_output_tokens"], want)
+		}
+		profile.Model = "openai:GPT-6.2-Sol"
+		if metadata, err := ResolveRuntimeMetadata(profile, Options{}); err != nil || metadata.APIModel != modelregistry.DefaultModelID {
+			t.Errorf("%s: %s is sent as %q, err = %v", catalogID, profile.Model, metadata.APIModel, err)
+		}
+	}
+}
+
+// The default is written down in three places, and an API key needs the Responses API for it.
+func TestOpenAIDefaultModel(t *testing.T) {
+	descriptor, ok := providercatalog.Get("openai")
+	if !ok || descriptor.DefaultModel != modelregistry.DefaultModelID {
+		t.Errorf("the provider catalog starts with %q, the model list with %q", descriptor.DefaultModel, modelregistry.DefaultModelID)
+	}
+	if !openai.NeedsResponses(modelregistry.DefaultModelID) {
+		t.Errorf("%s would use Chat Completions", modelregistry.DefaultModelID)
+	}
+}
+
 // newOAuthStoreForTest pins the OAuth token store to a plain temp FILE and
 // returns a Store on it. Pinning ZERO_OAUTH_STORAGE matters as much as the
 // path: an inherited "keyring" value would send NewStore to the OS keychain
@@ -1181,7 +1235,7 @@ func TestOpenCodeSessionHeaderConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(session string) {
 			defer wg.Done()
-			for i := 0; i < 5; i++ {
+			for i := range 5 {
 				stream, err := provider.StreamCompletion(context.Background(), zeroruntime.CompletionRequest{
 					Messages:       []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: fmt.Sprintf("req-%s-%d", session, i)}},
 					PromptCacheKey: session,

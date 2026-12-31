@@ -3,6 +3,8 @@ package sandbox
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -59,6 +61,98 @@ func TestBuildWindowsACLPlanForWorkspaceWriteProfile(t *testing.T) {
 	// the boundary of a command launched by an earlier build.
 	assertNoSharedSystemDenyWrites(t, plan)
 	assertNoWindowsACLRevokes(t, plan)
+}
+
+// Go walks from the top of a network share to the same path with a backslash.
+func TestBuildWindowsACLPlanForTheTopOfANetworkShare(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("network shares have a path of their own only on Windows")
+	}
+	root := `\\server\share`
+	plan, err := BuildWindowsACLPlan(WindowsSandboxCommandConfig{
+		SandboxHome:    t.TempDir(),
+		WorkspaceRoots: []string{root},
+		SandboxLevel:   WindowsSandboxLevelUnelevated,
+		PermissionProfile: PermissionProfile{
+			FileSystem: FileSystemPolicy{
+				Kind:       FileSystemRestricted,
+				WriteRoots: []WritableRoot{{Root: root, ReadOnlySubpaths: []string{root + `\.git\hooks`}, ProtectedMetadataNames: []string{".zero"}}},
+			},
+			Network: NetworkPolicy{Mode: NetworkDeny},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildWindowsACLPlan: %v", err)
+	}
+	var got []string
+	for _, entry := range plan.Entries {
+		if entry.Action == WindowsACLDenyDelete {
+			got = append(got, entry.Path)
+		}
+	}
+	if want := []string{root + `\.git`, root}; !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestBuildWindowsACLPlanKeepsTheFoldersAboveProtectedPathsInPlace(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.FromSlash("/workspace")
+	inner := filepath.Join(root, "a", "inner")
+	plan, err := BuildWindowsACLPlan(WindowsSandboxCommandConfig{
+		SandboxHome:    home,
+		WorkspaceRoots: []string{root},
+		SandboxLevel:   WindowsSandboxLevelUnelevated,
+		PermissionProfile: PermissionProfile{
+			FileSystem: FileSystemPolicy{
+				Kind: FileSystemRestricted,
+				WriteRoots: []WritableRoot{
+					{
+						Root: root,
+						ReadOnlySubpaths: []string{
+							filepath.Join(root, ".git", "hooks"),
+							filepath.Join(root, ".zero", "below"),
+							filepath.FromSlash("/elsewhere/fixed"),
+						},
+						ProtectedMetadataNames: []string{".zero"},
+					},
+					{Root: inner, ReadOnlySubpaths: []string{filepath.Join(inner, ".git")}},
+				},
+			},
+			Network: NetworkPolicy{Mode: NetworkDeny},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildWindowsACLPlan: %v", err)
+	}
+	outerSID, err := WindowsWorkspaceCapabilitySID(home, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerSID, err := WindowsWritableRootCapabilitySID(home, inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []WindowsACLEntry
+	for _, entry := range plan.Entries {
+		if entry.Action == WindowsACLDenyDelete {
+			got = append(got, entry)
+		}
+	}
+	keep := func(path, capability, anchor string) WindowsACLEntry {
+		return WindowsACLEntry{Action: WindowsACLDenyDelete, Path: path, Capability: capability, NoInherit: true, Anchor: anchor}
+	}
+	want := []WindowsACLEntry{
+		keep(filepath.Join(root, ".git"), outerSID, root),
+		keep(root, outerSID, ""),
+		// The inner write root and what is between the two.
+		keep(inner, innerSID, ""),
+		keep(filepath.Join(root, "a"), innerSID, root),
+		keep(root, innerSID, ""),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
 }
 
 // TestBuildWindowsACLPlanOmitsSharedDenyPathsWithoutDenyRead pins that

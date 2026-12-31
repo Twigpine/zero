@@ -2,7 +2,11 @@ package tui
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Twigpine/zero/internal/agent"
 )
@@ -186,4 +190,39 @@ func replaceDefaultRenderCache(t *testing.T, cache *staticRenderCache) *staticRe
 		defaultRenderCache = previous
 	})
 	return cache
+}
+
+func TestCompletedSpecialistCardsDoNotShareACachedRender(t *testing.T) {
+	replaceDefaultRenderCache(t, newStaticRenderCache(8, 10000))
+	m := newModel(context.Background(), Options{})
+	started := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	card := func(session, name, description string) transcriptRow {
+		// The live transcript gives these rows no id, only the run they belong to.
+		return transcriptRow{kind: rowSpecialist, runID: 1, specialistInfo: &specialistInfo{
+			name:           name,
+			description:    description,
+			childSessionID: session,
+			status:         specialistCompleted,
+			startedAt:      started,
+			completedAt:    started.Add(3 * time.Second),
+		}}
+	}
+	rows := []transcriptRow{
+		card("child-a", "explorer", "map the config loader"),
+		card("child-b", "worker", "fix the price total"),
+	}
+	rc := buildRowContext(rows)
+	for _, row := range rows {
+		rendered := ansi.Strip(m.renderRow(row, 100, rc))
+		if want := row.specialistInfo.name + " · " + row.specialistInfo.description; !strings.Contains(rendered, want) {
+			t.Errorf("card for %s rendered as %q, want it to contain %q", row.specialistInfo.childSessionID, rendered, want)
+		}
+	}
+
+	failed := *rows[0].specialistInfo
+	failed.status, failed.exitCode, failed.errorMsg = specialistError, 2, "model unavailable"
+	rows[0].specialistInfo = &failed
+	if rendered := ansi.Strip(m.renderRow(rows[0], 100, rc)); !strings.Contains(rendered, "model unavailable") {
+		t.Errorf("card kept its earlier render after its result changed: %q", rendered)
+	}
 }

@@ -180,7 +180,8 @@ func recheckWorkspaceWriteTarget(workspaceRoot string, requestedPath string) err
 	}
 
 	current := root
-	for _, segment := range strings.Split(filepath.Clean(relative), string(filepath.Separator)) {
+	segments := strings.Split(filepath.Clean(relative), string(filepath.Separator))
+	for index, segment := range segments {
 		if segment == "." || segment == "" {
 			continue
 		}
@@ -193,7 +194,10 @@ func recheckWorkspaceWriteTarget(workspaceRoot string, requestedPath string) err
 			}
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		// A Windows junction in the middle of the path. os.Root would refuse it later,
+		// but a caller with more roots can still find the folder behind it.
+		junction := info.Mode()&os.ModeIrregular != 0 && !info.IsDir() && index < len(segments)-1
+		if info.Mode()&os.ModeSymlink != 0 || junction {
 			symlinkRelative, err := filepath.Rel(root, current)
 			if err != nil {
 				symlinkRelative = current
@@ -287,6 +291,12 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 	if spillPath, ok := resolveSpillReadPath(requestedPath); ok {
 		return spillPath, spillPath, nil
 	}
+	// "../lib/x" may be in a folder that the user added.
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if absolute, relative, err := resolveScopedReadPathForGOOS(goos, workspaceRoot, scope, anchored); err == nil {
+			return absolute, relative, nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		absolute, relative, err := resolveWorkspacePath(workspaceRoot, requestedPath)
 		if err != nil {
@@ -321,8 +331,8 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 }
 
 // resolveScopedPath is resolveWorkspacePath generalized to a scope: relative
-// paths resolve against the workspace root only; an absolute path resolves
-// against the first root that contains it. The workspace root's error is
+// paths resolve against the workspace root; an absolute path, or a relative one
+// that leaves the workspace, resolves against the first root that contains it. The workspace root's error is
 // returned when no root matches so messages stay stable. Prefix symlinks
 // outside a root are resolved per root (macOS /var aliasing); symlinks INSIDE
 // a root stay visible to the single-root checks, so a write target may resolve
@@ -336,6 +346,12 @@ func resolveScopedReadPathForGOOS(goos string, workspaceRoot string, scope PathS
 // sandbox.Scope.validate this does not prefer traversal blocks — the
 // engine layer reports those with full fidelity before tools run.
 func resolveScopedPath(workspaceRoot string, scope PathScope, requestedPath string) (string, string, error) {
+	// "../lib/x" may be in a folder that the user added.
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if absolute, relative, err := resolveScopedPath(workspaceRoot, scope, anchored); err == nil {
+			return absolute, relative, nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		return resolveWorkspacePath(workspaceRoot, requestedPath)
 	}
@@ -376,6 +392,12 @@ func resolveScopedPath(workspaceRoot string, scope PathScope, requestedPath stri
 // sandbox.Scope.validate this does not prefer traversal blocks — the
 // engine layer reports those with full fidelity before tools run.
 func resolveScopedTargetPath(workspaceRoot string, scope PathScope, requestedPath string) (string, string, error) {
+	// "../lib/x" may be in a folder that the user added.
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if absolute, relative, err := resolveScopedTargetPath(workspaceRoot, scope, anchored); err == nil {
+			return absolute, relative, nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		return resolveWorkspaceTargetPath(workspaceRoot, requestedPath)
 	}
@@ -413,6 +435,11 @@ func resolveScopedTargetPath(workspaceRoot string, scope PathScope, requestedPat
 // inside a DIFFERENT granted root — mirroring sandbox.Scope.validate's
 // documented widening.
 func recheckScopedWriteTarget(workspaceRoot string, scope PathScope, requestedPath string) error {
+	if anchored := sandbox.AnchorLeavingPath(workspaceRoot, requestedPath); scope != nil && anchored != requestedPath {
+		if recheckScopedWriteTarget(workspaceRoot, scope, anchored) == nil {
+			return nil
+		}
+	}
 	if requestedPath == "" || !filepath.IsAbs(requestedPath) || scope == nil {
 		return recheckWorkspaceWriteTarget(workspaceRoot, requestedPath)
 	}
@@ -485,7 +512,12 @@ func openScopedWriteRoot(workspaceRoot string, scope PathScope, absolutePath str
 			}
 			continue
 		}
-		candidate := sandbox.NormalizePrefixForRoot(absolutePath, resolvedRoot)
+		candidate := absolutePath
+		if relative, err := filepath.Rel(resolvedRoot, candidate); err != nil || !filepath.IsLocal(relative) {
+			// The path may name the root through an alias. Resolving that takes
+			// many system calls on Windows, so it is not done for a plain path.
+			candidate = sandbox.NormalizePrefixForRoot(absolutePath, resolvedRoot)
+		}
 		relativePath, err := filepath.Rel(resolvedRoot, candidate)
 		if err != nil || relativePath == ".." || strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) || filepath.IsAbs(relativePath) {
 			continue
@@ -521,4 +553,43 @@ func openScopedWriteRoot(workspaceRoot string, scope PathScope, absolutePath str
 		return nil, "", firstErr
 	}
 	return nil, "", fmt.Errorf("%s must stay inside the configured write roots", absolutePath)
+}
+
+// openScopedWriteFolder opens folder, as resolveScopedPath returns it, through
+// the write root that contains it. A link that leads out of the write roots is
+// refused by the open itself, so it does not matter when the link was made.
+func openScopedWriteFolder(workspaceRoot string, scope PathScope, folder string) (*os.Root, error) {
+	opened, err := openBelowWriteRoot(workspaceRoot, scope, folder)
+	if err == nil {
+		return opened, nil
+	}
+	// os.Root also refuses a Windows junction that stays inside. Open the folder
+	// it leads to instead, again through the write root that contains it.
+	real, realErr := sandbox.PhysicalPath(folder)
+	if realErr != nil {
+		return nil, err
+	}
+	roots, err := scopedRoots(workspaceRoot, scope)
+	if err != nil {
+		return nil, err
+	}
+	for _, root := range roots {
+		realRoot, err := sandbox.PhysicalPath(root)
+		if err != nil {
+			continue
+		}
+		if relative, err := filepath.Rel(realRoot, real); err == nil && filepath.IsLocal(relative) {
+			return openBelowWriteRoot(workspaceRoot, scope, filepath.Join(root, relative))
+		}
+	}
+	return nil, fmt.Errorf("%s leads to %s, which is outside the workspace", folder, real)
+}
+
+func openBelowWriteRoot(workspaceRoot string, scope PathScope, folder string) (*os.Root, error) {
+	root, relative, err := openScopedWriteRoot(workspaceRoot, scope, folder)
+	if err != nil || relative == "." {
+		return root, err
+	}
+	defer root.Close()
+	return root.OpenRoot(relative)
 }

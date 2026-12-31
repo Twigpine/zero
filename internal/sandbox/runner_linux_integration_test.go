@@ -574,3 +574,36 @@ func landlockLaunchUnsupported(output string) bool {
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
+
+// Planned while another sandbox had its mount points there, started after it removed them.
+func TestLinuxHelperStartsAfterGitMountPointsAreGone(t *testing.T) {
+	if os.Getenv("ZERO_SANDBOX_REAL_SMOKE") != "1" {
+		t.Skip("set ZERO_SANDBOX_REAL_SMOKE=1 to run real sandbox smoke tests")
+	}
+	root := t.TempDir()
+	for _, n := range []string{"hooks", "config"} {
+		if err := os.MkdirAll(filepath.Join(root, ".git", n), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: SelectBackend(BackendOptions{})})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	command, plan, err := engine.CommandContext(ctx, CommandSpec{Name: "/bin/sh", Args: []string{"-c", "echo ran"}, Dir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Cleanup()
+	for _, n := range []string{"hooks", "config", ""} {
+		if err := os.Remove(filepath.Join(root, ".git", n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != "ran\n" {
+		t.Errorf("err=%v output=%s", err, output)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".git")); !os.IsNotExist(err) {
+		t.Errorf(".git left: %v", err)
+	}
+}

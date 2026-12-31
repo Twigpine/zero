@@ -8,15 +8,18 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // gofmt ships with the Go toolchain, so it is the one formatter guaranteed to
-// exist wherever these tests run.
+// exist wherever these tests run. A busy Windows runner can need more than the
+// production deadline to start it.
 func requireGofmt(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("gofmt"); err != nil {
 		t.Skip("gofmt not on PATH")
 	}
+	setFormatOnWriteTimeout(t, time.Minute)
 }
 
 func TestFormatOnWriteDisabledByDefault(t *testing.T) {

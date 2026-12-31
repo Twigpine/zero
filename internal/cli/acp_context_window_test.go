@@ -66,7 +66,7 @@ func localModelDeps(t *testing.T, provider *longSessionProvider) (deps appDeps, 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		listed.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"data":[{"id":"local-model","context_length":%d}]}`, provider.inputLimit)
+		_, _ = fmt.Fprintf(w, `{"data":[{"id":"local-model","context_length":%d},{"id":"gpt-6.2-sol","context_length":%[1]d}]}`, provider.inputLimit)
 	}))
 	t.Cleanup(server.Close)
 	return appDeps{
@@ -94,10 +94,19 @@ func localModelDeps(t *testing.T, provider *longSessionProvider) (deps appDeps, 
 // One long turn is compacted in an editor as it is with zero exec, on the model
 // configured for it, before the provider refuses a prompt.
 func TestLongTurnIsCompacted(t *testing.T) {
-	for _, surface := range []string{"exec", "acp"} {
+	for _, surface := range []string{"exec", "acp", "exec with the ChatGPT login", "acp with the ChatGPT login"} {
 		t.Run(surface, func(t *testing.T) {
 			provider := &longSessionProvider{inputLimit: 60_000, steps: 40}
 			deps, cwd, listed, built := localModelDeps(t, provider)
+			surface, login, _ := strings.Cut(surface, " with ")
+			if resolve := deps.resolveConfig; login != "" {
+				// The API takes 922,000 tokens for this model, the login takes what it says.
+				deps.resolveConfig = func(root string, overrides config.Overrides) (config.ResolvedConfig, error) {
+					resolved, err := resolve(root, overrides)
+					resolved.Provider.CatalogID, resolved.Provider.Model = "chatgpt", "gpt-6.2-sol"
+					return resolved, err
+				}
+			}
 			for step := range provider.steps {
 				if err := os.WriteFile(filepath.Join(cwd, fmt.Sprintf("notes-%d.txt", step+1)), []byte("nothing new\n"), 0o600); err != nil {
 					t.Fatal(err)

@@ -255,8 +255,8 @@ func TestListDirectoryToolListsRecursivelyAndIgnoresJunk(t *testing.T) {
 	if !strings.Contains(result.Output, "README.md") {
 		t.Fatalf("expected README.md, got %q", result.Output)
 	}
-	if strings.Contains(result.Output, "node_modules") || strings.Contains(result.Output, "leftpad") {
-		t.Fatalf("expected ignored junk directory, got %q", result.Output)
+	if !strings.Contains(result.Output, "node_modules/ (not listed)") || strings.Contains(result.Output, "leftpad") {
+		t.Fatalf("expected the junk directory to be named but not opened, got %q", result.Output)
 	}
 }
 
@@ -355,7 +355,7 @@ func TestGrepToolMakesHeadLimitTruncationVisible(t *testing.T) {
 func TestGrepToolStopsAfterHeadLimitInContentMode(t *testing.T) {
 	root := t.TempDir()
 	var builder strings.Builder
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		builder.WriteString("needle ")
 		builder.WriteString(strings.Repeat("x", 8))
 		builder.WriteString("\n")
@@ -388,7 +388,7 @@ func TestGrepToolStopsAfterHeadLimitInContentMode(t *testing.T) {
 func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 	root := t.TempDir()
 	var builder strings.Builder
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		builder.WriteString("needle\n")
 	}
 	writeTestFile(t, filepath.Join(root, "notes.txt"), builder.String())
@@ -415,9 +415,8 @@ func TestGrepContentScanStopsAfterHeadLimitPlusOne(t *testing.T) {
 }
 
 // A glob is matched relative to the search directory, not the workspace root, so
-// `path=subdir glob=*.go` finds subdir/a.go (as "a.go"). Previously the glob was
-// matched against the workspace-relative "subdir/a.go", so a non-recursive "*.go"
-// found nothing.
+// `path=subdir glob=./*.go` finds subdir/a.go (as "a.go"). Previously the glob was
+// matched against the workspace-relative "subdir/a.go", so it found nothing.
 func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, filepath.Join(root, "subdir", "a.go"), "package sub\nfunc target() {}\n")
@@ -427,7 +426,7 @@ func TestGrepGlobMatchesRelativeToSearchDir(t *testing.T) {
 	result := NewScopedGrepTool(root, nil).Run(context.Background(), map[string]any{
 		"pattern": "func target",
 		"path":    "subdir",
-		"glob":    "*.go",
+		"glob":    "./*.go",
 	})
 
 	if result.Status != StatusOK {

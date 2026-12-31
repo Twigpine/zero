@@ -21,6 +21,10 @@ import (
 
 const defaultBaseURL = "https://api.openai.com/v1"
 
+// chatReasoningProvider marks a ReasoningBlock that holds the reasoning_content of a
+// chat completion.
+const chatReasoningProvider = "openai-chat"
+
 // Options configures an OpenAI-compatible chat completions provider.
 type Options struct {
 	APIKey  string
@@ -263,7 +267,11 @@ func (provider *Provider) stream(ctx context.Context, body []byte, sessionID str
 	if !state.done {
 		state.flushContent(ctx, events)
 		state.closeOpen(ctx, events)
-		sendEvent(ctx, events, zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: state.finishReason})
+		sendEvent(ctx, events, zeroruntime.StreamEvent{
+			Type:            zeroruntime.StreamEventDone,
+			FinishReason:    state.finishReason,
+			ReasoningBlocks: provider.reasoningBlocks(state),
+		})
 	}
 	return state.refusal
 }
@@ -371,7 +379,7 @@ func (provider *Provider) emitChunk(
 		state.answered = true
 	}
 	for _, choice := range chunk.Choices {
-		if choice.Delta.Content != "" || choice.Delta.reasoningText() != "" || len(choice.Delta.ToolCalls) > 0 {
+		if choice.Delta.Content.text != "" || choice.Delta.reasoningText() != "" || len(choice.Delta.ToolCalls) > 0 {
 			state.answered = true
 		}
 		if reasoning := choice.Delta.reasoningText(); reasoning != "" {
@@ -380,8 +388,9 @@ func (provider *Provider) emitChunk(
 				Content: reasoning,
 			})
 		}
-		if choice.Delta.Content != "" {
-			state.emitContent(ctx, events, choice.Delta.Content)
+		state.reasoning.WriteString(choice.Delta.ReasoningContent)
+		if choice.Delta.Content.text != "" {
+			state.emitContent(ctx, events, choice.Delta.Content.text)
 		}
 		for _, toolCall := range choice.Delta.ToolCalls {
 			state.applyDelta(ctx, toolCall, events)
@@ -395,6 +404,10 @@ func (provider *Provider) emitChunk(
 		}
 	}
 
+	if m := zeroruntime.SanitizeResolvedModel(string(chunk.Model)); m != "" {
+		state.resolvedModel = m
+	}
+
 	if chunk.Usage != nil {
 		sendEvent(ctx, events, zeroruntime.StreamEvent{
 			Type: zeroruntime.StreamEventUsage,
@@ -404,6 +417,8 @@ func (provider *Provider) emitChunk(
 				CachedInputTokens: chunk.Usage.PromptTokensDetails.CachedTokens,
 				CacheWriteTokens:  chunk.Usage.PromptTokensDetails.CacheWriteTokens,
 				ReasoningTokens:   chunk.Usage.CompletionTokensDetails.ReasoningTokens,
+				ResolvedModel:     zeroruntime.ResolvedModelAttribution(provider.model, state.resolvedModel),
+				ModelReported:     state.resolvedModel != "",
 			},
 		})
 	}
@@ -413,7 +428,43 @@ func (delta streamDelta) reasoningText() string {
 	if delta.ReasoningContent != "" {
 		return delta.ReasoningContent
 	}
-	return delta.Reasoning
+	if delta.Reasoning != "" {
+		return delta.Reasoning
+	}
+	return delta.Content.thinking
+}
+
+// reasoningBlocks keeps the reasoning_content of a response with tool calls. DeepSeek
+// and Kimi refuse the next requests when the tool calls come back without it.
+func (provider *Provider) reasoningBlocks(state *toolState) []zeroruntime.ReasoningBlock {
+	if state.reasoning.Len() == 0 || len(state.calls) == 0 {
+		return nil
+	}
+	return []zeroruntime.ReasoningBlock{{
+		Provider: chatReasoningProvider,
+		Type:     "reasoning_content",
+		Text:     state.reasoning.String(),
+		Data:     provider.reasoningSource(),
+	}}
+}
+
+// reasoningContent returns the reasoning to send back with an assistant message.
+func (provider *Provider) reasoningContent(message zeroruntime.Message) string {
+	if len(message.ToolCalls) == 0 {
+		return ""
+	}
+	for _, block := range message.Reasoning {
+		if block.Provider == chatReasoningProvider && block.Data == provider.reasoningSource() {
+			return block.Text
+		}
+	}
+	return ""
+}
+
+// reasoningSource names where reasoning comes from. It goes back only there, because
+// other servers, and other models behind the same gateway, may refuse the field.
+func (provider *Provider) reasoningSource() string {
+	return provider.endpoint + " " + provider.model
 }
 
 // mapFinishReason maps OpenAI's finish_reason onto the runtime's normalized
@@ -504,7 +555,9 @@ func (provider *Provider) openAIRequest(request zeroruntime.CompletionRequest) c
 			strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
 			continue
 		}
-		messages = append(messages, mapMessage(message))
+		chat := mapMessage(message)
+		chat.ReasoningContent = provider.reasoningContent(message)
+		messages = append(messages, chat)
 	}
 
 	mapped := chatCompletionRequest{

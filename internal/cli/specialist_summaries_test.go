@@ -26,10 +26,10 @@ func TestSpecialistWorkspaceTrust(t *testing.T) {
 	write(project, "team", "Team reader", "read-only")
 	write(user, "personal", "My reader", "read-only")
 
-	check := func(trustRoot string, trusted bool) {
+	check := func(workspace, trustRoot string, trusted bool) {
 		t.Helper()
 		registry := tools.NewRegistry()
-		runtime, err := registerSpecialistTools(registry, repo, trustRoot, 0)
+		runtime, err := registerSpecialistTools(registry, workspace, trustRoot, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,22 +62,19 @@ func TestSpecialistWorkspaceTrust(t *testing.T) {
 		}
 	}
 
-	check(repo, false)
-	source := t.TempDir()
-	if err := workspacetrust.Trust(source); err != nil {
-		t.Fatal(err)
-	}
-	check(source, true)
+	worktree := t.TempDir()
+	check(repo, repo, false)
+	check(worktree, repo, false)
 	if err := workspacetrust.Trust(repo); err != nil {
 		t.Fatal(err)
 	}
-	check(repo, true)
-	check("", false)
-	check(t.TempDir(), false)
+	check(repo, repo, true)
+	check(worktree, repo, true)
+	check(repo, "", false)
 	if err := os.WriteFile(filepath.Join(root, "zero", "trust.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check(repo, false)
+	check(repo, repo, false)
 }
 
 // TestSpecialistSummariesIncludesBuiltins confirms the orchestrator delegation

@@ -311,7 +311,7 @@ func (m *model) refreshPendingImageThumbnail() {
 	}
 	count := min(len(m.pendingImages), attachmentPreviewMaxImages)
 	m.pendingImageThumbnails = make([]*terminalpet.Animation, count)
-	for index := 0; index < count; index++ {
+	for index := range count {
 		preview, err := attachmentThumbnail(m.pendingImages[index])
 		if err == nil {
 			m.pendingImageThumbnails[index] = preview
