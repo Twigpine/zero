@@ -117,29 +117,38 @@ func TestResponsesProviderSendsReasoningBack(t *testing.T) {
 	}
 }
 
-// When a model will not do what it was asked, OpenAI sends its answer in another place.
+// When a model will not do what it was asked, OpenAI sends its answer in another place, and
+// the response ends like any other.
 func TestRefusalOfTheModelIsItsAnswer(t *testing.T) {
+	const (
+		filtered    = zeroruntime.FinishReasonContentFilter
+		chatRefusal = `{"choices":[{"delta":{"refusal":"I cannot "}}]}`
+		refusal     = `{"type":"response.refusal.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"I cannot "}`
+	)
 	for _, tc := range []struct {
-		name     string
-		codex    bool
-		payloads []string
-		want     string
+		name         string
+		codex        bool
+		payloads     []string
+		want, reason string
 	}{
-		{"responses", true, []string{codexStart,
-			`{"type":"response.refusal.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"I cannot "}`,
+		{"responses", true, []string{codexStart, refusal,
 			`{"type":"response.refusal.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"do that."}`,
 			`{"type":"response.refusal.done","item_id":"msg-1","output_index":0,"content_index":0,"refusal":"I cannot do that."}`,
-			codexDone}, "I cannot do that."},
-		{"chat", false, []string{chatStart,
-			`{"choices":[{"delta":{"refusal":"I cannot "}}]}`,
+			codexDone}, "I cannot do that.", filtered},
+		{"responses without a response at the end", true, []string{codexStart, refusal, `{"type":"response.completed"}`}, "I cannot ", filtered},
+		{"responses cut off", true, []string{codexStart, refusal, `{"type":"response.incomplete"}`}, "I cannot ", zeroruntime.FinishReasonLength},
+		{"responses without one", true, []string{codexStart, `{"type":"response.output_text.delta","delta":"answer"}`, codexDone}, "answer", ""},
+		{"chat", false, []string{chatStart, chatRefusal,
 			`{"choices":[{"delta":{"content":null,"refusal":"do that."}}]}`,
-			`{"choices":[{"delta":{},"finish_reason":"stop"}]}`}, "I cannot do that."},
-		{"chat without one", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":null}}]}`}, "answer"},
-		{"chat of another server", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":false}}]}`}, "answer"},
+			`{"choices":[{"delta":{},"finish_reason":"stop"}]}`}, "I cannot do that.", filtered},
+		{"chat cut off", false, []string{chatStart, chatRefusal, `{"choices":[{"delta":{},"finish_reason":"length"}]}`}, "I cannot ", zeroruntime.FinishReasonLength},
+		{"chat without one", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":null}}]}`}, "answer", ""},
+		{"chat with an empty one", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":""}}]}`}, "answer", ""},
+		{"chat of another server", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":false}}]}`}, "answer", ""},
 	} {
 		got, requests := streamTurns(t, tc.codex, tc.payloads)
-		if got.Text != tc.want || got.Error != "" || requests != 1 {
-			t.Errorf("%s: text %q, error %q, %d requests, want %q", tc.name, got.Text, got.Error, requests, tc.want)
+		if got.Text != tc.want || got.Error != "" || requests != 1 || got.FinishReason != tc.reason {
+			t.Errorf("%s: text %q, error %q, %d requests, finish reason %q, want %q and %q", tc.name, got.Text, got.Error, requests, got.FinishReason, tc.want, tc.reason)
 		}
 	}
 }

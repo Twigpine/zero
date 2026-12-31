@@ -217,6 +217,15 @@ func (event *responsesEvent) finishReason() string {
 	return zeroruntime.FinishReasonLength
 }
 
+// finishReason is the reason of the event that ends the turn. A refusal comes in a
+// response that ended normally, and the run would otherwise look finished.
+func (state *responsesState) finishReason(event *responsesEvent) string {
+	if reason := event.finishReason(); reason != "" || !state.refused {
+		return reason
+	}
+	return zeroruntime.FinishReasonContentFilter
+}
+
 type itemPayload struct {
 	Type      string `json:"type"`
 	ID        string `json:"id,omitempty"`
@@ -319,6 +328,8 @@ type responsesState struct {
 	// shown. The server has worked on the request then.
 	itemDone bool
 	done     bool
+	// refused is set when the model said that it will not do what it was asked.
+	refused bool
 	// refusal is the error of a request that was refused before any output. It is
 	// only kept here, instead of being passed on, when holdRefusal is set.
 	holdRefusal bool
@@ -765,6 +776,7 @@ func (p *responsesClient) emitParsedResponsesEvent(
 		// answer, and without it the turn would look empty and be asked again.
 		if event.Delta != "" {
 			state.emitted = true
+			state.refused = state.refused || event.Type == responsesEventRefusalDelta
 			state.text.WriteString(event.Delta)
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 				Type:    zeroruntime.StreamEventText,
@@ -994,7 +1006,7 @@ func (p *responsesClient) handleTerminalResponse(
 		} else {
 			providerio.SendEvent(ctx, events, zeroruntime.StreamEvent{
 				Type:         zeroruntime.StreamEventDone,
-				FinishReason: event.finishReason(),
+				FinishReason: state.finishReason(event),
 			})
 		}
 		state.done = true
@@ -1048,9 +1060,9 @@ func (p *responsesClient) handleTerminalResponse(
 		state.done = true
 		return false
 	}
-	done := zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: event.finishReason()}
-	if done.FinishReason == "" {
-		// Only a whole response is continued or has its reasoning sent back.
+	done := zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone, FinishReason: state.finishReason(event)}
+	if event.finishReason() == "" {
+		// Only a whole response is continued or has its reasoning sent back. A refusal is one.
 		done.ResponseID = event.Response.ID
 		done.ReasoningBlocks = state.replayBlocks()
 	}
