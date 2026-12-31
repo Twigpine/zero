@@ -9,6 +9,10 @@ import (
 // Gemma 3 requires a vision-capable size: 270M and 1B are text-only.
 var localVisionFamily = regexp.MustCompile(`^(gemma-?3[-:](4b|12b|27b)|llama-?4|mistral-small-?3\.1|phi-?4-multimodal)($|[-:_.])`)
 
+// GLM reads images from 5.4 on. Hosts write the version as 5.4, 5p4 or 5-4. A name such
+// as glm-5-4bit is an older one.
+var glmVision = regexp.MustCompile(`glm-5[.p-]4($|[^0-9a-z])`)
+
 // SupportsVision reports whether the model identified by modelID accepts image
 // input. A model in the curated catalog is authoritative (its declared
 // capability wins). For a model the catalog does NOT know — a custom /
@@ -61,13 +65,15 @@ func VisionCapableByName(modelID string) bool {
 	case strings.Contains(id, "grok-4"),
 		strings.Contains(id, "grok") && mentionsVision(id):
 		return true // Grok 4 (and grok vision variants) are multimodal
-	case strings.Contains(id, "kimi-k2"):
+	case strings.Contains(id, "kimi-k2"), strings.Contains(id, "kimi-k3"):
 		return true // Kimi-K2 and later are multimodal (kimi-for-coding is NOT)
 	case strings.Contains(id, "qwen2-vl"), strings.Contains(id, "qwen2.5-vl"),
 		strings.Contains(id, "qwen-vl"), strings.Contains(id, "qwenvl"):
 		return true // Qwen VL series are multimodal
 	case strings.Contains(id, "minimax-m3"):
 		return true // MiniMax M3 accepts image input
+	case glmVision.MatchString(id), strings.Contains(id, "mimo-v2.6"):
+		return true // GLM 5.4 and MiMo V2.6 accept image input
 	case strings.Contains(id, "llava"), strings.Contains(id, "pixtral"),
 		strings.Contains(id, "internvl"), strings.Contains(id, "minicpm-v"),
 		strings.Contains(id, "moondream"), strings.Contains(id, "bakllava"),

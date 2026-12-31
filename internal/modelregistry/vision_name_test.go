@@ -8,7 +8,8 @@ func TestVisionCapableByName(t *testing.T) {
 		"grok-4.3", "grok-4-fast", "grok-2-vision",
 		"gpt-4o", "gpt-4.1-mini", "gpt-4-turbo", "gpt-5", "o3-mini", "o1",
 		"claude-sonnet-4.5", "claude-3-haiku",
-		"MiniMax-M3",
+		"MiniMax-M3", "kimi-k2.6", "kimi-k3.2-flash", "mimo-v2.6-pro",
+		"glm-5.4", "accounts/fireworks/models/glm-5p4", "z-ai-glm-5-4",
 		"llava:13b", "qwen2.5-vl-7b", "llama3.2-vision", "pixtral-12b", "moondream",
 		"google/gemma-3-27b-it", "gemma3:27b", "gemma3:4b", "gemma-3-12b-it",
 		"llama-4-scout", "llama4:17b", "mistral-small-3.1", "mistral-small3.1:24b",
@@ -19,6 +20,7 @@ func TestVisionCapableByName(t *testing.T) {
 		"codestral", "llama3.1-8b", "grok-text-only", "mistral-large",
 		"gemma3:1b", "gemma-3-1b-it", "gemma3:270m", "gemma-3-270m-it",
 		"gemma2:27b", "mistral-small3:24b", "phi4:14b",
+		"glm-5.3", "glm-5-4bit",
 		// Negated "vision" names must NOT match the bare-"vision" fallback.
 		"my-custom-vision-less-model", "no-vision-model", "grok-vision-less",
 	}

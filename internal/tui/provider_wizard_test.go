@@ -138,7 +138,7 @@ func TestProviderWizardModelsAreProviderScoped(t *testing.T) {
 		},
 		{
 			provider: "groq",
-			want:     []string{"llama-3.3-70b-versatile", "openai/gpt-oss-120b"},
+			want:     []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b"},
 			notWant:  []string{"gpt-4.1", "claude-sonnet-4.5"},
 		},
 		{
