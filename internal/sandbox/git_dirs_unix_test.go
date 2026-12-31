@@ -60,6 +60,11 @@ func TestSandboxedCommandCannotRedirectGit(t *testing.T) {
 				t.Fatalf("%v: %s", err, output)
 			}
 			run(t, root, script)
+			// The next command finds .git as this one left it.
+			run(t, root, "chmod 755 .git; echo x > .git/commondir")
+			if err := os.Chmod(filepath.Join(root, ".git"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			for name, want := range map[string]string{
 				".git/config":                             "[core]\n",
 				".git/hooks/pre-commit":                   "first\n",

@@ -44,7 +44,7 @@ func TestProtectedCreateMonitorRemovesATargetDespiteItsMode(t *testing.T) {
 		"folder closed":                  "echo x > .git/commondir; chmod 0 .git",
 		"folder closed before":           "chmod 300 .git; echo x > .git/commondir; chmod 0 .git",
 		"folders above closed":           "echo x > .git/commondir; chmod 0 .git; chmod 0 .",
-		"a folder with a closed one":     "mkdir -p new/a/b; chmod 0 new/a; chmod 500 new; mv new .git/commondir",
+		"a folder with a closed one":     "mkdir -p .git/new/a/b; chmod 0 .git/new/a; chmod 500 .git/new; mv .git/new .git/commondir",
 		"a link to a folder of the user": "chmod 500 kept; ln -s ../kept .git/commondir; chmod 500 .git",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -62,7 +62,7 @@ func TestProtectedCreateMonitorRemovesATargetDespiteItsMode(t *testing.T) {
 			target := filepath.Join(root, ".git", "commondir")
 			var stderr bytes.Buffer
 			code := runLinuxSandboxWithProtectedCreateMonitor("/bin/sh", linuxSandboxBwrapPlan{
-				Args:                   []string{"-c", "cd " + shellQuote(root) + "; " + script + "; while :; do :; done"},
+				Args:                   []string{"-c", "ulimit -t 20; cd " + shellQuote(root) + "; " + script + "; while :; do :; done"},
 				ProtectedCreateTargets: []string{target},
 			}, "", &stderr)
 			_ = os.Chmod(root, 0o700)
