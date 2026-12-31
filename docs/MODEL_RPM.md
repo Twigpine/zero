@@ -9,7 +9,9 @@ Add `modelRPM` to the existing Zero config file:
 Keys resolve through the model registry; custom IDs match exactly after trimming
 whitespace. Missing keys and zero mean unlimited. Negative limits and conflicting
 aliases are configuration errors. Project config may add or tighten a user cap,
-but cannot relax it. Changes take effect on the next Zero process start. An
+but cannot relax it. If Zero uses another model because OpenAI has shut down the one
+in a provider profile, the limit of the old model counts for the new one, unless that
+has a limit too. Changes take effect on the next Zero process start. An
 editor session (`zero acp`) reads the config for every message, so there a change
 takes effect with the next message, and requests that were already counted still
 count.

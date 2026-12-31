@@ -119,6 +119,7 @@ type acpSession struct {
 	model          string
 	models         []SessionConfigOptionValue
 	restrictModels bool
+	modelNotice    string // for the first turn, see config.ResolvedConfig.ModelNotice
 	cancel         context.CancelFunc
 	history        []turnRecord
 
@@ -236,7 +237,7 @@ func (a *Agent) handleSessionNew(ctx context.Context, params json.RawMessage) (a
 	if err != nil {
 		return nil, RPCError(codeInvalidParams, err.Error())
 	}
-	model, models, restrictModels, err := a.resolveModelChoices(ctx, root)
+	model, models, restrictModels, modelNotice, err := a.resolveModelChoices(ctx, root)
 	if err != nil {
 		return nil, RPCError(codeInternalError, "config: "+err.Error())
 	}
@@ -245,6 +246,7 @@ func (a *Agent) handleSessionNew(ctx context.Context, params json.RawMessage) (a
 		return nil, RPCError(codeInternalError, "create session: "+err.Error())
 	}
 	sess, _ := a.registerSession(meta.SessionID, root, nil, model, models, restrictModels, false, agent.PermissionModeAuto)
+	sess.setModelNotice(modelNotice)
 	return NewSessionResult{
 		SessionID:     sess.id,
 		ConfigOptions: a.configOptions(sess),
@@ -347,12 +349,12 @@ func (a *Agent) activatePersistedSession(ctx context.Context, p LoadSessionParam
 	if errors.Is(historyErr, sessions.ErrPruning) {
 		return nil, RPCError(codeInternalError, historyErr.Error())
 	}
-	model, models, restrictModels, err := a.resolveModelChoices(ctx, root)
+	model, models, restrictModels, modelNotice, err := a.resolveModelChoices(ctx, root)
 	if err != nil {
 		return nil, RPCError(codeInternalError, "config: "+err.Error())
 	}
 	if persistedModel := strings.TrimSpace(meta.ModelID); persistedModel != "" && (!restrictModels || modelChoiceExists(models, persistedModel)) {
-		model = persistedModel
+		model, modelNotice = persistedModel, ""
 		if !modelChoiceExists(models, persistedModel) {
 			models = append(models, SessionConfigOptionValue{Value: persistedModel, Name: persistedModel})
 		}
@@ -366,6 +368,8 @@ func (a *Agent) activatePersistedSession(ctx context.Context, p LoadSessionParam
 		if operation == persistedSessionResume && historyErr != nil {
 			return nil, RPCError(codeInternalError, "restore session history: "+historyErr.Error())
 		}
+	} else {
+		sess.setModelNotice(modelNotice)
 	}
 	note := &notifier{conn: a.conn, sessionID: sess.id}
 	if operation == persistedSessionLoad && historyErr == nil {
@@ -545,7 +549,8 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	registry := workspace.Registry
 	sandboxEngine := workspace.Sandbox
 	note := &notifier{conn: a.conn, sessionID: sess.id}
-	for _, notice := range workspace.Notices {
+	// The second one is there as long as the session itself names a model that is gone.
+	for _, notice := range append([]string{sess.takeModelNotice(), resolved.ModelNotice}, workspace.Notices...) {
 		if text := strings.TrimSpace(redaction.RedactString(notice, redaction.Options{})); text != "" {
 			note.text("\n\n[zero warning] " + text + "\n")
 		}
@@ -965,11 +970,12 @@ func (a *Agent) modeState(s *acpSession) *SessionModeState {
 }
 
 // resolveModelChoices advertises authenticated live models when discovery is
-// available. The configured model is always retained as the sole fallback.
-func (a *Agent) resolveModelChoices(ctx context.Context, cwd string) (string, []SessionConfigOptionValue, bool, error) {
+// available. The configured model is always retained as the sole fallback. The last
+// string is the ModelNotice of the settings.
+func (a *Agent) resolveModelChoices(ctx context.Context, cwd string) (string, []SessionConfigOptionValue, bool, string, error) {
 	resolved, err := a.deps.ResolveConfig(cwd, config.Overrides{})
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, false, "", err
 	}
 	selected := strings.TrimSpace(resolved.Provider.Model)
 	options := make([]SessionConfigOptionValue, 0, 8)
@@ -988,7 +994,7 @@ func (a *Agent) resolveModelChoices(ctx context.Context, cwd string) (string, []
 	if a.deps.DiscoverModels != nil {
 		discovered, discoverErr := a.deps.DiscoverModels(ctx, resolved.Provider)
 		if ctx.Err() != nil {
-			return "", nil, false, ctx.Err()
+			return "", nil, false, "", ctx.Err()
 		}
 		if discoverErr == nil && len(discovered) > 0 {
 			for _, model := range discovered {
@@ -998,7 +1004,7 @@ func (a *Agent) resolveModelChoices(ctx context.Context, cwd string) (string, []
 			}
 		}
 	}
-	return selected, options, restrictModels, nil
+	return selected, options, restrictModels, resolved.ModelNotice, nil
 }
 
 func modelChoiceExists(models []SessionConfigOptionValue, model string) bool {
@@ -1487,9 +1493,24 @@ func (s *acpSession) currentMode() agent.PermissionMode {
 	return s.mode
 }
 
+func (s *acpSession) setModelNotice(notice string) {
+	s.mu.Lock()
+	s.modelNotice = notice
+	s.mu.Unlock()
+}
+
+func (s *acpSession) takeModelNotice() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	notice := s.modelNotice
+	s.modelNotice = ""
+	return notice
+}
+
 func (s *acpSession) setModel(model string) {
 	model = strings.TrimSpace(model)
 	s.mu.Lock()
+	s.modelNotice = ""
 	found := false
 	for _, option := range s.models {
 		if option.Value == model {

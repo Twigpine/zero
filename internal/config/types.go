@@ -500,7 +500,10 @@ type ResolvedConfig struct {
 	ActiveProvider string
 	Providers      []ProviderProfile
 	Provider       ProviderProfile
-	MaxTurns       int
+	// ModelNotice tells the user that Provider has another model than the settings name,
+	// see WithCurrentModels.
+	ModelNotice string
+	MaxTurns    int
 	// MaxTurnsSet reports whether MaxTurns came from an explicit source (a
 	// config file, a provider command, ZERO_MAX_TURNS, or CLI overrides) rather
 	// than the built-in default — callers that need a different default can

@@ -154,7 +154,8 @@ func defaultAppDeps() appDeps {
 				options.TrustProjectProviders = !excludeProject
 			}
 			options.Overrides = overrides
-			return config.Resolve(options)
+			resolved, err := config.Resolve(options)
+			return config.WithCurrentModels(resolved), err
 		},
 		resolveMCPConfig: func(workspaceRoot string, excludeProject bool) (config.MCPConfig, error) {
 			options, err := config.DefaultResolveOptions(workspaceRoot)
@@ -990,7 +991,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	specialistRuntime.emitUnavailable(stderr)
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
-	startupNotices := []string{sandboxEngine.DegradedNotice()}
+	startupNotices := []string{sandboxEngine.DegradedNotice(), resolved.ModelNotice}
 	modelRPM := zeroruntime.NewModelRPMLimiter(resolved.ModelRPM)
 	// PowerShell changes the mode of the console it shares with this process, so
 	// the check has to be over before the UI sets its own.

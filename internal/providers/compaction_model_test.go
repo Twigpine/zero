@@ -146,3 +146,19 @@ func TestCompactionSummarizerFactoryTracksMainModel(t *testing.T) {
 		t.Fatal("no provider builder means no factory")
 	}
 }
+
+func TestSavedCompactionModelThatOpenAIShutDown(t *testing.T) {
+	profile := config.ProviderProfile{Name: "openai", ProviderKind: config.ProviderKindOpenAI, Model: "gpt-6.2-sol"}
+	proxy := config.ProviderProfile{Name: "proxy", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://proxy.example/v1", Model: "gpt-6.2-sol"}
+	t.Setenv(CompactionModelEnv, "")
+	if got := CompactionModelID(profile, "gpt-4.1-nano"); got != "gpt-6-luna" {
+		t.Errorf("OpenAI: %q, want gpt-6-luna", got)
+	}
+	if got := CompactionModelID(proxy, "gpt-4.1-nano"); got != "gpt-4.1-nano" {
+		t.Errorf("proxy: %q, want gpt-4.1-nano", got)
+	}
+	t.Setenv(CompactionModelEnv, "gpt-5-mini")
+	if got := CompactionModelID(profile, ""); got != "gpt-6.1-terra" {
+		t.Errorf("environment: %q, want gpt-6.1-terra", got)
+	}
+}

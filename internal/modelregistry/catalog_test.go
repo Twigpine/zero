@@ -175,7 +175,6 @@ func TestDefaultRegistryDeprecatedModelsRedirect(t *testing.T) {
 		t.Fatalf("DefaultRegistry returned error: %v", err)
 	}
 	cases := map[string]string{
-		"gpt-4-turbo":      "gpt-4.1",
 		"claude-haiku-3.5": "claude-haiku-4.5",
 	}
 	for input, want := range cases {
@@ -230,9 +229,8 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 	chains := map[string]string{
 		"claude-haiku-4.5":      "claude-sonnet-4.5",
 		"claude-sonnet-4.5":     "claude-opus-4.1",
-		"gpt-4.1-mini":          "gpt-4.1",
-		"gpt-4.1-nano":          "gpt-4.1-mini",
-		"gpt-4o-mini":           "gpt-4o",
+		"gpt-6-luna":            "gpt-6.1-terra",
+		"gpt-6.1-terra":         "gpt-6.2-sol",
 		"gemini-2.5-flash-lite": "gemini-2.5-flash",
 		"gemini-2.5-flash":      "gemini-2.5-pro",
 	}
@@ -247,7 +245,7 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 	}
 
 	// Top-tier models declare no escalation target.
-	for _, topTier := range []string{"claude-opus-4.1", "gpt-4.1", "gemini-2.5-pro"} {
+	for _, topTier := range []string{"claude-opus-4.1", "gpt-6.2-sol", "gemini-2.5-pro"} {
 		if target, ok := registry.UpgradeTarget(topTier); ok {
 			t.Fatalf("top-tier model %q should have no upgrade target, got %q", topTier, target.ID)
 		}

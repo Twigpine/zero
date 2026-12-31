@@ -54,6 +54,7 @@ func runDoctor(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) 
 	if resolved, resolveErr := deps.resolveConfig(workspaceRoot, config.Overrides{}); resolveErr == nil {
 		provider = resolved.Provider
 		sandboxConfig = resolved.Sandbox
+		emitModelNotice(stderr, resolved)
 	} else {
 		configResolveErr = resolveErr
 	}

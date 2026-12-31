@@ -456,6 +456,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot))
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), or set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). Providers in .zero/config.json require workspace trust (`zero trust`).")
 	}
+	emitModelNotice(stderr, resolved)
 	// Activate deferred MCP-tool loading for this run only when the VISIBLE
 	// deferred-eligible count meets the resolved threshold; below threshold this
 	// is a no-op and tool advertising stays byte-identical. The registry is
@@ -1357,6 +1358,13 @@ func applyProfileTurnBudget(profile execprofile.Profile, pinnedMaxTurns int, res
 		return profile.MaxTurns, resolvedMaxTurns
 	}
 	return resolvedMaxTurns, 0
+}
+
+// emitModelNotice says when a command has another model than the settings name.
+func emitModelNotice(stderr io.Writer, resolved config.ResolvedConfig) {
+	if resolved.ModelNotice != "" {
+		_, _ = fmt.Fprintln(stderr, "[zero] "+resolved.ModelNotice)
+	}
 }
 
 // resolveSelectedModel routes a user-supplied --model value through the model

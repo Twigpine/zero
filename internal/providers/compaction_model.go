@@ -54,7 +54,9 @@ func CompactionModelID(profile config.ProviderProfile, preference string) string
 		if strings.EqualFold(value, compactionMainSentinel) {
 			return ""
 		}
-		return value
+		profile.Model = value
+		profile, _ = config.WithCurrentModel(profile)
+		return profile.Model
 	}
 	return defaultCompactionModel(profile)
 }
