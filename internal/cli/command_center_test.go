@@ -348,6 +348,30 @@ func TestRunProvidersAddWritesCatalogProfile(t *testing.T) {
 	}
 }
 
+// A new model or key must not move the provider back to the other API.
+func TestProviderSetupKeepsTheChosenAPI(t *testing.T) {
+	for _, args := range [][]string{
+		{"providers", "add", "openai", "--model", "gpt-4.1-mini"},
+		{"setup", "openai", "--model", "gpt-4.1-mini"},
+	} {
+		configPath := filepath.Join(t.TempDir(), "zero", "config.json")
+		if _, err := config.UpsertProvider(configPath, config.ProviderProfile{
+			Name: "openai", CatalogID: "openai", ProviderKind: config.ProviderKindOpenAI, BaseURL: config.OpenAIBaseURL,
+			APIKeyEnv: "OPENAI_API_KEY", Model: "gpt-4.1", APIFormat: "responses",
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runWithDeps(args, &stdout, &stderr, providerSetupDeps(configPath)); code != exitSuccess {
+			t.Fatalf("%v: exit code %d: %s", args, code, stderr.String())
+		}
+		cfg := readFileConfig(t, configPath)
+		if len(cfg.Providers) != 1 || cfg.Providers[0].Model != "gpt-4.1-mini" || cfg.Providers[0].APIFormat != "responses" {
+			t.Errorf("%v saved %+v", args, cfg.Providers)
+		}
+	}
+}
+
 func TestRunProvidersAddAimlapiWritesDefaultHeaders(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer

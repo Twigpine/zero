@@ -17,8 +17,12 @@ import (
 // zeroruntime.Message flattens a response into one text and a list of calls, so
 // that order is recorded separately, in one ReasoningBlock per response.
 const (
-	responsesReplayProvider = "openai-responses"
-	responsesReplayType     = "output_order"
+	responsesReplayType = "output_order"
+
+	// Encrypted reasoning can only be read by the service that wrote it. A session
+	// can change between a login and an API key, so each has a name of its own.
+	loginReplaySource  = "openai-responses"
+	apiKeyReplaySource = "openai-responses-api"
 )
 
 // outputEntry is one item of a response, in the order the model produced it.
@@ -106,7 +110,7 @@ func (state *responsesState) replayBlocks() []zeroruntime.ReasoningBlock {
 		return nil
 	}
 	return []zeroruntime.ReasoningBlock{{
-		Provider: responsesReplayProvider,
+		Provider: state.replaySource,
 		Type:     responsesReplayType,
 		Data:     string(data),
 	}}
@@ -130,7 +134,7 @@ func (state *responsesState) outputInputItems() []inputItem {
 			Freeform:       builder.Freeform,
 		})
 	}
-	items, err := assistantInputItems(message)
+	items, err := assistantInputItems(message, state.replaySource)
 	if err != nil {
 		return nil
 	}
@@ -140,11 +144,12 @@ func (state *responsesState) outputInputItems() []inputItem {
 // orderedInputItems lays the message's text and calls out in the recorded order,
 // with the reasoning items between them. It reports false when there is no order
 // or the message no longer matches it, for example because a call was dropped;
-// the reasoning then belongs to a response that is no longer in the history.
-func orderedInputItems(message zeroruntime.Message, calls []inputItem) ([]inputItem, bool) {
+// the reasoning then belongs to a response that is no longer in the history. An
+// order from another source is left out for the same reason.
+func orderedInputItems(message zeroruntime.Message, calls []inputItem, replaySource string) ([]inputItem, bool) {
 	var order []outputEntry
 	for _, block := range message.Reasoning {
-		if block.Provider == responsesReplayProvider && block.Type == responsesReplayType {
+		if block.Provider == replaySource && block.Type == responsesReplayType {
 			if err := json.Unmarshal([]byte(block.Data), &order); err != nil {
 				return nil, false
 			}

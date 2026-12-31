@@ -2316,7 +2316,11 @@ func providerWizardProviderKind(provider providercatalog.Descriptor) config.Prov
 }
 
 func providerWizardAPIFormat(provider providercatalog.Descriptor) string {
-	if provider.Transport == providercatalog.TransportOpenAI || provider.Transport == providercatalog.TransportOpenAICompatible {
+	switch provider.Transport {
+	case providercatalog.TransportOpenAI:
+		// The model decides. A format here would replace the one that the user chose.
+		return ""
+	case providercatalog.TransportOpenAICompatible:
 		return string(providercatalog.APIFormatOpenAIChatCompletions)
 	}
 	if len(provider.SupportedAPIFormats) == 0 {

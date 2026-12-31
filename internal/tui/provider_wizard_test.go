@@ -1736,6 +1736,31 @@ func TestApplyExistingAimlapiPreservesEnvCredentialSource(t *testing.T) {
 	}
 }
 
+func TestProviderWizardKeepsTheChosenAPI(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(configPath, []byte(`{"activeProvider":"openai","providers":[{"name":"openai","catalogID":"openai",
+		"provider_kind":"openai","baseURL":"https://api.openai.com/v1","model":"gpt-4.1","apiFormat":"responses"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider, ok := providercatalog.Get("openai")
+	if !ok {
+		t.Fatal("no openai in the catalog")
+	}
+	m := model{
+		userConfigPath: configPath,
+		providerWizard: &providerWizardState{
+			step: providerWizardStepDone, providers: []providercatalog.Descriptor{provider},
+			models: []providerWizardModel{{ID: "gpt-4.1-mini"}}, modelSource: "live",
+		},
+	}
+	m.applyProviderWizard()
+	cfg := readProviderWizardConfigFixture(t, configPath)
+	if len(cfg.Providers) != 1 || cfg.Providers[0].Model != "gpt-4.1-mini" || cfg.Providers[0].APIFormat != "responses" {
+		t.Errorf("saved %+v", cfg.Providers)
+	}
+}
+
 func readProviderWizardConfigFixture(t *testing.T, path string) config.FileConfig {
 	t.Helper()
 

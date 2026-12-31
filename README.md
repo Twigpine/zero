@@ -584,6 +584,14 @@ session (background connection prewarm + request-prefix telemetry) for headless
 or `off` disable it. A/B-benchmark it by running the same `zero-perf-bench` suite
 with the variable unset and set.
 
+With an OpenAI API key, models from GPT-5.4 on use the Responses API, because Chat
+Completions has no tool calls while they reason. The codex and pro models use it too.
+Other models stay on Chat Completions. `ZERO_OPENAI_RESPONSES=1` selects the Responses API for every model
+and `0`, `false`, or `off` selects Chat Completions. `"apiFormat": "responses"` in
+a provider profile selects the Responses API for that profile. Other endpoints
+always use Chat Completions. The optimized turn session above is for Chat
+Completions only.
+
 Native ChatGPT Responses sessions are enabled by default. Set
 `ZERO_CHATGPT_TURN_SESSION=0`, `false`, or `off` to restore stateless HTTP/SSE
 transport.
