@@ -318,6 +318,7 @@ func resolveCommandCenterConfigFor(stderr io.Writer, deps appDeps, allowMissingA
 	if err != nil {
 		return config.ResolvedConfig{}, writeExecUsageError(stderr, err.Error())
 	}
+	emitTrustNotice(stderr, providerSkip(workspaceRoot, workspaceRoot))
 	resolved, err := deps.resolveConfig(workspaceRoot, config.Overrides{})
 	if err != nil {
 		// A missing active provider must not stop the `providers` subcommands

@@ -126,7 +126,8 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 	workspace := &acp.Workspace{
 		Registry: registry, Sandbox: engine, Hooks: hookDispatcher,
 		DeferThreshold: resolved.Tools.DeferThreshold,
-		Notices:        acpTrustNotices("hooks", hookSkip),
+		Notices: append(acpTrustNotices("providers and limits", providerSkip(workspaceRoot, workspaceRoot)),
+			acpTrustNotices("hooks", hookSkip)...),
 	}
 	if mode != agent.PermissionModePlan {
 		// MCP stdio servers are subprocesses. Passing the engine to their runner
