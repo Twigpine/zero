@@ -452,6 +452,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	sessionTitle := execSessionTitle(options, prompt)
 
 	if !config.HasProviderProfile(resolved.Provider) {
+		emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot))
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), or set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). Providers in .zero/config.json require workspace trust (`zero trust`).")
 	}
 	// Activate deferred MCP-tool loading for this run only when the VISIBLE

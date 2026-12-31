@@ -17,6 +17,7 @@ import (
 	"github.com/Twigpine/zero/internal/tools"
 	"github.com/Twigpine/zero/internal/tui"
 	"github.com/Twigpine/zero/internal/workspacetrust"
+	"github.com/Twigpine/zero/internal/zerogit"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -552,6 +553,11 @@ func TestIgnoredProvidersAndLimitsAreReported(t *testing.T) {
 	withoutProvider.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) {
 		return config.ResolvedConfig{}, config.ErrNoActiveProvider
 	}
+	onlyInProject := deps
+	onlyInProject.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) { return config.ResolvedConfig{}, nil }
+	onlyInProject.inspectChanges = func(context.Context, zerogit.InspectOptions) (zerogit.ChangeSummary, error) {
+		return zerogit.ChangeSummary{}, nil
+	}
 	run := func(deps appDeps, args ...string) func() string {
 		return func() string {
 			var stdout, stderr bytes.Buffer
@@ -564,7 +570,9 @@ func TestIgnoredProvidersAndLimitsAreReported(t *testing.T) {
 		"exec":                    run(deps, "exec", "--max-turns", "3", "go"),
 		"exec with a spec":        run(deps, "exec", "--use-spec", "--max-turns", "3", "go"),
 		"exec without a provider": run(withoutProvider, "exec", "go"),
-		"config":                  run(deps, "config"),
+		"exec with no provider but the ignored one": run(onlyInProject, "exec", "go"),
+		"commit message": run(onlyInProject, "changes", "commit", "--auto"),
+		"config":         run(deps, "config"),
 		"editor": func() string {
 			workspace, err := buildACPWorkspace(context.Background(), project, execResolvedConfig(), agent.PermissionModePlan, deps)
 			if err != nil {
