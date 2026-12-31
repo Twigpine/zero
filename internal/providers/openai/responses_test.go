@@ -117,6 +117,33 @@ func TestResponsesProviderSendsReasoningBack(t *testing.T) {
 	}
 }
 
+// When a model will not do what it was asked, OpenAI sends its answer in another place.
+func TestRefusalOfTheModelIsItsAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		codex    bool
+		payloads []string
+		want     string
+	}{
+		{"responses", true, []string{codexStart,
+			`{"type":"response.refusal.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"I cannot "}`,
+			`{"type":"response.refusal.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"do that."}`,
+			`{"type":"response.refusal.done","item_id":"msg-1","output_index":0,"content_index":0,"refusal":"I cannot do that."}`,
+			codexDone}, "I cannot do that."},
+		{"chat", false, []string{chatStart,
+			`{"choices":[{"delta":{"refusal":"I cannot "}}]}`,
+			`{"choices":[{"delta":{"content":null,"refusal":"do that."}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"stop"}]}`}, "I cannot do that."},
+		{"chat without one", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":null}}]}`}, "answer"},
+		{"chat of another server", false, []string{chatStart, `{"choices":[{"delta":{"content":"answer","refusal":false}}]}`}, "answer"},
+	} {
+		got, requests := streamTurns(t, tc.codex, tc.payloads)
+		if got.Text != tc.want || got.Error != "" || requests != 1 {
+			t.Errorf("%s: text %q, error %q, %d requests, want %q", tc.name, got.Text, got.Error, requests, tc.want)
+		}
+	}
+}
+
 // A run can change to an API key after it started with a login or with another provider.
 func TestResponsesProviderTakesOverARun(t *testing.T) {
 	order, err := json.Marshal([]outputEntry{

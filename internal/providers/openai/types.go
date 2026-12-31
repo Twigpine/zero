@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/json"
 	"strconv"
 
 	"github.com/Twigpine/zero/internal/zeroruntime"
@@ -93,7 +94,10 @@ type streamChoice struct {
 }
 
 type streamDelta struct {
-	Content          streamContent         `json:"content"`
+	Content streamContent `json:"content"`
+	// Refusal is the model's own answer when it will not do what it was asked. It stays
+	// raw because other servers may use the name for something else.
+	Refusal          json.RawMessage       `json:"refusal"`
 	ReasoningContent string                `json:"reasoning_content"`
 	Reasoning        string                `json:"reasoning"`
 	ToolCalls        []streamToolCallDelta `json:"tool_calls"`
