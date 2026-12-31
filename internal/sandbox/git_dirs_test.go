@@ -144,6 +144,25 @@ func TestMissingGitPathsAreMade(t *testing.T) {
 	}
 }
 
+// While a command runs in a folder without a repository, bubblewrap has these two folders
+// there. The next command must not add a file, because they could not be removed then.
+func TestTheFoldersOfBubblewrapStayEmpty(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"hooks", "config"} {
+		if err := os.MkdirAll(filepath.Join(root, ".git", name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeMissingGitPaths(writeRoots(root), maxLinkedTrees)
+	if names, err := filepath.Glob(filepath.Join(root, ".git", "*")); err != nil || len(names) != 2 {
+		t.Errorf("in .git: %q, %v; want the two folders only", names, err)
+	}
+	got := protectGitDir(realGitDir(root), writeRoots(root), maxLinkedTrees)
+	if names := relativeTo(t, root, got.Settings); !reflect.DeepEqual(names, []string{".git/hooks", ".git/config"}) {
+		t.Errorf("protected: %q", names)
+	}
+}
+
 // Git removes the git directory of a linked working tree together with its checkout. That
 // has to work in a sandboxed command if it may change the checkout.
 func TestLinkedWorkingTreesThatACommandMayChange(t *testing.T) {

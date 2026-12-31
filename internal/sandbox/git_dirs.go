@@ -60,9 +60,17 @@ func protectGitDir(gitDir string, fs FileSystemPolicy, limit int) gitPathProtect
 		}
 	}
 	perTree := []string{"commondir"}
-	// Git reads config.worktree only if the config asks for it.
-	config, err := os.ReadFile(filepath.Join(gitDir, "config"))
-	if err != nil && !os.IsNotExist(err) || bytes.Contains(bytes.ToLower(config), []byte("worktreeconfig")) {
+	// Git reads config.worktree only if the config asks for it. It does not get that far if
+	// the config is a folder. Bubblewrap makes one while a command runs where there is no
+	// repository.
+	path := filepath.Join(gitDir, "config")
+	config, err := os.ReadFile(path)
+	asks := bytes.Contains(bytes.ToLower(config), []byte("worktreeconfig"))
+	if err != nil && !os.IsNotExist(err) {
+		info, err := os.Stat(path)
+		asks = err != nil || !info.IsDir()
+	}
+	if asks {
 		perTree = append(perTree, "config.worktree")
 	}
 	out := gitPathProtection{Folders: []string{gitDir}}
