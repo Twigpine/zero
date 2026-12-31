@@ -312,6 +312,7 @@ type Registry struct {
 	entries  map[string]ModelEntry
 	models   []ModelEntry
 	patterns []compiledMatch
+	without  ProviderKind // lookups leave this provider's models out
 }
 
 type compiledMatch struct {
@@ -390,10 +391,22 @@ func NewRegistry(entries []ModelEntry) (Registry, error) {
 
 func (registry Registry) Get(pattern string) (ModelEntry, bool) {
 	entry, ok := registry.entries[normalizePattern(pattern)]
-	if !ok {
+	if !ok || entry.Provider == registry.without {
 		return ModelEntry{}, false
 	}
 	return cloneModelEntry(entry), true
+}
+
+// ForProvider returns the registry as it applies to a provider of the provider catalog.
+// The ChatGPT login has OpenAI's models too, but with other limits and effort levels and
+// without a price per token. It reports them itself, so the entries for the API do not
+// count there.
+func (registry Registry) ForProvider(catalogID string) Registry {
+	switch strings.ToLower(strings.TrimSpace(catalogID)) {
+	case "chatgpt", "chatgpt-proxy":
+		registry.without = ProviderOpenAI
+	}
+	return registry
 }
 
 func (registry Registry) register(pattern string, entry ModelEntry) error {

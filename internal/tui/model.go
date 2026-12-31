@@ -6669,7 +6669,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		options.OnUsage = func(event zeroruntime.Usage) {
 			usageEvents = append(usageEvents, event)
 			usageModelIDs = append(usageModelIDs, usageModelID)
-			payload := usage.EventUsagePayload(event)
+			payload := usage.EventUsagePayload(m.providerProfile.CatalogID, event)
 			// AND ON THE PERSISTED EVENT TOO, not only the in-memory record: the
 			// report reconstructs cost from the payload, falling back to the
 			// session-wide model, so an escalated run would be priced entirely at

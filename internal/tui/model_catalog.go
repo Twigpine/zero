@@ -80,7 +80,7 @@ func (m model) modelContextWindow(modelName string) int {
 	if trimmed == "" {
 		return 0
 	}
-	if entry, ok := m.modelCatalog.Resolve(trimmed); ok && entry.ContextLimits.ContextWindow > 0 {
+	if entry, ok := m.modelCatalog.ForProvider(m.providerProfile.CatalogID).Resolve(trimmed); ok && entry.ContextLimits.ContextWindow > 0 {
 		return entry.ContextLimits.PromptLimit()
 	}
 	// Live-discovered window, preferring the ACTIVE route's models in the same key

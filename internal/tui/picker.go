@@ -779,13 +779,14 @@ func (m model) recentPairUsesChatGPT(providerName string) bool {
 // other cross-provider picker row) even when it isn't the active provider.
 func (m model) modelPickerRecentItem(registry modelregistry.Registry, providerName, modelID string) pickerItem {
 	providerName = strings.TrimSpace(providerName)
-	if entry, ok := registry.Resolve(modelID); ok {
+	profile, saved := m.savedProviderByName(providerName)
+	if entry, ok := registry.ForProvider(profile.CatalogID).Resolve(modelID); ok {
 		item := registryModelPickerItem(entry, "Recent")
 		item.Value = modelID
 		item.OwnerProvider = providerName
 		return item
 	}
-	if profile, ok := m.savedProviderByName(providerName); ok {
+	if saved {
 		if descriptor, hasDescriptor := m.descriptorForProfile(profile); hasDescriptor {
 			for _, model := range providermodelcatalog.Models(descriptor) {
 				if model.ID == modelID {

@@ -68,7 +68,7 @@ func runACP(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) int
 		},
 		ContextWindow: func(ctx context.Context, profile config.ProviderProfile) int {
 			registry, _ := modelregistry.DefaultRegistry()
-			return resolveAgentContextWindow(ctx, registry, profile)
+			return resolveAgentContextWindow(ctx, registry.ForProvider(profile.CatalogID), profile)
 		},
 		// deps.newProvider is wrapped in fillAppDeps to apply the stored API key,
 		// so ACP is authenticated for apiKeyStored profiles like every other

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/sessions"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
@@ -85,6 +86,12 @@ func TestACPPromptPersistsSanitizedResolvedModel(t *testing.T) {
 
 func TestACPPromptPersistsProviderUsage(t *testing.T) {
 	deps := testDeps(t)
+	resolve := deps.ResolveConfig
+	deps.ResolveConfig = func(cwd string, overrides config.Overrides) (config.ResolvedConfig, error) {
+		resolved, err := resolve(cwd, overrides)
+		resolved.Provider.CatalogID = "chatgpt"
+		return resolved, err
+	}
 	deps.RunAgent = func(_ context.Context, _ string, _ zeroruntime.Provider, opts agent.Options) (agent.Result, error) {
 		if opts.OnUsage == nil {
 			t.Errorf("agent.Options.OnUsage is not wired: the ACP agent drops provider token usage")
@@ -115,10 +122,11 @@ func TestACPPromptPersistsProviderUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	type usagePayload struct {
-		PromptTokens      int `json:"promptTokens"`
-		CompletionTokens  int `json:"completionTokens"`
-		TotalTokens       int `json:"totalTokens"`
-		CachedInputTokens int `json:"cachedInputTokens"`
+		PromptTokens      int    `json:"promptTokens"`
+		CompletionTokens  int    `json:"completionTokens"`
+		TotalTokens       int    `json:"totalTokens"`
+		CachedInputTokens int    `json:"cachedInputTokens"`
+		Provider          string `json:"provider"`
 	}
 	var got []usagePayload
 	messages := 0
@@ -136,8 +144,8 @@ func TestACPPromptPersistsProviderUsage(t *testing.T) {
 		}
 	}
 	want := []usagePayload{
-		{PromptTokens: 1200, CompletionTokens: 34, TotalTokens: 1234},
-		{PromptTokens: 1300, CompletionTokens: 21, TotalTokens: 1321, CachedInputTokens: 900},
+		{PromptTokens: 1200, CompletionTokens: 34, TotalTokens: 1234, Provider: "chatgpt"},
+		{PromptTokens: 1300, CompletionTokens: 21, TotalTokens: 1321, CachedInputTokens: 900, Provider: "chatgpt"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("usage events = %+v, want %+v", got, want)
@@ -356,6 +364,7 @@ var usagePayloadAllowedKeys = map[string]bool{
 	"cacheWriteTokens":  true,
 	"reasoningTokens":   true,
 	"resolvedModel":     true,
+	"provider":          true,
 }
 
 func assertUsagePayloadIsTokenCountsOnly(t *testing.T, payload json.RawMessage) {

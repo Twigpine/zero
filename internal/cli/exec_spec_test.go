@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,6 +45,7 @@ func TestRunExecUseSpecCreatesDraftSession(t *testing.T) {
 				ActiveProvider: "test",
 				Provider: config.ProviderProfile{
 					Name:         "test",
+					CatalogID:    "custom-openai-compatible",
 					ProviderKind: config.ProviderKindOpenAICompatible,
 					BaseURL:      "http://127.0.0.1/v1",
 					Model:        model,
@@ -95,6 +97,15 @@ func TestRunExecUseSpecCreatesDraftSession(t *testing.T) {
 	}
 	if !provider.requestIncludesTool(specmode.SubmitToolName) {
 		t.Fatalf("provider tools missing submit_spec: %#v", provider.requests[0].Tools)
+	}
+	recorded, err := store.ReadEvents(draft.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(recorded, func(event sessions.Event) bool {
+		return event.Type == sessions.EventUsage && strings.Contains(string(event.Payload), `"provider":"custom-openai-compatible"`)
+	}) {
+		t.Fatalf("no usage record names the provider: %+v", recorded)
 	}
 }
 
@@ -168,13 +179,14 @@ func (provider *submitSpecExecProvider) StreamCompletion(ctx context.Context, re
 		"title": "Review Flow",
 		"plan":  "# Goal\n\nAdd the review flow.",
 	})
-	ch := make(chan zeroruntime.StreamEvent, 4)
+	ch := make(chan zeroruntime.StreamEvent, 5)
 	select {
 	case <-ctx.Done():
 		close(ch)
 		return ch, ctx.Err()
 	case ch <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: "call-1", ToolName: specmode.SubmitToolName}:
 	}
+	ch <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventUsage, Usage: zeroruntime.Usage{InputTokens: 5, OutputTokens: 7}}
 	ch <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: "call-1", ArgumentsFragment: string(arguments)}
 	ch <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: "call-1"}
 	ch <- zeroruntime.StreamEvent{Type: zeroruntime.StreamEventDone}

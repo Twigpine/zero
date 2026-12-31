@@ -2,6 +2,7 @@ package usage
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -308,5 +309,46 @@ func TestBuildReportIgnoresNonUsageEvents(t *testing.T) {
 	}
 	if report.Total.Requests != 1 {
 		t.Fatalf("expected non-usage event ignored, got %d requests", report.Total.Requests)
+	}
+}
+
+// What the ChatGPT login uses has no price per token, whatever the API charges for it.
+func TestReportDoesNotPriceTheLogin(t *testing.T) {
+	registry, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(catalogID string) sessions.Event {
+		payload, err := json.Marshal(EventUsagePayload(catalogID, zeroruntime.Usage{InputTokens: 100_000}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sessions.Event{SessionID: "s", Type: sessions.EventUsage, CreatedAt: "2026-12-31T09:00:00Z", Payload: payload}
+	}
+	for _, test := range []struct {
+		name    string
+		session string // the provider that the session names
+		records []string
+		want    float64
+	}{
+		{"key", "openai", []string{"openai"}, 0.2},
+		{"login", "openai-compatible", []string{"chatgpt"}, 0},
+		{"switched to a key", "chatgpt", []string{"chatgpt", "openai"}, 0.2},
+		{"switched to the login", "openai", []string{"openai", "chatgpt"}, 0.2},
+		{"record without a provider after one of the login", "openai-compatible", []string{"chatgpt", ""}, 0},
+		{"older record of the login", "chatgpt", []string{""}, 0},
+		{"older record of a key", "openai", []string{""}, 0.2},
+	} {
+		events := []sessions.Event{}
+		for _, catalogID := range test.records {
+			events = append(events, record(catalogID))
+		}
+		report, err := BuildReport(events, []sessions.Metadata{{SessionID: "s", ModelID: "gpt-6.2-sol", Provider: test.session}}, &registry, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(report.Total.TotalCost-test.want) > 1e-9 || report.Total.InputTokens != 100_000*len(test.records) {
+			t.Errorf("%s: %+v, want a cost of %v", test.name, report.Total, test.want)
+		}
 	}
 }

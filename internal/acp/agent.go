@@ -623,7 +623,7 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 		// sees ACP sessions too. It joins the turn's buffered batch: a hard run
 		// failure that aborts the turn drops its usage together with its history.
 		OnUsage: func(u agent.Usage) {
-			queue(usageEvent(u))
+			queue(usageEvent(resolved.Provider.CatalogID, u))
 		},
 		OnToolCall: func(call agent.ToolCall) {
 			started = true
@@ -1067,10 +1067,10 @@ func messageEvent(role, content string, attachments sessions.MessageAttachments)
 
 // usageEvent records one provider usage report in the same persisted shape the
 // exec runtime writes (usage.EventUsagePayload is the single writer).
-func usageEvent(u agent.Usage) sessions.AppendEventInput {
+func usageEvent(catalogID string, u agent.Usage) sessions.AppendEventInput {
 	return sessions.AppendEventInput{
 		Type:    sessions.EventUsage,
-		Payload: usage.EventUsagePayload(u),
+		Payload: usage.EventUsagePayload(catalogID, u),
 	}
 }
 

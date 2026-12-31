@@ -249,7 +249,7 @@ func TestRunProvidersCatalogJSONIncludesDescriptors(t *testing.T) {
 	if openai.Name != "OpenAI" ||
 		openai.Transport != "openai" ||
 		openai.DefaultBaseURL != "https://api.openai.com/v1" ||
-		openai.DefaultModel != "gpt-4.1" ||
+		openai.DefaultModel != "gpt-6.2-sol" ||
 		!openai.RequiresAuth ||
 		openai.Local {
 		t.Fatalf("unexpected OpenAI catalog descriptor: %#v", openai)

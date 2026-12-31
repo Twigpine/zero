@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const DefaultModelID = "gpt-4.1"
+const DefaultModelID = "gpt-6.2-sol"
 
 // FallbackContextWindow is the assumed context window (max input tokens) for a
 // model that isn't in the curated registry and wasn't resolved from live provider
@@ -48,6 +48,10 @@ func DefaultRegistry() (Registry, error) {
 
 func DefaultModelEntries() []ModelEntry {
 	entries := []ModelEntry{
+		openAIReasoningModel("gpt-6.2-sol", "GPT-6.2 Sol", 2, 0.1, 10, "OpenAI model for everyday coding sessions."),
+		openAIReasoningModel("gpt-6.3-astra", "GPT-6.3 Astra", 8, 0.4, 40, "OpenAI high-capability model for the hardest coding and planning."),
+		openAIReasoningModel("gpt-6.1-terra", "GPT-6.1 Terra", 1, 0.05, 5, "OpenAI lower-cost model for frequent edit loops."),
+		openAIReasoningModel("gpt-6-luna", "GPT-6 Luna", 0.1, 0.01, 0.5, "OpenAI smallest GPT-6 model for routing, summaries, and light checks."),
 		openAIModel("gpt-4.1", "GPT-4.1", "gpt-4.1", ModelStatusActive, []string{"openai:gpt-4.1"}, ContextLimits{ContextWindow: 1_047_576, MaxOutputTokens: 32_768}, ModelCost{InputPerMillion: 2, CachedInputPerMillion: 0.5, OutputPerMillion: 8}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode, ModelCapabilityLongContext}, "OpenAI stable long-context model for general coding sessions."),
 		openAIModel("gpt-4.1-mini", "GPT-4.1 mini", "gpt-4.1-mini", ModelStatusActive, []string{"openai:gpt-4.1-mini"}, ContextLimits{ContextWindow: 1_047_576, MaxOutputTokens: 32_768}, ModelCost{InputPerMillion: 0.4, CachedInputPerMillion: 0.1, OutputPerMillion: 1.6}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode, ModelCapabilityLongContext}, "OpenAI lower-cost long-context model for frequent edit loops."),
 		openAIModel("gpt-4.1-nano", "GPT-4.1 nano", "gpt-4.1-nano", ModelStatusActive, []string{"openai:gpt-4.1-nano"}, ContextLimits{ContextWindow: 1_047_576, MaxOutputTokens: 32_768}, ModelCost{InputPerMillion: 0.1, CachedInputPerMillion: 0.025, OutputPerMillion: 0.4}, []ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode, ModelCapabilityLongContext}, "OpenAI smallest GPT-4.1 model for routing, summaries, and light checks."),
@@ -153,7 +157,7 @@ func decorateModelDepth(entries []ModelEntry) {
 func (registry Registry) List(options ListOptions) []ModelEntry {
 	models := make([]ModelEntry, 0, len(registry.models))
 	for _, model := range registry.models {
-		if !options.IncludeDeprecated && model.Status == ModelStatusDeprecated {
+		if model.Provider == registry.without || !options.IncludeDeprecated && model.Status == ModelStatusDeprecated {
 			continue
 		}
 		if options.Provider != "" && model.Provider != options.Provider {
@@ -283,6 +287,22 @@ func openAIModel(id string, displayName string, apiModel string, status ModelSta
 		Aliases:       aliases,
 		Description:   description,
 	}
+}
+
+// openAIReasoningModel describes a GPT-6 model. They all have the same limits. A prompt
+// above 272,000 tokens doubles the input prices and raises the output price by half.
+func openAIReasoningModel(id string, displayName string, input float64, cachedInput float64, output float64, description string) ModelEntry {
+	entry := openAIModel(id, displayName, id, ModelStatusActive, []string{"openai:" + id},
+		ContextLimits{ContextWindow: 1_050_000, MaxInputTokens: 922_000, MaxOutputTokens: 128_000},
+		ModelCost{Tiers: []ModelCostTier{
+			{UpToInputTokens: 272_000, InputPerMillion: input, CachedInputPerMillion: cachedInput, CacheWritePerMillion: 1.25 * input, OutputPerMillion: output, Note: "Prompts up to 272k tokens."},
+			{InputPerMillion: 2 * input, CachedInputPerMillion: 2 * cachedInput, CacheWritePerMillion: 2.5 * input, OutputPerMillion: 1.5 * output, Note: "Prompts above 272k tokens."},
+		}},
+		[]ModelCapability{ModelCapabilityVision, ModelCapabilityJSONMode, ModelCapabilityReasoning, ModelCapabilityLongContext, ModelCapabilityPromptCache}, description)
+	entry.Cost.SourceLastVerified = "2026-12-31"
+	entry.ReasoningEfforts = append(standardReasoningEfforts(), ReasoningEffortXHigh, ReasoningEffortMax)
+	entry.DefaultReasoningEffort = ReasoningEffortMedium
+	return entry
 }
 
 func anthropicModel(id string, displayName string, apiModel string, status ModelStatus, aliases []string, limits ContextLimits, cost ModelCost, extraCapabilities []ModelCapability, efforts []ReasoningEffort, description string) ModelEntry {

@@ -123,7 +123,7 @@ func newSetupState(options SetupOptions) setupState {
 		providers = []SetupProviderOption{{
 			ID:           "openai",
 			Name:         "OpenAI",
-			DefaultModel: "gpt-4.1",
+			DefaultModel: "gpt-6.2-sol",
 			EnvVar:       "OPENAI_API_KEY",
 			RequiresAuth: true,
 		}}
@@ -1496,7 +1496,7 @@ func (m model) setupTypedModelLines(width int) []string {
 		padSetupLine("  "+zeroTheme.ink.Bold(true).Render("Choose a model"), rowWidth),
 		blankSetupBlockLine(rowWidth),
 		padSetupLine("  "+zeroTheme.ink.Render("Enter the model ID this endpoint expects."), rowWidth),
-		padSetupLine("  "+zeroTheme.faint.Render("Examples: gpt-4.1, claude-sonnet-4-5, llama-3.3-70b"), rowWidth),
+		padSetupLine("  "+zeroTheme.faint.Render("Examples: gpt-6.2-sol, claude-sonnet-4-5, llama-3.3-70b"), rowWidth),
 		blankSetupBlockLine(rowWidth),
 		padSetupLine("  "+providerWizardInputLine("model > ", strings.TrimSpace(m.setup.modelQuery), option.DefaultModel, rowWidth-2), rowWidth),
 	}

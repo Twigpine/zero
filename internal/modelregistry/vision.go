@@ -53,8 +53,8 @@ func VisionCapableByName(modelID string) bool {
 		return true // Claude 3+ are multimodal
 	case strings.Contains(id, "gpt-4o"), strings.Contains(id, "gpt-4.1"),
 		strings.Contains(id, "gpt-4-turbo"), strings.Contains(id, "gpt-4-vision"),
-		strings.Contains(id, "gpt-5"):
-		return true // GPT-4o / 4.1 / 4-turbo / 5 are multimodal (gpt-oss is NOT matched)
+		strings.Contains(id, "gpt-5"), strings.Contains(id, "gpt-6"):
+		return true // GPT-4o / 4.1 / 4-turbo / 5 / 6 are multimodal (gpt-oss is NOT matched)
 	case id == "o1" || id == "o3" || strings.HasPrefix(id, "o1-") ||
 		strings.HasPrefix(id, "o3-") || strings.HasPrefix(id, "o4-"):
 		return true // OpenAI o-series accept images

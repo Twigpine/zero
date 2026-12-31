@@ -129,3 +129,25 @@ func TestRunContextRejectsUnknownFlag(t *testing.T) {
 		t.Fatalf("expected unknown flag error, got %q", stderr.String())
 	}
 }
+
+// The API's window of a model is not the one of the ChatGPT login.
+func TestContextWindowOfTheLogin(t *testing.T) {
+	for catalogID, want := range map[string]int{"openai": 922_000, "chatgpt": 0} {
+		var stdout, stderr bytes.Buffer
+		code := runWithDeps([]string{"context", "--json"}, &stdout, &stderr, appDeps{
+			getwd: func() (string, error) { return t.TempDir(), nil },
+			resolveConfig: func(string, config.Overrides) (config.ResolvedConfig, error) {
+				return config.ResolvedConfig{Provider: config.ProviderProfile{Name: catalogID, CatalogID: catalogID, Model: "gpt-6.2-sol"}}, nil
+			},
+		})
+		var report struct {
+			ContextWindow int `json:"contextWindow"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil || code != exitSuccess {
+			t.Fatalf("exit code %d, err = %v: %s", code, err, stderr.String())
+		}
+		if report.ContextWindow != want {
+			t.Errorf("%s: window of %d tokens, want %d", catalogID, report.ContextWindow, want)
+		}
+	}
+}

@@ -1165,9 +1165,10 @@ func (m model) recordUsageEvent(modelID string, event zeroruntime.Usage) (model,
 	m.lastUsage = normalized
 	m.lastUsageSeen = true
 	if _, err := m.usageTracker.Record(usage.RecordInput{
-		ModelID: modelID,
-		Usage:   runtimeUsage,
-		Source:  "tui",
+		ModelID:   modelID,
+		CatalogID: m.providerProfile.CatalogID,
+		Usage:     runtimeUsage,
+		Source:    "tui",
 	}); err != nil {
 		if isUnpricedUsageError(err) {
 			m.unpricedRequests++
