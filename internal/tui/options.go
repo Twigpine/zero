@@ -189,6 +189,7 @@ type SetupOptions struct {
 	Visible    bool
 	Required   bool
 	ConfigPath string
+	Notice     string // why setup opened, shown on its first screen
 	Providers  []SetupProviderOption
 	Save       func(SetupSelection) (SetupResult, error)
 }

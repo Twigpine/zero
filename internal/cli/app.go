@@ -717,6 +717,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		return writeAppError(stderr, "failed to resolve workspace: "+err.Error(), 1)
 	}
 
+	providerNotice := ""
 	resolved, err := deps.resolveConfig(workspaceRoot, config.Overrides{})
 	if err != nil {
 		// A resolve failure the setup wizard can FIX is not fatal for the
@@ -732,6 +733,9 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		if !errors.Is(err, config.ErrNoActiveProvider) && !errors.Is(err, config.ErrProviderRequiresModel) {
 			return writeAppError(stderr, err.Error(), 1)
 		}
+		if errors.Is(err, config.ErrProviderUnsupported) {
+			providerNotice = err.Error()
+		}
 		// ErrNoActiveProvider can mean "nothing configured yet" (needs onboarding)
 		// or "providers ARE configured, just none marked active" (e.g. config.json's
 		// activeProvider is blank/stale). In the second case resolved.Providers still
@@ -741,7 +745,10 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		if usable, ok := firstUsableProvider(resolved.Providers); errors.Is(err, config.ErrNoActiveProvider) && ok {
 			resolved.Provider = usable
 			resolved.ActiveProvider = usable.Name
-		} else {
+		} else if providerNotice == "" {
+			// A service that is gone does not lead here: setup opens for it anyway,
+			// and the rest of its config still counts.
+			//
 			// Fresh-onboarding reset, but the user's notification preference is
 			// NOT config-to-redo: clearing it here would surface as an empty
 			// Options.Notify, and the TUI's unconfigured default (both/unfocused)
@@ -994,6 +1001,9 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
 	startupNotices := []string{sandboxEngine.DegradedNotice()}
+	if !setupVisible {
+		startupNotices = append(startupNotices, providerNotice)
+	}
 	modelRPM := zeroruntime.NewModelRPMLimiter(resolved.ModelRPM)
 	// PowerShell changes the mode of the console it shares with this process, so
 	// the check has to be over before the UI sets its own.
@@ -1113,6 +1123,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			Visible:    setupVisible,
 			Required:   needsSetup,
 			ConfigPath: configPath,
+			Notice:     providerNotice,
 			Providers:  setupProviderOptions(),
 			Save: func(selection tui.SetupSelection) (tui.SetupResult, error) {
 				return saveSetupProvider(deps, selection, setupSaveOptions{})

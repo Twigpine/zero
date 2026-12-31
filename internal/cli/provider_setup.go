@@ -426,8 +426,8 @@ func providerProfileForAdd(options providerAddOptions) (config.ProviderProfile, 
 	if err != nil {
 		return config.ProviderProfile{}, err
 	}
-	if !providercatalog.RuntimeSupported(descriptor) {
-		return config.ProviderProfile{}, fmt.Errorf("provider %q uses transport %q: %s", descriptor.ID, descriptor.Transport, providercatalog.RuntimeUnsupportedReason(descriptor))
+	if err := providercatalog.RuntimeError(descriptor); err != nil {
+		return config.ProviderProfile{}, err
 	}
 	name := strings.TrimSpace(options.name)
 	if name == "" {
@@ -548,8 +548,8 @@ func validateProviderRuntimeReady(profile config.ProviderProfile) error {
 		if err != nil {
 			return err
 		}
-		if !providercatalog.RuntimeSupported(descriptor) {
-			return fmt.Errorf("provider %q uses transport %q: %s", descriptor.ID, descriptor.Transport, providercatalog.RuntimeUnsupportedReason(descriptor))
+		if err := providercatalog.RuntimeError(descriptor); err != nil {
+			return err
 		}
 	}
 	if providerHasOAuthLogin(profile, oauthLoggedInProviders()) {

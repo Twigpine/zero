@@ -76,6 +76,10 @@ type Descriptor struct {
 	// entries in the catalog, in order.
 	Recommended bool
 
+	// Retired says what happened to a service that is gone. Its preset is not offered
+	// any more and only stays to tell the users who saved a profile for it.
+	Retired string
+
 	// LegacyBaseURLs lists earlier DefaultBaseURL values that still address
 	// this provider's own endpoint. Profiles saved against one keep catalog
 	// endpoint treatment (catalog env var binding, base-URL matching) after the
@@ -84,6 +88,9 @@ type Descriptor struct {
 }
 
 func RuntimeSupported(descriptor Descriptor) bool {
+	if descriptor.Retired != "" {
+		return false
+	}
 	switch descriptor.Transport {
 	case TransportOpenAI, TransportOpenAICompatible, TransportAnthropic, TransportAnthropicCompatible, TransportGoogle:
 		return true
@@ -96,11 +103,26 @@ func RuntimeUnsupportedReason(descriptor Descriptor) string {
 	if RuntimeSupported(descriptor) {
 		return ""
 	}
+	if descriptor.Retired != "" {
+		return descriptor.Retired
+	}
 	switch descriptor.Transport {
 	case TransportBedrock, TransportVertex:
 		return "native adapter not implemented yet"
 	default:
 		return "provider transport not implemented yet"
+	}
+}
+
+// RuntimeError returns why Zero cannot use the provider, or nil when it can.
+func RuntimeError(descriptor Descriptor) error {
+	switch reason := RuntimeUnsupportedReason(descriptor); {
+	case reason == "":
+		return nil
+	case descriptor.Retired != "":
+		return fmt.Errorf("%s; choose another provider with zero setup or /provider", reason)
+	default:
+		return fmt.Errorf("provider %q uses transport %q: %s", descriptor.ID, descriptor.Transport, reason)
 	}
 }
 
@@ -177,7 +199,7 @@ var descriptors = []Descriptor{
 	anthropicCompat("minimax", "MiniMax", "https://api.minimax.io/anthropic", "MiniMax-M3", []string{"MINIMAX_API_KEY"}, "mini-max", "mini_max"),
 	anthropicCompat("minimaxi-cn", "MiniMax CN", "https://api.minimaxi.com/anthropic", "MiniMax-M3", []string{"MINIMAXI_API_KEY"}, "minimax cn", "minimax-cn"),
 	openAICompat("mistral", "Mistral", "https://api.mistral.ai/v1", "mistral-large-latest", []string{"MISTRAL_API_KEY"}),
-	openAICompat("github", "GitHub Models", "https://models.inference.ai.azure.com", "openai/gpt-4.1", []string{"GITHUB_TOKEN"}, "github-models"),
+	retired(openAICompat("github", "GitHub Models", "https://models.inference.ai.azure.com", "openai/gpt-4.1", []string{"GITHUB_TOKEN"}, "github-models"), "GitHub shut GitHub Models down on 2026-07-30"),
 	transportDescriptor("bedrock", "Amazon Bedrock", TransportBedrock, "https://bedrock-runtime.${AWS_REGION}.amazonaws.com", "anthropic.claude-3-5-sonnet-20241022-v2:0", []string{"AWS_ACCESS_KEY_ID", "AWS_PROFILE"}, []APIFormat{APIFormatBedrockConverse}, true),
 	transportDescriptor("vertex", "Vertex AI", TransportVertex, "https://aiplatform.googleapis.com", "gemini-2.5-pro", []string{"GOOGLE_APPLICATION_CREDENTIALS"}, []APIFormat{APIFormatVertexGenerateContent}, true),
 	oauthProvider(openAICompat("xai", "xAI", "https://api.x.ai/v1", "grok-4", []string{"XAI_API_KEY"}), false, true),
@@ -324,6 +346,12 @@ func aimlapi() Descriptor {
 	// Onboarding is key-based only: the TUI sub-flow takes an existing key or an
 	// email top-up (internal/aimlapi Paths A/B). Not flagged
 	// OAuth-capable, so it does not appear in the wizard's "Sign in with OAuth" list.
+	return descriptor
+}
+
+// retired marks a descriptor whose service was shut down.
+func retired(descriptor Descriptor, reason string) Descriptor {
+	descriptor.Retired = reason
 	return descriptor
 }
 
