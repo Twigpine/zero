@@ -144,57 +144,78 @@ func windowsProtectedPathEntries(plan WindowsACLPlan) WindowsACLPlan {
 // They depend on what is there and on who asks, so they are not part of the plan that is
 // recorded as done.
 func windowsDeleteInsideEntries(plan WindowsACLPlan) ([]WindowsACLEntry, error) {
+	type need struct {
+		folder string
+		// In a git directory only what is directly in it needs this, and it can hold very
+		// many files.
+		onlyHere bool
+		WindowsACLEntry
+	}
+	var needs []need
+	for _, entry := range plan.Entries {
+		if entry.Action == WindowsACLDenyWrite {
+			needs = append(needs, need{entry.Path, false, entry})
+		}
+	}
+	for _, entry := range plan.Entries {
+		if (entry.Action == WindowsACLDenyWrite || entry.Action == WindowsACLDenyDelete) && windowsGitDirAbove(entry.Path) != "" {
+			needs = append(needs, need{filepath.Dir(entry.Path), true, entry})
+		}
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
 	var out []WindowsACLEntry
 	seen := map[string]bool{}
-	for _, entry := range plan.Entries {
-		if entry.Action != WindowsACLDenyWrite {
+	for _, entry := range needs {
+		key := windowsCapabilityPathKey(entry.folder)
+		if seen[key] {
 			continue
 		}
-		folder := windowsPathToHold(entry.Path)
-		if key := windowsCapabilityPathKey(folder); seen[key] {
-			continue
-		} else {
-			seen[key] = true
-		}
-		handle, isDir, err := openWindowsACLObject(folder, uint32(windows.READ_CONTROL|windowsFileDeleteChild), false)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.As(err, &windowsACLLinkError{}) {
-			// There is no such folder, or the user does not have the right in it. A link is
-			// refused where its own entry is applied.
-			continue
-		}
+		seen[key] = true
+		dacl, has, err := windowsFolderToDeleteIn(entry.folder)
 		if err != nil {
 			return nil, err
 		}
-		dacl, err := windowsHandleDACL(handle)
-		_ = windows.CloseHandle(handle)
-		if err != nil {
-			return nil, fmt.Errorf("read windows ACL for %s: %w", folder, err)
-		}
-		if !isDir {
+		if !has {
 			continue
 		}
-		user, err := windows.GetCurrentProcessToken().GetTokenUser()
-		if err != nil {
-			return nil, err
-		}
-		// In .git only the files directly in it need this, and it can hold very many.
-		onlyHere := folder != entry.Path
 		out = append(out, WindowsACLEntry{
-			Action: WindowsACLDenyDeleteInside, Path: folder, Capability: user.User.Sid.String(), NoInherit: onlyHere, Anchor: entry.Anchor,
+			Action: WindowsACLDenyDeleteInside, Path: entry.folder, Capability: user.User.Sid.String(), NoInherit: entry.onlyHere, Anchor: entry.Anchor,
 		})
-		allow := WindowsACLEntry{Action: WindowsACLAllowDelete, Path: folder, Capability: user.User.Sid.String(), Anchor: entry.Anchor}
 		if !windowsPassesOnDeleteToUser(dacl, user.User.Sid) {
-			out = append(out, allow)
+			out = append(out, WindowsACLEntry{Action: WindowsACLAllowDelete, Path: entry.folder, Capability: user.User.Sid.String(), Anchor: entry.Anchor})
 		}
 		// Set up by a version that relied on the user's right. The project can be in the
 		// workspace of other commands as well, and those lose it too.
 		for _, writer := range windowsWriters(dacl) {
 			if !windowsPassesOnDelete(dacl, writer) && !windowsRefusesWrites(dacl, writer) {
-				out = append(out, WindowsACLEntry{Action: WindowsACLAllowWrite, Path: folder, Capability: writer, Anchor: entry.Anchor})
+				out = append(out, WindowsACLEntry{Action: WindowsACLAllowWrite, Path: entry.folder, Capability: writer, Anchor: entry.Anchor})
 			}
 		}
 	}
 	return out, nil
+}
+
+// windowsFolderToDeleteIn returns the list of a folder in which the user may delete
+// everything through the folder, and whether path is one.
+func windowsFolderToDeleteIn(path string) (*windows.ACL, bool, error) {
+	handle, isDir, err := openWindowsACLObject(path, uint32(windows.READ_CONTROL|windowsFileDeleteChild), false)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.As(err, &windowsACLLinkError{}) {
+		// There is no such folder, or the user does not have the right in it. A link is
+		// refused where its own entry is applied.
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer windows.CloseHandle(handle)
+	dacl, err := windowsHandleDACL(handle)
+	if err != nil {
+		return nil, false, fmt.Errorf("read windows ACL for %s: %w", path, err)
+	}
+	return dacl, isDir, nil
 }
 
 // protectWindowsPaths applies what is missing of plan, and then the entries that make
@@ -459,7 +480,7 @@ func windowsGroupsBelow(group windowsACLPathGroup, before bool) ([]windowsACLPat
 		return slices.ContainsFunc(entries, func(entry WindowsACLEntry) bool { return entry.Action == WindowsACLDenyDeleteInside })
 	}
 	takenAbove := takes(group.Entries)
-	// In .git the user loses the right only in the folder itself.
+	// In a git directory the user loses the right only in the folder itself.
 	onlyHere := takenAbove && !takes(passedOn)
 	if len(passedOn) == 0 && !onlyHere {
 		return nil, nil

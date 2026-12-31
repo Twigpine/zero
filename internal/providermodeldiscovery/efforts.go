@@ -19,6 +19,7 @@ import (
 // that is good enough to offer, but not to turn down a level the user asked for.
 func ReasoningEfforts(registry modelregistry.Registry, profile config.ProviderProfile, model string, models []Model) (levels []modelregistry.ReasoningEffort, known bool) {
 	model = strings.TrimSpace(model)
+	registry = registry.ForProvider(profile.CatalogID)
 	if _, ok := registry.Get(model); ok {
 		return registry.ReasoningEfforts(model), true
 	}

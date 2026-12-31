@@ -39,18 +39,24 @@ var lockMCPConfigFile = config.LockFile
 // is nothing to notice about. This only reads the file; it never spawns a server, so
 // it is safe to call on an untrusted workspace.
 func projectMCPConfigExists(workspaceRoot string) bool {
+	return len(readProjectConfig(workspaceRoot).MCP.Servers) > 0
+}
+
+// readProjectConfig returns ./.zero/config.json, or an empty configuration if it is
+// missing or cannot be parsed.
+func readProjectConfig(workspaceRoot string) config.FileConfig {
 	if workspaceRoot == "" {
-		return false
+		return config.FileConfig{}
 	}
 	data, err := fsutil.ReadTextFile(filepath.Join(workspaceRoot, ".zero", "config.json"))
 	if err != nil {
-		return false
+		return config.FileConfig{}
 	}
 	var fc config.FileConfig
 	if err := json.Unmarshal(data, &fc); err != nil {
-		return false
+		return config.FileConfig{}
 	}
-	return len(fc.MCP.Servers) > 0
+	return fc
 }
 
 func runMCPAdd(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) (exitCode int) {

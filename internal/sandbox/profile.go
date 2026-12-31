@@ -73,6 +73,10 @@ type WritableRoot struct {
 	Root                   string   `json:"root"`
 	ReadOnlySubpaths       []string `json:"readOnlySubpaths,omitempty"`
 	ProtectedMetadataNames []string `json:"protectedMetadataNames,omitempty"`
+	// GitDir is the git directory of the root if it is a folder in it. Each backend
+	// looks for what has to be protected in it, because the list can be too long for a
+	// command line. See protectGitDir.
+	GitDir string `json:"gitDir,omitempty"`
 }
 
 type NetworkPolicy struct {
@@ -91,9 +95,9 @@ var protectedMetadataNames = []string{".git", ".zero", ".agents"}
 // deliberately excluded here: git subprocesses (fetch, commit, add, merge,
 // pull, stash, ...) need to write objects, refs, the index, and FETCH_HEAD,
 // and those writes go through git's own invariants, unlike a raw file-tool
-// write. Only .git/hooks (auto-executing scripts) and .git/config (remote
-// URLs, credential.helper, core.hooksPath) stay write-denied, via
-// gitMetadataWriteCarveouts below.
+// write. Only .git/hooks (auto-executing scripts), .git/config (remote
+// URLs, credential.helper, core.hooksPath) and what can stand in for them
+// stay write-denied, via gitMetadataWriteCarveouts below and protectGitDir.
 var sandboxFullyProtectedMetadataNames = []string{".zero", ".agents"}
 
 // gitMetadataWriteCarveouts returns the .git paths that stay write-denied under
@@ -146,6 +150,7 @@ func permissionProfileFromPolicy(workspaceRoot string, policy Policy, scope *Sco
 			Root:                   root,
 			ReadOnlySubpaths:       gitMetadataWriteCarveouts(root),
 			ProtectedMetadataNames: append([]string{}, sandboxFullyProtectedMetadataNames...),
+			GitDir:                 realGitDir(root),
 		})
 	}
 	userDenyRead := normalizeProfilePaths(policy.DenyRead)

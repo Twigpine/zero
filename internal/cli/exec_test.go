@@ -1728,6 +1728,7 @@ func TestRunExecUsageOmitsModelKeyWithoutEscalationFlag(t *testing.T) {
 			}
 			cfg := execResolvedConfig()
 			cfg.Provider.ProviderKind = config.ProviderKindAnthropic
+			cfg.Provider.CatalogID = "anthropic"
 			cfg.Provider.Model = model
 			cfg.MaxTurns = 3
 			return cfg, nil
@@ -1757,6 +1758,9 @@ func TestRunExecUsageOmitsModelKeyWithoutEscalationFlag(t *testing.T) {
 		}
 		if _, ok := payload["model"]; ok {
 			t.Fatalf("flag-OFF usage payload must NOT carry a model key, got %#v", payload)
+		}
+		if payload["provider"] != "anthropic" {
+			t.Fatalf("the usage payload names the provider %v, want anthropic", payload["provider"])
 		}
 	}
 	if !sawUsage {
