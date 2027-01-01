@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/execution"
 )
 
 // A FORMATTER THAT RUNS OUT OF TIME MUST NOT LOOK LIKE ONE THAT SUCCEEDED.
@@ -356,5 +358,33 @@ echo late> "%~1"
 	}
 	if string(content) != written {
 		t.Fatalf("content = %q after the run was cut off, want %q", content, written)
+	}
+}
+
+// A wrapper can start the formatter as a child without any shell. Where none can hold
+// the process group, the timeout still has to stop that child, or it writes the file
+// after the caller has restored it.
+func TestFormatOnWriteStopsAChildWithoutAnAnchorShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the process tree needs no shell on Windows")
+	}
+	installFakeFormatter(t, ".latefmt", "latefmt", "#!/bin/sh\n(sleep 1; echo late > \"$1\") &\nwait\n")
+	setFormatOnWriteTimeout(t, 300*time.Millisecond)
+	t.Setenv("ZERO_FORMAT_ON_WRITE", "1")
+	prior := runInProcessTree
+	runInProcessTree = func(context.Context, *exec.Cmd) error { return execution.ErrNoAnchorShell }
+	t.Cleanup(func() { runInProcessTree = prior })
+
+	target := filepath.Join(t.TempDir(), "subject.latefmt")
+	const written = "written\n"
+	if err := os.WriteFile(target, []byte(written), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if formatting := maybeFormatWrittenFile(context.Background(), target, written); !formatting.TimedOut {
+		t.Fatalf("result = %+v, want a timeout", formatting)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if got, err := os.ReadFile(target); err != nil || string(got) != written {
+		t.Errorf("the file has %q (%v) later, want %q", got, err, written)
 	}
 }

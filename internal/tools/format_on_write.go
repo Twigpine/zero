@@ -159,9 +159,11 @@ var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, argum
 	// the file after the caller has restored it and reported its content.
 	err := runInProcessTree(ctx, formatter)
 	if errors.Is(err, execution.ErrNoAnchorShell) {
-		// Without a shell only the formatter itself can be stopped, not a child
-		// of it. That is still better than not formatting at all there.
-		return formatterCommand(ctx, binaryPath, arguments, directory).Run()
+		// Without a shell to hold the group, the formatter leads its own, as the
+		// commands of the bash tool do. Its children are stopped with it.
+		formatter = formatterCommand(ctx, binaryPath, arguments, directory)
+		hardenProcessLifetime(formatter)
+		return formatter.Run()
 	}
 	return err
 }
