@@ -117,7 +117,7 @@ func TestHeldPathsStayUsable(t *testing.T) {
 	}
 	// Two commands at the same time hold the same paths.
 	for range 2 {
-		job, err := newWindowsCommandJob(plan, func() error { return nil })
+		job, err := newWindowsCommandJob(plan, nil, func() error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +148,7 @@ func TestAHeldFileCanBeChangedButNotReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := newWindowsCommandJob(plan, func() error { return nil })
+	job, err := newWindowsCommandJob(plan, nil, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestAPathMadeDuringTheSetupIsHeldToo(t *testing.T) {
 		t.Fatal(err)
 	}
 	setups := 0
-	job, err := newWindowsCommandJob(plan, func() error {
+	job, err := newWindowsCommandJob(plan, nil, func() error {
 		if setups++; setups == 1 {
 			writeFiles(t, root, ".git/config")
 		} else if mayMove(filepath.Join(root, ".git")) {
@@ -196,7 +196,7 @@ func TestAFailedSetupEndsTheJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := errors.New("no permission")
-	if _, err := newWindowsCommandJob(plan, func() error { return want }); !errors.Is(err, want) {
+	if _, err := newWindowsCommandJob(plan, nil, func() error { return want }); !errors.Is(err, want) {
 		t.Errorf("error = %v, want %v", err, want)
 	}
 	if !mayMove(filepath.Join(root, ".git")) {
@@ -284,7 +284,7 @@ func TestCommandEndsWithTheHolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := newWindowsCommandJob(plan, func() error { return nil })
+	job, err := newWindowsCommandJob(plan, nil, func() error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,13 +311,16 @@ func TestCommandEndsWithTheHolder(t *testing.T) {
 }
 
 func TestSandboxedCommandCannotReachTheHolder(t *testing.T) {
-	config := projectCommand(fullControlProject(t), t.TempDir(), "")
+	root := fullControlProject(t)
+	config := projectCommand(root, t.TempDir(), "")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	config.Command = []string{executable, "-test.run=^TestReachForTheHolder$", "-test.v"}
 	config.Env["ZERO_TEST_REACH_FOR_HOLDER"] = "1"
+	// The tests of this package make a folder for temporary files when they start.
+	config.Env["TEMP"], config.Env["TMP"] = root, root
 	if code, output := runSandboxed(t, config); code != 0 || !strings.Contains(output, "looked at 1 holder") {
 		t.Errorf("exit code %d: %s", code, output)
 	}

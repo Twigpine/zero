@@ -36,7 +36,7 @@ func TestEventUsageRoundTripPreservesCacheAndReasoningCost(t *testing.T) {
 		t.Fatalf("CalculateCost: %v", err)
 	}
 
-	raw, err := json.Marshal(EventUsagePayload(live))
+	raw, err := json.Marshal(EventUsagePayload("", live))
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestEventUsageRoundTripPreservesCacheAndReasoningCost(t *testing.T) {
 // Zero cache/reasoning fields are omitted so non-cache turns stay compact and
 // decode identically to the pre-feature payload.
 func TestEventUsagePayloadOmitsZeroFields(t *testing.T) {
-	p := EventUsagePayload(zeroruntime.Usage{InputTokens: 1000, OutputTokens: 200})
+	p := EventUsagePayload("", zeroruntime.Usage{InputTokens: 1000, OutputTokens: 200})
 	for _, k := range []string{"cachedInputTokens", "cacheWriteTokens", "reasoningTokens", "resolvedModel"} {
 		if _, ok := p[k]; ok {
 			t.Errorf("expected %q omitted when zero", k)
@@ -80,16 +80,16 @@ func TestEventUsagePayloadOmitsZeroFields(t *testing.T) {
 }
 
 func TestEventUsagePayloadSanitizesResolvedModel(t *testing.T) {
-	p := EventUsagePayload(zeroruntime.Usage{InputTokens: 10, OutputTokens: 2, ResolvedModel: "\x1b[31mx\u202e"})
+	p := EventUsagePayload("", zeroruntime.Usage{InputTokens: 10, OutputTokens: 2, ResolvedModel: "\x1b[31mx\u202e"})
 	if p["resolvedModel"] != "[31mx" {
 		t.Fatalf("resolvedModel = %#v, want [31mx", p["resolvedModel"])
 	}
-	empty := EventUsagePayload(zeroruntime.Usage{InputTokens: 1, OutputTokens: 1, ResolvedModel: "\x00\u200b"})
+	empty := EventUsagePayload("", zeroruntime.Usage{InputTokens: 1, OutputTokens: 1, ResolvedModel: "\x00\u200b"})
 	if _, ok := empty["resolvedModel"]; ok {
 		t.Fatalf("resolvedModel present for only-removable value: %#v", empty)
 	}
 	huge := strings.Repeat("m", 1024)
-	capped := EventUsagePayload(zeroruntime.Usage{InputTokens: 1, OutputTokens: 1, ResolvedModel: huge})
+	capped := EventUsagePayload("", zeroruntime.Usage{InputTokens: 1, OutputTokens: 1, ResolvedModel: huge})
 	rm, ok := capped["resolvedModel"].(string)
 	if !ok {
 		t.Fatalf("resolvedModel type = %T", capped["resolvedModel"])
@@ -100,7 +100,7 @@ func TestEventUsagePayloadSanitizesResolvedModel(t *testing.T) {
 }
 
 func TestEventUsagePayloadResolvedModelRoundTrip(t *testing.T) {
-	raw, err := json.Marshal(EventUsagePayload(zeroruntime.Usage{
+	raw, err := json.Marshal(EventUsagePayload("", zeroruntime.Usage{
 		InputTokens:   10,
 		OutputTokens:  2,
 		ResolvedModel: "deepseek/deepseek-r1:free",

@@ -3,6 +3,7 @@ package usage
 import (
 	"encoding/json"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -18,6 +19,7 @@ import (
 // Model is persisted only on escalation runs (the model in force can change
 // mid-run only under --allow-escalation); when absent, cost is reconstructed from
 // the session's Metadata.ModelID and is a labeled estimate.
+// Provider is the provider's id in the provider catalog, if it has one.
 type usageEventPayload struct {
 	PromptTokens      int                       `json:"promptTokens"`
 	CompletionTokens  int                       `json:"completionTokens"`
@@ -27,6 +29,7 @@ type usageEventPayload struct {
 	ReasoningTokens   int                       `json:"reasoningTokens,omitempty"`
 	Model             string                    `json:"model,omitempty"`
 	ResolvedModel     zeroruntime.ReportedModel `json:"resolvedModel,omitempty"`
+	Provider          string                    `json:"provider,omitempty"`
 }
 
 // EventUsagePayload builds the persisted EventUsage payload for a usage record.
@@ -36,7 +39,7 @@ type usageEventPayload struct {
 // back to price a turn exactly (cache discount + cache-write premium + reasoning)
 // rather than estimating from prompt/completion alone. Callers add "model"
 // afterward on escalation runs.
-func EventUsagePayload(u zeroruntime.Usage) map[string]any {
+func EventUsagePayload(catalogID string, u zeroruntime.Usage) map[string]any {
 	payload := map[string]any{
 		"promptTokens":     u.EffectiveInputTokens(),
 		"completionTokens": u.EffectiveOutputTokens(),
@@ -53,6 +56,9 @@ func EventUsagePayload(u zeroruntime.Usage) map[string]any {
 	}
 	if m := zeroruntime.SanitizeResolvedModel(u.ResolvedModel); m != "" {
 		payload["resolvedModel"] = m
+	}
+	if catalogID = strings.TrimSpace(catalogID); catalogID != "" {
+		payload["provider"] = catalogID
 	}
 	return payload
 }
@@ -108,8 +114,10 @@ type Report struct {
 // are guarded against a non-positive netLOC.
 func BuildReport(events []sessions.Event, meta []sessions.Metadata, registry *modelregistry.Registry, netLOC int) (Report, error) {
 	modelBySession := map[string]string{}
+	providerBySession := map[string]string{}
 	for _, m := range meta {
 		modelBySession[m.SessionID] = m.ModelID
+		providerBySession[m.SessionID] = m.Provider
 	}
 
 	buckets := map[string]*DayBucket{}
@@ -180,7 +188,11 @@ func BuildReport(events []sessions.Event, meta []sessions.Metadata, registry *mo
 		if modelID == "" || registry == nil {
 			continue
 		}
-		model, err := registry.Require(modelID)
+		// Remembered for the records of the session that name no provider.
+		if payload.Provider != "" {
+			providerBySession[event.SessionID] = payload.Provider
+		}
+		model, err := registry.ForProvider(providerBySession[event.SessionID]).Require(modelID)
 		if err != nil {
 			continue
 		}

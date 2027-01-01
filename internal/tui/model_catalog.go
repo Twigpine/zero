@@ -80,18 +80,23 @@ func (m model) modelContextWindow(modelName string) int {
 	if trimmed == "" {
 		return 0
 	}
-	if entry, ok := m.modelCatalog.Resolve(trimmed); ok && entry.ContextLimits.ContextWindow > 0 {
+	if entry, ok := m.modelCatalog.ForProvider(m.providerProfile.CatalogID).Resolve(trimmed); ok && entry.ContextLimits.ContextWindow > 0 {
 		return entry.ContextLimits.PromptLimit()
 	}
 	// Live-discovered window, preferring the ACTIVE route's models in the same key
 	// order model switching uses (discoveredModelsForActiveRoute), so a model ID
 	// shared across providers, or across two ChatGPT accounts whose catalogs are
 	// cached under their own profile keys, resolves to the account actually in
-	// use; only then fall back to other entries that surfaced the same ID.
+	// use; only then, and not for a ChatGPT login, fall back to other entries that
+	// surfaced the same ID.
 	for _, key := range m.activeDiscoveryKeys() {
 		if window := discoveredContextWindow(m.modelPickerLiveByProvider[key], trimmed); window > 0 {
 			return window
 		}
+	}
+	if modelregistry.IsChatGPTLogin(m.providerProfile.CatalogID) {
+		// The API and other accounts can have a longer window for the same model.
+		return 0
 	}
 	// A custom/local Ollama model tag has no curated-catalog entry, and its
 	// OpenAI-compatible /v1/models listing (the discoveredContextWindow source

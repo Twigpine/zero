@@ -168,15 +168,15 @@ func TestEnsureWindowsUnelevatedSetupReportsAFailedApply(t *testing.T) {
 
 // Any number of sessions hold the shared lease at the same time.
 func TestSharedRuntimeLeasesDoNotWaitForEachOther(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "lease")
-	first, err := acquireSharedRuntimeLease(path)
+	root := runtimeRootForAcquisition(t)
+	first, _, err := acquireRuntimeLeaseForPlatform(root)
 	if err != nil {
 		t.Fatalf("first lease: %v", err)
 	}
 	defer first.release()
 	second := make(chan error, 1)
 	go func() {
-		lease, err := acquireSharedRuntimeLease(path)
+		lease, _, err := acquireRuntimeLeaseForPlatform(root)
 		lease.release()
 		second <- err
 	}()
@@ -187,5 +187,55 @@ func TestSharedRuntimeLeasesDoNotWaitForEachOther(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the second shared lease waited for the first")
+	}
+}
+
+// The runtime root can be removed and made again between two commands. That is
+// repaired. A command can also replace a folder above one of its write roots by a
+// link, and the folder behind it must stay closed when that happens.
+func TestEnsureWindowsUnelevatedSetupRepairsOnlyTheRuntimeRoot(t *testing.T) {
+	config := testWindowsUnelevatedCommandConfig(t)
+	tools, outside := filepath.Join(config.WorkspaceRoots[0], "tools"), t.TempDir()
+	runtimeRoot := filepath.Join(t.TempDir(), "zero", "runtime", "v1", "0123456789abcdef")
+	for _, folder := range []string{filepath.Join(tools, "data"), filepath.Join(outside, "data"), runtimeRoot} {
+		if err := os.MkdirAll(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs := &config.PermissionProfile.FileSystem
+	fs.WriteRoots = append(fs.WriteRoots, WritableRoot{Root: filepath.Join(tools, "data")}, WritableRoot{Root: runtimeRoot})
+	sidOf := func(root string) string {
+		t.Helper()
+		sid, err := WindowsWritableRootCapabilitySID(config.SandboxHome, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sid
+	}
+	if err := ensureWindowsUnelevatedSetup(config); err != nil {
+		t.Fatal(err)
+	}
+	if !testWindowsHasSID(t, filepath.Join(tools, "data"), sidOf(filepath.Join(tools, "data"))) || !testWindowsHasSID(t, runtimeRoot, sidOf(runtimeRoot)) {
+		t.Fatal("the first setup did not open the write roots")
+	}
+
+	if err := os.Rename(tools, tools+" old"); err != nil {
+		t.Fatal(err)
+	}
+	makeLink(t, tools, outside)
+	if err := os.Remove(runtimeRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(runtimeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureWindowsUnelevatedSetup(config); err != nil {
+		t.Fatal(err)
+	}
+	if !testWindowsHasSID(t, runtimeRoot, sidOf(runtimeRoot)) {
+		t.Error("the new runtime root was not opened")
+	}
+	if testWindowsHasSID(t, filepath.Join(outside, "data"), sidOf(filepath.Join(tools, "data"))) {
+		t.Error("a link in the workspace opened a folder outside of it")
 	}
 }

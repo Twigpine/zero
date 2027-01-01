@@ -1133,6 +1133,51 @@ func TestApplyPatchToolStructuredPatchPreservesCRLF(t *testing.T) {
 	}
 }
 
+// The model does not see a BOM, so its patches name line 1 without it.
+func TestApplyPatchWorksBehindABOM(t *testing.T) {
+	const source = "\ufeffusing System;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"
+	const repeated = "\ufeffparam($x)\nfunction F {\nparam($x)\n}\n"
+	for _, tt := range []struct {
+		name    string
+		unified bool
+		file    string
+		hunk    []string
+		want    string
+	}{
+		{"context", false, source, []string{"@@", " using System;", "+using Linq;", " using B;"}, "\ufeffusing System;\r\nusing Linq;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"replaced", false, source, []string{"@@", "-using System;", "+using Linq;"}, "\ufeffusing Linq;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"anchor", false, source, []string{"@@ using System;", "+using Linq;"}, "\ufeffusing System;\r\nusing Linq;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"unified context", true, source, []string{"@@ -1,2 +1,3 @@", " using System;", "+using Linq;", " using B;"}, "\ufeffusing System;\r\nusing Linq;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"unified insert before line 1", true, source, []string{"@@ -0,0 +1 @@", "+// head"}, "\ufeff// head\r\nusing System;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"unified line 1 also exists below", true, repeated, []string{"@@ -1 +1 @@", "-param($x)", "+param($y)"}, "\ufeffparam($y)\nfunction F {\nparam($x)\n}\n"},
+		{"unified remove everything", true, "\ufeffonly", []string{"@@ -1 +0,0 @@", "-only", `\ No newline at end of file`}, "\ufeff"},
+
+		{"below line 1", false, source, []string{"@@", "-using B;", "+using C;"}, "\ufeffusing System;\r\nusing C;\r\n\r\nclass C {\r\n}\r\n"},
+		{"BOM in the context", true, source, []string{"@@ -1,2 +1,3 @@", " \ufeffusing System;", "+using Linq;", " using B;"}, "\ufeffusing System;\r\nusing Linq;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"BOM after an extra space", false, source, []string{"@@", "- \ufeffusing System;", "+using System;"}, "using System;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"remove the BOM", true, source, []string{"@@ -1 +1 @@", "-\ufeffusing System;", "+using System;"}, "using System;\r\nusing B;\r\n\r\nclass C {\r\n}\r\n"},
+		{"remove a second BOM", false, "\ufeffa\n\ufeffb\n", []string{"@@", "-\ufeffb", "+b"}, "\ufeffa\nb\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "f.txt")
+			writeTestFile(t, path, tt.file)
+			lines := append([]string{"*** Begin Patch", "*** Update File: f.txt"}, append(tt.hunk, "*** End Patch")...)
+			if tt.unified {
+				lines = append([]string{"--- a/f.txt", "+++ b/f.txt"}, tt.hunk...)
+			}
+
+			result := NewScopedApplyPatchTool(root, nil).Run(context.Background(), map[string]any{"patch": strings.Join(lines, "\n") + "\n"})
+			if result.Status != StatusOK {
+				t.Errorf("status = %s: %s", result.Status, result.Output)
+			}
+			if got := mustReadTestFile(t, path); got != tt.want {
+				t.Errorf("file = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestApplyPatchToolStructuredPatchPreservesMissingFinalNewline(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "example.txt")

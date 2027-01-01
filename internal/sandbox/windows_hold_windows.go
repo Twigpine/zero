@@ -3,6 +3,8 @@
 package sandbox
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -47,6 +49,8 @@ type windowsCommandJob struct {
 	held      []windows.Handle
 	heldPaths map[string]bool
 	holder    *exec.Cmd
+	// absent are the paths that may not appear while a program is left.
+	absent []string
 	// ended tells the holder that the command has ended. If it closes without that, the
 	// runner was killed, and the holder ends what is left of the command.
 	ended *os.File
@@ -55,8 +59,8 @@ type windowsCommandJob struct {
 // newWindowsCommandJob keeps the protected paths of plan in place and then runs setup,
 // which looks at their permissions. In this order the permissions are those of what stays
 // in place. If another process makes one of the paths meanwhile, both are done again.
-func newWindowsCommandJob(plan WindowsACLPlan, setup func() error) (_ *windowsCommandJob, err error) {
-	job := &windowsCommandJob{heldPaths: map[string]bool{}}
+func newWindowsCommandJob(plan WindowsACLPlan, absent []string, setup func() error) (_ *windowsCommandJob, err error) {
+	job := &windowsCommandJob{absent: absent, heldPaths: map[string]bool{}}
 	if job.job, err = windows.CreateJobObject(nil, nil); err != nil {
 		return nil, fmt.Errorf("create the job of the command: %w", err)
 	}
@@ -77,7 +81,7 @@ func newWindowsCommandJob(plan WindowsACLPlan, setup func() error) (_ *windowsCo
 			return nil, err
 		}
 	}
-	if len(job.held) > 0 {
+	if len(job.held) > 0 || len(job.absent) > 0 {
 		if err := job.startHolder(); err != nil {
 			return nil, fmt.Errorf("keep the protected paths in place: %w", err)
 		}
@@ -135,19 +139,21 @@ func (job *windowsCommandJob) hold(plan WindowsACLPlan) error {
 }
 
 // windowsPathToHold returns the path to keep open for a protected one. Git replaces its
-// config file when it changes a setting. That has to work while a command runs, so only
-// the folder of that file is kept in place.
+// config file when it changes a setting, and removes linked working trees. That has to
+// work while a command runs, so only .git and its hooks are kept in place. The entries are
+// enough for what is deeper, see windowsDeleteInsideEntries.
 //
-// Any other protected file is kept open itself. While a command runs nobody can delete,
+// A protected file elsewhere is kept open itself. While a command runs nobody can delete,
 // rename or replace it, also not an editor that saves by renaming a new file over it.
 // Writing to it works. Windows cannot tell the user's programs from the command there.
 // In practice that is the .git file of a linked working tree, which git rarely changes,
 // and a file in DenyWrite, which no setting fills today.
 func windowsPathToHold(path string) string {
-	if dir := filepath.Dir(path); strings.EqualFold(filepath.Base(path), "config") && strings.EqualFold(filepath.Base(dir), ".git") {
-		return dir
+	dir := windowsGitDirAbove(path)
+	if dir == "" || strings.EqualFold(path, filepath.Join(dir, "hooks")) {
+		return path
 	}
-	return path
+	return dir
 }
 
 // holdWindowsPath opens a path, or a link itself, so that nobody can delete or rename it.
@@ -245,6 +251,9 @@ func (job *windowsCommandJob) startHolder() error {
 		return err
 	}
 	job.holder, job.ended = holder, ended
+	if err := json.NewEncoder(ended).Encode(job.absent); err != nil {
+		return err
+	}
 	// The command gets every handle that can be inherited.
 	for _, handle := range append(inherited, windows.Handle(ended.Fd())) {
 		if err := windows.SetHandleInformation(handle, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
@@ -264,13 +273,31 @@ func runWindowsHolder(args []string) bool {
 	if err != nil || job == 0 {
 		return true
 	}
-	if n, _ := os.Stdin.Read(make([]byte, 1)); n == 0 {
+	input := bufio.NewReader(os.Stdin)
+	var absent []string
+	line, err := input.ReadBytes('\n')
+	if err == nil {
+		err = json.Unmarshal(line, &absent)
+	}
+	if err == nil {
+		_, err = input.ReadByte()
+	}
+	if err != nil {
 		_ = windows.TerminateJobObject(job, 1)
 	}
-	for wait := time.Millisecond; ; wait = min(2*wait, windowsHoldPollInterval) {
-		if empty, err := windowsJobIsEmpty(job); err != nil || empty {
+	for wait := time.Millisecond; ; wait *= 2 {
+		// Asked first, so that the last look comes after the last program.
+		empty, err := windowsJobIsEmpty(job)
+		started := time.Now()
+		removeWindowsPathsThatAppeared(job, absent)
+		if err != nil || empty {
 			return true
 		}
+		longest := windowsHoldPollInterval
+		if len(absent) > 0 {
+			longest = windowsAppearedWait(time.Since(started))
+		}
+		wait = min(wait, longest)
 		time.Sleep(wait)
 	}
 }

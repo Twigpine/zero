@@ -19,7 +19,7 @@ func setUpAsAdministrator(t *testing.T, config *WindowsSandboxCommandConfig) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := applyWindowsSetupPlan(plan); err != nil {
+	if _, err := applyWindowsSetupPlan(plan, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := WriteWindowsSandboxSetupMarker(WindowsSandboxSetupConfigFromCommand(*config)); err != nil {

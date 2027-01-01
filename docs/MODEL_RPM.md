@@ -3,7 +3,7 @@
 Add `modelRPM` to the existing Zero config file:
 
 ```json
-{"modelRPM": {"gpt-4.1": 30, "claude-sonnet-4.5": 15}}
+{"modelRPM": {"gpt-6.2-sol": 30, "claude-sonnet-4.5": 15}}
 ```
 
 Keys resolve through the model registry; custom IDs match exactly after trimming

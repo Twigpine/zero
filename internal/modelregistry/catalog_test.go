@@ -1,8 +1,12 @@
 package modelregistry
 
 import (
+	"math"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 func TestDefaultRegistryCoversM1ModelCatalog(t *testing.T) {
@@ -52,8 +56,8 @@ func TestDefaultRegistryCoversM1ModelCatalog(t *testing.T) {
 	if !containsModelID(registry.List(ListOptions{IncludeDeprecated: true}), "gpt-4-turbo") {
 		t.Fatal("include deprecated list should retain migration metadata")
 	}
-	if DefaultModelID != "gpt-4.1" {
-		t.Fatalf("DefaultModelID = %q, want gpt-4.1", DefaultModelID)
+	if DefaultModelID != "gpt-6.2-sol" {
+		t.Fatalf("DefaultModelID = %q, want gpt-6.2-sol", DefaultModelID)
 	}
 
 	haiku, err := registry.Require("claude-haiku-4.5")
@@ -266,4 +270,72 @@ func containsModelID(models []ModelEntry, id string) bool {
 		}
 	}
 	return false
+}
+
+func TestGPT6Models(t *testing.T) {
+	registry, err := DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		id          string
+		short, long float64 // 100,000 and 300,000 input tokens, 10,000 of them cached, and 10,000 output tokens
+	}{
+		{"gpt-6.3-astra", 0.09*8 + 0.01*0.4 + 0.01*40, 0.29*16 + 0.01*0.8 + 0.01*60},
+		{"gpt-6.2-sol", 0.09*2 + 0.01*0.1 + 0.01*10, 0.29*4 + 0.01*0.2 + 0.01*15},
+		{"gpt-6.1-terra", 0.09*1 + 0.01*0.05 + 0.01*5, 0.29*2 + 0.01*0.1 + 0.01*7.5},
+		{"gpt-6-luna", 0.09*0.1 + 0.01*0.01 + 0.01*0.5, 0.29*0.2 + 0.01*0.02 + 0.01*0.75},
+	} {
+		entry, err := registry.Require(test.id)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		if limits := entry.ContextLimits; limits.ContextWindow != 1_050_000 || limits.MaxInputTokens != 922_000 || limits.MaxOutputTokens != 128_000 {
+			t.Errorf("%s: limits %+v", test.id, limits)
+		}
+		if want := []ReasoningEffort{"low", "medium", "high", "xhigh", "max"}; !slices.Equal(entry.ReasoningEfforts, want) {
+			t.Errorf("%s: efforts %v, want %v", test.id, entry.ReasoningEfforts, want)
+		}
+		if !SupportsVision(registry, test.id) || !SupportsVision(Registry{}, test.id) {
+			t.Errorf("%s does not take images", test.id)
+		}
+		for input, want := range map[int]float64{100_000: test.short, 300_000: test.long} {
+			cost, err := CalculateCost(entry, zeroruntime.Usage{InputTokens: input, CachedInputTokens: 10_000, OutputTokens: 10_000})
+			if err != nil || math.Abs(cost.TotalCost-want) > 1e-9 {
+				t.Errorf("%s: %d input tokens cost %v, want %v, err = %v", test.id, input, cost.TotalCost, want, err)
+			}
+		}
+		written, err := CalculateCost(entry, zeroruntime.Usage{InputTokens: 100_000, CacheWriteTokens: 100_000})
+		plain, _ := CalculateCost(entry, zeroruntime.Usage{InputTokens: 100_000})
+		if err != nil || math.Abs(written.TotalCost-1.25*plain.TotalCost) > 1e-9 {
+			t.Errorf("%s: writing the cache costs %v, want a quarter more than %v", test.id, written.TotalCost, plain.TotalCost)
+		}
+	}
+}
+
+// The ChatGPT login has models of the same names with limits of its own.
+func TestRegistryForProvider(t *testing.T) {
+	registry, err := DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for catalogID, want := range map[string]bool{"": true, "openai": true, "openrouter": true, "chatgpt": false, " ChatGPT ": false, "chatgpt-proxy": false} {
+		scoped := registry.ForProvider(catalogID)
+		if _, ok := scoped.Get("gpt-6.2-sol"); ok != want {
+			t.Errorf("%q: Get found the entry = %t, want %t", catalogID, ok, want)
+		}
+		if _, ok := scoped.Resolve("openai:gpt-6.2-sol"); ok != want {
+			t.Errorf("%q: Resolve found the entry = %t, want %t", catalogID, ok, want)
+		}
+		if got := containsModelID(scoped.List(ListOptions{IncludeDeprecated: true}), "gpt-6.2-sol"); got != want {
+			t.Errorf("%q: List has the entry = %t, want %t", catalogID, got, want)
+		}
+		if _, ok := scoped.Get("claude-haiku-4.5"); !ok {
+			t.Errorf("%q: the models of other vendors are gone", catalogID)
+		}
+	}
+	if _, ok := registry.Get("gpt-6.2-sol"); !ok {
+		t.Error("ForProvider changed the registry itself")
+	}
 }

@@ -14,12 +14,18 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 var errNativeSandboxUnavailable = errors.New("native sandbox backend is unavailable")
+
+// resolveCommandSandboxHome reads the sandbox home from the command environment.
+// Tests replace it: deleting the working directory makes filepath.Abs fail on
+// Linux and succeed on macOS, so that setup cannot force this error everywhere.
+var resolveCommandSandboxHome = ResolveWindowsSandboxHome
 
 func nativeSandboxUnavailableError(backend Backend) error {
 	message := strings.TrimSpace(backend.Message)
@@ -198,7 +204,20 @@ func (engine *Engine) BuildCommandPlan(spec CommandSpec) (CommandPlan, error) {
 	}
 	var runtimeCleanup func()
 	if preference != SandboxPreferenceForbid {
-		runtimeState, cleanup, runtimeErr := prepareSandboxRuntime(workspaceRoot)
+		// The home THIS command asked for. Windows planning resolves
+		// ZERO_WINDOWS_SANDBOX_HOME out of spec.Env and hands it to the runner for
+		// marker validation, so selection has to read the same environment or the
+		// two disagree about which marker describes the tree. See
+		// pinnedSandboxRuntimeRoot.
+		commandSandboxHome := ""
+		if spec.Env != nil {
+			resolved, err := resolveCommandSandboxHome(envListToMap(spec.Env))
+			if err != nil {
+				return CommandPlan{}, err
+			}
+			commandSandboxHome = resolved
+		}
+		runtimeState, cleanup, runtimeErr := prepareSandboxRuntime(workspaceRoot, commandSandboxHome)
 		if runtimeErr != nil {
 			return CommandPlan{}, runtimeErr
 		}
@@ -932,8 +951,38 @@ func writeRootCarveoutDenyRules(fs FileSystemPolicy) []string {
 			}
 			out = append(out, `(deny file-write* (regex #"`+sandboxProfileRegex(regex)+`"))`)
 		}
+		out = append(out, seatbeltGitDirRules(root.GitDir, fs)...)
 	}
 	return out
+}
+
+// seatbeltGitDirRules protects a git directory. A rule is about a path, also one that
+// does not exist, so the folders above it must not be renamed.
+func seatbeltGitDirRules(gitDir string, fs FileSystemPolicy) []string {
+	git := protectGitDir(gitDir, fs, maxLinkedTrees)
+	var out []string
+	for _, folder := range git.Folders {
+		out = append(out, `(deny file-write-unlink (literal "`+sandboxProfileString(folder)+`"))`)
+	}
+	for _, path := range append(git.Settings, git.Absent...) {
+		regex := "^" + regexpQuoteMeta(filepath.Dir(path)) + "/" + seatbeltAnyCase(filepath.Base(path)) + "(/.*)?$"
+		out = append(out, `(deny file-write* (regex #"`+sandboxProfileRegex(regex)+`"))`)
+	}
+	return out
+}
+
+// seatbeltAnyCase matches a name in upper and lower case. On most Macs both are the same
+// file, but a rule is compared with the name as the command writes it.
+func seatbeltAnyCase(name string) string {
+	var out strings.Builder
+	for _, char := range name {
+		if lower, upper := unicode.ToLower(char), unicode.ToUpper(char); lower != upper {
+			out.WriteString("[" + string(lower) + string(upper) + "]")
+		} else {
+			out.WriteString(regexpQuoteMeta(string(char)))
+		}
+	}
+	return out.String()
 }
 
 func denyWriteRulesFromPaths(paths []string) []string {

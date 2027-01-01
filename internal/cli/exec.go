@@ -355,8 +355,11 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 				return writeExecFormatUsageError(stdout, stderr, options.outputFormat, promptErr.Error())
 			}
 		}
+		// The provider can be one that only the project has.
+		emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot))
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", err.Error())
 	}
+	modelRegistry = modelRegistry.ForProvider(resolved.Provider.CatalogID)
 	resolved.MaxTurns = execTurnBudget(resolved)
 	var displacedMaxTurns int
 	resolved.MaxTurns, displacedMaxTurns = applyProfileTurnBudget(execProfile, options.maxTurns, resolved.MaxTurns)
@@ -450,6 +453,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	sessionTitle := execSessionTitle(options, prompt)
 
 	if !config.HasProviderProfile(resolved.Provider) {
+		emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot))
 		return writeExecProviderError(stdout, stderr, options.outputFormat, "provider_error", "No provider configured. Run `zero setup` (guided), `zero auth` (OAuth providers), or set a provider API key env var (e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). Providers in .zero/config.json require workspace trust (`zero trust`).")
 	}
 	// Activate deferred MCP-tool loading for this run only when the VISIBLE
@@ -699,7 +703,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 	if hookDispatcher.HasHooks() {
 		workspaceWork.filesMayChange()
 	}
-	emitTrustNotice(stderr, hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
+	emitTrustNotice(stderr, providerSkip(workspaceRoot, trustRoot), hookSkip, pluginActivation.trustSkip, mcpSkip, specialistRuntime.trustSkip())
 	specialistRuntime.emitUnavailable(stderr)
 	contextWindow := resolveAgentContextWindow(runCtx, modelRegistry, resolved.Provider)
 	preparedSession.ContextWindow = contextWindow
@@ -796,7 +800,7 @@ func runExec(args []string, stdout io.Writer, stderr io.Writer, deps appDeps) in
 		},
 		OnUsage: func(u agent.Usage) {
 			writer.usage(u)
-			payload := usage.EventUsagePayload(u)
+			payload := usage.EventUsagePayload(resolved.Provider.CatalogID, u)
 			// Attribute usage to a specific model ONLY when escalation is enabled:
 			// the model in force can change mid-run only under --allow-escalation, so
 			// the "model" key is meaningful exclusively then. Omitting it otherwise
