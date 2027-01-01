@@ -160,6 +160,7 @@ func TestFailedExportRemovesOnlyItsOwnFile(t *testing.T) {
 			writeTranscriptBody = func(file *os.File, body string) (int, error) {
 				if replaced {
 					if err := os.Rename(path, path+".moved"); err != nil {
+						_ = file.Close()
 						t.Skipf("cannot move a file that is open: %v", err)
 					}
 					if err := os.WriteFile(path, []byte("theirs"), 0o600); err != nil {
