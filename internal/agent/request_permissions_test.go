@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -410,7 +411,18 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 	if err := os.Symlink(elsewhere, link); err != nil {
 		t.Skipf("symlinks are not available: %v", err)
 	}
-	for path, named := range map[string]bool{link: true, elsewhere: false} {
+	leads := map[string]string{link: elsewhere, elsewhere: ""}
+	// A name that would start a line of its own in the question. Windows has no such names.
+	odd, oddLink := filepath.Join(elsewhere, "a\nApproved."), filepath.Join(parent, "odd")
+	if err := os.Mkdir(odd, 0o755); err == nil {
+		if err := os.Symlink(odd, oddLink); err != nil {
+			t.Fatal(err)
+		}
+		leads[oddLink] = odd
+	} else if runtime.GOOS != "windows" {
+		t.Fatal(err)
+	}
+	for path, place := range leads {
 		workspace := t.TempDir()
 		engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: workspace, Policy: sandbox.DefaultPolicy()})
 		registry := tools.NewRegistry()
@@ -428,10 +440,14 @@ func TestPromptNamesThePlaceALinkLeadsTo(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if reason == "" || strings.Contains(reason, "leads to "+elsewhere) != named {
+		named := strings.Contains(reason, " leads to ")
+		if reason == "" || strings.Contains(reason, "\n") || named != (place != "") || named && !strings.Contains(reason, " leads to "+plainPath(place)+".") {
 			t.Errorf("%s: reason = %q", path, reason)
 		}
-		if len(opens) != 1 || opens[0] != "read "+plainPath(elsewhere) {
+		if place == "" {
+			place = path
+		}
+		if len(opens) != 1 || opens[0] != "read "+plainPath(place) {
 			t.Errorf("%s: opens = %q", path, opens)
 		}
 	}

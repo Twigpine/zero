@@ -1513,7 +1513,7 @@ func executeToolCall(ctx context.Context, registry *tools.Registry, call ToolCal
 		}
 		filesystem := prepareFilesystemPermission(requestEvent)
 		if filesystem.leadsTo != "" {
-			requestEvent.Reason = strings.TrimSpace(requestEvent.Reason + " This path leads to " + filesystem.leadsTo + ".")
+			requestEvent.Reason = strings.TrimSpace(requestEvent.Reason + " This path leads to " + plainPath(filesystem.leadsTo) + ".")
 		}
 		request := permissionRequestFromEvent(requestEvent, args, options)
 		for _, settled := range []preparedPermission{inline, filesystem} {
