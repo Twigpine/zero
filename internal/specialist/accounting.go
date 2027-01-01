@@ -9,9 +9,10 @@ import (
 
 	"github.com/Twigpine/zero/internal/background"
 	"github.com/Twigpine/zero/internal/sessions"
+	"github.com/Twigpine/zero/internal/usage"
 )
 
-const specialistAccountingSource = "specialist"
+const specialistAccountingSource = usage.SpecialistSource
 
 // accountingMu serializes the stop/usage accounting paths within this process as
 // a cheap fast path. The real dedup guarantee, however, comes from
