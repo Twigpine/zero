@@ -297,13 +297,15 @@ func TestRedirectedRootOpensNothingWithinTheTurn(t *testing.T) {
 			if _, err := turnEngine(workspace).WithSessionGrants(grants).GrantRequestPermissions(profile, PermissionGrantScopeSession); err != nil {
 				t.Fatal(err)
 			}
-			scope := turnEngine(workspace).WithSessionGrants(grants).Scope()
-			validate := scope.validateRead
-			if write {
-				validate = scope.validate
+			engine := turnEngine(workspace).WithSessionGrants(grants)
+			allowed := func(path string) bool {
+				if write {
+					return engine.CoversRequestPermissions(fileProfile(nil, []string{path}))
+				}
+				return engine.CoversRequestPermissions(fileProfile([]string{path}, nil))
 			}
-			if block := validate(filepath.Join(folder, "x")); block != nil {
-				t.Fatalf("the approved folder is blocked: %+v", block)
+			if !allowed(filepath.Join(folder, "x")) {
+				t.Fatal("the approved folder is blocked")
 			}
 			if err := os.Remove(folder); err != nil {
 				t.Fatal(err)
@@ -312,11 +314,16 @@ func TestRedirectedRootOpensNothingWithinTheTurn(t *testing.T) {
 				t.Skipf("cannot make a link: %v", err)
 			}
 			for _, path := range []string{filepath.Join(folder, "x"), filepath.Join(elsewhere, "x")} {
-				if validate(path) == nil {
+				if allowed(path) {
 					t.Errorf("%s is allowed", path)
 				}
 			}
-			if validate(filepath.Join(workspace, "x")) != nil {
+			for _, root := range engine.Scope().ReadRoots() {
+				if root == folder {
+					t.Error("the scope still hands out the redirected root")
+				}
+			}
+			if !allowed(filepath.Join(workspace, "x")) {
 				t.Error("the workspace is blocked")
 			}
 		})

@@ -58,26 +58,27 @@ func (s *Scope) WorkspaceRoot() string {
 	return s.workspaceRoot
 }
 
-// Roots returns the workspace root first, then the extra roots, as a copy.
+// Roots returns the workspace root first, then the extra roots, as a copy. A root that
+// a link has redirected is left out: whoever follows it would open another folder.
 func (s *Scope) Roots() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	roots := make([]string, 0, 1+len(s.extraRoots))
 	roots = append(roots, s.workspaceRoot)
-	roots = append(roots, s.extraRoots...)
-	return roots
+	return append(roots, withoutRedirected(s.extraRoots)...)
 }
 
 // ReadRoots returns the workspace root, write roots, and read-only roots as a
 // copy. Write roots are included because anything writable must also be readable
-// by the tool layer and native sandbox profile.
+// by the tool layer and native sandbox profile. Redirected roots are left out, as in
+// Roots.
 func (s *Scope) ReadRoots() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	roots := make([]string, 0, 1+len(s.extraRoots)+len(s.readRoots))
 	roots = append(roots, s.workspaceRoot)
-	roots = append(roots, s.extraRoots...)
-	roots = append(roots, s.readRoots...)
+	roots = append(roots, withoutRedirected(s.extraRoots)...)
+	roots = append(roots, withoutRedirected(s.readRoots)...)
 	return dedupeScopeRoots(roots)
 }
 
@@ -478,10 +479,6 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 	var outsideBlock *pathBlock
 	var traversalBlock *pathBlock
 	for _, root := range roots {
-		if root != s.workspaceRoot && leadsElsewhere(root) {
-			// validateWorkspacePath would take the place the link leads to as the root.
-			continue
-		}
 		normalized := NormalizePrefixForRoot(requestedPath, root)
 		block := validateWorkspacePath(root, normalized)
 		if block == nil {
@@ -515,11 +512,17 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 	}
 }
 
-// leadsElsewhere reports whether a link has redirected a granted root, which was free
-// of links when it was added, so that it is not the folder that was approved.
-func leadsElsewhere(root string) bool {
-	resolved, err := resolveLinks(root)
-	return err == nil && resolved != root
+// withoutRedirected returns the granted roots that no link has redirected. They were
+// free of links when they were added.
+func withoutRedirected(roots []string) []string {
+	kept := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if resolved, err := resolveLinks(root); err == nil && resolved != root {
+			continue
+		}
+		kept = append(kept, root)
+	}
+	return kept
 }
 
 // NormalizePrefixForRoot resolves platform-level symlinks (e.g. macOS

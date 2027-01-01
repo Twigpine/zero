@@ -367,8 +367,10 @@ func applyRequestPermissionProfile(policy Policy, profile RequestPermissionProfi
 		policy.Network = NetworkAllow
 	}
 	if profile.FileSystem != nil {
-		policy.AllowRead = dedupeStrings(append(policy.AllowRead, profile.FileSystem.Read...))
-		policy.AllowWrite = dedupeStrings(append(policy.AllowWrite, profile.FileSystem.Write...))
+		// Granted paths are resolved. One that a link has redirected since is not what
+		// was approved.
+		policy.AllowRead = dedupeStrings(append(policy.AllowRead, unmovedPaths(profile.FileSystem.Read)...))
+		policy.AllowWrite = dedupeStrings(append(policy.AllowWrite, unmovedPaths(profile.FileSystem.Write)...))
 		policy.DenyRead = dedupeStrings(append(policy.DenyRead, profile.FileSystem.DenyRead...))
 	}
 	return policy
