@@ -1012,15 +1012,29 @@ func (store *Store) sessionLock(sessionID string) *sessionLock {
 func (store *Store) lockSession(sessionID string) (func(), error) {
 	// A process that writes a session has it open. See Hold.
 	store.Hold(sessionID)
-	return store.lockSessionWithoutLease(sessionID)
+	return store.lockSessionWith(sessionID, func() (*os.File, error) {
+		return os.OpenFile(store.lockPath(sessionID), os.O_RDWR|os.O_CREATE, 0o600)
+	})
 }
 
-// lockSessionWithoutLease is lockSession for prune, which must not mark as open
-// the session it is about to remove.
-func (store *Store) lockSessionWithoutLease(sessionID string) (func(), error) {
+// lockSessionIn is lockSession for prune, which must not mark as open the session
+// it is about to remove. The lock file is opened in dir, the session's directory as
+// prune looked at it, and not by its path, where a link may have taken its place.
+func (store *Store) lockSessionIn(dir *os.Root, sessionID string) (func(), error) {
+	return store.lockSessionWith(sessionID, func() (*os.File, error) {
+		return dir.OpenFile(filepath.Base(store.lockPath(sessionID)), os.O_RDWR|os.O_CREATE, 0o600)
+	})
+}
+
+func (store *Store) lockSessionWith(sessionID string, open func() (*os.File, error)) (func(), error) {
 	mu := store.sessionLock(sessionID)
 	mu.Lock()
-	release, err := store.acquireFileLock(sessionID)
+	file, err := open()
+	if err != nil {
+		mu.Unlock()
+		return nil, fmt.Errorf("open zero session lock: %w", err)
+	}
+	release, err := lockSessionFile(file)
 	if err != nil {
 		mu.Unlock()
 		return nil, err

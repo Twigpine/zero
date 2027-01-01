@@ -245,7 +245,22 @@ func (store *Store) HoldExclusive(sessionID string) (release func(), locked bool
 	if !ValidSessionID(sessionID) {
 		return nothing, false, fmt.Errorf("invalid zero session id %q", sessionID)
 	}
-	file, err := openLeaseFile(store.leasePath(sessionID))
+	storeDir, dir, err := store.openSessionDir(sessionID)
+	if err != nil {
+		return nothing, false, err
+	}
+	defer storeDir.Close()
+	defer dir.Close()
+	return holdExclusiveIn(dir)
+}
+
+// holdExclusiveIn is HoldExclusive for an open session directory. The lease file is
+// opened in it and not by its path, so that no file is made behind a link that took
+// the directory's place. os.Root opens files with FILE_SHARE_DELETE on Windows, which
+// the lease needs (openLeaseFile).
+func holdExclusiveIn(dir *os.Root) (release func(), locked bool, err error) {
+	nothing := func() {}
+	file, err := dir.OpenFile(leaseFileName, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nothing, false, err
 	}

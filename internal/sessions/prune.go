@@ -71,6 +71,10 @@ const removedMetadataFile = "metadata.removed.json"
 
 var errSessionDisappeared = errors.New("the session disappeared while it was being removed")
 
+// pruneOpenSeam runs once Prune or Delete has a session's directory open and before it
+// takes the locks. Nil in production.
+var pruneOpenSeam func(sessionID string)
+
 // pruneRemoveSeam runs after Prune or Delete holds a session's lease and write lock and
 // before it re-reads the metadata. Nil in production.
 var pruneRemoveSeam func(sessionID string)
@@ -327,7 +331,23 @@ func (store *Store) childCreatedAfterPlan(sessionID string, planned map[string]M
 // same locks and stops before removing anything; removed then says a real run
 // would have gone on to remove the session.
 func (store *Store) removeSession(sessionID string, planned map[string]Metadata, dryRun bool, keep func(Metadata) string) (removed bool, keptReason string, err error) {
-	releaseLease, locked, err := store.HoldExclusive(sessionID)
+	// From here on the session is reached through this handle and not by its path, its
+	// two lock files included, so nothing outside it is made or removed if a link takes
+	// its place meanwhile.
+	storeDir, dir, err := store.openSessionDir(sessionID)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, "", errSessionDisappeared
+		}
+		return false, "", fmt.Errorf("open the session directory: %w", err)
+	}
+	defer storeDir.Close()
+	defer dir.Close()
+	if pruneOpenSeam != nil {
+		pruneOpenSeam(sessionID)
+	}
+
+	releaseLease, locked, err := holdExclusiveIn(dir)
 	if err != nil {
 		return false, "", fmt.Errorf("check the session's lease: %w", err)
 	}
@@ -340,7 +360,7 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 		releaseLease()
 	}
 	defer letLeaseGo()
-	release, err := store.lockSessionWithoutLease(sessionID)
+	release, err := store.lockSessionIn(dir, sessionID)
 	if err != nil {
 		return false, "", err
 	}
@@ -354,17 +374,11 @@ func (store *Store) removeSession(sessionID string, planned map[string]Metadata,
 		pruneRemoveSeam(sessionID)
 	}
 
-	// From here on the session is reached through this handle and not by its path,
-	// so nothing outside it is removed if a link takes its place meanwhile.
-	storeDir, dir, err := store.openSessionDir(sessionID)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, "", errSessionDisappeared
-		}
-		return false, "", fmt.Errorf("open the session directory: %w", err)
+	// The locks are on the directory that was opened. Whatever has its name by now has
+	// to be that one still.
+	if !sameDirAt(storeDir, sessionID, dir) {
+		return false, "", errSessionDisappeared
 	}
-	defer storeDir.Close()
-	defer dir.Close()
 
 	data, err := dir.ReadFile(MetadataFile)
 	unfinished := false
@@ -463,6 +477,16 @@ func (store *Store) openSessionDir(sessionID string) (storeDir, dir *os.Root, er
 		return nil, nil, err
 	}
 	return storeDir, dir, nil
+}
+
+// sameDirAt reports whether name in parent is still the directory dir has open.
+func sameDirAt(parent *os.Root, name string, dir *os.Root) bool {
+	named, err := parent.Lstat(name)
+	if err != nil {
+		return false
+	}
+	opened, err := dir.Stat(".")
+	return err == nil && os.SameFile(named, opened)
 }
 
 func openRealDir(parent *os.Root, name string) (*os.Root, error) {

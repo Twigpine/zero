@@ -214,12 +214,12 @@ func TestDeleteWithoutASessionFolder(t *testing.T) {
 	}
 }
 
-// The session's folder is swapped for a link once it is locked, or once it was
+// The session's folder is swapped for a link once it is open, once it is locked, or once it was
 // decided to remove it. Another session and a folder outside the store are both
 // what such a link may lead to.
 func TestDeleteDoesNotFollowALinkThatAppearsMeanwhile(t *testing.T) {
 	for _, target := range []string{"inside", "outside"} {
-		for _, when := range []string{"locked", "decided"} {
+		for _, when := range []string{"opened", "locked", "decided"} {
 			t.Run(target+" "+when, func(t *testing.T) {
 				root, elsewhere := t.TempDir(), t.TempDir()
 				createFinishedSession(t, root, "named", pruneNow, "")
@@ -229,6 +229,12 @@ func TestDeleteDoesNotFollowALinkThatAppearsMeanwhile(t *testing.T) {
 				}
 				createFinishedSession(t, victimRoot, "victim", pruneNow, "")
 				victim := filepath.Join(victimRoot, "victim")
+				// Without lock files of its own, one that is made there shows.
+				for _, name := range []string{leaseFileName, "session.lock"} {
+					if err := os.Remove(filepath.Join(victim, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+				}
 				before := fileNames(t, victim)
 				moved := filepath.Join(elsewhere, "moved")
 				swap := func() {
@@ -241,11 +247,16 @@ func TestDeleteDoesNotFollowALinkThatAppearsMeanwhile(t *testing.T) {
 				}
 				store := pruneStore(root)
 				var removed bool
-				if when == "locked" {
+				switch when {
+				case "opened":
+					pruneOpenSeam = func(string) { swap() }
+					t.Cleanup(func() { pruneOpenSeam = nil })
+					removed, _, _ = store.removeSession("named", nil, false, nil)
+				case "locked":
 					pruneRemoveSeam = func(string) { swap() }
 					t.Cleanup(func() { pruneRemoveSeam = nil })
 					removed, _, _ = store.removeSession("named", nil, false, nil)
-				} else {
+				default:
 					planned := map[string]Metadata{"victim": {}}
 					removed, _, _ = store.removeSession("named", planned, false, func(Metadata) string {
 						swap()
