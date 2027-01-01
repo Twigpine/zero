@@ -478,6 +478,10 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 	var outsideBlock *pathBlock
 	var traversalBlock *pathBlock
 	for _, root := range roots {
+		if root != s.workspaceRoot && leadsElsewhere(root) {
+			// validateWorkspacePath would take the place the link leads to as the root.
+			continue
+		}
 		normalized := NormalizePrefixForRoot(requestedPath, root)
 		block := validateWorkspacePath(root, normalized)
 		if block == nil {
@@ -509,6 +513,13 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 		Path:   requestedPath,
 		Reason: fmt.Sprintf("%s is outside the workspace (use /add-dir or --add-dir to allow writes there)", requestedPath),
 	}
+}
+
+// leadsElsewhere reports whether a link has redirected a granted root, which was free
+// of links when it was added, so that it is not the folder that was approved.
+func leadsElsewhere(root string) bool {
+	resolved, err := resolveLinks(root)
+	return err == nil && resolved != root
 }
 
 // NormalizePrefixForRoot resolves platform-level symlinks (e.g. macOS

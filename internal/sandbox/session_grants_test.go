@@ -278,3 +278,47 @@ func TestFolderRemovedBeforeItIsPreparedDoesNotOpenItsParent(t *testing.T) {
 		})
 	}
 }
+
+// The folder is replaced by a link within the turn. What the link leads to was never
+// approved, whether it is named through the link or directly.
+func TestRedirectedRootOpensNothingWithinTheTurn(t *testing.T) {
+	for name, write := range map[string]bool{"read": false, "write": true} {
+		t.Run(name, func(t *testing.T) {
+			workspace, parent, elsewhere := resolvedTempDir(t), resolvedTempDir(t), resolvedTempDir(t)
+			folder := filepath.Join(parent, "folder")
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			profile := fileProfile([]string{folder}, nil)
+			if write {
+				profile = fileProfile(nil, []string{folder})
+			}
+			grants := NewSessionGrants()
+			if _, err := turnEngine(workspace).WithSessionGrants(grants).GrantRequestPermissions(profile, PermissionGrantScopeSession); err != nil {
+				t.Fatal(err)
+			}
+			scope := turnEngine(workspace).WithSessionGrants(grants).Scope()
+			validate := scope.validateRead
+			if write {
+				validate = scope.validate
+			}
+			if block := validate(filepath.Join(folder, "x")); block != nil {
+				t.Fatalf("the approved folder is blocked: %+v", block)
+			}
+			if err := os.Remove(folder); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, folder); err != nil {
+				t.Skipf("cannot make a link: %v", err)
+			}
+			for _, path := range []string{filepath.Join(folder, "x"), filepath.Join(elsewhere, "x")} {
+				if validate(path) == nil {
+					t.Errorf("%s is allowed", path)
+				}
+			}
+			if validate(filepath.Join(workspace, "x")) != nil {
+				t.Error("the workspace is blocked")
+			}
+		})
+	}
+}
