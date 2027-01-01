@@ -105,10 +105,18 @@ func writeNewTranscript(path, body string) error {
 	if err != nil {
 		return err
 	}
-	_, err = file.WriteString(body)
+	created, statErr := file.Stat()
+	_, err = writeTranscriptBody(file, body)
 	if err = errors.Join(err, file.Close()); err != nil {
-		// Leave no half transcript behind that would block the next try.
-		return errors.Join(err, os.Remove(path))
+		// Leave no half transcript behind that would block the next try, but only
+		// if the name still means the file made here.
+		if now, lstatErr := os.Lstat(path); statErr == nil && lstatErr == nil && os.SameFile(created, now) {
+			err = errors.Join(err, os.Remove(path))
+		}
+		return err
 	}
 	return nil
 }
+
+// writeTranscriptBody is replaced in tests.
+var writeTranscriptBody = (*os.File).WriteString
