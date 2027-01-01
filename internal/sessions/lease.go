@@ -40,7 +40,7 @@ func (store *Store) Hold(sessionID string) {
 // ErrPruning is matched, through errors.Is, by the error a process gets when it
 // tries to continue a session, or to create a session under it, while zero
 // sessions prune holds that session or once it has removed it.
-var ErrPruning = errors.New("locked by zero sessions prune")
+var ErrPruning = errors.New("locked by zero sessions prune or delete")
 
 // pruneRefusal is an error matching ErrPruning whose message says which of the
 // two it was.
@@ -51,7 +51,7 @@ func (refusal pruneRefusal) Error() string { return refusal.message }
 func (refusal pruneRefusal) Is(target error) bool { return target == ErrPruning }
 
 func pruneBusy(sessionID string) error {
-	return pruneRefusal{"zero session " + sessionID + " is locked by zero sessions prune; try again"}
+	return pruneRefusal{"zero session " + sessionID + " is locked by zero sessions prune or delete; try again"}
 }
 
 func pruneRemoved(sessionID string) error {
@@ -245,7 +245,22 @@ func (store *Store) HoldExclusive(sessionID string) (release func(), locked bool
 	if !ValidSessionID(sessionID) {
 		return nothing, false, fmt.Errorf("invalid zero session id %q", sessionID)
 	}
-	file, err := openLeaseFile(store.leasePath(sessionID))
+	storeDir, dir, err := store.openSessionDir(sessionID)
+	if err != nil {
+		return nothing, false, err
+	}
+	defer storeDir.Close()
+	defer dir.Close()
+	return holdExclusiveIn(dir)
+}
+
+// holdExclusiveIn is HoldExclusive for an open session directory. The lease file is
+// opened in it and not by its path, so that no file is made behind a link that took
+// the directory's place. os.Root opens files with FILE_SHARE_DELETE on Windows, which
+// the lease needs (openLeaseFile).
+func holdExclusiveIn(dir *os.Root) (release func(), locked bool, err error) {
+	nothing := func() {}
+	file, err := dir.OpenFile(leaseFileName, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nothing, false, err
 	}
