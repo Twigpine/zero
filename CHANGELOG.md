@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once the first release is
 tagged. Until then, source builds report the version `dev`.
 
+## [0.17.0](https://github.com/Twigpine/zero/compare/v0.16.0...v0.17.0) (2027-01-02)
+
+
+### Features
+
+* **config:** replace OpenAI models that are shut down ([#1494](https://github.com/Twigpine/zero/issues/1494)) ([156e5da](https://github.com/Twigpine/zero/commit/156e5da823034a25fa2f713ec370b3a4420d0dfd))
+* **models:** make GPT-6.2 Sol the default OpenAI model ([#1490](https://github.com/Twigpine/zero/issues/1490)) ([c62cc87](https://github.com/Twigpine/zero/commit/c62cc879a90a2a0f166da71b4004edbd3e3c0e9f))
+* **providers:** use the Responses API with an OpenAI API key ([#1488](https://github.com/Twigpine/zero/issues/1488)) ([6028f5a](https://github.com/Twigpine/zero/commit/6028f5a77b90d8fdf1451ea2ed7a5c77aa3bcdfd))
+
+
+### Bug Fixes
+
+* **cli:** say when the providers and limits of a project are ignored ([#1487](https://github.com/Twigpine/zero/issues/1487)) ([e09d2e7](https://github.com/Twigpine/zero/commit/e09d2e7232813eba7ffa3542994cc219746dd03f))
+* **config:** apply the saved model for compaction ([#1499](https://github.com/Twigpine/zero/issues/1499)) ([124c26c](https://github.com/Twigpine/zero/commit/124c26c336a90ef206c3b52fab8819529068b079))
+* **daemon/remote:** a failed or interrupted bundle extract no longer destroys the work tree ([#993](https://github.com/Twigpine/zero/issues/993)) ([44998db](https://github.com/Twigpine/zero/commit/44998db31ed8798d2e9809c9acb3f182c679464e))
+* **dictation:** use OpenAI's current models for voice input ([#1497](https://github.com/Twigpine/zero/issues/1497)) ([5a6a0d7](https://github.com/Twigpine/zero/commit/5a6a0d76a97bf5793284ab5b4a53fa49f5149a58))
+* **models:** replace the Gemini 2.5 models that Google ended ([#1502](https://github.com/Twigpine/zero/issues/1502)) ([4f66184](https://github.com/Twigpine/zero/commit/4f66184ac777a9fb221f073ffda6ac95fe8e2122))
+* **models:** replace the Sonnet and Opus models that were shut down ([#1501](https://github.com/Twigpine/zero/issues/1501)) ([b5472fa](https://github.com/Twigpine/zero/commit/b5472fa41f7fb084964b23cf51be05a402e17201))
+* **providers:** mark a turn in which an OpenAI model refuses ([#1493](https://github.com/Twigpine/zero/issues/1493)) ([15a23e7](https://github.com/Twigpine/zero/commit/15a23e730f9d82d51c445476401e0115fc7d23c8))
+* **providers:** say that GitHub Models was shut down ([#1496](https://github.com/Twigpine/zero/issues/1496)) ([9a90ea8](https://github.com/Twigpine/zero/commit/9a90ea8da0f0444af89380bdb29f83300945ca40))
+* **providers:** show the answer when an OpenAI model refuses ([#1491](https://github.com/Twigpine/zero/issues/1491)) ([3f42737](https://github.com/Twigpine/zero/commit/3f42737cae5feb4a3c8c60c6d8a16edf830b17bf))
+* **providers:** start new setups with models that are still served ([#1498](https://github.com/Twigpine/zero/issues/1498)) ([48d1183](https://github.com/Twigpine/zero/commit/48d1183a30982b086be53ef1884d723e1934720c))
+* **sandbox:** agree on the runtime root across the Windows setup marker ([#901](https://github.com/Twigpine/zero/issues/901)) ([73ede51](https://github.com/Twigpine/zero/commit/73ede51810c6ee44a97231cd43235b05122053a2))
+* **sandbox:** keep commands from giving git another configuration ([#1489](https://github.com/Twigpine/zero/issues/1489)) ([19889cc](https://github.com/Twigpine/zero/commit/19889cc67f5ad058905b1ccedd0119ccbc389762))
+* **tools:** let apply_patch change line 1 of a file with a BOM ([#1492](https://github.com/Twigpine/zero/issues/1492)) ([5d8668f](https://github.com/Twigpine/zero/commit/5d8668fd92e6c81100aa91fd07219501bdb2be78))
+* **tools:** stop the whole formatter tree when format-on-write times out ([#1495](https://github.com/Twigpine/zero/issues/1495)) ([6c8dfc5](https://github.com/Twigpine/zero/commit/6c8dfc539e72ffde3e17b3fce85be51935dd463b)), refs [#1402](https://github.com/Twigpine/zero/issues/1402)
+
 ## [0.16.0](https://github.com/Twigpine/zero/compare/v0.15.1...v0.16.0) (2026-12-30)
 
 
