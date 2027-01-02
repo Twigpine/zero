@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -99,5 +100,85 @@ func TestHandleExportCommandWritesFile(t *testing.T) {
 	empty := model{cwd: dir, now: m.now}
 	if msg := empty.handleExportCommand(""); !strings.Contains(msg, "nothing to export") {
 		t.Fatalf("empty export status = %q", msg)
+	}
+}
+
+func TestHandleExportCommandKeepsExistingFiles(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 7, 4, 9, 30, 0, 0, time.UTC)
+	export := func(args, text string) string {
+		m := model{cwd: dir, now: func() time.Time { return at }, transcript: []transcriptRow{{kind: rowUser, text: text}}}
+		return m.handleExportCommand(args)
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	source := "package main\n"
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if msg := export("main.go", "one"); !strings.Contains(msg, "already exists and was not changed") {
+		t.Fatalf("status for an existing file = %q", msg)
+	}
+	if got := read("main.go"); got != source {
+		t.Fatalf("main.go = %q, want it unchanged", got)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("a refused export left files behind: %v, %v", entries, err)
+	}
+
+	// Exports in the same second each get their own file.
+	for _, tc := range []struct{ text, name string }{
+		{"one", "zero-transcript-20260704-093000.txt"},
+		{"two", "zero-transcript-20260704-093000-2.txt"},
+		{"three", "zero-transcript-20260704-093000-3.txt"},
+	} {
+		if msg := export("", tc.text); !strings.HasSuffix(msg, tc.name) {
+			t.Fatalf("status = %q, want it to name %s", msg, tc.name)
+		}
+	}
+	if got := read("zero-transcript-20260704-093000.txt"); got != "you: one\n\n" {
+		t.Fatalf("first export = %q", got)
+	}
+	if got := read("zero-transcript-20260704-093000-3.txt"); got != "you: three\n\n" {
+		t.Fatalf("third export = %q", got)
+	}
+}
+
+func TestFailedExportRemovesOnlyItsOwnFile(t *testing.T) {
+	for name, replaced := range map[string]bool{"own file": false, "another file took the name": true} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "out.txt")
+			prior := writeTranscriptBody
+			t.Cleanup(func() { writeTranscriptBody = prior })
+			writeTranscriptBody = func(file *os.File, body string) (int, error) {
+				if replaced {
+					if err := os.Rename(path, path+".moved"); err != nil {
+						_ = file.Close()
+						t.Skipf("cannot move a file that is open: %v", err)
+					}
+					if err := os.WriteFile(path, []byte("theirs"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return 0, errors.New("disk full")
+			}
+			if err := writeNewTranscript(path, "body"); err == nil || !strings.Contains(err.Error(), "disk full") {
+				t.Fatalf("error = %v, want the failed write", err)
+			}
+			got, err := os.ReadFile(path)
+			if replaced && string(got) != "theirs" {
+				t.Errorf("the other file has %q (%v), want it unchanged", got, err)
+			}
+			if !replaced && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the half transcript is still there: %v", err)
+			}
+		})
 	}
 }
