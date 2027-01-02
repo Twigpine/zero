@@ -956,6 +956,15 @@ func (a *Agent) handleCancel(_ context.Context, params json.RawMessage) {
 
 // ---- advertising helpers ----
 
+// Mode descriptions reflect the sandbox permission policy: workspace writes and
+// shell commands inside an active sandbox are auto-allowed in both auto and ask;
+// ask additionally exposes file-editing and shell tools to the model.
+var modeDescriptions = map[agent.PermissionMode]string{
+	agent.PermissionModeAuto: "Changes via exec_command in the sandboxed workspace; ask before network, destructive or outside changes, or shell commands without a sandbox.",
+	agent.PermissionModeAsk:  "File-editing and shell tools in the sandboxed workspace (same prompts as auto); ask before network, destructive or outside changes, or shell commands without a sandbox.",
+	agent.PermissionModePlan: "Read-only planning; write and shell tools are hidden.",
+}
+
 func (a *Agent) modeState(s *acpSession) *SessionModeState {
 	// auto/ask/plan are offered over ACP; Unsafe is gated to the operator (see
 	// handleSetMode) so a client can't grant itself no-prompt host access. Plan
@@ -964,9 +973,9 @@ func (a *Agent) modeState(s *acpSession) *SessionModeState {
 	return &SessionModeState{
 		CurrentModeID: string(s.currentMode()),
 		AvailableModes: []SessionMode{
-			{ID: string(agent.PermissionModeAuto), Name: "Auto", Description: "Run safe tools automatically; ask before risky ones."},
-			{ID: string(agent.PermissionModeAsk), Name: "Ask", Description: "Ask before every tool that changes state."},
-			{ID: string(agent.PermissionModePlan), Name: "Plan", Description: "Read-only planning; write and shell tools are hidden."},
+			{ID: string(agent.PermissionModeAuto), Name: "Auto", Description: modeDescriptions[agent.PermissionModeAuto]},
+			{ID: string(agent.PermissionModeAsk), Name: "Ask", Description: modeDescriptions[agent.PermissionModeAsk]},
+			{ID: string(agent.PermissionModePlan), Name: "Plan", Description: modeDescriptions[agent.PermissionModePlan]},
 		},
 	}
 }
@@ -1036,9 +1045,9 @@ func (a *Agent) configOptions(s *acpSession) []SessionConfigOption {
 		Type:         configOptionTypeSelect,
 		CurrentValue: string(mode),
 		Options: []SessionConfigOptionValue{
-			{Value: string(agent.PermissionModeAuto), Name: "Auto", Description: "Run safe tools automatically; ask before risky ones."},
-			{Value: string(agent.PermissionModeAsk), Name: "Ask", Description: "Ask before every tool that changes state."},
-			{Value: string(agent.PermissionModePlan), Name: "Plan", Description: "Read-only planning; write and shell tools are hidden."},
+			{Value: string(agent.PermissionModeAuto), Name: "Auto", Description: modeDescriptions[agent.PermissionModeAuto]},
+			{Value: string(agent.PermissionModeAsk), Name: "Ask", Description: modeDescriptions[agent.PermissionModeAsk]},
+			{Value: string(agent.PermissionModePlan), Name: "Plan", Description: modeDescriptions[agent.PermissionModePlan]},
 		},
 	}}
 }
