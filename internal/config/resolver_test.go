@@ -2762,6 +2762,15 @@ func TestResolveReportsExplicitMaxTurns(t *testing.T) {
 		}, true},
 	}
 	for _, tc := range cases {
+		if tc.opts.UserConfigPath == "" {
+			tc.opts.UserConfigPath = writeConfig(t, `{}`)
+		}
+		if tc.opts.ProjectConfigPath == "" {
+			tc.opts.ProjectConfigPath = writeConfig(t, `{}`)
+		}
+		if tc.opts.Env == nil {
+			tc.opts.Env = map[string]string{}
+		}
 		resolved, err := Resolve(tc.opts)
 		if err != nil {
 			t.Fatalf("%s: Resolve() error = %v", tc.name, err)

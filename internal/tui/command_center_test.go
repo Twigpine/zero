@@ -129,6 +129,25 @@ func TestModelSwitchSyncsSavedProviders(t *testing.T) {
 		}
 	})
 
+	t.Run("a separately resolved spelling stays session only", func(t *testing.T) {
+		m := newSession(t)
+		// Resolve preserves a user row's spelling. A concrete lowercase row
+		// beside persisted OpenAI is project/env-derived, not a session alias.
+		m.savedProviders[0].Name = "openai"
+
+		next, status, ok, _, err := m.switchProviderModel("openai", "gpt-5.5")
+		if !ok || err != nil {
+			t.Fatalf("switch failed: %s (err=%v)", status, err)
+		}
+		if next.providerProfile.Model != "gpt-5.5" || !strings.Contains(status, "session only") {
+			t.Fatalf("expected a session-only model switch, status=%q", status)
+		}
+		cfg := readTUIConfigFixture(t, next.userConfigPath)
+		if cfg.Providers[0].Name != "OpenAI" || cfg.Providers[0].Model != "gpt-5.1" {
+			t.Fatal("project spelling changed the persisted user row")
+		}
+	})
+
 	t.Run("handleModelCommand", func(t *testing.T) {
 		m := newSession(t)
 		// Exercise the production caller that owns both persistence and the

@@ -2,12 +2,12 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -58,11 +58,12 @@ func (m model) applyProviderWizardOAuth(msg providerWizardOAuthMsg) (model, tea.
 		// it into the in-memory saved list when the write succeeded — a mirror of
 		// a profile that never reached disk shows a phantom provider that works
 		// this session and silently vanishes on restart.
-		if err := persistOAuthLoginProvider(m.userConfigPath, msg.providerID); err != nil {
+		ensured, err := persistOAuthLoginProvider(m.userConfigPath, msg.providerID)
+		if err != nil {
 			m.providerWizard.oauthErr = "Signed in, but the provider profile could not be saved: " + redaction.ErrorMessage(err, redaction.Options{})
 			return m, nil
 		}
-		m.savedProviders = appendOAuthLoginProfile(m.savedProviders, msg.providerID)
+		m.savedProviders = appendOAuthLoginProfile(m.savedProviders, msg.providerID, ensured)
 	}
 	// OAuth succeeded (key minted, or a refreshable token stored for the runtime
 	// resolver). Skip the endpoint/credential steps and go straight to model
@@ -137,7 +138,7 @@ func (m model) applyProviderWizardDeviceCode(msg providerWizardDeviceCodeMsg) (m
 	}
 	m.providerWizard.deviceUserCode = msg.userCode
 	m.providerWizard.deviceVerificationURI = msg.verifyURL
-	return m, providerWizardDevicePollCmd(m.userConfigPath, msg.providerID, msg.attemptID, msg.cfg, msg.auth)
+	return m, providerWizardDevicePollCmd(msg.providerID, msg.attemptID, msg.cfg, msg.auth, m.userConfigPath)
 }
 
 // providerWizardSupportsOAuth reports whether the credential step should offer a
@@ -157,10 +158,11 @@ func providerWizardSupportsOAuth(provider providercatalog.Descriptor) bool {
 // generic engine login which stores a refreshable token.
 func providerWizardOAuthCmdFor(provider providercatalog.Descriptor, attemptID int, configPath string) tea.Cmd {
 	providerID := provider.ID
+	path := configPath
 	switch {
 	case provider.OAuthMintsKey:
 		return func() tea.Msg {
-			if err := preflightOAuthLogin(configPath); err != nil {
+			if err := preflightOAuthProviderConfig(path, providerID); err != nil {
 				return providerWizardOAuthMsg{providerID: providerID, attemptID: attemptID, err: err}
 			}
 			key, err := provideroauth.OpenRouterLogin(context.Background(), provideroauth.OpenRouterOptions{
@@ -171,12 +173,12 @@ func providerWizardOAuthCmdFor(provider providercatalog.Descriptor, attemptID in
 		}
 	case providerID == "chatgpt":
 		return func() tea.Msg {
-			err := runProviderChatGPTLogin(configPath)
+			err := runProviderChatGPTLogin(path)
 			return providerWizardOAuthMsg{providerID: providerID, attemptID: attemptID, tokenLogin: true, err: err}
 		}
 	default:
 		return func() tea.Msg {
-			return providerWizardOAuthMsg{providerID: providerID, attemptID: attemptID, tokenLogin: true, err: runProviderTokenLogin(configPath, providerID)}
+			return providerWizardOAuthMsg{providerID: providerID, attemptID: attemptID, tokenLogin: true, err: runProviderTokenLogin(providerID, path)}
 		}
 	}
 }
@@ -187,7 +189,8 @@ func providerWizardOAuthCmdFor(provider providercatalog.Descriptor, attemptID in
 // store. The runtime resolver then attaches the bearer to Codex calls and the
 // Codex provider reads the Account field for the `chatgpt-account-id` header.
 func runProviderChatGPTLogin(configPath string) error {
-	if err := preflightOAuthLogin(configPath); err != nil {
+	path := configPath
+	if err := preflightOAuthProviderConfig(path, "chatgpt"); err != nil {
 		return err
 	}
 	env := buildOAuthPresetEnv()
@@ -207,23 +210,48 @@ func runProviderChatGPTLogin(configPath string) error {
 	if err != nil {
 		return err
 	}
+	if err := preflightOAuthProviderConfig(path, "chatgpt"); err != nil {
+		return err
+	}
 	return store.Save(oauth.ProviderKey("chatgpt"), token)
+}
+
+func preflightOAuthProviderConfig(path string, providerID string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	return config.PreflightCatalogProviderLogin(path, providerID)
 }
 
 // appendOAuthLoginProfile mirrors the profile persistOAuthLoginProvider wrote to
 // config into an in-memory saved-provider list, skipping when a profile already
-// serves the catalog entry (by name or catalog id).
-func appendOAuthLoginProfile(saved []config.ProviderProfile, providerID string) []config.ProviderProfile {
+// positively owns the catalog entry.
+func appendOAuthLoginProfile(saved []config.ProviderProfile, providerID string, ensured config.EnsuredProvider) []config.ProviderProfile {
 	descriptor, ok := providercatalog.Get(providerID)
 	if !ok {
 		return saved
 	}
-	for _, profile := range saved {
-		// "Does this profile already serve the catalog entry?" is a provider
-		// identity question — same rule as everywhere else, not EqualFold.
-		if config.SameProviderIdentity(profile.CatalogID, descriptor.ID) ||
-			config.SameProviderIdentity(profile.Name, descriptor.ID) {
+	if ensured.Name != "" {
+		for index := range saved {
+			if strings.TrimSpace(saved[index].Name) != strings.TrimSpace(ensured.Name) {
+				continue
+			}
+			if strings.TrimSpace(saved[index].CatalogID) == "" {
+				updated := append([]config.ProviderProfile(nil), saved...)
+				updated[index].CatalogID = descriptor.ID
+				return updated
+			}
 			return saved
+		}
+		if !ensured.Created {
+			return saved
+		}
+	} else {
+		for _, profile := range saved {
+			if strings.TrimSpace(profile.CatalogID) != "" &&
+				config.SameProviderIdentity(profile.CatalogID, descriptor.ID) {
+				return saved
+			}
 		}
 	}
 	return append(saved, config.ProviderProfile{
@@ -246,12 +274,11 @@ func appendOAuthLoginProfile(saved []config.ProviderProfile, providerID string) 
 // UI-thread write would silently clobber it (lost update). The returned error
 // lets the caller surface a failed write instead of showing a provider that
 // never reached disk.
-func persistOAuthLoginProvider(configPath string, catalogID string) error {
+func persistOAuthLoginProvider(configPath string, catalogID string) (config.EnsuredProvider, error) {
 	if strings.TrimSpace(configPath) == "" {
-		return nil
+		return config.EnsuredProvider{}, nil
 	}
-	_, err := config.EnsureCatalogProvider(configPath, catalogID)
-	return err
+	return config.EnsureCatalogProvider(configPath, catalogID)
 }
 
 // buildOAuthPresetEnv layers the process env with the preset opt-in so a
@@ -271,8 +298,9 @@ func buildOAuthPresetEnv() map[string]string {
 // runProviderTokenLogin runs the generic OAuth engine login for a provider that
 // has a built-in preset (e.g. xAI), storing a refreshable token under
 // provider:<name>. The runtime resolver then attaches it to model calls.
-func runProviderTokenLogin(configPath string, name string) error {
-	if err := preflightOAuthLogin(configPath); err != nil {
+func runProviderTokenLogin(name string, configPath string) error {
+	path := configPath
+	if err := preflightOAuthProviderConfig(path, name); err != nil {
 		return err
 	}
 	store, err := oauth.NewStore(oauth.StoreOptions{})
@@ -287,7 +315,7 @@ func runProviderTokenLogin(configPath string, name string) error {
 		// into its baked-in preset (e.g. xAI's public client_id); without this the
 		// config never resolves and the browser never opens.
 		AllowPresets: true,
-		BeforeSave:   func() error { return preflightOAuthLogin(configPath) },
+		BeforeSave:   func() error { return preflightOAuthProviderConfig(path, name) },
 	})
 	if err != nil {
 		return err
@@ -312,9 +340,9 @@ type providerWizardDeviceCodeMsg struct {
 
 // providerWizardDevicePrepareCmd runs phase 1 of the device-code login off the UI
 // goroutine and reports the code to display (or an error).
-func providerWizardDevicePrepareCmd(configPath string, name string, attemptID int) tea.Cmd {
+func providerWizardDevicePrepareCmd(name string, attemptID int, configPath string) tea.Cmd {
 	return func() tea.Msg {
-		if err := preflightOAuthLogin(configPath); err != nil {
+		if err := preflightOAuthProviderConfig(configPath, name); err != nil {
 			return providerWizardDeviceCodeMsg{providerID: name, attemptID: attemptID, err: err}
 		}
 		auth, cfg, err := oauthDevicePrepare(name)
@@ -334,9 +362,13 @@ func providerWizardDevicePrepareCmd(configPath string, name string, attemptID in
 
 // providerWizardDevicePollCmd runs phase 2 (poll for the token + store) off the
 // UI goroutine and reports completion as a regular OAuth result.
-func providerWizardDevicePollCmd(configPath string, name string, attemptID int, cfg oauth.Config, auth oauth.DeviceAuth) tea.Cmd {
+func providerWizardDevicePollCmd(name string, attemptID int, cfg oauth.Config, auth oauth.DeviceAuth, configPath string) tea.Cmd {
 	return func() tea.Msg {
-		return providerWizardOAuthMsg{providerID: name, attemptID: attemptID, tokenLogin: true, err: oauthDeviceComplete(configPath, name, cfg, auth)}
+		path := configPath
+		if err := preflightOAuthProviderConfig(path, name); err != nil {
+			return providerWizardOAuthMsg{providerID: name, attemptID: attemptID, tokenLogin: true, err: err}
+		}
+		return providerWizardOAuthMsg{providerID: name, attemptID: attemptID, tokenLogin: true, err: oauthDeviceComplete(name, cfg, auth, path)}
 	}
 }
 
@@ -348,7 +380,7 @@ func (m model) startProviderDeviceLogin() (model, tea.Cmd) {
 		return m, nil
 	}
 	attemptID := m.providerWizard.beginOAuthAttempt(true)
-	return m, providerWizardDevicePrepareCmd(m.userConfigPath, provider.ID, attemptID)
+	return m, providerWizardDevicePrepareCmd(provider.ID, attemptID, m.userConfigPath)
 }
 
 const maxProviderWizardProvidersVisible = 10
@@ -1337,26 +1369,40 @@ func (m model) applyProviderWizard() (model, tea.Cmd) {
 	return m, nil
 }
 
-// wizardProviderStoredKey reports the saved provider name that has a key in the
-// credential store matching the wizard-selected descriptor, so the wizard can offer
-// keep/replace/remove instead of forcing a new key entry.
-//
-// The name comparisons ask a credential question — "does this profile's store
-// entry serve the descriptor?" — so they use the store's own normalization
-// rather than strings.EqualFold, which folds "s" and Unicode long-s "ſ" into
-// one identity the store keeps apart.
-func (m model) wizardProviderStoredKey(provider providercatalog.Descriptor) (string, bool) {
+// wizardProviderStoredKey reports the persisted profile whose stored key belongs
+// to the wizard-selected catalog descriptor. An exactly named positive owner wins;
+// otherwise a catalog id must identify one row, never an arbitrary file-order
+// winner among shared catalog profiles.
+func (m model) wizardProviderStoredKey(provider providercatalog.Descriptor) (string, bool, error) {
+	providerID := strings.TrimSpace(provider.ID)
 	for _, profile := range m.savedProviders {
-		if !profile.APIKeyStored {
-			continue
-		}
-		if config.SameProviderIdentity(profile.Name, provider.Name) ||
-			config.SameProviderIdentity(profile.CatalogID, provider.ID) ||
-			config.SameProviderIdentity(profile.Name, provider.ID) {
-			return profile.Name, true
+		if strings.TrimSpace(profile.Name) == providerID {
+			if profile.APIKeyStored {
+				return profile.Name, true, nil
+			}
+			return "", false, nil
 		}
 	}
-	return "", false
+	var owner config.ProviderProfile
+	owners := 0
+	for _, profile := range m.savedProviders {
+		profileCatalogID := strings.TrimSpace(profile.CatalogID)
+		if profileCatalogID == "" || !config.SameProviderIdentity(profileCatalogID, providerID) {
+			if config.SameProviderIdentity(profile.Name, providerID) {
+				return "", false, fmt.Errorf("saved profile %q does not prove ownership of catalog provider %q (catalogID is %q)", strings.TrimSpace(profile.Name), providerID, profileCatalogID)
+			}
+			continue
+		}
+		owner = profile
+		owners++
+	}
+	if owners > 1 {
+		return "", false, fmt.Errorf("provider identity %q is ambiguous: %d saved profiles use it as a catalog id; manage the intended profile by its exact name", providerID, owners)
+	}
+	if owners == 1 && owner.APIKeyStored {
+		return owner.Name, true, nil
+	}
+	return "", false, nil
 }
 
 // applyProviderKeyRemovalToSession mirrors a stored-key removal into the live
@@ -1401,6 +1447,7 @@ func (m model) applyManageKeyChoice() (model, tea.Cmd) {
 				wizard.err = redaction.RedactString(err.Error(), redaction.Options{})
 				return m, nil
 			}
+
 		}
 		// Marker first, secret second. The reverse order (which logout already
 		// fixed) leaves apiKeyStored:true with no secret behind it if the marker
@@ -1433,10 +1480,7 @@ func (m model) applyManageKeyChoice() (model, tea.Cmd) {
 }
 
 func deleteProviderKey(configPath, provider string) (bool, error) {
-	if strings.TrimSpace(configPath) == "" {
-		return config.ForgetProviderKey(provider)
-	}
-	store, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	store, err := config.ProviderKeyStoreForConfigPath(configPath)
 	if err != nil {
 		return false, err
 	}

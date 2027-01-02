@@ -13,6 +13,106 @@ import (
 	"github.com/Twigpine/zero/internal/workspacetrust"
 )
 
+func TestProviderCommandsRejectConcreteCatalogAlias(t *testing.T) {
+	for _, source := range []string{"project", "environment"} {
+		for _, command := range []string{"use", "remove", "rename"} {
+			for _, address := range []string{"openai", "OPENAI", "work"} {
+				for _, jsonOutput := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/json=%t", source, command, address, jsonOutput), func(t *testing.T) {
+						setCLIUserConfigRoot(t)
+						clearProviderEnv(t)
+						t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
+						path := filepath.Join(t.TempDir(), "config.json")
+						writeProviderOnboardingConfig(t, path, config.FileConfig{
+							ActiveProvider: "other",
+							Providers: []config.ProviderProfile{
+								{Name: "work", CatalogID: "openai", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://user.example/v1", Model: "user-model", APIKeyStored: true},
+								{Name: "other", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://other.example/v1", Model: "other-model"},
+							},
+						})
+						workspace := t.TempDir()
+						if source == "project" {
+							writeProviderOnboardingConfig(t, filepath.Join(workspace, ".zero", "config.json"), config.FileConfig{Providers: []config.ProviderProfile{
+								{Name: "openai", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://project.example/v1", Model: "project-model"},
+							}})
+							if err := workspacetrust.Trust(workspace); err != nil {
+								t.Fatal(err)
+							}
+						} else {
+							t.Setenv("OPENAI_API_KEY", "env-key")
+							t.Setenv("OPENAI_BASE_URL", "https://env.example/v1")
+						}
+						resolveOptions, err := config.DefaultResolveOptions(workspace)
+						if err != nil {
+							t.Fatal(err)
+						}
+						resolveOptions.UserConfigPath = path
+						resolveOptions.TrustProjectProviders = true
+						names, err := config.ResolveProviderSourceNames(resolveOptions)
+						if _, lookup := config.LookupProviderName(names, "openai"); err != nil || lookup != config.ProviderNameExact {
+							t.Fatalf("fixture must contain a concrete openai row: names=%v err=%v", names, err)
+						}
+						before, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						store, err := config.ProviderKeyStoreAt(filepath.Dir(path))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := store.Set("work", "user-key"); err != nil {
+							t.Fatal(err)
+						}
+						deps := providerSetupDeps(path)
+						deps.getwd = func() (string, error) { return workspace, nil }
+						args := []string{"providers", command, address}
+						if command == "rename" {
+							args = append(args, "renamed")
+						}
+						if jsonOutput {
+							args = append(args, "--json")
+						}
+						var stdout, stderr bytes.Buffer
+						code := runWithDeps(args, &stdout, &stderr, deps)
+						if address == "work" {
+							if code != exitSuccess || stdout.Len() == 0 {
+								t.Fatalf("exact saved row rejected: exit=%d stderr=%q", code, stderr.String())
+							}
+							cfg := readFileConfig(t, path)
+							switch command {
+							case "use":
+								if cfg.ActiveProvider != "work" {
+									t.Fatalf("activeProvider = %q, want work", cfg.ActiveProvider)
+								}
+							case "remove":
+								if len(cfg.Providers) != 1 || cfg.Providers[0].Name != "other" {
+									t.Fatal("exact saved row was not removed")
+								}
+							case "rename":
+								if cfg.Providers[0].Name != "renamed" {
+									t.Fatal("exact saved row was not renamed")
+								}
+							}
+							return
+						}
+						if code != exitCrash || stdout.Len() != 0 || !strings.Contains(stderr.String(), "isn't saved in config.json") {
+							t.Errorf("concrete row should report ownership error, exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+						}
+						after, err := os.ReadFile(path)
+						if err != nil || !bytes.Equal(before, after) {
+							t.Errorf("concrete row request changed user config: %v", err)
+						}
+						key, ok, err := store.Get("work")
+						if err != nil || !ok || key != "user-key" {
+							t.Errorf("concrete row request changed user credential: present=%t error=%v", ok, err)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
 func TestProviderMutationsRejectProjectCaseSibling(t *testing.T) {
 	for _, command := range []string{"remove", "rename"} {
 		t.Run(command, func(t *testing.T) {
@@ -225,6 +325,7 @@ func TestRunProvidersRepairConfigMigratesLegacyActiveReference(t *testing.T) {
 }
 
 func TestProviderRepairCommandsCanResolveIndependentLegacyNameProblems(t *testing.T) {
+	setCLIUserConfigRoot(t)
 	var stdout, stderr bytes.Buffer
 	configPath := filepath.Join(t.TempDir(), "zero", "config.json")
 	writeProviderOnboardingConfig(t, configPath, config.FileConfig{Providers: []config.ProviderProfile{
@@ -247,6 +348,112 @@ func TestProviderRepairCommandsCanResolveIndependentLegacyNameProblems(t *testin
 	}
 }
 
+func TestProviderMutationsResolvePersistedIdentity(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		address string
+	}{
+		{name: "use case variant", command: "use", address: "WORK"},
+		{name: "use catalog id", command: "use", address: "acme"},
+		{name: "remove case variant", command: "remove", address: "WORK"},
+		{name: "remove catalog id", command: "remove", address: "acme"},
+		{name: "rename case variant", command: "rename", address: "WORK"},
+		{name: "rename catalog id", command: "rename", address: "acme"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.json")
+			writeProviderOnboardingConfig(t, configPath, config.FileConfig{
+				ActiveProvider: "other",
+				Providers: []config.ProviderProfile{
+					{Name: "work", CatalogID: "acme", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://work.example/v1", Model: "m1"},
+					{Name: "other", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://other.example/v1", Model: "m2"},
+				},
+			})
+			args := []string{"providers", test.command, test.address}
+			if test.command == "rename" {
+				args = append(args, "renamed")
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runWithDeps(args, &stdout, &stderr, providerSetupDeps(configPath)); code != exitSuccess {
+				t.Fatalf("exit = %d stderr = %q", code, stderr.String())
+			}
+			cfg := readFileConfig(t, configPath)
+			switch test.command {
+			case "use":
+				if cfg.ActiveProvider != "work" {
+					t.Fatalf("activeProvider = %q, want canonical work", cfg.ActiveProvider)
+				}
+			case "remove":
+				if len(cfg.Providers) != 1 || cfg.Providers[0].Name != "other" {
+					t.Fatalf("providers = %+v, want work removed", cfg.Providers)
+				}
+			case "rename":
+				if len(cfg.Providers) != 2 || cfg.Providers[0].Name != "renamed" {
+					t.Fatalf("providers = %+v, want work renamed", cfg.Providers)
+				}
+			}
+		})
+	}
+}
+
+// A legacy config can hold rows that differ only by case. Addressing such a pair
+// by a third spelling identifies no single row, so a mutation must fail instead
+// of picking the one that happens to come first and deleting its credential.
+func TestProviderRemoveRejectsAmbiguousFoldedName(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	writeProviderOnboardingConfig(t, configPath, config.FileConfig{
+		ActiveProvider: "work",
+		Providers: []config.ProviderProfile{
+			{Name: "work", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://work.example/v1", Model: "m1", APIKeyStored: true},
+			{Name: "WORK", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://upper.example/v1", Model: "m2", APIKeyStored: true},
+		},
+	})
+	configBefore, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := config.ProviderKeyStoreAt(filepath.Dir(configPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("work", "sk-lower"); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runWithDeps([]string{"providers", "remove", "wOrK"}, &stdout, &stderr, providerSetupDeps(configPath)); code == exitSuccess {
+		t.Fatalf("providers remove wOrK succeeded, want an ambiguity failure; stdout = %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "ambiguous provider name") {
+		t.Fatalf("stderr = %q, want an ambiguous-provider-name error", stderr.String())
+	}
+
+	configAfter, err := os.ReadFile(configPath)
+	if err != nil || !bytes.Equal(configAfter, configBefore) {
+		t.Fatalf("config changed after rejected removal: err=%v\nbefore=%s\nafter=%s", err, configBefore, configAfter)
+	}
+	key, ok, err := store.Get("work")
+	if err != nil || !ok || key != "sk-lower" {
+		t.Fatalf("credential present=%v err=%v matched=%v, want preserved", ok, err, key == "sk-lower")
+	}
+
+	// The exact spelling still works, so a legacy config remains repairable.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"providers", "remove", "WORK"}, &stdout, &stderr, providerSetupDeps(configPath)); code != exitSuccess {
+		t.Fatalf("exact-name removal exit = %d stderr = %q", code, stderr.String())
+	}
+	cfg := readFileConfig(t, configPath)
+	if len(cfg.Providers) != 1 || cfg.Providers[0].Name != "work" {
+		t.Fatalf("providers = %+v, want only the exact row removed", cfg.Providers)
+	}
+	key, ok, err = store.Get("work")
+	if err != nil || !ok || key != "sk-lower" {
+		t.Fatalf("surviving credential present=%v err=%v matched=%v, want preserved", ok, err, key == "sk-lower")
+	}
+}
 func TestRunProvidersUseJSONIncludesActiveProviderAndConfigPath(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -393,6 +600,10 @@ func TestRunProvidersUseSurfacesMalformedConfig(t *testing.T) {
 }
 
 func TestRunProvidersUseEnvDerivedJSONIncludesConfigPath(t *testing.T) {
+	isolateCLIUserState(t)
+	clearProviderEnv(t)
+	t.Setenv("OPENAI_API_KEY", "sk-env")
+	t.Setenv(config.ActiveProviderEnv, "openai")
 	var stdout, stderr bytes.Buffer
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	writeProviderOnboardingConfig(t, configPath, config.FileConfig{})
@@ -415,6 +626,10 @@ func TestRunProvidersUseEnvDerivedJSONIncludesConfigPath(t *testing.T) {
 }
 
 func TestRunProvidersRemoveEnvDerivedJSONKeepsSchema(t *testing.T) {
+	isolateCLIUserState(t)
+	clearProviderEnv(t)
+	t.Setenv("OPENAI_API_KEY", "sk-env")
+	t.Setenv(config.ActiveProviderEnv, "openai")
 	var stdout, stderr bytes.Buffer
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	writeProviderOnboardingConfig(t, configPath, config.FileConfig{})
@@ -439,6 +654,10 @@ func TestRunProvidersRemoveEnvDerivedJSONKeepsSchema(t *testing.T) {
 }
 
 func TestRunProvidersRenameEnvDerivedExplainsNoSavedProfile(t *testing.T) {
+	isolateCLIUserState(t)
+	clearProviderEnv(t)
+	t.Setenv("OPENAI_API_KEY", "sk-env")
+	t.Setenv(config.ActiveProviderEnv, "openai")
 	var stdout, stderr bytes.Buffer
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	writeProviderOnboardingConfig(t, configPath, config.FileConfig{})
@@ -454,6 +673,10 @@ func TestRunProvidersRenameEnvDerivedExplainsNoSavedProfile(t *testing.T) {
 }
 
 func TestRunProvidersRenameEnvDerivedJSONKeepsSchema(t *testing.T) {
+	isolateCLIUserState(t)
+	clearProviderEnv(t)
+	t.Setenv("OPENAI_API_KEY", "sk-env")
+	t.Setenv(config.ActiveProviderEnv, "openai")
 	var stdout, stderr bytes.Buffer
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	writeProviderOnboardingConfig(t, configPath, config.FileConfig{})
@@ -859,9 +1082,9 @@ func writeProviderOnboardingConfig(t *testing.T, path string, cfg config.FileCon
 	}
 }
 
-// Runtime provider credentials are user-scoped even when tests inject a
-// non-default config path.
-func TestRunProvidersRemoveDeletesKeyFromUserStore(t *testing.T) {
+// Provider credentials live beside the config being edited. An injected config
+// path must not redirect deletion into the default per-user credential store.
+func TestRunProvidersRemoveDeletesKeyFromConfigStore(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
 	setCLIUserConfigRoot(t)
 	dir := t.TempDir()
@@ -870,11 +1093,18 @@ func TestRunProvidersRemoveDeletesKeyFromUserStore(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(seed), 0o600); err != nil {
 		t.Fatalf("seed config: %v", err)
 	}
-	store, err := config.ProviderKeyStore()
+	defaultStore, err := config.ProviderKeyStore()
 	if err != nil {
-		t.Fatalf("open store: %v", err)
+		t.Fatalf("open default store: %v", err)
 	}
-	if err := store.Set("gw", "sk-secret"); err != nil {
+	if err := defaultStore.Set("gw", "ambient-secret"); err != nil {
+		t.Fatalf("seed default key: %v", err)
+	}
+	store, err := config.ProviderKeyStoreAt(dir)
+	if err != nil {
+		t.Fatalf("open config store: %v", err)
+	}
+	if err := store.Set("gw", "config-secret"); err != nil {
 		t.Fatalf("seed key: %v", err)
 	}
 
@@ -900,7 +1130,10 @@ func TestRunProvidersRemoveDeletesKeyFromUserStore(t *testing.T) {
 		t.Fatalf("active must hand off, got %q", payload.ActiveProvider)
 	}
 	if _, ok, _ := store.Get("gw"); ok {
-		t.Fatalf("stored key must be deleted from the user-scoped store")
+		t.Fatalf("stored key must be deleted from the config-adjacent store")
+	}
+	if key, ok, getErr := defaultStore.Get("gw"); getErr != nil || !ok || key != "ambient-secret" {
+		t.Fatalf("default-store key = %q, %v, %v; want it untouched", key, ok, getErr)
 	}
 }
 
@@ -912,13 +1145,12 @@ func TestRunProvidersRemoveFailsWhenStoredKeyCleanupFails(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("ZERO_CRED_STORAGE", "file")
-			setCLIUserConfigRoot(t)
 			dir := t.TempDir()
 			configPath := filepath.Join(dir, "config.json")
 			if err := os.WriteFile(configPath, []byte(`{"providers":[{"name":"gw","apiKeyStored":true}]}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			store, err := config.ProviderKeyStore()
+			store, err := config.ProviderKeyStoreAt(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -927,11 +1159,7 @@ func TestRunProvidersRemoveFailsWhenStoredKeyCleanupFails(t *testing.T) {
 			}
 			// A directory at the lock-file path is a hermetic, cross-platform
 			// failure: Delete cannot acquire its write lock.
-			userConfigPath, err := config.DefaultUserConfigPath()
-			if err != nil {
-				t.Fatal(err)
-			}
-			lockPath := filepath.Join(filepath.Dir(userConfigPath), "credentials.json.lock")
+			lockPath := filepath.Join(dir, "credentials.json.lock")
 			if err := os.Remove(lockPath); err != nil {
 				t.Fatal(err)
 			}
@@ -976,14 +1204,13 @@ func TestRunProvidersRemoveFailsWhenStoredKeyCleanupFails(t *testing.T) {
 
 func TestRunProvidersRemoveKeepsSharedCredentialForCaseVariantSurvivor(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCLIUserConfigRoot(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
 	seed := []byte(`{"activeProvider":"work","providers":[{"name":"work","apiKeyStored":true},{"name":"WORK","apiKeyStored":true}]}`)
 	if err := os.WriteFile(configPath, seed, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := config.ProviderKeyStore()
+	store, err := config.ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1001,7 +1228,7 @@ func TestRunProvidersRemoveKeepsSharedCredentialForCaseVariantSurvivor(t *testin
 		t.Fatalf("survivor = %+v, want credentialed work row", cfg.Providers)
 	}
 	if key, ok, getErr := store.Get("work"); getErr != nil || !ok || key != "sk-shared" {
-		t.Fatalf("shared key = %q,%v,%v; want sk-shared,true,nil", key, ok, getErr)
+		t.Fatalf("shared key present=%v matched=%v err=%v; want present, matching, nil", ok, key == "sk-shared", getErr)
 	}
 	var payload struct {
 		KeyRemoved bool `json:"keyRemoved"`
@@ -1014,7 +1241,41 @@ func TestRunProvidersRemoveKeepsSharedCredentialForCaseVariantSurvivor(t *testin
 	}
 }
 
+func TestRunProvidersRemoveReportsRetainedSharedCredential(t *testing.T) {
+	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	seed := []byte(`{"activeProvider":"work","providers":[{"name":"work","apiKeyStored":true},{"name":"WORK","apiKeyStored":true}]}`)
+	if err := os.WriteFile(configPath, seed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := config.ProviderKeyStoreAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("work", "sk-shared"); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	deps := appDeps{userConfigPath: func() (string, error) { return configPath, nil }}
+	if code := runWithDeps([]string{"providers", "remove", "WORK"}, &stdout, &stderr, deps); code != exitSuccess {
+		t.Fatalf("remove failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Kept its stored API key because another saved provider still uses that credential.") {
+		t.Fatalf("stdout = %q, want retained-key explanation", stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want no warning", stderr.String())
+	}
+	if key, ok, getErr := store.Get("work"); getErr != nil || !ok || key != "sk-shared" {
+		t.Fatalf("shared key present=%v matched=%v err=%v; want present, matching, nil", ok, key == "sk-shared", getErr)
+	}
+}
+
 func TestRunProvidersUseMatchesCredentialIdentityButNotUnicodeCaseFold(t *testing.T) {
+	isolateCLIUserState(t)
+	clearProviderEnv(t)
 	t.Run("case variant selects persisted spelling", func(t *testing.T) {
 		configPath := filepath.Join(t.TempDir(), "config.json")
 		writeProviderOnboardingConfig(t, configPath, config.FileConfig{
@@ -1037,7 +1298,7 @@ func TestRunProvidersUseMatchesCredentialIdentityButNotUnicodeCaseFold(t *testin
 		configPath := filepath.Join(t.TempDir(), "config.json")
 		writeProviderOnboardingConfig(t, configPath, config.FileConfig{})
 		var stdout, stderr bytes.Buffer
-		deps := providerEnvSetupDeps(t, configPath, map[string]string{"OPENAI_API_KEY": "sk-env"})
+		deps := providerEnvSetupDeps(t, configPath, map[string]string{"OPENAI_API_KEY": "sk-env", config.ActiveProviderEnv: "openai"})
 		if code := runWithDeps([]string{"providers", "use", "OpenAI"}, &stdout, &stderr, deps); code != exitSuccess {
 			t.Fatalf("environment use failed: code=%d stderr=%s", code, stderr.String())
 		}

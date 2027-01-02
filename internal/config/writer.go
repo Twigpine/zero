@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -120,7 +121,7 @@ func RepairUnnamedProvider(path string, replacement string) (result FileConfig, 
 		return FileConfig{}, "", err
 	}
 	defer func() { err = errors.Join(err, unlock()) }()
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return FileConfig{}, "", fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -281,7 +282,7 @@ func PreflightUserConfig(path string) error {
 	if path == "" {
 		return fmt.Errorf("config path is required")
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -295,31 +296,124 @@ func PreflightUserConfig(path string) error {
 	return ValidatePersistedProviderNames(cfg)
 }
 
-// PreflightProviderWrite also rejects a new spelling that would share a
-// case-insensitive credential key with an existing persisted row.
-func PreflightProviderWrite(path, name string) error {
+// PreflightCatalogProviderLogin is the preflight for a credential login against
+// a catalog provider. A login does not mint a new spelling, so a case-variant
+// persisted row may be reused only when its catalogID positively proves that it
+// owns the requested catalog identity, or when it claims no catalog identity at
+// all and the login can backfill one. A matching display name over a catalogID
+// pointing somewhere ELSE is not ownership: custom profiles may use
+// catalog-like names for unrelated endpoints.
+//
+// The collision check still runs when nothing owns the identity, because that is
+// the case where a row WILL be created. It is unreachable today given
+// EnsureCatalogProvider's own matching, and kept so that if that matching ever
+// narrows, this fails fast before the browser flow instead of after it.
+func PreflightCatalogProviderLogin(path, catalogID string) error {
 	if err := PreflightUserConfig(path); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	descriptor, catalogProvider := providercatalog.Get(catalogID)
+	if catalogProvider {
+		providers, err := persistedProviders(path)
+		if err != nil {
+			return err
+		}
+		// An adoptable row is as good as an owning one here: the login writes
+		// the catalog id onto that existing row instead of minting a spelling,
+		// so the collision check below does not apply to it either.
+		if _, ownership, err := catalogProviderOwner(providers, descriptor.ID); err != nil {
+			return err
+		} else if ownership != catalogOwnershipNone {
+			return nil
+		}
+		return PreflightProviderWrite(path, descriptor.ID)
+	}
+	if _, owned, err := PersistedProviderIdentity(path, catalogID); err != nil {
+		return err
+	} else if owned {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("read config %s: %w", path, err)
-	}
-	var cfg FileConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return fmt.Errorf("invalid config JSON %s: %w", path, err)
-	}
-	name = strings.TrimSpace(name)
-	for _, provider := range cfg.Providers {
-		existing := strings.TrimSpace(provider.Name)
-		if sameProviderIdentity(existing, name) && existing != name {
-			return fmt.Errorf("provider %q already exists as %q; provider names must be unique case-insensitively", name, existing)
+	return PreflightProviderWrite(path, catalogID)
+}
+
+// providerOwnsCatalog is the positive ownership test for catalog login and
+// persistence. A matching display/name spelling is not ownership: custom
+// profiles may legitimately use names such as "OpenRouter" while pointing at a
+// different catalog provider or carrying no catalog id at all.
+func providerOwnsCatalog(provider ProviderProfile, catalogID string) bool {
+	rowCatalogID := strings.TrimSpace(provider.CatalogID)
+	return rowCatalogID != "" && sameProviderIdentity(rowCatalogID, catalogID)
+}
+
+// catalogOwnership reports how a persisted config relates to a catalog identity.
+type catalogOwnership int
+
+const (
+	// catalogOwnershipNone: no row claims the identity, so a login creates one.
+	catalogOwnershipNone catalogOwnership = iota
+	// catalogOwnershipOwned: exactly one row proves ownership through its catalogID.
+	catalogOwnershipOwned
+	// catalogOwnershipAdoptable: exactly one row carries the catalog spelling as
+	// its NAME and claims no catalog id at all. An empty catalogID is an absent
+	// claim, not a competing one, so that row is the answer once the id is
+	// backfilled onto it — the same self-healing `zero providers add <id>`
+	// performs for configs written before catalog ids existed.
+	catalogOwnershipAdoptable
+)
+
+// catalogProviderOwner resolves the one persisted row that owns a catalog
+// identity, returning its index in providers (-1 when there is none). Catalog
+// ids may normally be shared by named profiles, but a catalog-addressed login
+// cannot choose among them: it would store one shared provider:<catalog-id>
+// token that logout/status/refresh cannot attribute safely. A different row
+// owning the catalog spelling as its NAME is equally ambiguous.
+func catalogProviderOwner(providers []ProviderProfile, catalogID string) (int, catalogOwnership, error) {
+	catalogID = strings.TrimSpace(catalogID)
+	ownerIndex := -1
+	owners := 0
+	for index, provider := range providers {
+		if providerOwnsCatalog(provider, catalogID) {
+			ownerIndex = index
+			owners++
 		}
 	}
-	return nil
+	if owners > 1 {
+		return -1, catalogOwnershipNone, fmt.Errorf("provider identity %q is ambiguous: %d saved profiles use it as a catalogID; remove one with `zero providers remove <name>`", catalogID, owners)
+	}
+	if owners == 1 {
+		for index, provider := range providers {
+			if index != ownerIndex && sameProviderIdentity(provider.Name, catalogID) {
+				return -1, catalogOwnershipNone, fmt.Errorf("provider identity %q is ambiguous: saved profile %q uses it as a name while %q uses it as a catalogID; rename or remove one with `zero providers remove %s`", catalogID, strings.TrimSpace(provider.Name), strings.TrimSpace(providers[ownerIndex].Name), strings.TrimSpace(provider.Name))
+			}
+		}
+		return ownerIndex, catalogOwnershipOwned, nil
+	}
+
+	namedIndex := -1
+	named := 0
+	for index, provider := range providers {
+		if sameProviderIdentity(provider.Name, catalogID) {
+			namedIndex = index
+			named++
+		}
+	}
+	switch {
+	case named == 0:
+		return -1, catalogOwnershipNone, nil
+	case named > 1:
+		// ValidatePersistedProviderNames rejects this pair before every caller
+		// reaches here; kept so a narrowing of that validation fails closed.
+		return -1, catalogOwnershipNone, fmt.Errorf("provider identity %q is ambiguous: %d saved profiles use it as a name; remove one with `zero providers remove <name>`", catalogID, named)
+	}
+	if strings.TrimSpace(providers[namedIndex].CatalogID) == "" {
+		return namedIndex, catalogOwnershipAdoptable, nil
+	}
+	// The row names itself for this catalog provider while its catalogID claims
+	// a different one. That is a competing claim, not an absent one, so it is
+	// refused — but the refusal carries the way out, because this path is
+	// reached from `zero auth login`, where a user with an old config arrives.
+	name := strings.TrimSpace(providers[namedIndex].Name)
+	return -1, catalogOwnershipNone, fmt.Errorf("saved profile %q does not prove ownership of catalog provider %q (catalogID is %q); rename or remove that row with `zero providers remove %s`, then run `zero providers add %s`", name, catalogID, strings.TrimSpace(providers[namedIndex].CatalogID), name, catalogID)
 }
 
 // ResolvePersistedProviderName maps a user- or session-supplied provider
@@ -423,15 +517,239 @@ func ProviderKeyRetainedAfterRemoval(path string, name string) (bool, error) {
 // A missing file is an empty list, not an error: every caller here asks "what
 // is already saved?", and "nothing yet" is a legitimate answer.
 func persistedProviders(path string) ([]ProviderProfile, error) {
-	data, err := os.ReadFile(strings.TrimSpace(path))
+	cfg, err := persistedFileConfig(path)
+	return cfg.Providers, err
+}
+
+func persistedFileConfig(path string) (FileConfig, error) {
+	data, err := readConfigFile(strings.TrimSpace(path))
 	if err != nil {
-		return nil, persistedProviderReadError(strings.TrimSpace(path), err)
+		return FileConfig{}, persistedProviderReadError(strings.TrimSpace(path), err)
 	}
 	var cfg FileConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("invalid config JSON %s: %w", path, err)
+		return FileConfig{}, fmt.Errorf("invalid config JSON %s: %w", path, err)
 	}
-	return cfg.Providers, nil
+	return cfg, nil
+}
+
+// PersistedProviderIdentity reports whether a persisted user-config row already
+// owns identity — as its name (case-insensitively) or as its catalog id — and
+// returns that row's exact name.
+//
+// Callers use it to answer "is this the config's provider, however it was
+// spelled or addressed?", which is a different question from ProviderPersisted's
+// "is this the exact key a mutator will match". A row saved as
+// {name: "my-router", catalogId: "openrouter"} is owned by both spellings here,
+// so `zero providers use openrouter` is a wrong way to address a saved profile
+// rather than an environment-derived provider.
+func PersistedProviderIdentity(path, identity string) (string, bool, error) {
+	row, match, err := ResolvePersistedProviderIdentity(path, identity)
+	if err != nil || match == PersistedIdentityNone {
+		return "", false, err
+	}
+	return strings.TrimSpace(row.Name), true, nil
+}
+
+// PersistedIdentityMatch says HOW a persisted row was addressed, because the
+// two ways carry different authority. A name match identifies exactly one
+// profile. A catalog-id match identifies "some profile of this kind" — several
+// profiles may legitimately share one catalog provider — so callers that go on
+// to delete credentials must not treat it as proof of ownership.
+type PersistedIdentityMatch uint8
+
+const (
+	// PersistedIdentityNone means no row owns the identity.
+	PersistedIdentityNone PersistedIdentityMatch = iota
+	// PersistedIdentityName means a row's own name matched, exactly or as a
+	// case variant.
+	PersistedIdentityName
+	// PersistedIdentityCatalog means the identity matched only the catalog id of
+	// exactly one row.
+	PersistedIdentityCatalog
+	// PersistedIdentityAmbiguous means multiple rows own the folded name or
+	// catalog id. No caller may select a row or credential from this result.
+	PersistedIdentityAmbiguous
+)
+
+// ResolvePersistedProviderIdentity finds the persisted user-config row that
+// owns identity and reports how it was addressed.
+//
+// Names win over catalog ids, and an exact name wins over a case variant.
+// Scanning in file order and accepting the first name-OR-catalog hit picked
+// whichever row came first, so `zero auth logout xai` against
+// [{name:"work-xai", catalogId:"xai"}, {name:"xai"}] resolved to "work-xai" —
+// a different profile, with different credentials, than the one named.
+//
+// A catalog id claimed by more than one row resolves to nothing rather than to
+// an arbitrary winner: the caller asked for something the config does not
+// uniquely identify, and guessing there is what let one profile's logout delete
+// a sibling's shared token.
+//
+// A non-exact name is held to the same rule. A legacy config can still hold
+// case-variant rows such as "work" and "WORK" (persistedProviders reads the file
+// without validating it), and resolving "wOrK" to whichever appeared first let
+// `providers remove` delete that row and its stored credential. Only an exact
+// spelling can address such a pair, which keeps repairing a legacy config
+// possible.
+func ResolvePersistedProviderIdentity(path, identity string) (ProviderProfile, PersistedIdentityMatch, error) {
+	identity = strings.TrimSpace(identity)
+	if identity == "" {
+		return ProviderProfile{}, PersistedIdentityNone, nil
+	}
+	providers, err := persistedProviders(path)
+	if err != nil {
+		return ProviderProfile{}, PersistedIdentityNone, err
+	}
+	var exactName *ProviderProfile
+	exactMatches := 0
+	var foldedName *ProviderProfile
+	foldedMatches := 0
+	var catalogRow *ProviderProfile
+	catalogMatches := 0
+	for index := range providers {
+		row := providers[index]
+		name := strings.TrimSpace(row.Name)
+		if name == identity {
+			exactMatches++
+			if exactName == nil {
+				match := row
+				exactName = &match
+			}
+		} else if sameProviderIdentity(name, identity) {
+			foldedMatches++
+			if foldedName == nil {
+				match := row
+				foldedName = &match
+			}
+		}
+		if sameProviderIdentity(row.CatalogID, identity) {
+			catalogMatches++
+			if catalogRow == nil {
+				match := row
+				catalogRow = &match
+			}
+		}
+	}
+	if exactMatches == 1 {
+		return *exactName, PersistedIdentityName, nil
+	}
+	if exactMatches > 1 {
+		return ProviderProfile{}, PersistedIdentityAmbiguous, fmt.Errorf("ambiguous provider name %q matches multiple persisted rows with the same name; remove one duplicate from config.json", identity)
+	}
+	if foldedMatches == 1 {
+		return *foldedName, PersistedIdentityName, nil
+	}
+	if foldedMatches > 1 {
+		return ProviderProfile{}, PersistedIdentityAmbiguous, fmt.Errorf("ambiguous provider name %q matches multiple persisted rows that differ only by case; use the exact spelling from config.json", identity)
+	}
+	if catalogMatches == 1 {
+		return *catalogRow, PersistedIdentityCatalog, nil
+	}
+	if catalogMatches > 1 {
+		return ProviderProfile{}, PersistedIdentityAmbiguous, fmt.Errorf("provider identity %q is ambiguous: %d saved profiles use it as a catalog id", identity, catalogMatches)
+	}
+	return ProviderProfile{}, PersistedIdentityNone, nil
+}
+
+// CatalogIdentityExclusive reports whether catalogID is claimed by the row
+// named owner and by nothing else in the persisted config — neither as another
+// row's name nor as another row's catalog id.
+//
+// Credential cleanup uses this before treating the catalog id as one of the
+// target profile's own keys. Claims include provider rows and dictation because
+// both use the same flat credential-store namespace. Any future feature that
+// stores keys there must add its claims here too.
+func CatalogIdentityExclusive(path, catalogID, owner string) (bool, error) {
+	catalogID = strings.TrimSpace(catalogID)
+	owner = strings.TrimSpace(owner)
+	if catalogID == "" || owner == "" {
+		return false, nil
+	}
+	cfg, err := persistedFileConfig(path)
+	if err != nil {
+		return false, err
+	}
+	if sameProviderIdentity(string(cfg.STT.Provider), catalogID) ||
+		sameProviderIdentity(string(cfg.STT.StreamProvider), catalogID) {
+		return false, nil
+	}
+	for _, row := range cfg.Providers {
+		name := strings.TrimSpace(row.Name)
+		if name == owner {
+			continue
+		}
+		if sameProviderIdentity(name, catalogID) || sameProviderIdentity(row.CatalogID, catalogID) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ProviderCredentialCandidates returns every OAuth-store key that can belong
+// exclusively to the addressed persisted profile. The requested spelling and
+// canonical row name are included; a catalog id is included only when no sibling
+// row can own a token under it. Auth status, refresh, and logout share this
+// resolver so each command addresses the same stored login.
+//
+// The canonical name is returned separately for row-scoped API-key marker and
+// key deletion; it is empty when no persisted row owns the address. On a config
+// read error, callers still receive the requested spelling so logout can delete
+// the OAuth credential it was explicitly asked to clear before reporting the error.
+// An ambiguous provider identity is different: it returns no candidates at all,
+// so a destructive caller cannot act on a spelling several profiles could own.
+func ProviderCredentialCandidates(path, addressedName string) (candidates []string, canonicalName string, err error) {
+	add := func(candidate string) {
+		candidate = strings.TrimSpace(candidate)
+		if candidate != "" && !slices.Contains(candidates, candidate) {
+			candidates = append(candidates, candidate)
+		}
+	}
+	canonicalName = strings.TrimSpace(addressedName)
+	add(canonicalName)
+	row, match, err := ResolvePersistedProviderIdentity(path, addressedName)
+	if err != nil {
+		if match == PersistedIdentityAmbiguous {
+			return nil, canonicalName, err
+		}
+		return candidates, canonicalName, err
+	}
+	if match == PersistedIdentityNone {
+		// Keep the requested spelling as an OAuth candidate, but return no
+		// canonical row name: without a persisted row there is no API-key entry
+		// this address is proven to own.
+		return candidates, "", nil
+	}
+	canonicalName = strings.TrimSpace(row.Name)
+	add(canonicalName)
+	exclusive, err := CatalogIdentityExclusive(path, row.CatalogID, canonicalName)
+	if err != nil {
+		return candidates, canonicalName, err
+	}
+	if exclusive {
+		add(row.CatalogID)
+	}
+	return candidates, canonicalName, nil
+}
+
+// PreflightProviderWrite also rejects a new spelling that would share a
+// case-insensitive credential key with an existing persisted row.
+func PreflightProviderWrite(path, name string) error {
+	if err := PreflightUserConfig(path); err != nil {
+		return err
+	}
+	providers, err := persistedProviders(path)
+	if err != nil {
+		return err
+	}
+	name = strings.TrimSpace(name)
+	for _, provider := range providers {
+		existing := strings.TrimSpace(provider.Name)
+		if sameProviderIdentity(existing, name) && existing != name {
+			return fmt.Errorf("provider %q already exists as %q; provider names must be unique case-insensitively", name, existing)
+		}
+	}
+	return nil
 }
 
 // Windows reports a regular-file ancestor as path-not-found too. Only treat
@@ -557,9 +875,14 @@ type EnsuredProvider struct {
 // storing a token: a login is only reachable from the provider list and
 // `zero providers use` when a profile exists, but a login must never replace or
 // deactivate the user's current active provider — so an existing profile whose
-// Name or CatalogID already matches is left completely untouched (its name,
+// CatalogID already matches is left completely untouched (its name,
 // credentials, and model are the user's), and a created profile is NOT marked
 // active unless no provider was active at all.
+//
+// The one write onto an existing row is the catalog-id backfill for a legacy
+// profile NAMED for the catalog provider that carries no catalog id: without it
+// a config written before catalog ids existed dead-ends every login with an
+// ownership error the user has no way to act on.
 func EnsureCatalogProvider(path string, catalogID string) (result EnsuredProvider, err error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -593,13 +916,24 @@ func EnsureCatalogProvider(path string, catalogID string) (result EnsuredProvide
 	if err := ValidatePersistedProviderNames(cfg); err != nil {
 		return EnsuredProvider{}, err
 	}
-	for _, provider := range cfg.Providers {
-		// Which persisted row already serves this catalog entry is a provider
-		// identity question, so it uses the credential store's rule.
-		if sameProviderIdentity(strings.TrimSpace(provider.CatalogID), descriptor.ID) ||
-			sameProviderIdentity(strings.TrimSpace(provider.Name), descriptor.ID) {
-			return EnsuredProvider{Name: provider.Name, Active: cfg.ActiveProvider}, nil
+	owner, ownership, err := catalogProviderOwner(cfg.Providers, descriptor.ID)
+	if err != nil {
+		return EnsuredProvider{}, err
+	}
+	switch ownership {
+	case catalogOwnershipOwned:
+		return EnsuredProvider{Name: cfg.Providers[owner].Name, Active: cfg.ActiveProvider}, nil
+	case catalogOwnershipAdoptable:
+		// The row already carries this catalog spelling as its name and claims
+		// no catalog id, which is how every config written before catalog ids
+		// existed looks. Backfilling that one absent field is what makes the
+		// row provably the owner; the name, credentials, base URL, and model
+		// stay exactly as the user left them.
+		cfg.Providers[owner].CatalogID = descriptor.ID
+		if err := writeConfigFile(path, cfg); err != nil {
+			return EnsuredProvider{}, err
 		}
+		return EnsuredProvider{Name: cfg.Providers[owner].Name, Active: cfg.ActiveProvider}, nil
 	}
 
 	profile := ProviderProfile{

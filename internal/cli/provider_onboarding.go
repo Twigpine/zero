@@ -58,6 +58,10 @@ func runProvidersUse(args []string, stdout io.Writer, stderr io.Writer, deps app
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
+	_, persisted, err := resolvePersistedProviderName(configPath, options.name)
+	if err != nil {
+		return writeAppError(stderr, err.Error(), exitCrash)
+	}
 	// SetActiveProvider only ever matches profiles persisted in config.json
 	// (see config.ProviderPersisted), but a provider can be visible in
 	// `zero providers list`/the TUI picker purely because Resolve()
@@ -65,13 +69,14 @@ func runProvidersUse(args []string, stdout io.Writer, stderr io.Writer, deps app
 	// without ever writing a row to disk. Without this check, switching to
 	// that provider by name always fails with a confusing "not found" even
 	// though it is genuinely usable this session (issue #707).
-	persisted, err := config.ProviderPersisted(configPath, options.name)
-	if err != nil {
-		return writeAppError(stderr, err.Error(), exitCrash)
-	}
 	if !persisted {
 		if exit, handled := reportUnpersistedProviderUse(stdout, stderr, deps, options, configPath); handled {
 			return exit
+		}
+	} else {
+		options.name, err = resolveProviderMutationName(configPath, options.name, deps)
+		if err != nil {
+			return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 		}
 	}
 	cfg, err := config.SetActiveProvider(configPath, options.name)
@@ -470,6 +475,10 @@ func runProvidersRemove(args []string, stdout io.Writer, stderr io.Writer, deps 
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
 	name := options.names[0]
+	_, persisted, err := resolvePersistedProviderName(configPath, name)
+	if err != nil {
+		return writeAppError(stderr, err.Error(), exitCrash)
+	}
 	// RemoveProvider only ever matches profiles persisted in config.json (see
 	// config.ProviderPersisted), but a provider can be visible in
 	// `zero providers list`/the TUI picker purely because Resolve()
@@ -477,10 +486,6 @@ func runProvidersRemove(args []string, stdout io.Writer, stderr io.Writer, deps 
 	// without ever writing a row to disk. Without this check, deleting that
 	// provider by name always fails with a confusing "not found" even though
 	// it is genuinely visible/usable this session (issue #707).
-	persisted, err := config.ProviderPersisted(configPath, name)
-	if err != nil {
-		return writeAppError(stderr, err.Error(), exitCrash)
-	}
 	if !persisted {
 		if exit, handled := reportUnpersistedProviderRemove(stdout, stderr, deps, name, options.json, configPath); handled {
 			return exit
@@ -490,7 +495,7 @@ func runProvidersRemove(args []string, stdout io.Writer, stderr io.Writer, deps 
 	// RemoveProvider targets a row by its exact spelling. Bridge the two, so
 	// `zero providers remove work` against a sole saved "WORK" row removes it
 	// instead of failing "not found" right after the persisted check passed.
-	name, err = resolveProviderMutationName(configPath, name, deps)
+	name, err = resolveProviderMutationName(configPath, options.names[0], deps)
 	if err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 	}
@@ -498,13 +503,18 @@ func runProvidersRemove(args []string, stdout io.Writer, stderr io.Writer, deps 
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
-	// Provider credentials are user-scoped, so delete from the same default user
-	// store runtime lookup uses. A surviving case variant that still claims the
-	// credential keeps it (see config.CredentialKeyRetained); a survivor that
-	// never claimed it does not.
+	// Delete from the store beside the config being edited, which is the same store
+	// config resolution and every provider write path use for that config. A
+	// surviving case variant that still claims the credential keeps it (see
+	// config.CredentialKeyRetained); a survivor that never claimed it does not.
+	keyRetained := config.CredentialKeyRetained(cfg.Providers, name)
 	keyRemoved, keyErr := false, error(nil)
-	if !config.CredentialKeyRetained(cfg.Providers, name) {
-		keyRemoved, keyErr = config.ForgetProviderKey(name)
+	if !keyRetained {
+		keyStore, storeErr := config.ProviderKeyStoreForConfigPath(configPath)
+		keyErr = storeErr
+		if keyErr == nil {
+			keyRemoved, keyErr = keyStore.Delete(name)
+		}
 	}
 	if options.json {
 		payload := map[string]any{
@@ -535,6 +545,10 @@ func runProvidersRemove(args []string, stdout io.Writer, stderr io.Writer, deps 
 		return exitCrash
 	} else if keyRemoved {
 		if _, err := fmt.Fprintln(stdout, "Deleted its stored API key."); err != nil {
+			return exitCrash
+		}
+	} else if keyRetained {
+		if _, err := fmt.Fprintln(stdout, "Kept its stored API key because another saved provider still uses that credential."); err != nil {
 			return exitCrash
 		}
 	}
@@ -568,7 +582,7 @@ func runProvidersRename(args []string, stdout io.Writer, stderr io.Writer, deps 
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
 	oldName := options.names[0]
-	persisted, err := config.ProviderPersisted(configPath, oldName)
+	_, persisted, err := resolvePersistedProviderName(configPath, oldName)
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitCrash)
 	}
@@ -579,7 +593,7 @@ func runProvidersRename(args []string, stdout io.Writer, stderr io.Writer, deps 
 	}
 	// Same bridge as remove: the persisted check matches credential identity
 	// while RenameProvider matches the row's exact spelling.
-	oldName, err = resolveProviderMutationName(configPath, oldName, deps)
+	oldName, err = resolveProviderMutationName(configPath, options.names[0], deps)
 	if err != nil {
 		return writeAppError(stderr, redaction.ErrorMessage(err, redaction.Options{}), exitCrash)
 	}
@@ -603,11 +617,22 @@ func runProvidersRename(args []string, stdout io.Writer, stderr io.Writer, deps 
 	return exitSuccess
 }
 
+func resolvePersistedProviderName(path, identity string) (string, bool, error) {
+	profile, match, err := config.ResolvePersistedProviderIdentity(path, identity)
+	if err != nil {
+		return "", false, err
+	}
+	if match == config.PersistedIdentityNone {
+		return strings.TrimSpace(identity), false, nil
+	}
+	return strings.TrimSpace(profile.Name), true, nil
+}
+
 // A spelling copied from providers list can identify a project/env row, not an
 // alias for a user row. Exact persisted requests stay usable for repairing an
 // otherwise invalid config; only a fallback needs cross-layer resolution.
 func resolveProviderMutationName(path, name string, deps appDeps) (string, error) {
-	persisted, err := config.ResolvePersistedProviderName(path, name)
+	persisted, _, err := resolvePersistedProviderName(path, name)
 	if err != nil || persisted == strings.TrimSpace(name) {
 		return persisted, err
 	}
@@ -629,7 +654,9 @@ func resolveProviderMutationName(path, name string, deps appDeps) (string, error
 		return "", err
 	}
 	row, lookup := config.LookupProviderName(names, name)
-	if lookup == config.ProviderNameExact {
+	// Concrete rows take precedence over catalog aliases, including requests
+	// that differ only in case from the concrete row's name.
+	if lookup.Resolved() {
 		owner, err := config.ProviderRowOwnershipAt(path, names, row)
 		if err != nil {
 			return "", err

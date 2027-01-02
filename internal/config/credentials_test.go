@@ -6,24 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
-
-func setCredentialTestUserConfigRoot(t *testing.T) {
-	t.Helper()
-
-	root := t.TempDir()
-	switch runtime.GOOS {
-	case "windows":
-		t.Setenv("APPDATA", root)
-	case "darwin":
-		t.Setenv("XDG_CONFIG_HOME", root)
-	default:
-		t.Setenv("XDG_CONFIG_HOME", root)
-	}
-}
 
 type fakeKeyGetter struct {
 	keys map[string]string
@@ -407,7 +392,6 @@ func TestClearProviderKeyStoredCaseVariantsPreservesDistinctUnicodeIdentity(t *t
 // never reaches marker publication or rollback.
 func TestPublishProviderCredentialPreflightPreservesPreviousKey(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCredentialTestUserConfigRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	// Legacy duplicate rows are rejected before credential capture.
@@ -415,7 +399,7 @@ func TestPublishProviderCredentialPreflightPreservesPreviousKey(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := ProviderKeyStore()
+	store, err := ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +430,6 @@ func TestPublishProviderCredentialPreflightPreservesPreviousKey(t *testing.T) {
 // Preflight rejection must not create a credential when no entry exists.
 func TestPublishProviderCredentialPreflightDoesNotCreateEntry(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCredentialTestUserConfigRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"work"},{"name":"WORK"}]}`), 0o600); err != nil {
@@ -455,7 +438,7 @@ func TestPublishProviderCredentialPreflightDoesNotCreateEntry(t *testing.T) {
 	if err := PublishProviderCredential(path, "work", "sk-new"); err == nil {
 		t.Fatal("publication must be rejected for an ambiguous persisted config")
 	}
-	store, err := ProviderKeyStore()
+	store, err := ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +451,6 @@ func TestPublishProviderCredentialPreflightDoesNotCreateEntry(t *testing.T) {
 
 func TestPublishProviderCredentialStoresAndMarks(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCredentialTestUserConfigRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"openrouter","apiKeyEnv":"OPENROUTER_API_KEY"}]}`), 0o600); err != nil {
@@ -477,7 +459,7 @@ func TestPublishProviderCredentialStoresAndMarks(t *testing.T) {
 	if err := PublishProviderCredential(path, "openrouter", "sk-new"); err != nil {
 		t.Fatal(err)
 	}
-	store, err := ProviderKeyStore()
+	store, err := ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

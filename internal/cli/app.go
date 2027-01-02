@@ -22,6 +22,7 @@ import (
 	"github.com/Twigpine/zero/internal/localcontrol"
 	"github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/modelregistry"
+	"github.com/Twigpine/zero/internal/oauth"
 	"github.com/Twigpine/zero/internal/observability"
 	"github.com/Twigpine/zero/internal/peermsg"
 	"github.com/Twigpine/zero/internal/plugins"
@@ -70,6 +71,7 @@ type appDeps struct {
 	discoverProviderModels       func(context.Context, config.ProviderProfile) ([]providermodeldiscovery.Model, error)
 	detectLocalRuntimes          func(context.Context, provideronboarding.LocalDetectOptions) []provideronboarding.DetectedLocalRuntime
 	openRouterLogin              func(context.Context, provideroauth.OpenRouterOptions) (string, error)
+	chatGPTLogin                 func(context.Context, provideroauth.ChatGPTOptions) (oauth.Token, error)
 	newSessionStore              func() *sessions.Store
 	loadPlugins                  func(plugins.LoadOptions) (plugins.LoadResult, error)
 	loadHooks                    func(hooks.LoadOptions) (hooks.LoadResult, error)
@@ -180,6 +182,7 @@ func defaultAppDeps() appDeps {
 		discoverProviderModels: defaultDiscoverProviderModels,
 		detectLocalRuntimes:    provideronboarding.DetectLocalRuntimes,
 		openRouterLogin:        provideroauth.OpenRouterLogin,
+		chatGPTLogin:           provideroauth.ChatGPTLogin,
 		newSessionStore: func() *sessions.Store {
 			return sessions.NewStore(sessions.StoreOptions{})
 		},
@@ -557,6 +560,9 @@ func fillAppDeps(deps appDeps) appDeps {
 	}
 	if deps.openRouterLogin == nil {
 		deps.openRouterLogin = defaults.openRouterLogin
+	}
+	if deps.chatGPTLogin == nil {
+		deps.chatGPTLogin = defaults.chatGPTLogin
 	}
 	if deps.newSessionStore == nil {
 		deps.newSessionStore = defaults.newSessionStore
