@@ -2004,7 +2004,7 @@ func (wizard *providerWizardState) renderTypedModelStep(width int) []string {
 	return []string{
 		zeroTheme.accent.Render("Model name"),
 		zeroTheme.ink.Render("Enter the model ID this endpoint expects."),
-		zeroTheme.faint.Render("Examples: gpt-6.2-sol, claude-sonnet-4-5, llama-3.3-70b"),
+		zeroTheme.faint.Render("Examples: gpt-6.2-sol, claude-sonnet-4-5, gpt-oss-120b"),
 		providerWizardInputLine("model > ", strings.TrimSpace(wizard.modelSearch), provider.DefaultModel, width),
 	}
 }

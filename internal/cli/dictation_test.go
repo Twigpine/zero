@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -81,6 +82,40 @@ func TestFactoryLocalBatchSetupErrorWhenNoModel(t *testing.T) {
 	var setupErr *dictation.SetupError
 	if !errors.As(err, &setupErr) {
 		t.Fatalf("want *SetupError guiding local model setup, got %v", err)
+	}
+}
+
+func TestDictationTranscriberModelAndLanguage(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	t.Setenv("GROQ_API_KEY", "gsk-test")
+	for _, tc := range []struct {
+		name      string
+		stt       config.STTConfig
+		streaming bool
+		model     string
+	}{
+		{"openai recorded", config.STTConfig{Provider: config.STTProviderOpenAI, Language: "de"}, false, "gpt-transcribe"},
+		{"openai saved model", config.STTConfig{Provider: config.STTProviderOpenAI, Model: "whisper-1", Language: "de"}, false, "whisper-1"},
+		{"groq recorded", config.STTConfig{Provider: config.STTProviderGroq, Language: "de"}, false, "whisper-large-v3-turbo"},
+		{"openai live", config.STTConfig{StreamProvider: config.STTProviderOpenAI, Language: "de"}, true, "gpt-live-transcribe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := newDictationTranscriberFactory(config.ResolvedConfig{STT: tc.stt}, "", nil)
+			tr, streaming, err := factory(tc.stt, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if streaming != tc.streaming {
+				t.Errorf("streaming = %v, want %v", streaming, tc.streaming)
+			}
+			cfg := reflect.ValueOf(tr).Elem().FieldByName("cfg")
+			if got := cfg.FieldByName("Model").String(); got != tc.model {
+				t.Errorf("model = %q, want %q", got, tc.model)
+			}
+			if got := cfg.FieldByName("Language").String(); got != "de" {
+				t.Errorf("language = %q, want de", got)
+			}
+		})
 	}
 }
 

@@ -1049,7 +1049,7 @@ func TestSetupModelMouseWheelChangesSelection(t *testing.T) {
 		Setup: SetupOptions{
 			Visible: true,
 			Providers: []SetupProviderOption{
-				{ID: "groq", Name: "Groq", DefaultModel: "llama-3.3-70b-versatile", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
+				{ID: "groq", Name: "Groq", DefaultModel: "openai/gpt-oss-120b", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
 			},
 		},
 	})
@@ -1061,7 +1061,7 @@ func TestSetupModelMouseWheelChangesSelection(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("model wheel should not return a command")
 	}
-	if got := m.setupCurrentModel().ID; got == "" || got == "llama-3.3-70b-versatile" {
+	if got := m.setupCurrentModel().ID; got == "" || got == "openai/gpt-oss-120b" {
 		t.Fatalf("model after wheel down = %q, want non-default model", got)
 	}
 
@@ -1070,7 +1070,7 @@ func TestSetupModelMouseWheelChangesSelection(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("model wheel should not return a command")
 	}
-	if got := m.setupCurrentModel().ID; got != "llama-3.3-70b-versatile" {
+	if got := m.setupCurrentModel().ID; got != "openai/gpt-oss-120b" {
 		t.Fatalf("model after wheel up = %q, want default model", got)
 	}
 }
@@ -1303,7 +1303,7 @@ func TestSetupModelStepSavesCatalogModelChoice(t *testing.T) {
 		Setup: SetupOptions{
 			Visible: true,
 			Providers: []SetupProviderOption{
-				{ID: "groq", Name: "Groq", DefaultModel: "llama-3.3-70b-versatile", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
+				{ID: "groq", Name: "Groq", DefaultModel: "openai/gpt-oss-120b", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
 			},
 			Save: func(selection SetupSelection) (SetupResult, error) {
 				saved = selection
@@ -1330,13 +1330,13 @@ func TestSetupModelStepSavesCatalogModelChoice(t *testing.T) {
 		t.Fatal("entering the model step should start model discovery")
 	}
 	view := plainRender(t, m.View())
-	if !strings.Contains(view, "Checking available models") || strings.Contains(view, "llama-3.3-70b-versatile") {
+	if !strings.Contains(view, "Checking available models") || strings.Contains(view, "openai/gpt-oss-120b") {
 		t.Fatalf("model step should wait for discovery before showing fallback models:\n%s", view)
 	}
 	updated, _ = m.Update(cmd())
 	m = updated.(model)
 	view = plainRender(t, m.View())
-	for _, want := range []string{"Choose a model", "llama-3.3-70b-versatile", "openai/gpt-oss-120b"} {
+	for _, want := range []string{"Choose a model", "openai/gpt-oss-120b", "openai/gpt-oss-20b"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("model step missing %q:\n%s", want, view)
 		}
@@ -1345,7 +1345,7 @@ func TestSetupModelStepSavesCatalogModelChoice(t *testing.T) {
 	updated, _ = m.Update(testKey(tea.KeyDown))
 	m = updated.(model)
 	selected := m.setupCurrentModel().ID
-	if selected == "" || selected == "llama-3.3-70b-versatile" {
+	if selected == "" || selected == "openai/gpt-oss-120b" {
 		t.Fatalf("selected model after down = %q, want a non-default catalog model", selected)
 	}
 	for m.setup.stage != setupStageReady {
@@ -1371,7 +1371,7 @@ func TestSetupModelSearchFiltersAndSavesMatch(t *testing.T) {
 		Setup: SetupOptions{
 			Visible: true,
 			Providers: []SetupProviderOption{
-				{ID: "groq", Name: "Groq", DefaultModel: "llama-3.3-70b-versatile", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
+				{ID: "groq", Name: "Groq", DefaultModel: "openai/gpt-oss-120b", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
 			},
 			Save: func(selection SetupSelection) (SetupResult, error) {
 				saved = selection
@@ -1388,14 +1388,14 @@ func TestSetupModelSearchFiltersAndSavesMatch(t *testing.T) {
 	updated, _ = m.Update(cmd())
 	m = updated.(model)
 
-	updated, _ = m.Update(testKeyText("oss"))
+	updated, _ = m.Update(testKeyText("qwen"))
 	m = updated.(model)
-	if got := m.setupCurrentModel().ID; got != "openai/gpt-oss-120b" {
-		t.Fatalf("filtered model = %q, want openai/gpt-oss-120b", got)
+	if got := m.setupCurrentModel().ID; got != "qwen/qwen3.8-27b" {
+		t.Fatalf("filtered model = %q, want qwen/qwen3.8-27b", got)
 	}
 	view := plainRender(t, m.View())
-	if !strings.Contains(view, "openai/gpt-oss-120b") || strings.Contains(view, "llama-3.3-70b-versatile") {
-		t.Fatalf("model search did not filter to oss models:\n%s", view)
+	if !strings.Contains(view, "qwen/qwen3.8-27b") || strings.Contains(view, "openai/gpt-oss-120b") {
+		t.Fatalf("model search did not filter to Qwen models:\n%s", view)
 	}
 	for m.setup.stage != setupStageReady {
 		m = pressSetupContinue(m)
@@ -1403,8 +1403,8 @@ func TestSetupModelSearchFiltersAndSavesMatch(t *testing.T) {
 	updated, _ = m.Update(testKey(tea.KeyEnter))
 	m = updated.(model)
 
-	if saved.Model != "openai/gpt-oss-120b" {
-		t.Fatalf("saved model = %q, want openai/gpt-oss-120b", saved.Model)
+	if saved.Model != "qwen/qwen3.8-27b" {
+		t.Fatalf("saved model = %q, want qwen/qwen3.8-27b", saved.Model)
 	}
 }
 
@@ -1416,7 +1416,7 @@ func TestSetupModelLoadingBlocksSelectionAndSearch(t *testing.T) {
 		Setup: SetupOptions{
 			Visible: true,
 			Providers: []SetupProviderOption{
-				{ID: "groq", Name: "Groq", DefaultModel: "llama-3.3-70b-versatile", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
+				{ID: "groq", Name: "Groq", DefaultModel: "openai/gpt-oss-120b", EnvVar: "GROQ_API_KEY", RequiresAuth: true},
 			},
 		},
 	})
@@ -1430,7 +1430,7 @@ func TestSetupModelLoadingBlocksSelectionAndSearch(t *testing.T) {
 		t.Fatal("entering the model step should start model discovery")
 	}
 	view := plainRender(t, m.View())
-	if !strings.Contains(view, "Checking available models") || strings.Contains(view, "llama-3.3-70b-versatile") {
+	if !strings.Contains(view, "Checking available models") || strings.Contains(view, "openai/gpt-oss-120b") {
 		t.Fatalf("loading model step should not render fallback models:\n%s", view)
 	}
 

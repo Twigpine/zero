@@ -158,9 +158,9 @@ func (d dictationController) currentModelLabel() string {
 		}
 		return "Local · " + strings.TrimPrefix(filepath.Base(cfg.LocalModelPath), "sherpa-onnx-")
 	case config.STTProviderGroq:
-		return "Groq " + firstNonEmptyStr(cfg.Model, "whisper-large-v3-turbo")
+		return "Groq " + firstNonEmptyStr(cfg.Model, dictation.DefaultGroqModel)
 	case config.STTProviderOpenAI:
-		return "OpenAI " + firstNonEmptyStr(cfg.Model, "whisper-1")
+		return "OpenAI " + firstNonEmptyStr(cfg.Model, dictation.DefaultOpenAIModel)
 	}
 	return string(cfg.STTProvider())
 }

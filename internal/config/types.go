@@ -209,7 +209,7 @@ type STTConfig struct {
 	// it (desktop). Defaults to on; set false to always use the batch pipeline.
 	Streaming *bool `json:"streaming,omitempty"`
 	// Model overrides the cloud batch model (e.g. "whisper-large-v3-turbo" for
-	// Groq, "whisper-1" for OpenAI). Empty uses the provider default.
+	// Groq, "gpt-transcribe" for OpenAI). Empty uses the provider default.
 	Model string `json:"model,omitempty"`
 	// StreamModel overrides the cloud streaming model (Deepgram/OpenAI Realtime).
 	StreamModel string `json:"streamModel,omitempty"`

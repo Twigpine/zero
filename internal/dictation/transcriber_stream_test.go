@@ -3,9 +3,11 @@ package dictation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,12 +21,17 @@ import (
 // against a real server is the closest unit test to the wire protocol.
 func wsTestServer(t *testing.T, handler func(ctx context.Context, c *websocket.Conn)) string {
 	t.Helper()
+	return wsTestServerWithHeader(t, func(ctx context.Context, _ http.Header, c *websocket.Conn) { handler(ctx, c) })
+}
+
+func wsTestServerWithHeader(t *testing.T, handler func(ctx context.Context, header http.Header, c *websocket.Conn)) string {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
-		handler(r.Context(), c)
+		handler(r.Context(), r.Header, c)
 	}))
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -86,8 +93,35 @@ func TestDeepgramMissingKey(t *testing.T) {
 }
 
 func TestOpenAIRealtimeStreamTranscribe(t *testing.T) {
-	url := wsTestServer(t, func(ctx context.Context, c *websocket.Conn) {
+	for _, tc := range []struct {
+		name          string
+		cfg           OpenAIRealtimeConfig
+		transcription string
+	}{
+		{"default model", OpenAIRealtimeConfig{}, `{"model":"gpt-live-transcribe"}`},
+		{"default model with a language", OpenAIRealtimeConfig{Language: "de"}, `{"model":"gpt-live-transcribe","languages":["de"]}`},
+		{"gpt-transcribe", OpenAIRealtimeConfig{Model: "gpt-transcribe"}, `{"model":"gpt-transcribe"}`},
+		{"older model", OpenAIRealtimeConfig{Model: "gpt-4o-transcribe", Language: "de"}, `{"model":"gpt-4o-transcribe"}`},
+		{"whisper", OpenAIRealtimeConfig{Model: "whisper-1"}, `{"model":"whisper-1"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := `{"type":"session.update","session":{"type":"transcription","audio":{"input":{` +
+				`"format":{"type":"audio/pcm","rate":24000},"transcription":` + tc.transcription + `,"turn_detection":null}}}}`
+			checkOpenAIRealtimeStream(t, tc.cfg, session)
+		})
+	}
+}
+
+// checkOpenAIRealtimeStream dictates once and compares the first message with
+// wantSession as JSON.
+func checkOpenAIRealtimeStream(t *testing.T, cfg OpenAIRealtimeConfig, wantSession string) {
+	t.Helper()
+	first := true
+	url := wsTestServerWithHeader(t, func(ctx context.Context, header http.Header, c *websocket.Conn) {
 		defer c.Close(websocket.StatusNormalClosure, "")
+		if beta, ok := header["Openai-Beta"]; ok {
+			t.Errorf("OpenAI-Beta header = %q, want none", beta)
+		}
 		committed := false
 		for {
 			typ, data, err := c.Read(ctx)
@@ -101,8 +135,18 @@ func TestOpenAIRealtimeStreamTranscribe(t *testing.T) {
 				Type string `json:"type"`
 			}
 			_ = json.Unmarshal(data, &msg)
+			if first {
+				first = false
+				var got, want any
+				if err := errors.Join(json.Unmarshal(data, &got), json.Unmarshal([]byte(wantSession), &want)); err != nil {
+					t.Error(err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("session message = %s\nwant %s", data, wantSession)
+				}
+			}
 			switch msg.Type {
-			case "transcription_session.update":
+			case "session.update":
 				// Emit incremental deltas as if audio were flowing.
 				_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"conversation.item.input_audio_transcription.delta","delta":"the "}`))
 				_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"conversation.item.input_audio_transcription.delta","delta":"answer"}`))
@@ -115,7 +159,8 @@ func TestOpenAIRealtimeStreamTranscribe(t *testing.T) {
 		}
 	})
 
-	tr, err := NewOpenAIRealtimeTranscriber(OpenAIRealtimeConfig{APIKey: "sk-key", BaseURL: url})
+	cfg.APIKey, cfg.BaseURL = "sk-key", url
+	tr, err := NewOpenAIRealtimeTranscriber(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

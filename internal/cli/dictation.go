@@ -12,12 +12,7 @@ import (
 	"github.com/Twigpine/zero/internal/tui"
 )
 
-// Default batch cloud models (§8). Overridable via stt.model.
-const (
-	defaultGroqSTTModel   = "whisper-large-v3-turbo"
-	defaultOpenAISTTModel = "whisper-1"
-	groqSTTBaseURL        = "https://api.groq.com/openai/v1"
-)
+const groqSTTBaseURL = "https://api.groq.com/openai/v1"
 
 // newDictationTranscriberFactory returns the closure the TUI calls to build a
 // transcriber when a recording starts. It lives here, not in the TUI, because it
@@ -72,8 +67,9 @@ func buildStreamingTranscriber(stt config.STTConfig, resolved config.ResolvedCon
 	case config.STTProviderOpenAI:
 		key := resolveSTTKey(resolved, userConfigPath, dictation.ProviderOpenAI, "OPENAI_API_KEY")
 		return dictation.NewOpenAIRealtimeTranscriber(dictation.OpenAIRealtimeConfig{
-			APIKey: key,
-			Model:  stt.StreamModel,
+			APIKey:   key,
+			Model:    stt.StreamModel,
+			Language: stt.Language,
 		})
 	default: // local streaming via the warm sherpa-onnx server
 		// STTStreamProvider() defaults to "local" whenever streamProvider is unset —
@@ -118,7 +114,7 @@ func buildBatchTranscriber(stt config.STTConfig, resolved config.ResolvedConfig,
 		key := resolveSTTKey(resolved, userConfigPath, dictation.ProviderGroq, "GROQ_API_KEY")
 		model := stt.Model
 		if model == "" {
-			model = defaultGroqSTTModel
+			model = dictation.DefaultGroqModel
 		}
 		return dictation.NewCloudTranscriber(dictation.CloudConfig{
 			Provider: dictation.ProviderGroq,
@@ -131,7 +127,7 @@ func buildBatchTranscriber(stt config.STTConfig, resolved config.ResolvedConfig,
 		key := resolveSTTKey(resolved, userConfigPath, dictation.ProviderOpenAI, "OPENAI_API_KEY")
 		model := stt.Model
 		if model == "" {
-			model = defaultOpenAISTTModel
+			model = dictation.DefaultOpenAIModel
 		}
 		return dictation.NewCloudTranscriber(dictation.CloudConfig{
 			Provider: dictation.ProviderOpenAI,

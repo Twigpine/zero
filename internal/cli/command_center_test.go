@@ -336,7 +336,7 @@ func TestRunProvidersAddWritesCatalogProfile(t *testing.T) {
 		profile.CatalogID != "groq" ||
 		profile.ProviderKind != config.ProviderKindOpenAICompatible ||
 		profile.BaseURL != "https://api.groq.com/openai/v1" ||
-		profile.Model != "llama-3.3-70b-versatile" ||
+		profile.Model != "openai/gpt-oss-120b" ||
 		profile.APIKeyEnv != "GROQ_API_KEY" {
 		t.Fatalf("unexpected provider profile: %#v", profile)
 	}

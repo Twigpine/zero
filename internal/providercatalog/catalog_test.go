@@ -192,6 +192,18 @@ func TestIsCatalogBaseURLAcceptsDefaultAndLegacyHosts(t *testing.T) {
 	if !IsCatalogBaseURL(openrouter, "https://openrouter.ai/api/v1") || IsCatalogBaseURL(openrouter, "https://opengateway.gitlawb.com/v1") {
 		t.Fatal("legacy hosts must only match their own descriptor")
 	}
+	mimo, ok := Get("xiaomi-mimo")
+	if !ok {
+		t.Fatal("xiaomi-mimo not found in catalog")
+	}
+	for _, baseURL := range []string{"https://api.xiaomimimo.com/v1", "https://api.mimo.xiaomi.com/openai/v1"} {
+		if !IsCatalogBaseURL(mimo, baseURL) {
+			t.Fatalf("IsCatalogBaseURL(xiaomi-mimo, %q) = false, want true", baseURL)
+		}
+	}
+	if mimo.DefaultBaseURL != "https://api.xiaomimimo.com/v1" {
+		t.Fatalf("xiaomi-mimo base URL = %q, want the host that answers", mimo.DefaultBaseURL)
+	}
 	// Get returns a copy: mutating it must not leak into the catalog.
 	gateway.LegacyBaseURLs[0] = "https://mutated.example.com/v1"
 	if again, _ := Get("gitlawb-opengateway"); again.LegacyBaseURLs[0] != "https://opengateway.gitlawb.com/v1" {
@@ -254,8 +266,8 @@ func TestFireworksDescriptor(t *testing.T) {
 	if descriptor.DefaultBaseURL != "https://api.fireworks.ai/inference/v1" {
 		t.Fatalf("DefaultBaseURL = %q, want Fireworks OpenAI-compatible endpoint", descriptor.DefaultBaseURL)
 	}
-	if descriptor.DefaultModel != "accounts/fireworks/models/kimi-k2p7-code" {
-		t.Fatalf("DefaultModel = %q, want accounts/fireworks/models/kimi-k2p7-code", descriptor.DefaultModel)
+	if descriptor.DefaultModel != "accounts/fireworks/models/glm-5p4" {
+		t.Fatalf("DefaultModel = %q, want accounts/fireworks/models/glm-5p4", descriptor.DefaultModel)
 	}
 	if descriptor.Transport != TransportOpenAICompatible {
 		t.Fatalf("Transport = %q, want %q", descriptor.Transport, TransportOpenAICompatible)

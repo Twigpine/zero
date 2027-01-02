@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,8 +29,8 @@ const sttValueSep = ":"
 // see §8). Any additional IsSTTModel entries the catalog does surface are merged
 // in on top.
 var baselineSTTModels = map[string][]string{
-	string(config.STTProviderGroq):   {"whisper-large-v3-turbo", "whisper-large-v3", "distil-whisper-large-v3-en"},
-	string(config.STTProviderOpenAI): {"whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"},
+	string(config.STTProviderGroq):   {dictation.DefaultGroqModel, "whisper-large-v3"},
+	string(config.STTProviderOpenAI): {dictation.DefaultOpenAIModel},
 }
 
 // newSTTModelPicker builds the /stt-model overlay: a local-engine row plus the
@@ -54,9 +55,16 @@ func (m model) newSTTModelPicker() *commandPicker {
 
 	for _, prov := range []string{string(config.STTProviderGroq), string(config.STTProviderOpenAI)} {
 		group := titleCase(prov)
-		for _, id := range sttModelsForProvider(prov) {
+		ids := sttModelsForProvider(prov)
+		isCurrentProvider := current.STTProvider() == config.STTProviderKind(prov)
+		// A saved model that is no longer offered stays listed, so the picker
+		// shows what is in use.
+		if isCurrentProvider && current.Model != "" && !slices.Contains(ids, current.Model) {
+			ids = append(ids, current.Model)
+		}
+		for _, id := range ids {
 			meta := ""
-			if current.STTProvider() == config.STTProviderKind(prov) && current.Model == id {
+			if isCurrentProvider && current.Model == id {
 				meta = "current"
 			}
 			items = append(items, pickerItem{
@@ -82,23 +90,31 @@ func (m model) newSTTModelPicker() *commandPicker {
 // the stable baseline, plus any additional IsSTTModel entries the live catalog
 // surfaces, de-duplicated and baseline-first.
 func sttModelsForProvider(provider string) []string {
+	var catalog []providermodelcatalog.Model
+	if descriptor, ok := providercatalog.Get(provider); ok {
+		catalog = providermodelcatalog.Models(descriptor)
+	}
+	return mergeSTTModels(baselineSTTModels[provider], catalog)
+}
+
+// mergeSTTModels leaves out ids for live audio only (gpt-live-transcribe). This
+// picker sets the model for recorded audio, which they cannot transcribe.
+func mergeSTTModels(baseline []string, catalog []providermodelcatalog.Model) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, id := range baselineSTTModels[provider] {
+	for _, id := range baseline {
 		if !seen[id] {
 			seen[id] = true
 			out = append(out, id)
 		}
 	}
-	if descriptor, ok := providercatalog.Get(provider); ok {
-		for _, model := range providermodelcatalog.Models(descriptor) {
-			id := strings.TrimSpace(model.ID)
-			if id == "" || seen[id] || !providermodelcatalog.IsSTTModel(model) {
-				continue
-			}
-			seen[id] = true
-			out = append(out, id)
+	for _, model := range catalog {
+		id := strings.TrimSpace(model.ID)
+		if id == "" || seen[id] || !providermodelcatalog.IsSTTModel(model) || strings.Contains(strings.ToLower(id), "live") {
+			continue
 		}
+		seen[id] = true
+		out = append(out, id)
 	}
 	return out
 }
