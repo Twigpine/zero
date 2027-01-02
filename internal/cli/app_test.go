@@ -379,7 +379,7 @@ func TestRunNoArgsFallsBackToUsableProviderWhenNoneMarkedActive(t *testing.T) {
 		t.Fatalf("provider used = %q, want fallback to the usable saved provider %q", providerProfile.Name, "work")
 
 	}
-	if launchedOptions.ModelRPM == nil {
+	if launchedOptions.ModelRPM(launchedOptions.ProviderProfile) == nil {
 		t.Fatal("ModelRPM = nil, want limiter preserved through provider fallback")
 	}
 }

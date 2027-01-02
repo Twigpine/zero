@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -901,12 +902,15 @@ func TestStaleAgentUsageResponseIsIgnored(t *testing.T) {
 
 func TestModelSwitchClearsUnsupportedEffortPreference(t *testing.T) {
 	nextProvider := &fakeProvider{}
+	// OpenAI itself has no model without effort levels any more.
+	proxy := openAITestProfile("gpt-4.1-mini")
+	proxy.ProviderKind, proxy.BaseURL = config.ProviderKindOpenAICompatible, "https://proxy.example/v1"
 	m := newModel(context.Background(), Options{
 		ProviderName:    "openai",
 		ModelName:       "gpt-4.1-mini",
 		ReasoningEffort: modelregistry.ReasoningEffortHigh,
 		Provider:        &fakeProvider{},
-		ProviderProfile: openAITestProfile("gpt-4.1-mini"),
+		ProviderProfile: proxy,
 		NewProvider: func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
 			if profile.Model != "gpt-4.1" {
 				t.Fatalf("expected provider rebuild for gpt-4.1, got %#v", profile)
@@ -934,32 +938,73 @@ func TestModelSwitchRedirectsDeprecatedModelWithNotice(t *testing.T) {
 	nextProvider := &fakeProvider{}
 	m := newModel(context.Background(), Options{
 		ProviderName:    "openai",
-		ModelName:       "gpt-4.1",
+		ModelName:       "gpt-6.1-terra",
 		Provider:        &fakeProvider{},
-		ProviderProfile: openAITestProfile("gpt-4.1"),
+		ProviderProfile: openAITestProfile("gpt-6.1-terra"),
 		NewProvider: func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
-			if profile.Model != "gpt-4.1" {
-				t.Fatalf("expected deprecated model to redirect to gpt-4.1, got %#v", profile)
+			if profile.Model != "gpt-6.2-sol" {
+				t.Fatalf("expected deprecated model to redirect to gpt-6.2-sol, got %#v", profile)
 			}
 			return nextProvider, nil
 		},
 	})
 	m.input.SetValue("/model gpt-4-turbo")
 
-	updated, cmd := m.Update(testKey(tea.KeyEnter))
+	updated, _ := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
 
-	if cmd != nil {
+	if next.pending {
 		t.Fatal("expected /model to be handled without starting an agent run")
 	}
-	if next.modelName != "gpt-4.1" {
-		t.Fatalf("expected active model to be gpt-4.1 after redirect, got %q", next.modelName)
+	if next.modelName != "gpt-6.2-sol" {
+		t.Fatalf("expected active model to be gpt-6.2-sol after redirect, got %q", next.modelName)
 	}
-	if !transcriptContains(next.transcript, "deprecated") {
+	if !transcriptContains(next.transcript, "OpenAI shut down gpt-4-turbo on 2026-10-23, so Zero uses gpt-6.2-sol instead.") {
 		t.Fatalf("expected deprecation notice in transcript, got %#v", next.transcript)
 	}
-	if !transcriptContains(next.transcript, "gpt-4.1 · openai") {
-		t.Fatalf("expected switch to canonical fallback id, got %#v", next.transcript)
+
+	// The effort is that of the new model, the old one has none.
+	_, text, err := m.handleModelCommand("gpt-4-turbo")
+	if want := "Model\ngpt-6.2-sol · openai · effort medium"; err != nil || text != want {
+		t.Fatalf("text %q, %v, want %q", text, err, want)
+	}
+}
+
+// The picker switches to a favorite or a recent model with this.
+func TestSwitchProviderModelReplacesARetiredModel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zero", "config.json")
+	saved := openAITestProfile("gpt-6.1-terra")
+	azure := config.ProviderProfile{Name: "azure", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://team.openai.azure.com/openai/v1", APIKey: "k", Model: "other"}
+	for _, profile := range []config.ProviderProfile{saved, azure} {
+		if _, err := config.UpsertProvider(path, profile, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var built []string
+	m := newModel(context.Background(), Options{
+		UserConfigPath: path, ProviderName: "azure", ModelName: "other", Provider: &fakeProvider{},
+		ProviderProfile: azure, SavedProviders: []config.ProviderProfile{saved, azure},
+		NewProvider: func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
+			built = append(built, profile.Name+" "+profile.Model)
+			return &fakeProvider{}, nil
+		},
+	})
+	next, status, _, _, err := m.switchProviderModel("openai", "gpt-5-mini")
+	if want := "Model\nSwitched to openai · gpt-6.1-terra · saved"; err != nil || status != want || next.modelName != "gpt-6.1-terra" {
+		t.Fatalf("status %q, model %q, %v, want %q", status, next.modelName, err, want)
+	}
+	const notice = "OpenAI shut down gpt-5-mini on 2026-12-11, so Zero uses gpt-6.1-terra instead."
+	if !transcriptContains(next.transcript, notice) {
+		t.Fatalf("no notice in %#v", next.transcript)
+	}
+	next.transcript = nil
+	// Azure has days of its own.
+	next, status, _, _, err = next.switchProviderModel("azure", "gpt-5-mini")
+	if want := "Model\nSwitched to azure · gpt-5-mini · saved"; err != nil || status != want || next.modelName != "gpt-5-mini" || transcriptContains(next.transcript, "shut down") {
+		t.Fatalf("status %q, model %q, %v, want %q; transcript %#v", status, next.modelName, err, want, next.transcript)
+	}
+	if got := strings.Join(built, ", "); got != "openai gpt-6.1-terra, azure gpt-5-mini" {
+		t.Fatalf("built %s", got)
 	}
 }
 

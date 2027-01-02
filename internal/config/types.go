@@ -369,6 +369,7 @@ func (cfg *ToolsConfig) UnmarshalJSON(data []byte) error {
 
 type FileConfig struct {
 	ModelRPM            map[string]int     `json:"modelRPM,omitempty"`
+	userModelRPM        map[string]int     // ModelRPM after the file of the user, before the one of a project
 	ActiveProvider      string             `json:"activeProvider,omitempty"`
 	Providers           []ProviderProfile  `json:"providers,omitempty"`
 	MaxTurns            int                `json:"maxTurns,omitempty"`
@@ -497,10 +498,18 @@ type Overrides struct {
 
 type ResolvedConfig struct {
 	ModelRPM       map[string]int
+	savedModelRPM  map[string]int // ModelRPM before WithCurrentModels
+	userModelRPM   map[string]int // the same without the entries of a project or a provider command
 	ActiveProvider string
 	Providers      []ProviderProfile
 	Provider       ProviderProfile
-	MaxTurns       int
+	// ModelNotice tells the user that Provider has another model than the settings name,
+	// see WithCurrentModels.
+	ModelNotice string
+	// CompactionNotice says the same about the model that the user chose for compaction.
+	CompactionNotice string
+	modelNotices     map[string]string // the ModelNotice of each profile, by its name
+	MaxTurns         int
 	// MaxTurnsSet reports whether MaxTurns came from an explicit source (a
 	// config file, a provider command, ZERO_MAX_TURNS, or CLI overrides) rather
 	// than the built-in default — callers that need a different default can

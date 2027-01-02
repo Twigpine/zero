@@ -551,7 +551,7 @@ func TestACPModelDiscoveryFiltersProviderIncompatibleModels(t *testing.T) {
 			return []providermodeldiscovery.Model{{ID: "qwen3.7-plus"}, {ID: "claude-sonnet-4.5"}}, nil
 		},
 	}}
-	_, options, restricted, err := a.resolveModelChoices(context.Background(), t.TempDir())
+	_, options, restricted, _, err := a.resolveModelChoices(context.Background(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -571,7 +571,7 @@ func TestACPModelDiscoveryHonorsCancellation(t *testing.T) {
 			return nil, context.Canceled
 		},
 	}}
-	if _, _, _, err := a.resolveModelChoices(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+	if _, _, _, _, err := a.resolveModelChoices(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("resolve error = %v, want context canceled", err)
 	}
 }
@@ -3113,5 +3113,83 @@ func TestACPCancelInterleavedSessionsCancelsBothPrompts(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("prompt2 did not cancel (session cancel was overwritten/coalesced across sessions)")
+	}
+}
+
+// A session starts with the model that replaces the one of the settings, so the notice
+// comes with the first answer only.
+func TestACPSaysThatTheModelWasReplaced(t *testing.T) {
+	const notice = "OpenAI shut down gpt-5 on"
+	compaction := ""
+	deps := testDeps(t)
+	deps.ResolveConfig = func(_ string, o config.Overrides) (config.ResolvedConfig, error) {
+		resolved := config.ResolvedConfig{Provider: config.ProviderProfile{Name: "openai", Model: "gpt-6.2-sol"}, MaxTurns: 4}
+		resolved.CompactionNotice = compaction
+		if model := o.Provider.Model; model == "" || model == "gpt-5" {
+			resolved.ModelNotice = notice
+		} else {
+			resolved.Provider.Model = model
+		}
+		return resolved, nil
+	}
+	h := newHarness(t, deps)
+	defer h.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // for all of the prompts
+	defer cancel()
+	prompt := func(id string) string {
+		t.Helper()
+		if err := h.client.Call(ctx, MethodSessionPrompt, PromptParams{SessionID: id, Prompt: []ContentBlock{TextBlock("hi")}}, &PromptResult{}); err != nil {
+			t.Fatal(err)
+		}
+		return drainText(t, h.updates)
+	}
+	check := func(id string, want int) {
+		t.Helper()
+		if got := prompt(id); strings.Count(got, notice) != 1 {
+			t.Errorf("first answer: %q", got)
+		}
+		if got := prompt(id); strings.Count(got, notice) != want {
+			t.Errorf("second answer: %q, want the notice %d times", got, want)
+		}
+	}
+	cwd := t.TempDir()
+	var created NewSessionResult
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: cwd}, &created); err != nil {
+		t.Fatal(err)
+	}
+	check(created.SessionID, 0)
+
+	// A session of an older version names the old model itself, until the user chooses.
+	// One without a model takes that of the profile.
+	for model, again := range map[string]int{"gpt-5": 1, "": 0} {
+		old, err := deps.Store.Create(sessions.CreateInput{Title: "ACP session", Cwd: cwd, ModelID: model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.client.Call(ctx, MethodSessionLoad, LoadSessionParams{SessionID: old.SessionID, Cwd: cwd}, &LoadSessionResult{}); err != nil {
+			t.Fatal(err)
+		}
+		check(old.SessionID, again)
+	}
+
+	// The user chose another model before the first prompt.
+	if err := h.client.Call(ctx, MethodSessionNew, NewSessionParams{Cwd: cwd}, &created); err != nil {
+		t.Fatal(err)
+	}
+	h.agent.session(created.SessionID).setModel("gpt-6.1-terra")
+	if got := prompt(created.SessionID); strings.Contains(got, notice) {
+		t.Errorf("after a choice of the user: %q", got)
+	}
+
+	// The settings have this one in every turn, a session says it once.
+	compaction = "OpenAI shut down gpt-5-nano"
+	for turn, want := range []int{1, 0, 0} {
+		if got := prompt(created.SessionID); strings.Count(got, compaction) != want {
+			t.Errorf("answer %d about compaction: %q", turn+1, got)
+		}
+	}
+	compaction = "OpenAI shut down gpt-4.1-nano"
+	if got := prompt(created.SessionID); strings.Count(got, compaction) != 1 {
+		t.Errorf("after a change of the settings: %q", got)
 	}
 }

@@ -288,6 +288,7 @@ func resolveCommandCenterConfigFor(stderr io.Writer, deps appDeps, allowMissingA
 		}
 		return config.ResolvedConfig{}, writeAppError(stderr, err.Error(), exitProvider)
 	}
+	emitModelNotice(stderr, resolved)
 	return resolved, exitSuccess
 }
 

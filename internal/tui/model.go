@@ -94,7 +94,7 @@ type model struct {
 	// allowEscalation mirrors Options.AllowEscalation: it gates the per-run model
 	// switchers, and the caller gates the escalate_model tool on the same flag.
 	allowEscalation             bool
-	modelRPM                    *zeroruntime.ModelRPMLimiter
+	modelRPM                    func(config.ProviderProfile) *zeroruntime.ModelRPMLimiter
 	newProvider                 func(config.ProviderProfile) (zeroruntime.Provider, error)
 	newTurnSessionProvider      func(config.ProviderProfile, zeroruntime.Provider) zeroruntime.TurnSessionProvider
 	probeProviderHealth         func(context.Context, providerhealth.Options) providerhealth.Result
@@ -6250,13 +6250,17 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		// and credential with it. m.providerProfile tracks the switches, which is
 		// why this is built per turn rather than once in the caller.
 		if m.allowEscalation {
+			var limiter *zeroruntime.ModelRPMLimiter
+			if m.modelRPM != nil {
+				limiter = m.modelRPM(m.providerProfile)
+			}
 			options.ModelSwitcher, options.ModelSessionSwitcher = providers.EscalationSwitchers(
 				m.providerProfile, m.provider, m.newProvider,
 				// Usage attribution follows the switch, as exec reassigns its
 				// currentModel: every usage event after a real escalation is billed
 				// to the escalated model, not the one the run started on.
 				func(modelID string) { usageModelID = modelID },
-				providers.Options{ModelRPM: m.modelRPM},
+				providers.Options{ModelRPM: limiter},
 			)
 		}
 		options.SupportsVision = func(modelID string) bool {

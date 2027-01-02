@@ -34,6 +34,7 @@ func runContext(args []string, stdout io.Writer, stderr io.Writer, deps appDeps)
 	if err != nil {
 		return writeAppError(stderr, err.Error(), exitProvider)
 	}
+	emitModelNotice(stderr, resolved)
 
 	modelRegistry, err := modelregistry.DefaultRegistry()
 	if err != nil {

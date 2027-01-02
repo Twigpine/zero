@@ -18,17 +18,17 @@ func TestCompactionModelIDResolutionOrder(t *testing.T) {
 		Model:        "claude-sonnet-4.5",
 	}
 
-	t.Setenv(CompactionModelEnv, "my-env-model")
+	t.Setenv(config.CompactionModelEnv, "my-env-model")
 	if got := CompactionModelID(anthropic, "my-config-model"); got != "my-env-model" {
 		t.Fatalf("env must win, got %q", got)
 	}
 
-	t.Setenv(CompactionModelEnv, "main")
+	t.Setenv(config.CompactionModelEnv, "main")
 	if got := CompactionModelID(anthropic, "my-config-model"); got != "" {
 		t.Fatalf("env 'main' must force the main model, got %q", got)
 	}
 
-	t.Setenv(CompactionModelEnv, "")
+	t.Setenv(config.CompactionModelEnv, "")
 	if got := CompactionModelID(anthropic, "my-config-model"); got != "my-config-model" {
 		t.Fatalf("config preference must apply when env unset, got %q", got)
 	}
@@ -38,7 +38,7 @@ func TestCompactionModelIDResolutionOrder(t *testing.T) {
 }
 
 func TestCompactionModelIDCuratedDefaults(t *testing.T) {
-	t.Setenv(CompactionModelEnv, "")
+	t.Setenv(config.CompactionModelEnv, "")
 
 	anthropic := config.ProviderProfile{Name: "anthropic", ProviderKind: config.ProviderKindAnthropic, Model: "claude-sonnet-4.5"}
 	if got := CompactionModelID(anthropic, ""); got != defaultAnthropicCompactionModel {
@@ -70,7 +70,7 @@ func TestCompactionModelIDCuratedDefaults(t *testing.T) {
 // OpenAI shuts the gpt-4.1 family down on 2027-01-14, so the summarizer must ask
 // for a model that outlives it.
 func TestOpenAICompactionDefaultSurvivesTheGPT41Shutdown(t *testing.T) {
-	t.Setenv(CompactionModelEnv, "")
+	t.Setenv(config.CompactionModelEnv, "")
 	t.Setenv(openaiResponsesEnv, "")
 	transport := &captureTransport{responseBody: `data: {"type":"response.output_text.delta","delta":"summary"}` + "\n\n" + `data: {"type":"response.completed","response":{"id":"r","status":"completed"}}` + "\n\n"}
 	base := config.ProviderProfile{Name: "openai", ProviderKind: config.ProviderKindOpenAI, APIKey: "test-key", Model: "gpt-4.1"}
@@ -101,7 +101,7 @@ func TestOpenAICompactionDefaultSurvivesTheGPT41Shutdown(t *testing.T) {
 }
 
 func TestCompactionModelIDSkipsWhenMainIsAlreadyCheap(t *testing.T) {
-	t.Setenv(CompactionModelEnv, "")
+	t.Setenv(config.CompactionModelEnv, "")
 	haiku := config.ProviderProfile{
 		Name:         "anthropic",
 		ProviderKind: config.ProviderKindAnthropic,
@@ -113,7 +113,7 @@ func TestCompactionModelIDSkipsWhenMainIsAlreadyCheap(t *testing.T) {
 }
 
 func TestCompactionSummarizerFactoryTracksMainModel(t *testing.T) {
-	t.Setenv(CompactionModelEnv, "")
+	t.Setenv(config.CompactionModelEnv, "")
 	base := config.ProviderProfile{Name: "anthropic", ProviderKind: config.ProviderKindAnthropic, Model: defaultAnthropicCompactionModel}
 	var built []string
 	newProvider := func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
@@ -144,5 +144,21 @@ func TestCompactionSummarizerFactoryTracksMainModel(t *testing.T) {
 	}
 	if CompactionSummarizerFactory(base, "", nil) != nil {
 		t.Fatal("no provider builder means no factory")
+	}
+}
+
+func TestSavedCompactionModelThatOpenAIShutDown(t *testing.T) {
+	profile := config.ProviderProfile{Name: "openai", ProviderKind: config.ProviderKindOpenAI, Model: "gpt-6.2-sol"}
+	proxy := config.ProviderProfile{Name: "proxy", ProviderKind: config.ProviderKindOpenAICompatible, BaseURL: "https://proxy.example/v1", Model: "gpt-6.2-sol"}
+	t.Setenv(config.CompactionModelEnv, "")
+	if got := CompactionModelID(profile, "gpt-4.1-nano"); got != "gpt-6-luna" {
+		t.Errorf("OpenAI: %q, want gpt-6-luna", got)
+	}
+	if got := CompactionModelID(proxy, "gpt-4.1-nano"); got != "gpt-4.1-nano" {
+		t.Errorf("proxy: %q, want gpt-4.1-nano", got)
+	}
+	t.Setenv(config.CompactionModelEnv, "gpt-5-mini")
+	if got := CompactionModelID(profile, ""); got != "gpt-6.1-terra" {
+		t.Errorf("environment: %q, want gpt-6.1-terra", got)
 	}
 }

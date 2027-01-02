@@ -136,12 +136,12 @@ func TestModelSwitchSyncsSavedProviders(t *testing.T) {
 		m.providerName = "openai"
 		m.providerProfile = m.savedProviders[0]
 		m.modelName = m.providerProfile.Model
-		next, status, err := m.handleModelCommand("gpt-4.1-mini")
+		next, status, err := m.handleModelCommand("gpt-6-luna")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if next.savedProviders[0].Model != "gpt-4.1-mini" {
-			t.Fatalf("savedProviders model = %q, want gpt-4.1-mini; status=%q", next.savedProviders[0].Model, status)
+		if next.savedProviders[0].Model != "gpt-6-luna" {
+			t.Fatalf("savedProviders model = %q, want gpt-6-luna; status=%q", next.savedProviders[0].Model, status)
 		}
 		if next.savedProviders[1].Model != "m1" {
 			t.Fatalf("mirror touched an unrelated row: %+v", next.savedProviders[1])

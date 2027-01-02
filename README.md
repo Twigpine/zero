@@ -593,6 +593,10 @@ a provider profile selects the Responses API for that profile. Other endpoints
 always use Chat Completions. The optimized turn session above is for Chat
 Completions only.
 
+OpenAI shuts models down from time to time. If a profile for OpenAI's own endpoint, or
+`--model`, names one that is gone, Zero uses a current model of about the same size and
+says so. The saved profile is not changed.
+
 Native ChatGPT Responses sessions are enabled by default. Set
 `ZERO_CHATGPT_TURN_SESSION=0`, `false`, or `off` to restore stateless HTTP/SSE
 transport.

@@ -579,7 +579,7 @@ func TestContextCommandShowsSessionState(t *testing.T) {
 func TestModelCommandShowsActiveModelWithoutRunningAgent(t *testing.T) {
 	m := newModel(context.Background(), Options{
 		ProviderName: "openai",
-		ModelName:    "gpt-4.1",
+		ModelName:    "gpt-6.2-sol",
 		Provider:     &fakeProvider{},
 	})
 	m.input.SetValue("/model list")
@@ -590,7 +590,7 @@ func TestModelCommandShowsActiveModelWithoutRunningAgent(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("expected /model to be handled without starting an agent run")
 	}
-	for _, want := range []string{"Active model: gpt-4.1", "provider: openai", "Available models", "* gpt-4.1"} {
+	for _, want := range []string{"Active model: gpt-6.2-sol", "provider: openai", "Available models", "* gpt-6.2-sol"} {
 		if !transcriptContains(next.transcript, want) {
 			t.Fatalf("expected model transcript to contain %q, got %#v", want, next.transcript)
 		}
@@ -608,13 +608,13 @@ func TestModelCommandSwitchesSessionModel(t *testing.T) {
 	nextProvider := &fakeProvider{}
 	m := newModel(context.Background(), Options{
 		ProviderName: "openai",
-		ModelName:    "gpt-4.1",
+		ModelName:    "gpt-6.2-sol",
 		ProviderProfile: config.ProviderProfile{
 			Name:         "openai",
 			ProviderKind: config.ProviderKindOpenAI,
 			BaseURL:      config.OpenAIBaseURL,
 			APIKey:       "sk-test",
-			Model:        "gpt-4.1",
+			Model:        "gpt-6.2-sol",
 		},
 		Provider: &fakeProvider{},
 		NewProvider: func(profile config.ProviderProfile) (zeroruntime.Provider, error) {
@@ -622,7 +622,7 @@ func TestModelCommandSwitchesSessionModel(t *testing.T) {
 			return nextProvider, nil
 		},
 	})
-	m.input.SetValue("/model gpt-4.1-mini")
+	m.input.SetValue("/model gpt-6-luna")
 
 	updated, _ := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
@@ -630,13 +630,13 @@ func TestModelCommandSwitchesSessionModel(t *testing.T) {
 	if next.pending {
 		t.Fatal("expected /model to be handled without starting an agent run")
 	}
-	if next.modelName != "gpt-4.1-mini" || next.provider != nextProvider {
+	if next.modelName != "gpt-6-luna" || next.provider != nextProvider {
 		t.Fatalf("expected model/provider to update, got model=%q provider=%#v", next.modelName, next.provider)
 	}
-	if rebuilt.Model != "gpt-4.1-mini" {
+	if rebuilt.Model != "gpt-6-luna" {
 		t.Fatalf("expected provider rebuild with selected model, got %#v", rebuilt)
 	}
-	for _, want := range []string{"Model:", "gpt-4.1-mini · openai"} {
+	for _, want := range []string{"Model:", "gpt-6-luna · openai"} {
 		if !strings.Contains(next.transientNotice.text, want) {
 			t.Fatalf("expected model notice to contain %q, got %q", want, next.transientNotice.text)
 		}
@@ -716,7 +716,7 @@ func TestModelCommandPersistsSelectedModelToUserConfig(t *testing.T) {
 		ProviderKind: config.ProviderKindOpenAI,
 		BaseURL:      config.OpenAIBaseURL,
 		APIKey:       "sk-test",
-		Model:        "gpt-4.1",
+		Model:        "gpt-6.2-sol",
 	}, true); err != nil {
 		t.Fatalf("write user config: %v", err)
 	}
@@ -724,20 +724,20 @@ func TestModelCommandPersistsSelectedModelToUserConfig(t *testing.T) {
 	m := newModel(context.Background(), Options{
 		UserConfigPath: configPath,
 		ProviderName:   "openai",
-		ModelName:      "gpt-4.1",
+		ModelName:      "gpt-6.2-sol",
 		ProviderProfile: config.ProviderProfile{
 			Name:         "openai",
 			ProviderKind: config.ProviderKindOpenAI,
 			BaseURL:      config.OpenAIBaseURL,
 			APIKey:       "sk-test",
-			Model:        "gpt-4.1",
+			Model:        "gpt-6.2-sol",
 		},
 		Provider: &fakeProvider{},
 		NewProvider: func(config.ProviderProfile) (zeroruntime.Provider, error) {
 			return &fakeProvider{}, nil
 		},
 	})
-	m.input.SetValue("/model gpt-4.1-mini")
+	m.input.SetValue("/model gpt-6-luna")
 
 	updated, _ := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
@@ -745,17 +745,17 @@ func TestModelCommandPersistsSelectedModelToUserConfig(t *testing.T) {
 	if next.pending {
 		t.Fatal("expected /model to be handled without starting an agent run")
 	}
-	if next.modelName != "gpt-4.1-mini" {
-		t.Fatalf("modelName = %q, want gpt-4.1-mini", next.modelName)
+	if next.modelName != "gpt-6-luna" {
+		t.Fatalf("modelName = %q, want gpt-6-luna", next.modelName)
 	}
 	persisted, err := config.Resolve(config.ResolveOptions{UserConfigPath: configPath})
 	if err != nil {
 		t.Fatalf("resolve persisted config: %v", err)
 	}
-	if got := persisted.Provider.Model; got != "gpt-4.1-mini" {
-		t.Fatalf("persisted provider model = %q, want gpt-4.1-mini", got)
+	if got := persisted.Provider.Model; got != "gpt-6-luna" {
+		t.Fatalf("persisted provider model = %q, want gpt-6-luna", got)
 	}
-	if !strings.Contains(next.transientNotice.text, "gpt-4.1-mini") {
+	if !strings.Contains(next.transientNotice.text, "gpt-6-luna") {
 		t.Fatalf("expected model notice to name selected model, got %q", next.transientNotice.text)
 	}
 }
@@ -803,13 +803,13 @@ func TestModelCommandRequestsCompactionBeforeDirtyContextSwitch(t *testing.T) {
 	rebuilds := 0
 	m := newModel(context.Background(), Options{
 		ProviderName: "openai",
-		ModelName:    "gpt-4.1",
+		ModelName:    "gpt-6.2-sol",
 		ProviderProfile: config.ProviderProfile{
 			Name:         "openai",
 			ProviderKind: config.ProviderKindOpenAI,
 			BaseURL:      config.OpenAIBaseURL,
 			APIKey:       "sk-test",
-			Model:        "gpt-4.1",
+			Model:        "gpt-6.2-sol",
 		},
 		Provider: originalProvider,
 		NewProvider: func(config.ProviderProfile) (zeroruntime.Provider, error) {
@@ -818,7 +818,7 @@ func TestModelCommandRequestsCompactionBeforeDirtyContextSwitch(t *testing.T) {
 		},
 	})
 	m.sessionEvents = []sessions.Event{{Sequence: 1, Type: sessions.EventMessage}}
-	m.input.SetValue("/model gpt-4.1-mini")
+	m.input.SetValue("/model gpt-6-luna")
 
 	updated, cmd := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
@@ -829,7 +829,7 @@ func TestModelCommandRequestsCompactionBeforeDirtyContextSwitch(t *testing.T) {
 	if rebuilds != 0 {
 		t.Fatalf("provider should not be rebuilt before requested compaction, got %d rebuilds", rebuilds)
 	}
-	if next.modelName != "gpt-4.1" || next.provider != originalProvider {
+	if next.modelName != "gpt-6.2-sol" || next.provider != originalProvider {
 		t.Fatalf("expected active model/provider to remain unchanged, got model=%q provider=%#v", next.modelName, next.provider)
 	}
 	if next.compactRequests != 1 {
@@ -839,7 +839,7 @@ func TestModelCommandRequestsCompactionBeforeDirtyContextSwitch(t *testing.T) {
 		t.Fatalf("expected one compaction guard request, got %d", len(guard.requests))
 	}
 	request := guard.requests[0]
-	if request.CurrentModel != "gpt-4.1" || request.TargetModel != "gpt-4.1-mini" {
+	if request.CurrentModel != "gpt-6.2-sol" || request.TargetModel != "gpt-6-luna" {
 		t.Fatalf("unexpected guard model transition: %#v", request)
 	}
 	if request.SessionEventCount != 1 {
@@ -857,15 +857,15 @@ func TestModelCommandRequestsCompactionBeforeDirtyContextSwitch(t *testing.T) {
 
 func TestModelCommandRequiresProviderRebuildForSwitch(t *testing.T) {
 	m := newModel(context.Background(), Options{
-		ModelName: "gpt-4.1",
+		ModelName: "gpt-6.2-sol",
 		ProviderProfile: config.ProviderProfile{
 			Name:         "openai",
 			ProviderKind: config.ProviderKindOpenAI,
 			BaseURL:      config.OpenAIBaseURL,
-			Model:        "gpt-4.1",
+			Model:        "gpt-6.2-sol",
 		},
 	})
-	m.input.SetValue("/model gpt-4.1-mini")
+	m.input.SetValue("/model gpt-6-luna")
 
 	updated, cmd := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
@@ -873,7 +873,7 @@ func TestModelCommandRequiresProviderRebuildForSwitch(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("expected /model to be handled without starting an agent run")
 	}
-	if next.modelName != "gpt-4.1" {
+	if next.modelName != "gpt-6.2-sol" {
 		t.Fatalf("expected active model to remain unchanged, got %q", next.modelName)
 	}
 	if !transcriptContains(next.transcript, "Provider rebuild is not available") {

@@ -526,6 +526,13 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 		nextProfile = m.normalizeProfileForProvider(provider)
 	}
 	nextProfile.Model = target.modelID
+	nextProfile, modelNotice := config.WithCurrentModel(nextProfile)
+	if modelNotice != "" {
+		target = modelSwitchTarget{modelID: nextProfile.Model}
+		if entry, ok := registry.Get(nextProfile.Model); ok {
+			target.entry = &entry
+		}
+	}
 	// Reload the credential: a stored-key provider's profile carries an empty APIKey
 	// (the resolver is pure), so without this the rebuilt provider would send no key.
 	nextProfile = m.profileWithCredential(nextProfile)
@@ -553,6 +560,7 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 		m.savedProviders = syncSavedProviderModel(m.savedProviders, persistedName, nextProfile.Model)
 	}
 
+	m = m.withModelNotice(modelNotice)
 	m.providerProfile = nextProfile
 	m.provider = nextProvider
 	m.providerName = displayValue(nextProfile.Name, string(metadata.ProviderKind))
@@ -629,6 +637,15 @@ func (m model) handleModelCommand(args string) (model, string, error) {
 	return m, strings.Join(lines, "\n"), persistErr
 }
 
+// withModelNotice puts the notice of config.WithCurrentModel into the transcript. The
+// text that a switch returns is not shown when the switch worked.
+func (m model) withModelNotice(notice string) model {
+	if notice != "" {
+		m.transcript = reduceTranscript(m.transcript, transcriptAction{kind: actionAppendSystem, text: notice})
+	}
+	return m
+}
+
 // switchProviderModel switches the active provider to providerName (one of the
 // saved providers) and sets modelID, rebuilding the provider client. The /model
 // picker calls this when a model from a non-active provider is chosen, so the
@@ -655,6 +672,7 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	previousModel := m.modelName
 	target = m.profileWithCredential(target)
 	target.Model = strings.TrimSpace(modelID)
+	target, modelNotice := config.WithCurrentModel(target)
 	descriptor, hasDescriptor := m.descriptorForProfile(target)
 	// Gate on the resolved credential, not the APIKeyStored marker: if the stored key
 	// was deleted/unreadable the marker can still be set, and building a keyless
@@ -669,6 +687,7 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 	if err != nil {
 		return m, "Model\n" + redaction.RedactString(err.Error(), redaction.Options{ExtraSecretValues: []string{target.APIKey}}), false, nil, nil
 	}
+	m = m.withModelNotice(modelNotice)
 	m.provider = next
 	m.removedLiveRow = ""
 	m.providerProfile = target

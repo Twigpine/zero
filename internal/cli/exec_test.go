@@ -454,9 +454,9 @@ func TestRunExecModeModelSurfacesDeprecationNoticeViaSharedPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultRegistry: %v", err)
 	}
-	resolved, notice := resolveSelectedModel(registry, "gpt-4-turbo")
-	if resolved != "gpt-4.1" {
-		t.Fatalf("expected deprecated model to redirect to gpt-4.1, got %q", resolved)
+	resolved, notice := resolveSelectedModel(registry, "claude-haiku-3.5")
+	if resolved != "claude-haiku-4.5" {
+		t.Fatalf("expected deprecated model to redirect to claude-haiku-4.5, got %q", resolved)
 	}
 	if !strings.Contains(notice, "deprecated") {
 		t.Fatalf("expected shared resolver to surface a deprecation notice, got %q", notice)
@@ -846,17 +846,28 @@ func TestRunExecResolvesCanonicalModelAlias(t *testing.T) {
 func TestRunExecRedirectsDeprecatedModelWithNotice(t *testing.T) {
 	root := t.TempDir()
 
-	exitCode, stdout, stderr := runExecWithEcho(t, []string{"exec", "--cwd", root, "-m", "gpt-4-turbo", "-o", "json", "hi"})
+	exitCode, stdout, stderr := runExecWithEchoAs(t, config.ProviderKindAnthropic, []string{"exec", "--cwd", root, "-m", "claude-haiku-3.5", "-o", "json", "hi"})
 
 	if exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d: %s", exitCode, stderr)
 	}
-	if !strings.Contains(stderr, "deprecated") || !strings.Contains(stderr, "gpt-4.1") {
+	if !strings.Contains(stderr, "deprecated") || !strings.Contains(stderr, "claude-haiku-4.5") {
 		t.Fatalf("expected deprecation notice on stderr, got %q", stderr)
 	}
 	events := decodeJSONLines(t, stdout)
-	if got := events[0]["model"]; got != "gpt-4.1" {
-		t.Fatalf("expected deprecated model to redirect to gpt-4.1, got %v", got)
+	if got := events[0]["model"]; got != "claude-haiku-4.5" {
+		t.Fatalf("expected deprecated model to redirect to claude-haiku-4.5, got %v", got)
+	}
+}
+
+// OpenAI has shut gpt-4-turbo down, but another endpoint can have it for longer.
+func TestRunExecKeepsAnOldModelForOtherEndpoints(t *testing.T) {
+	exitCode, stdout, stderr := runExecWithEcho(t, []string{"exec", "-m", "gpt-4-turbo", "-o", "json", "hi"})
+	if exitCode != 0 || strings.Contains(stderr, "gpt-4-turbo") {
+		t.Fatalf("exit code %d: %s", exitCode, stderr)
+	}
+	if got := decodeJSONLines(t, stdout)[0]["model"]; got != "gpt-4-turbo" {
+		t.Fatalf("model %v, want gpt-4-turbo", got)
 	}
 }
 
@@ -1027,6 +1038,11 @@ func TestRunExecUsesTrustedProjectConfigAndOpenAICompatibleProvider(t *testing.T
 
 func runExecWithEcho(t *testing.T, args []string) (int, string, string) {
 	t.Helper()
+	return runExecWithEchoAs(t, config.ProviderKindOpenAICompatible, args)
+}
+
+func runExecWithEchoAs(t *testing.T, kind config.ProviderKind, args []string) (int, string, string) {
+	t.Helper()
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -1044,7 +1060,7 @@ func runExecWithEcho(t *testing.T, args []string) (int, string, string) {
 				ActiveProvider: "echo",
 				Provider: config.ProviderProfile{
 					Name:         "echo",
-					ProviderKind: config.ProviderKindOpenAICompatible,
+					ProviderKind: kind,
 					BaseURL:      "http://127.0.0.1/v1",
 					Model:        model,
 				},
