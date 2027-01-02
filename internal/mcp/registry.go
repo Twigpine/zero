@@ -390,10 +390,12 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 			reason = fmt.Sprintf("no answer within %s, so Zero stopped waiting. The call may still take effect on the server; check before calling it again. "+
 				"To wait longer, set \"toolTimeoutSeconds\" for this MCP server in config.json.", limit)
 		}
+		var hidden *hiddenError
 		return tools.Result{
-			Status: tools.StatusError,
-			Output: "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + reason,
-			Meta:   tool.meta(),
+			Status:   tools.StatusError,
+			Output:   "Error: MCP tool " + tool.server.Name + "/" + tool.remote.Name + " failed: " + reason,
+			Redacted: errors.As(err, &hidden) && strings.Contains(reason, hidden.text),
+			Meta:     tool.meta(),
 		}
 	}
 	status := tools.StatusOK
@@ -404,9 +406,10 @@ func (tool registryTool) Run(ctx context.Context, args map[string]any) tools.Res
 	images, disp, limitReason := forwardImages(result.Content)
 	// Structured content is shown only when the server sent nothing else. An empty
 	// text says nothing, so it counts as nothing.
-	redacted := false
+	redacted := result.redacted
 	if output == "" && dispCount(disp, dispText) == len(disp) {
 		output, redacted = structuredText(result.StructuredContent)
+		redacted = redacted || result.structuredRedacted
 	}
 	if result.note != "" {
 		output = strings.TrimSpace(output + "\n" + result.note)

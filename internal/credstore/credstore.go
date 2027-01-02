@@ -42,6 +42,9 @@ type KeyringClient interface {
 type Options struct {
 	// Dir is the per-user data directory for the file backends.
 	Dir string
+	// Namespace keeps entries apart from the provider API keys, which have none.
+	// The same name in another namespace is another entry.
+	Namespace string
 	// Storage selects the backend: "" (auto), "keyring", "encrypted-file", or "file"
 	// (plaintext opt-out). When empty it falls back to ZERO_CRED_STORAGE, then auto:
 	// keyring on macOS (the `security` keychain is reliable and needs no daemon),
@@ -60,6 +63,7 @@ type Options struct {
 
 // Store reads/writes provider API keys via the resolved backend.
 type Store struct {
+	space   string
 	backend string // "keyring", "encrypted-file", or "file"
 	kr      KeyringClient
 	file    string
@@ -101,18 +105,18 @@ func New(options Options) (*Store, error) {
 		if !kr.Available() {
 			return nil, fmt.Errorf("credstore: keyring requested but no OS keyring backend on this platform; use encrypted-file")
 		}
-		return &Store{backend: "keyring", kr: kr}, nil
+		return &Store{space: strings.TrimSpace(options.Namespace), backend: "keyring", kr: kr}, nil
 	case "encrypted-file":
 		if strings.TrimSpace(options.Dir) == "" {
 			return nil, fmt.Errorf("credstore: Dir is required for encrypted-file storage")
 		}
 		path := filepath.Join(options.Dir, encryptedFileName)
-		return &Store{backend: "encrypted-file", file: path, crypter: securefile.NewCrypter(path + ".secret")}, nil
+		return &Store{space: strings.TrimSpace(options.Namespace), backend: "encrypted-file", file: path, crypter: securefile.NewCrypter(path + ".secret")}, nil
 	case "file":
 		if strings.TrimSpace(options.Dir) == "" {
 			return nil, fmt.Errorf("credstore: Dir is required for file storage")
 		}
-		return &Store{backend: "file", file: filepath.Join(options.Dir, plaintextFileName)}, nil
+		return &Store{space: strings.TrimSpace(options.Namespace), backend: "file", file: filepath.Join(options.Dir, plaintextFileName)}, nil
 	default:
 		return nil, fmt.Errorf("credstore: unknown storage %q (want \"keyring\", \"encrypted-file\", or \"file\")", storage)
 	}
@@ -134,7 +138,7 @@ func (s *Store) Set(provider, key string) (err error) {
 	if s.backend == "keyring" {
 		// The OS keyring serializes its own writes; the file lock guards the
 		// file backends only.
-		return s.kr.Set(keyringService, keyringPrefix+provider, key)
+		return s.kr.Set(keyringService, s.account(provider), key)
 	}
 	// READ AND WRITE UNDER ONE LOCK. Separately locking each half would still
 	// lose keys: two writers would each read the same map, each add their own
@@ -151,7 +155,7 @@ func (s *Store) Set(provider, key string) (err error) {
 	if err != nil {
 		return err
 	}
-	data[provider] = key
+	data[s.entry(provider)] = key
 	return s.write(data)
 }
 
@@ -162,7 +166,7 @@ func (s *Store) Get(provider string) (value string, found bool, err error) {
 		return "", false, nil
 	}
 	if s.backend == "keyring" {
-		return s.kr.Get(keyringService, keyringPrefix+provider)
+		return s.kr.Get(keyringService, s.account(provider))
 	}
 	// A shared lock, so a read serializes against a writer's publish. On unix
 	// the rename is atomic and this only prevents reading an empty file mid-swap;
@@ -177,7 +181,7 @@ func (s *Store) Get(provider string) (value string, found bool, err error) {
 	if err != nil {
 		return "", false, err
 	}
-	key, ok := data[provider]
+	key, ok := data[s.entry(provider)]
 	return key, ok, nil
 }
 
@@ -188,7 +192,7 @@ func (s *Store) Delete(provider string) (existed bool, err error) {
 		return false, nil
 	}
 	if s.backend == "keyring" {
-		return s.kr.Delete(keyringService, keyringPrefix+provider)
+		return s.kr.Delete(keyringService, s.account(provider))
 	}
 	// The same lock as Set: a delete is a read-modify-write too, and one racing
 	// a set would otherwise resurrect or erase an unrelated provider.
@@ -201,11 +205,28 @@ func (s *Store) Delete(provider string) (existed bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if _, ok := data[provider]; !ok {
+	if _, ok := data[s.entry(provider)]; !ok {
 		return false, nil
 	}
-	delete(data, provider)
+	delete(data, s.entry(provider))
 	return true, s.write(data)
+}
+
+// entry is the key of a name in the file backends. A normalized name has no space
+// in front, so no provider name is the key of an entry in a namespace.
+func (s *Store) entry(name string) string {
+	if s.space == "" {
+		return name
+	}
+	return " " + s.space + ":" + name
+}
+
+// account is entry for the keyring.
+func (s *Store) account(name string) string {
+	if s.space == "" {
+		return keyringPrefix + name
+	}
+	return s.space + ":" + name
 }
 
 // Providers lists providers with a stored key (sorted), for display/audit.
@@ -226,7 +247,9 @@ func (s *Store) Providers() (names []string, err error) {
 	}
 	names = make([]string, 0, len(data))
 	for name := range data {
-		names = append(names, name)
+		if name, ok := strings.CutPrefix(name, s.entry("")); ok && normalizeProvider(name) == name {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 	return names, nil

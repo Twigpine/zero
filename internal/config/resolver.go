@@ -226,14 +226,7 @@ func ResolveMCP(options ResolveOptions) (MCPConfig, error) {
 		if err != nil {
 			return MCPConfig{}, err
 		}
-		// User config is higher-trust than project config: it may re-enable a
-		// server the user disabled (a user-level disable is sticky, but the user
-		// scope itself may lift it).
-		mergeMCPConfig(&cfg.MCP, fileConfig.MCP, true)
-		// Reconcile config written against a default Zero has since retired,
-		// here while the user layer is the only one merged — so a carried-over
-		// disable counts as a user-level decision the project layer cannot lift.
-		migrateRetiredDefaultMCPServers(&cfg.MCP)
+		mergeUserMCPConfig(&cfg.MCP, fileConfig.MCP)
 	}
 	// Drop the project layer when the workspace is untrusted, so a cloned repo's
 	// ./.zero/config.json cannot register (and spawn) MCP servers. Fail-closed:
@@ -249,6 +242,53 @@ func ResolveMCP(options ResolveOptions) (MCPConfig, error) {
 	}
 	mergeMCPConfig(&cfg.MCP, options.Overrides.MCP, true)
 	return cfg.MCP, nil
+}
+
+// mergeUserMCPConfig merges the user's MCP config over the built-in defaults.
+func mergeUserMCPConfig(dst *MCPConfig, user MCPConfig) {
+	// User config is higher-trust than project config: it may re-enable a
+	// server the user disabled (a user-level disable is sticky, but the user
+	// scope itself may lift it).
+	mergeMCPConfig(dst, user, true)
+	// Reconcile config written against a default Zero has since retired,
+	// here while the user layer is the only one merged — so a carried-over
+	// disable counts as a user-level decision the project layer cannot lift.
+	migrateRetiredDefaultMCPServers(dst)
+}
+
+// CheckMCPServerEnable reports why the named server could not start with
+// userConfig, the content a user config is about to get, and the project config.
+// projectConfigPath is empty when no project config is used. One that is missing
+// or cannot be read is not reported.
+func CheckMCPServerEnable(userConfig []byte, projectConfigPath, name string) error {
+	var user FileConfig
+	if err := json.Unmarshal(userConfig, &user); err != nil {
+		return err
+	}
+	merged := MCPConfig{Servers: DefaultMCPServers()}
+	mergeUserMCPConfig(&merged, user.MCP)
+	if lacksDefaultSecrets(name, merged.Servers[name]) {
+		return fmt.Errorf("MCP server %s cannot be enabled: the user config takes its secrets away. Remove envFrom from its entry there, or set them in env", name)
+	}
+	if projectConfigPath == "" {
+		return nil
+	}
+	project, err := loadConfigFile(projectConfigPath)
+	if err != nil {
+		return nil
+	}
+	server, ok := project.MCP.Servers[name]
+	if !ok {
+		return nil
+	}
+	// ResolveMCP would fail for every server then.
+	if err := mergeProjectMCPConfig(&merged, MCPConfig{Servers: map[string]MCPServerConfig{name: server}}); err != nil {
+		return fmt.Errorf("MCP server %s cannot be enabled in this project: %w", name, err)
+	}
+	if lacksDefaultSecrets(name, merged.Servers[name]) {
+		return fmt.Errorf("MCP server %s cannot be enabled in this project: the project's .zero/config.json takes its secrets away. Remove envFrom and env from its entry there, or set the secrets in env", name)
+	}
+	return nil
 }
 
 func loadConfigFile(path string) (FileConfig, error) {

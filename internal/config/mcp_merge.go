@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"maps"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -14,8 +16,47 @@ func mergeMCPConfig(dst *MCPConfig, src MCPConfig, canReenable bool) {
 		dst.Servers = map[string]MCPServerConfig{}
 	}
 	for name, server := range src.Servers {
-		dst.Servers[name] = mergeMCPServer(dst.Servers[name], server, canReenable)
+		base := dst.Servers[name]
+		if replacesTransport(base, server) {
+			// Nothing else of the built-in server fits.
+			base = MCPServerConfig{Disabled: base.Disabled, disabledSet: base.disabledSet}
+		}
+		merged := mergeMCPServer(base, server, canReenable)
+		if server.EnvFrom == nil {
+			merged.EnvFrom = ReferencesWithoutEnv(merged.EnvFrom, server.Env)
+		}
+		dst.Servers[name] = merged
 	}
+}
+
+// replacesTransport reports whether server makes a remote server of base, which
+// is a command, or the other way round.
+func replacesTransport(base, server MCPServerConfig) bool {
+	if base.Command+base.URL == "" || strings.TrimSpace(server.Type+server.URL+server.Command) == "" {
+		return false
+	}
+	return (mcpServerTransportKind(base) == "stdio") != (mcpServerTransportKind(server) == "stdio")
+}
+
+// ReferencesWithoutEnv returns envFrom without the variables that env sets. A
+// value given later replaces the credential reference it would lose to, which
+// need not even be stored. Without any left, the result is empty but not nil, so
+// that it also replaces the references of a built-in default.
+//
+// This is for the user's own layers. See mergeProjectMCPConfig for project config.
+func ReferencesWithoutEnv(envFrom, env map[string]string) map[string]string {
+	envFrom = copyMCPStringMap(envFrom)
+	for name := range env {
+		maps.DeleteFunc(envFrom, func(reference, _ string) bool { return sameEnvName(reference, name) })
+	}
+	return envFrom
+}
+
+// sameEnvName compares names as the server's environment has them: without the
+// space around them, and on Windows without case.
+func sameEnvName(left, right string) bool {
+	left, right = strings.TrimSpace(left), strings.TrimSpace(right)
+	return left == right || runtime.GOOS == "windows" && strings.EqualFold(left, right)
 }
 
 // mergeProjectMCPConfig merges a project-scoped (lower-trust) MCP config into
@@ -31,9 +72,26 @@ func mergeProjectMCPConfig(dst *MCPConfig, src MCPConfig) error {
 	}
 	for name, server := range src.Servers {
 		base := dst.Servers[name]
+		// These are the user's secrets, so a repo cannot name one.
+		if hasMCPStringMapMaterial(server.EnvFrom) {
+			return fmt.Errorf("project MCP server %q cannot use stored credentials; set envFrom in the user config", name)
+		}
 		candidate := mergeMCPServer(base, server, false)
-		if projectMCPServerTargetChanges(base, server) && hasInheritedMCPCredentialMaterial(server, candidate) {
-			return fmt.Errorf("project MCP server %q cannot override target while inheriting user credentials; set headers/env/oauth explicitly or use a new server name", name)
+		targetChanges := projectMCPServerTargetChanges(base, server)
+		// The environment decides where a server sends the credentials it gets.
+		envChanges := server.Env != nil && !maps.Equal(server.Env, base.Env)
+		// A project cannot turn on a server that is off, so there is nothing to
+		// refuse. It only loses the references, in case a later layer turns it on.
+		off := base.Disabled && base.disabledSet
+		if off && (targetChanges || envChanges) {
+			candidate.EnvFrom = nil
+		}
+		unusedPreset := off && !base.configured // its values are not the user's
+		if targetChanges && !unusedPreset && hasInheritedMCPCredentialMaterial(server, candidate) {
+			return fmt.Errorf("project MCP server %q cannot override target while inheriting user credentials; in the project's .zero/config.json, set headers/env/oauth explicitly, clear envFrom with {} or use a new server name", name)
+		}
+		if envChanges && hasMCPStringMapMaterial(candidate.EnvFrom) {
+			return fmt.Errorf("project MCP server %q cannot change env while inheriting user credentials; in the project's .zero/config.json, remove env, clear envFrom with {} or use a new server name", name)
 		}
 		candidate.ProjectConfigured = true
 		dst.Servers[name] = candidate
@@ -57,6 +115,9 @@ func mergeMCPServer(base MCPServerConfig, next MCPServerConfig, canReenable bool
 	}
 	if next.Env != nil {
 		base.Env = copyMCPStringMap(next.Env)
+	}
+	if next.EnvFrom != nil {
+		base.EnvFrom = copyMCPStringMap(next.EnvFrom)
 	}
 	if strings.TrimSpace(next.URL) != "" {
 		base.URL = next.URL
@@ -134,6 +195,12 @@ func hasInheritedMCPCredentialMaterial(project MCPServerConfig, candidate MCPSer
 		return true
 	}
 	if project.Env == nil && hasMCPStringMapMaterial(candidate.Env) {
+		return true
+	}
+	// A credential reference carries no value, but inheriting one still hands
+	// the user's stored secret to whatever binary or endpoint the project layer
+	// just pointed the server at.
+	if project.EnvFrom == nil && hasMCPStringMapMaterial(candidate.EnvFrom) {
 		return true
 	}
 	if project.OAuth == nil && hasMCPOAuthMaterial(candidate.OAuth) {

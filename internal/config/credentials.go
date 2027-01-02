@@ -33,6 +33,22 @@ func ProviderKeyStore() (*credstore.Store, error) {
 	return ProviderKeyStoreAt(filepath.Dir(configPath))
 }
 
+// MCPSecretStoreAt opens the secrets that MCP servers name in envFrom. They are in
+// the same place as the provider API keys, but in a namespace, so neither can
+// replace or read the other. See ProviderKeyStoreAt for dir.
+func MCPSecretStoreAt(dir string) (*credstore.Store, error) {
+	return credstore.New(credstore.Options{Dir: dir, Namespace: "mcp"})
+}
+
+// MCPSecretStore opens the MCP secrets beside the default user config.
+func MCPSecretStore() (*credstore.Store, error) {
+	configPath, err := DefaultUserConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	return MCPSecretStoreAt(filepath.Dir(configPath))
+}
+
 // APIKeyGetter is the read surface of the credential store; *credstore.Store
 // satisfies it. Kept here so callers can inject a fake in tests.
 type APIKeyGetter interface {

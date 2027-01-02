@@ -1,10 +1,12 @@
 package config
 
 import (
+	"os"
 	"reflect"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/aimlapi"
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // DefaultMCPServers returns the MCP servers Zero ships built in. Exa is ENABLED
@@ -23,11 +25,35 @@ import (
 // marked as explicitly set so the lower-trust project layer cannot lift it
 // (see mergeMCPServer); only the user and CLI-override scopes can. The key is
 // attached per request by the MCP client and is never part of this config.
+//
+// memlawb ships DISABLED too, because it cannot run without a
+// passphrase and a service key, which only the user can supply. Its two secrets
+// are credential references (EnvFrom), so `zero mcp secret set` puts the values
+// in the credential store and config.json only ever names them:
+//
+//	zero mcp enable memlawb
+//	zero mcp secret set memlawb-passphrase
+//	zero mcp secret set memlawb-api-key
 func DefaultMCPServers() map[string]MCPServerConfig {
 	return map[string]MCPServerConfig{
 		"exa": {
 			Type: "http",
 			URL:  "https://mcp.exa.ai/mcp",
+		},
+		"memlawb": {
+			Type:    "stdio",
+			Command: "memlawb",
+			Args:    []string{"mcp"},
+			Env: map[string]string{
+				"MEMLAWB_URL":       "https://memory.gitlawb.com",
+				"MEMLAWB_NAMESPACE": "user:me",
+			},
+			EnvFrom: map[string]string{
+				"MEMLAWB_PASSPHRASE": MemlawbPassphraseCredential,
+				"MEMLAWB_API_KEY":    MemlawbAPIKeyCredential,
+			},
+			Disabled:    true,
+			disabledSet: true,
 		},
 		"aimlapi": {
 			Type:        "http",
@@ -37,6 +63,22 @@ func DefaultMCPServers() map[string]MCPServerConfig {
 		},
 	}
 }
+
+const (
+	// MemlawbPassphraseCredential and MemlawbAPIKeyCredential are the credential
+	// store names the seeded memlawb entry points at. They are names, never
+	// values.
+	MemlawbPassphraseCredential = "memlawb-passphrase"
+	MemlawbAPIKeyCredential     = "memlawb-api-key"
+
+	// MemlawbMinimumVersion is the oldest memlawb release whose `memlawb mcp`
+	// reads MEMLAWB_PASSPHRASE from its environment. `zero mcp enable memlawb`
+	// prints it because the failure mode is otherwise unreadable: an older zero
+	// binary drops the unknown envFrom field when it reads config.json and
+	// preserves it when it rewrites the file, so the child dies on its
+	// missing-passphrase check with nothing pointing at the stale binary.
+	MemlawbMinimumVersion = "0.1.0"
+)
 
 // IsDefaultMCPServerDisabled reports whether name is a built-in default that
 // ships disabled, so enabling it has to be written out as `"disabled": false`
@@ -164,4 +206,29 @@ func inheritsRetiredTransport(entry MCPServerConfig) bool {
 		strings.TrimSpace(entry.URL) == "" &&
 		strings.TrimSpace(entry.Command) == "" &&
 		len(entry.Args) == 0
+}
+
+// lacksDefaultSecrets reports whether server still runs the command of the
+// built-in server called name, but gets none of the secrets that one refers to.
+// They may also come from Zero's own environment. Some of them are enough,
+// because a memlawb of one's own needs no API key.
+func lacksDefaultSecrets(name string, server MCPServerConfig) bool {
+	preset := DefaultMCPServers()[name]
+	if len(preset.EnvFrom) == 0 || strings.TrimSpace(server.Command) != preset.Command {
+		return false
+	}
+	for variable := range preset.EnvFrom {
+		// A server only inherits what is left after the filter.
+		if value := os.Getenv(variable); value != "" && len(sandbox.ScrubSensitiveEnv([]string{variable + "=" + value})) > 0 {
+			return false
+		}
+		for _, given := range []map[string]string{server.EnvFrom, server.Env} {
+			for key, value := range given {
+				if sameEnvName(key, variable) && strings.TrimSpace(value) != "" {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
