@@ -253,6 +253,8 @@ func TestAFileThatRefusesTheUserIsRemoved(t *testing.T) {
 	}
 	config.Command = []string{executable, "-test.run=^TestMakeAFileThatRefusesTheUser$"}
 	config.Env["ZERO_TEST_REFUSE_USER"] = filepath.Join(root, ".git", "commondir")
+	// The tests of this package make a folder for temporary files when they start.
+	config.Env["TEMP"], config.Env["TMP"] = root, root
 	code, output := runSandboxed(t, config)
 	if exists(filepath.Join(root, ".git", "commondir")) || code == 0 || !strings.Contains(output, "blocked creation") || strings.Contains(output, "could not be removed") {
 		t.Errorf("exit code %d: %s", code, output)

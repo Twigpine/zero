@@ -26,7 +26,7 @@ import (
 var realSharedFolderRoots = windowsSharedFolderRoots
 
 // No test may look at or change the shared folders of the machine it runs on.
-func TestMain(m *testing.M) {
+func init() {
 	windowsSharedFolderRoots = func() []windowsSharedFolderRoot { return nil }
 	// The runner starts its own executable, which is this one in a test.
 	if runWindowsHolder(os.Args[1:]) {
@@ -35,7 +35,6 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == WindowsCommandRunnerSubcommand {
 		os.Exit(RunWindowsSandboxCommandRunner(os.Args[2:], os.Stderr))
 	}
-	os.Exit(m.Run())
 }
 
 func lookForSharedFoldersIn(t *testing.T, roots ...windowsSharedFolderRoot) {

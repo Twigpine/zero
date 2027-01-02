@@ -29,6 +29,10 @@ var ErrNoActiveProvider = errors.New("no active provider configured")
 // (zero config, zero exec) still fail with the actionable message.
 var ErrProviderRequiresModel = errors.New("provider requires model")
 
+// ErrProviderUnsupported marks a profile for a preset that Zero cannot use, for example
+// because its service was shut down. Only another provider helps then.
+var ErrProviderUnsupported = errors.New("provider is not supported")
+
 // setupFixableError tags an error with a sentinel for errors.Is WITHOUT
 // changing its message: the sentinel's own text must not prefix what the user
 // sees (the wrapped message is already complete and actionable).
@@ -1069,6 +1073,7 @@ func normalizeProvidersWithOptions(providers []ProviderProfile, activeName strin
 	normalized := make([]ProviderProfile, 0, len(providers))
 	var active ProviderProfile
 	activeFound := false
+	noActive := fmt.Errorf("%w: active provider %q not found", ErrNoActiveProvider, activeName)
 	for index, provider := range providers {
 		next, err := normalizeProvider(provider, env, options)
 		if err != nil {
@@ -1077,7 +1082,10 @@ func normalizeProvidersWithOptions(providers []ProviderProfile, activeName strin
 			// the rest. Only the ACTIVE provider failing is fatal, since the run can't
 			// proceed without it.
 			if index == activeIndex {
-				return nil, ProviderProfile{}, err
+				if !errors.Is(err, ErrProviderUnsupported) {
+					return nil, ProviderProfile{}, err
+				}
+				noActive = &setupFixableError{err: err, sentinel: ErrNoActiveProvider}
 			}
 			continue
 		}
@@ -1093,7 +1101,7 @@ func normalizeProvidersWithOptions(providers []ProviderProfile, activeName strin
 		// nil) so a caller like the interactive TUI can still fall back to an
 		// already-configured, usable provider instead of forcing a full
 		// re-onboarding wizard just because none was marked active.
-		return normalized, ProviderProfile{}, fmt.Errorf("%w: active provider %q not found", ErrNoActiveProvider, activeName)
+		return normalized, ProviderProfile{}, noActive
 	}
 	if active.Model == "" {
 		return nil, ProviderProfile{}, &setupFixableError{
@@ -1133,8 +1141,8 @@ func normalizeProvider(profile ProviderProfile, env map[string]string, options n
 		if err != nil {
 			return ProviderProfile{}, providerError(profile, "%s", err.Error())
 		}
-		if !providercatalog.RuntimeSupported(descriptor) {
-			return ProviderProfile{}, providerError(profile, "provider %q uses transport %q: %s", descriptor.ID, descriptor.Transport, providercatalog.RuntimeUnsupportedReason(descriptor))
+		if err := providercatalog.RuntimeError(descriptor); err != nil {
+			return ProviderProfile{}, &setupFixableError{err: providerError(profile, "%s", err.Error()), sentinel: ErrProviderUnsupported}
 		}
 		applyCatalogDescriptor(&profile, descriptor, explicitBaseURL)
 	}

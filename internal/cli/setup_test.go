@@ -142,7 +142,7 @@ func TestSetupProviderOptionsUseRuntimeSupportedCatalog(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("setupProviderOptions IDs = %#v, want runtime-supported catalog IDs %#v", got, want)
 	}
-	for _, excluded := range []string{"bedrock", "vertex"} {
+	for _, excluded := range []string{"bedrock", "vertex", "github"} {
 		for _, id := range got {
 			if id == excluded {
 				t.Fatalf("setupProviderOptions included unsupported provider %q in %#v", excluded, got)

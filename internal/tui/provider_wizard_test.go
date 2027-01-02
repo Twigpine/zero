@@ -118,7 +118,7 @@ func TestProviderWizardUsesRuntimeProviderCatalog(t *testing.T) {
 			t.Fatalf("wizard omitted runtime catalog provider %q", provider.ID)
 		}
 	}
-	for _, unsupported := range []string{"bedrock", "vertex"} {
+	for _, unsupported := range []string{"bedrock", "vertex", "github"} {
 		if got[unsupported] {
 			t.Fatalf("wizard should not include unsupported provider %q", unsupported)
 		}

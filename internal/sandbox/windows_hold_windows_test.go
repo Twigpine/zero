@@ -311,13 +311,16 @@ func TestCommandEndsWithTheHolder(t *testing.T) {
 }
 
 func TestSandboxedCommandCannotReachTheHolder(t *testing.T) {
-	config := projectCommand(fullControlProject(t), t.TempDir(), "")
+	root := fullControlProject(t)
+	config := projectCommand(root, t.TempDir(), "")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	config.Command = []string{executable, "-test.run=^TestReachForTheHolder$", "-test.v"}
 	config.Env["ZERO_TEST_REACH_FOR_HOLDER"] = "1"
+	// The tests of this package make a folder for temporary files when they start.
+	config.Env["TEMP"], config.Env["TMP"] = root, root
 	if code, output := runSandboxed(t, config); code != 0 || !strings.Contains(output, "looked at 1 holder") {
 		t.Errorf("exit code %d: %s", code, output)
 	}
