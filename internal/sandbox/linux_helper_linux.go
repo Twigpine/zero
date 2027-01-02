@@ -37,6 +37,16 @@ func RunLinuxSandboxHelper(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, LinuxSandboxHelperName+": resolve helper path: "+err.Error())
 		return 125
 	}
+	mountPoints, err := holdGitMountPoints(config.PermissionProfile, gitMountPointLockWait)
+	if err != nil {
+		fmt.Fprintln(stderr, LinuxSandboxHelperName+": prepare mount points: "+err.Error())
+		return 125
+	}
+	defer releaseGitMountPoints(mountPoints)
+	// Another sandbox can have removed its mount points since the command was planned.
+	for i, root := range config.PermissionProfile.FileSystem.WriteRoots {
+		config.PermissionProfile.FileSystem.WriteRoots[i].GitDir = realGitDir(root.Root)
+	}
 	makeMissingGitPaths(config.PermissionProfile.FileSystem, maxLinkedTrees)
 	bwrapPlan, err := buildLinuxSandboxBwrapPlan(LinuxSandboxBwrapOptions{
 		Config:     config,
@@ -52,7 +62,7 @@ func RunLinuxSandboxHelper(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, LinuxSandboxHelperName+": bubblewrap is not available: "+err.Error())
 		return 125
 	}
-	if len(bwrapPlan.ProtectedCreateTargets) > 0 {
+	if len(bwrapPlan.ProtectedCreateTargets) > 0 || len(mountPoints) > 0 {
 		return runLinuxSandboxWithProtectedCreateMonitor(bwrapPath, bwrapPlan, config.PolicyReportPath, stderr)
 	}
 	if err := syscall.Exec(bwrapPath, append([]string{"bwrap"}, bwrapPlan.Args...), os.Environ()); err != nil {
