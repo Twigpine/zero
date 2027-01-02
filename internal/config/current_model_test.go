@@ -119,6 +119,44 @@ func TestLimitsOfReplacedModels(t *testing.T) {
 	}
 }
 
+// A project can lower a limit of the user, also with an entry for the new model.
+func TestProjectCannotLiftTheLimitOfAReplacedModel(t *testing.T) {
+	t.Cleanup(func() { now = time.Now })
+	now = func() time.Time { return time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC) }
+	for _, tc := range []struct {
+		user, project string
+		want          int // of gpt-6.2-sol, which replaces gpt-5
+	}{
+		{`{"gpt-5": 5}`, `{"gpt-6.2-sol": 0}`, 5},
+		{`{"gpt-5": 5}`, `{"gpt-6.2-sol": 50}`, 5},
+		{`{"gpt-5": 5}`, `{"gpt-6.2-sol": 2}`, 2},
+		{`{"gpt-5": 5}`, `{"gpt-5": 2}`, 2},
+		{`{"gpt-5": 5}`, `{"gpt-5": 50}`, 5},
+		{`{"gpt-5": 5, "gpt-6.2-sol": 30}`, `{"gpt-6.2-sol": 0}`, 30},
+		{`{"gpt-5": 5, "gpt-6.2-sol": 0}`, `{}`, 0},
+		{`{"gpt-5": 5, "gpt-6.2-sol": 0}`, `{"gpt-6.2-sol": 50}`, 50},
+		{`{"gpt-6.2-sol": 30}`, `{"gpt-5": 5}`, 30},
+		{`{}`, `{"gpt-5": 5, "gpt-6.2-sol": 0}`, 0},
+		{`{}`, `{"gpt-5": 5}`, 5},
+	} {
+		// An active provider that does not exist ends in an error with part of the settings.
+		for _, active := range []string{"openai", "none"} {
+			resolved, err := Resolve(ResolveOptions{
+				UserConfigPath: writeConfig(t, `{"activeProvider": "`+active+`", "modelRPM": `+tc.user+`,
+					"providers": [{"name": "openai", "catalogID": "openai", "apiKey": "k", "model": "gpt-5"}]}`),
+				ProjectConfigPath: writeConfig(t, `{"modelRPM": `+tc.project+`}`), Env: map[string]string{}})
+			if (err != nil) != (active == "none") {
+				t.Fatalf("active %s: %v", active, err)
+			}
+			own := maps.Clone(resolved.userModelRPM)
+			got := WithCurrentModels(WithCurrentModels(resolved)).ModelRPM
+			if got["gpt-6.2-sol"] != tc.want || !maps.Equal(own, resolved.userModelRPM) {
+				t.Errorf("user %s, project %s, active %s: limit %d, want %d", tc.user, tc.project, active, got["gpt-6.2-sol"], tc.want)
+			}
+		}
+	}
+}
+
 // The day changes while the settings are read.
 func TestAllProfilesGetTheModelsOfOneDay(t *testing.T) {
 	t.Cleanup(func() { now = time.Now })

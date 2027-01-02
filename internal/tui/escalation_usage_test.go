@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -299,5 +300,43 @@ func TestUnescalatedRunLeavesTheUsagePayloadAlone(t *testing.T) {
 	}
 	if usageEvents == 0 {
 		t.Fatal("SETUP INVALID: the run recorded no usage event")
+	}
+}
+
+// The model that a run moves to keeps its limit of requests.
+func TestEscalatedRunKeepsTheLimitOfTheNewModel(t *testing.T) {
+	catalog, err := modelregistry.DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, ok := catalog.UpgradeTarget("gpt-6-luna")
+	if !ok {
+		t.Fatal("SETUP INVALID: no larger model")
+	}
+	call := func(name, arguments string) []zeroruntime.StreamEvent {
+		return []zeroruntime.StreamEvent{
+			{Type: zeroruntime.StreamEventToolCallStart, ToolCallID: name, ToolName: name},
+			{Type: zeroruntime.StreamEventToolCallDelta, ToolCallID: name, ArgumentsFragment: arguments},
+			{Type: zeroruntime.StreamEventToolCallEnd, ToolCallID: name},
+			{Type: zeroruntime.StreamEventDone},
+		}
+	}
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewEscalateModelTool())
+	larger := &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{call("unknown", `{}`), {{Type: zeroruntime.StreamEventDone}}}}
+	m := newModel(context.Background(), Options{
+		ProviderName: "openai", ModelName: "gpt-6-luna", ProviderProfile: openAITestProfile("gpt-6-luna"),
+		Provider: &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{call("escalate_model", `{"reason":"hard"}`)}},
+		Registry: registry, SessionStore: testSessionStore(t), AllowEscalation: true,
+		NewProvider: func(config.ProviderProfile) (zeroruntime.Provider, error) { return larger, nil },
+		ModelRPM: func() *zeroruntime.ModelRPMLimiter {
+			return zeroruntime.NewModelRPMLimiter(map[string]int{target.ID: 1})
+		},
+	})
+	m.agentOptions.Model = "gpt-6-luna"
+	msg := execCmd(m.runAgentWithOptions(1, context.Background(), "a hard thing", nil, tuiAgentRunOptions{}))
+	var hit *zeroruntime.RPMLimitError
+	if response, ok := msg.(agentResponseMsg); !ok || !errors.As(response.err, &hit) || hit.Model != target.ID || len(larger.requests) != 1 {
+		t.Fatalf("%d requests, %T %v", len(larger.requests), msg, response.err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"strconv"
@@ -82,6 +83,7 @@ func resolveSourceConfig(options ResolveOptions) (FileConfig, error) {
 			return FileConfig{}, err
 		}
 		mergeConfig(&cfg, fileConfig)
+		cfg.userModelRPM = maps.Clone(cfg.ModelRPM)
 	}
 	if options.ProjectConfigPath != "" {
 		fileConfig, err := loadConfigFile(options.ProjectConfigPath)
@@ -183,6 +185,7 @@ func Resolve(options ResolveOptions) (ResolvedConfig, error) {
 		// a stored explicit opt-out on startup (maintainer review, PR #1001).
 		partial := ResolvedConfig{
 			ModelRPM:            cfg.ModelRPM,
+			userModelRPM:        cfg.userModelRPM,
 			Providers:           providers,
 			MaxTurns:            cfg.MaxTurns,
 			MCP:                 cfg.MCP,
@@ -201,6 +204,7 @@ func Resolve(options ResolveOptions) (ResolvedConfig, error) {
 
 	return ResolvedConfig{
 		ModelRPM:            cfg.ModelRPM,
+		userModelRPM:        cfg.userModelRPM,
 		ActiveProvider:      active.Name,
 		Providers:           providers,
 		Provider:            active,

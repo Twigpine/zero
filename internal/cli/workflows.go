@@ -976,6 +976,7 @@ func runChangesPush(args []string, stdout io.Writer, stderr io.Writer, deps appD
 		DryRun:             options.dryRun,
 		AutoNaming:         options.auto,
 		MaxDiffBytes:       options.maxDiffBytes,
+		Stderr:             stderr,
 	}, deps)
 	if err != nil {
 		return writeExecUsageError(stderr, err.Error())
@@ -1048,6 +1049,7 @@ func runChangesPR(args []string, stdout io.Writer, stderr io.Writer, deps appDep
 		DryRun:             false,
 		AutoNaming:         options.auto,
 		MaxDiffBytes:       options.maxDiffBytes,
+		Stderr:             stderr,
 	}, deps)
 	if err != nil {
 		return writeExecUsageError(stderr, err.Error())
@@ -1183,6 +1185,7 @@ type featureBranchOptions struct {
 	DryRun             bool
 	AutoNaming         bool
 	MaxDiffBytes       int
+	Stderr             io.Writer // for AutoNaming to say that it asks another model
 }
 
 // branchPushPlan holds the resolved parameters for a push or PR workflow
@@ -1378,6 +1381,7 @@ func resolveBranchPushPlan(ctx context.Context, stdout io.Writer, workspaceRoot 
 	if opts.AutoNaming && strings.TrimSpace(summary.Diff) != "" {
 		llmSlug := ""
 		if resolved, cfgErr := deps.resolveConfig(workspaceRoot, config.Overrides{}); cfgErr == nil && config.HasProviderProfile(resolved.Provider) {
+			emitModelNotice(opts.Stderr, resolved)
 			if provider, provErr := deps.newProvider(resolved.Provider); provErr == nil {
 				if !opts.JSONMode {
 					fmt.Fprintln(stdout, "Generating branch name using LLM...")

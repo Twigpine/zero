@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -81,6 +82,34 @@ func TestSavedModelThatOpenAIShutDown(t *testing.T) {
 		}
 	}
 
+	// The name of a new branch comes from a model too. --json keeps its output as it is.
+	branch := deps
+	branch.inspectChanges = featureBranchInspect([]zerogit.FileChange{{Path: "a.md", Status: "modified"}}, "d")
+	branch.isDefaultBranch = func(context.Context, zerogit.DefaultBranchOptions) (bool, string, string, error) {
+		return true, "main", "origin", nil
+	}
+	branch.commitsAhead = func(context.Context, string, string, string) (int, error) { return 1, nil }
+	branch.refreshTrackingRef = func(context.Context, string, string, string) error { return nil }
+	branch.resolveRemoteBranchTip, branch.resetBranchRef, branch.deleteBranch = nil, nil, nil // no real git
+	branch.currentGitUser = func(context.Context, string) string { return "someone" }
+	branch.createBranch = func(_ context.Context, options zerogit.BranchOptions) (zerogit.BranchResult, error) {
+		return zerogit.BranchResult{Branch: options.Name}, nil
+	}
+	branch.pushChanges = func(_ context.Context, options zerogit.PushOptions) (zerogit.PushResult, error) {
+		return zerogit.PushResult{Remote: "origin", Branch: options.Branch}, nil
+	}
+	branch.createPR = func(context.Context, zerogit.PROptions) (zerogit.PRResult, error) { return zerogit.PRResult{}, nil }
+	for _, args := range [][]string{{"changes", "push", "--auto"}, {"changes", "push", "--auto", "--json"}, {"changes", "pr", "--fill", "--auto"}} {
+		asked = nil
+		var stdout, stderr bytes.Buffer
+		if code := runWithDeps(args, &stdout, &stderr, branch); code != exitSuccess || !slices.Equal(asked, []string{"gpt-6.2-sol"}) {
+			t.Errorf("%s: exit code %d, asked %q: %s", args, code, asked, stderr.String())
+		}
+		if strings.Count(stderr.String(), "OpenAI shut down gpt-5 ") != 1 || strings.Contains(stdout.String(), "shut down") {
+			t.Errorf("%s: %q, %q", args, stdout.String(), stderr.String())
+		}
+	}
+
 	// The model for compaction has a notice of its own, and a session says both. It takes
 	// the saved profile when the settings name one that does not exist, or one without a key.
 	t.Setenv(config.CompactionModelEnv, "gpt-4.1-nano")
@@ -104,7 +133,7 @@ func TestSavedModelThatOpenAIShutDown(t *testing.T) {
 			unlimited := struct {
 				zeroruntime.TurnSessionProvider
 			}{}
-			if limited := launched.ModelRPM.Wrap("gpt-6.2-sol", unlimited) != unlimited; limited != strings.Contains(start, "modelRPM") {
+			if limited := launched.ModelRPM().Wrap("gpt-6.2-sol", unlimited) != unlimited; limited != strings.Contains(start, "modelRPM") {
 				t.Errorf("limited: %t", limited)
 			}
 		})

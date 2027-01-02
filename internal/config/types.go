@@ -369,6 +369,7 @@ func (cfg *ToolsConfig) UnmarshalJSON(data []byte) error {
 
 type FileConfig struct {
 	ModelRPM            map[string]int     `json:"modelRPM,omitempty"`
+	userModelRPM        map[string]int     // ModelRPM after the file of the user, before the one of a project
 	ActiveProvider      string             `json:"activeProvider,omitempty"`
 	Providers           []ProviderProfile  `json:"providers,omitempty"`
 	MaxTurns            int                `json:"maxTurns,omitempty"`
@@ -497,6 +498,7 @@ type Overrides struct {
 
 type ResolvedConfig struct {
 	ModelRPM       map[string]int
+	userModelRPM   map[string]int // without the entries of a project or a provider command
 	ActiveProvider string
 	Providers      []ProviderProfile
 	Provider       ProviderProfile

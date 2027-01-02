@@ -64,7 +64,11 @@ func WithCurrentModels(resolved ResolvedConfig) ResolvedConfig {
 		resolved.Providers[index], resolved.modelNotices[profile.Name] = withCurrentModelAt(profile, at)
 	}
 	if openAI {
-		resolved.ModelRPM = withCurrentLimits(resolved.ModelRPM, at)
+		// A project can lower a limit of the user for the old model. It cannot lift it with
+		// an entry for the new one.
+		limits := maps.Clone(withCurrentLimits(resolved.userModelRPM, at))
+		mergeModelRPM(&limits, withCurrentLimits(resolved.ModelRPM, at), true)
+		resolved.ModelRPM = limits
 	}
 	resolved.Provider, resolved.ModelNotice = withCurrentModelAt(resolved.Provider, at)
 	resolved.CompactionNotice = compactionNotice(resolved, at)

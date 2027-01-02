@@ -1003,7 +1003,12 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	if !setupVisible {
 		startupNotices = append(startupNotices, providerNotice)
 	}
-	modelRPM := zeroruntime.NewModelRPMLimiter(resolved.ModelRPM)
+	modelRPMWindows := zeroruntime.NewModelRPMWindows()
+	// A session can still be open on the day a model ends. The limit of that model counts
+	// for the new one from then on.
+	modelRPM := func() *zeroruntime.ModelRPMLimiter {
+		return modelRPMWindows.Limiter(config.WithCurrentModels(resolved).ModelRPM)
+	}
 	// PowerShell changes the mode of the console it shares with this process, so
 	// the check has to be over before the UI sets its own.
 	waitForShell()
@@ -1031,7 +1036,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 			if provider == nil {
 				return nil
 			}
-			if optimized, ok := providers.ConfiguredTurnSessions(profile, provider, providers.Options{ModelRPM: modelRPM}); ok {
+			if optimized, ok := providers.ConfiguredTurnSessions(profile, provider, providers.Options{ModelRPM: modelRPM()}); ok {
 				return optimized
 			}
 			return providers.DefaultTurnSessions(profile, provider, providers.Options{})
