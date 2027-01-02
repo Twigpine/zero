@@ -36,6 +36,7 @@ type Engine struct {
 	sessionProfiles  *permissionProfileGrantSet
 	turnProfiles     *permissionProfileGrantSet
 	commandPrefixes  *commandPrefixGrantSet
+	sessionRoots     *sessionRootSet
 }
 
 func NewEngine(options EngineOptions) *Engine {
@@ -70,6 +71,7 @@ func NewEngine(options EngineOptions) *Engine {
 		sessionProfiles:  newPermissionProfileGrantSet(),
 		turnProfiles:     newPermissionProfileGrantSet(),
 		commandPrefixes:  newCommandPrefixGrantSet(),
+		sessionRoots:     &sessionRootSet{},
 	}
 }
 

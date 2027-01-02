@@ -70,14 +70,14 @@ func (s *Scope) WorkspaceRoot() string {
 	return s.workspaceRoot
 }
 
-// Roots returns the workspace root first, then the extra roots, as a copy.
+// Roots returns the workspace root first, then the extra roots, as a copy. A root that
+// a link has redirected is left out: whoever follows it would open another folder.
 func (s *Scope) Roots() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	roots := make([]string, 0, 1+len(s.extraRoots))
 	roots = append(roots, s.workspaceRoot)
-	roots = append(roots, s.extraRoots...)
-	return roots
+	return append(roots, withoutRedirected(s.extraRoots)...)
 }
 
 // commandRoots is Roots for the sandbox of a command. The file tools keep the name of a
@@ -95,14 +95,15 @@ func (s *Scope) commandRoots() []string {
 
 // ReadRoots returns the workspace root, write roots, and read-only roots as a
 // copy. Write roots are included because anything writable must also be readable
-// by the tool layer and native sandbox profile.
+// by the tool layer and native sandbox profile. Redirected roots are left out, as in
+// Roots.
 func (s *Scope) ReadRoots() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	roots := make([]string, 0, 1+len(s.extraRoots)+len(s.readRoots))
 	roots = append(roots, s.workspaceRoot)
-	roots = append(roots, s.extraRoots...)
-	roots = append(roots, s.readRoots...)
+	roots = append(roots, withoutRedirected(s.extraRoots)...)
+	roots = append(roots, withoutRedirected(s.readRoots)...)
 	return dedupeScopeRoots(roots)
 }
 
@@ -115,6 +116,12 @@ func (s *Scope) Add(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	s.addRoot(root)
+	return root, nil
+}
+
+// addRoot is Add for a root that is already normalized.
+func (s *Scope) addRoot(root string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// COVERED BY WHAT. extraRoots holds temporary write roots alongside
@@ -128,21 +135,20 @@ func (s *Scope) Add(path string) (string, error) {
 	// path can be covered twice and the temporary cover must not decide the
 	// answer when a permanent one is also present.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, nil
+		return
 	}
 	for _, existing := range s.extraRoots {
 		// The same root, held temporarily: promote it in place. Its holders'
 		// releases become no-ops, which is what permanence means here.
 		if existing == root && s.temporaryWriteLocked(existing) {
 			delete(s.tempWrites, root)
-			return root, nil
+			return
 		}
 	}
 	// Either uncovered, or covered only by a BROADER temporary root that is
 	// going to be released. Recording the narrower root in its own right is what
 	// survives that release.
 	s.extraRoots = append(s.extraRoots, root)
-	return root, nil
 }
 
 // temporaryWriteLocked reports whether root is held by a temporary write grant
@@ -206,6 +212,12 @@ func (s *Scope) AddRead(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	s.addReadRoot(root)
+	return root, nil
+}
+
+// addReadRoot is AddRead for a root that is already normalized.
+func (s *Scope) addReadRoot(root string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Same rule as Add: coverage that is going to be released is not coverage a
@@ -213,19 +225,18 @@ func (s *Scope) AddRead(path string) (string, error) {
 	// sits on. A permanent read covered only by a temporary WRITE root died with
 	// that root just as surely.
 	if s.permanentWriteRootCoversLocked(root) {
-		return root, nil
+		return
 	}
 	if s.permanentReadRootCoversLocked(root) {
-		return root, nil
+		return
 	}
 	for _, existing := range s.readRoots {
 		if existing == root && s.temporaryReadLocked(existing) {
 			delete(s.tempReads, root)
-			return root, nil
+			return
 		}
 	}
 	s.readRoots = append(s.readRoots, root)
-	return root, nil
 }
 
 func (s *Scope) AddTemporaryRead(path string) (string, func(), error) {
@@ -529,6 +540,19 @@ func (s *Scope) validateAgainstRoots(requestedPath string, roots []string) *path
 		Path:   requestedPath,
 		Reason: fmt.Sprintf("%s is outside the workspace (use /add-dir or --add-dir to allow writes there)", requestedPath),
 	}
+}
+
+// withoutRedirected returns the granted roots that no link has redirected. They were
+// free of links when they were added.
+func withoutRedirected(roots []string) []string {
+	kept := make([]string, 0, len(roots))
+	for _, root := range roots {
+		if resolved, err := resolveLinks(root); err == nil && resolved != root {
+			continue
+		}
+		kept = append(kept, root)
+	}
+	return kept
 }
 
 // NormalizePrefixForRoot resolves platform-level symlinks (e.g. macOS
