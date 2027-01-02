@@ -317,7 +317,7 @@ var commandDefinitions = []commandDefinition{
 	},
 	{
 		name:        "/profile",
-		usage:       "/profile [status|balanced|fast|thorough]",
+		usage:       "/profile [status|balanced|fast|thorough|zeromaxing]",
 		group:       commandGroupSession,
 		description: "Show or switch the execution profile for the next run (loop posture: turn budget, effort, self-correction, escalation; model selection is unchanged).",
 		kind:        commandProfile,

@@ -222,3 +222,28 @@ func TestRunExecUnknownExecProfileIsUsageError(t *testing.T) {
 		t.Fatalf("expected an unknown-profile usage error, got %q", stderr)
 	}
 }
+
+// A profile that orchestrates brings the tool with it even at the default
+// autonomy. No other profile may offer it, and a child or a spec draft never
+// gets it.
+func TestRunExecOffersOrchestrateOnlyUnderZeromaxing(t *testing.T) {
+	tests := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"--exec-profile", "zeromaxing"}, true},
+		{[]string{"--exec-profile", "thorough", "--auto", "medium"}, false},
+		{[]string{"--auto", "medium"}, false},
+		{[]string{"--exec-profile", "zeromaxing", "--tag", "specialist"}, false},
+		{[]string{"--exec-profile", "zeromaxing", "--use-spec"}, false},
+	}
+	for _, test := range tests {
+		exitCode, stdout, stderr := runExecWithEcho(t, append([]string{"exec", "--list-tools"}, test.args...))
+		if exitCode != exitSuccess {
+			t.Fatalf("%v: exit %d: %s", test.args, exitCode, stderr)
+		}
+		if got := strings.Contains(stdout, "orchestrate"); got != test.want {
+			t.Errorf("%v: orchestrate listed = %v, want %v", test.args, got, test.want)
+		}
+	}
+}

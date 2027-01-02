@@ -15,6 +15,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/specialist"
 	"github.com/Twigpine/zero/internal/tools"
 )
 
@@ -1821,7 +1822,7 @@ func toolCardActionLabel(name string, detail string, running bool) string {
 			return "Planning"
 		case "tool_search":
 			return "Preparing tools"
-		case "Task":
+		case "Task", specialist.OrchestrateToolName:
 			return "Delegating"
 		default:
 			return toolDisplayName(name)

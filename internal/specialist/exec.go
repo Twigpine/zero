@@ -196,8 +196,9 @@ type TaskRunOptions struct {
 	// sandboxed shell in the workspace (see BuildArgsInput.MemberAutonomy). Off
 	// for Task-tool specialists.
 	MemberAutonomy bool
-	// DisabledTools are the tools the parent run was told to hide. The child does
-	// not get them either.
+	// EnabledTools and DisabledTools are the parent run's tool filters. The
+	// child gets none of the tools they withhold.
+	EnabledTools  []string
 	DisabledTools []string
 	// Progress, when set, is called with each stream-json event emitted by the
 	// child process while it runs. nil is a no-op.
@@ -483,7 +484,7 @@ func (executor Executor) runFresh(ctx context.Context, params TaskParameters, op
 	if err != nil {
 		return ExecResult{}, err
 	}
-	if manifest, err = withoutDisabledTools(manifest, options.DisabledTools); err != nil {
+	if manifest, err = withToolFilters(manifest, options.EnabledTools, options.DisabledTools); err != nil {
 		return ExecResult{}, err
 	}
 	built, err := executor.BuildArgs(BuildArgsInput{
@@ -524,23 +525,37 @@ func (executor Executor) freshManifest(params TaskParameters) (Manifest, error) 
 	return executor.loadManifest(params.Name)
 }
 
-// withoutDisabledTools takes the parent run's disabled tools away from a
-// specialist, and refuses one that would be left with none.
-func withoutDisabledTools(manifest Manifest, disabled []string) (Manifest, error) {
-	if len(disabled) == 0 {
+// withToolFilters takes away the tools that the parent run's filters withhold: a
+// disabled tool, and any tool missing from a non-empty allow list.
+func withToolFilters(manifest Manifest, enabled, disabled []string) (Manifest, error) {
+	if len(enabled) == 0 && len(disabled) == 0 {
 		return manifest, nil
 	}
-	allowed, err := resolvedToolAllowlist(manifest)
+	resolved, err := resolvedToolAllowlist(manifest)
 	if err != nil {
 		return Manifest{}, err
 	}
-	manifest.ResolvedTools = slices.DeleteFunc(allowed, func(name string) bool {
-		return slices.Contains(disabled, name)
+	manifest.ResolvedTools = slices.DeleteFunc(resolved, func(name string) bool {
+		return slices.Contains(disabled, name) || len(enabled) > 0 && !slices.Contains(enabled, name)
 	})
 	if len(manifest.ResolvedTools) == 0 {
-		return Manifest{}, fmt.Errorf("specialist %q has no tools left: this run's --disabled-tools covers all of them", manifest.Metadata.Name)
+		return Manifest{}, fmt.Errorf("specialist %q has no tools left under this run's --enabled-tools and --disabled-tools", manifest.Metadata.Name)
 	}
 	return manifest, nil
+}
+
+// withModel gives a specialist another model or reasoning effort, under the rules
+// its own definition follows. Empty values change nothing.
+func withModel(manifest Manifest, model, effort string) (Manifest, error) {
+	if model != "" {
+		manifest.Metadata.Model = model
+		// The specialist's own effort was chosen for its own model.
+		manifest.Metadata.ReasoningEffort = ""
+	}
+	if effort != "" {
+		manifest.Metadata.ReasoningEffort = effort
+	}
+	return manifest, validateModel(&manifest.Metadata)
 }
 
 // appendDisabledToolSearch keeps tool_search hidden in a child. The child adds it
@@ -574,7 +589,7 @@ func (executor Executor) runResume(ctx context.Context, params TaskParameters, o
 	if err != nil {
 		return ExecResult{}, err
 	}
-	if manifest, err = withoutDisabledTools(manifest, options.DisabledTools); err != nil {
+	if manifest, err = withToolFilters(manifest, options.EnabledTools, options.DisabledTools); err != nil {
 		return ExecResult{}, err
 	}
 	built, err := executor.BuildResumeArgs(BuildResumeArgsInput{

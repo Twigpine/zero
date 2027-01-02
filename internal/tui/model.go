@@ -25,6 +25,7 @@ import (
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/doctor"
 	"github.com/Twigpine/zero/internal/errhint"
+	"github.com/Twigpine/zero/internal/execprofile"
 	"github.com/Twigpine/zero/internal/lsp"
 	internalmcp "github.com/Twigpine/zero/internal/mcp"
 	"github.com/Twigpine/zero/internal/modelregistry"
@@ -103,6 +104,7 @@ type model struct {
 	deleteProviderKey           func(configPath, provider string) (bool, error)
 	clearProviderKeyStored      func(configPath, provider string) (bool, error)
 	registry                    *tools.Registry
+	orchestrateTool             tools.Tool
 	awaitToolReadiness          func(context.Context)
 	// lspManager is created once per session and reused across prompts so gopls (and
 	// other language servers) stay warm — a fresh manager per run would cold-start
@@ -1152,6 +1154,7 @@ func newModel(ctx context.Context, options Options) model {
 		deleteProviderKey:           deleteProviderKey,
 		clearProviderKeyStored:      config.ClearProviderKeyStoredCaseVariants,
 		registry:                    registry,
+		orchestrateTool:             options.OrchestrateTool,
 		awaitToolReadiness:          options.AwaitToolReadiness,
 		sessionStore:                sessionStore,
 		peerService:                 options.PeerService,
@@ -6203,6 +6206,12 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		} else if peerAwareRun {
 			options.TransientSystemPrompt = peerTurnSystemPrompt
 		}
+		if profile, ok := execprofile.Lookup(m.execProfileName); ok && profile.Orchestrate && m.orchestrateTool != nil && !runOptions.specDraft {
+			options.Registry.Register(m.orchestrateTool)
+			if agent.ToolVisible(m.orchestrateTool, options.PermissionMode, options.EnabledTools, options.DisabledTools) {
+				options.TransientSystemPrompt = strings.TrimSpace(options.TransientSystemPrompt + "\n\n" + profile.Guidance)
+			}
+		}
 		if goalAwareRun {
 			options.SystemPrompt = m.goalSystemPrompt(options.SystemPrompt)
 		}
@@ -6553,6 +6562,10 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 
 		options.OnToolProgress = func(toolCallID string, event streamjson.Event) {
 			if m.runtimeMessageSink == nil {
+				return
+			}
+			if msg := planTaskMsg(runID, event); msg != nil {
+				m.runtimeMessageSink(msg)
 				return
 			}
 			switch event.Type {

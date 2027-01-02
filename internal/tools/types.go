@@ -284,6 +284,13 @@ type ArgsPermissioner interface {
 	PermissionForArgs(args map[string]any) Permission
 }
 
+// CallBinder is a tool that reads files to decide what a call may do. The agent
+// uses the tool it returns for one whole call, so the permission, the question to
+// the user and the run all go by the same reading of those files.
+type CallBinder interface {
+	BindCall() Tool
+}
+
 // PermissionNoticeProvider lets a tool add context to an approval prompt without
 // changing the policy decision or its grant scope.
 type PermissionNoticeProvider interface {

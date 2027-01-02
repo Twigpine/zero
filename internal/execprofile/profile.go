@@ -12,7 +12,9 @@
 // bench artifacts record the selected profile name, by design, so captures are
 // self-describing), fast trades turn budget and effort for latency with a
 // one-shot escalation back to the displaced posture as the safety net, and
-// thorough raises the budget and arms full self-correction.
+// thorough raises the budget and arms full self-correction. zeromaxing is
+// thorough with the largest budget and the orchestrate tool, for work worth
+// splitting across several sub-agents.
 package execprofile
 
 import (
@@ -20,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -42,6 +45,11 @@ type Profile struct {
 	// turn it ON (the flag is presence-only, so false is indistinguishable from
 	// unset and must never override an explicit opt-in).
 	SelfCorrect bool
+	// Orchestrate offers the orchestrate tool, and Guidance is added to the
+	// system prompt to say when to use it. Callers apply both together: a run
+	// without the tool must not be told about it.
+	Orchestrate bool
+	Guidance    string
 
 	// Escalation triggers. All zero means the profile never escalates and
 	// Policy returns nil (the loop stays byte-identical to a nil-profile run).
@@ -86,20 +94,36 @@ var (
 	}
 
 	// Thorough doubles the default budget, asks for high effort, and arms the
-	// full post-edit verify-and-correct loop. Already the maximum posture, so
-	// it has nothing to escalate to.
+	// full post-edit verify-and-correct loop. It arms no escalation: a larger
+	// posture costs more, so only the user selects it.
 	Thorough = Profile{
 		Name:            "thorough",
 		MaxTurns:        160,
 		ReasoningEffort: "high",
 		SelfCorrect:     true,
 	}
+
+	// Zeromaxing is thorough with the turn ceiling and plan execution.
+	Zeromaxing = Profile{
+		Name:            "zeromaxing",
+		MaxTurns:        config.MaxTurnsCeiling,
+		ReasoningEffort: "high",
+		SelfCorrect:     true,
+		Orchestrate:     true,
+		Guidance:        zeromaxingGuidance,
+	}
 )
 
+const zeromaxingGuidance = `The zeromaxing profile is active: depth matters more than speed on this task.
+For work with independent parts, use the orchestrate tool. Give each task one clear question or change, and list in depends_on what it needs first. Add a code-review task after tasks that edit.
+Check the reports against the code before you rely on them, and run the tests that would catch a mistake.
+Do small or conversational requests yourself.`
+
 var catalog = map[string]Profile{
-	Balanced.Name: Balanced,
-	Fast.Name:     Fast,
-	Thorough.Name: Thorough,
+	Balanced.Name:   Balanced,
+	Fast.Name:       Fast,
+	Thorough.Name:   Thorough,
+	Zeromaxing.Name: Zeromaxing,
 }
 
 // Lookup resolves a profile by name, case-insensitively and ignoring
