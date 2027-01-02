@@ -155,6 +155,8 @@ task is passed to the tasks that depend on it.
 - A plan reads the specialist files once, when it starts.
 - When a task fails, the tasks that depend on it are skipped and the others go
   on. A plan that did not complete every task is reported as an error.
+- The result names the tools each completed task used, so a review that read
+  nothing shows as `tools used: none`.
 
 Tasks do not get a tool that `--disabled-tools` or `--enabled-tools` withholds
 from the run.

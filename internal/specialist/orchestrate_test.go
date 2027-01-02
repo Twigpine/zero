@@ -485,6 +485,35 @@ func TestOrchestrateReportsEveryTask(t *testing.T) {
 	}
 }
 
+// A model can report a review without having read anything. The result shows it.
+func TestOrchestrateReportsTheToolsOfACompletedTask(t *testing.T) {
+	executor := orchestrateExecutor(t, nil)
+	run := executor.RunChild
+	executor.RunChild = func(ctx context.Context, binary string, args []string, progress func(streamjson.Event)) (ChildRunResult, error) {
+		calls := []string{"read_file", "grep", "read_file"}
+		if flagValue(args, "--session-title") == "code-review: review" {
+			calls = nil
+		}
+		for _, name := range calls {
+			progress(streamjson.Event{Type: streamjson.EventToolCall, Name: name})
+		}
+		if calls == nil {
+			code := 0
+			return ChildRunResult{Started: true, Events: []streamjson.Event{
+				{Type: streamjson.EventFinal, Text: "all verified"},
+				{Type: streamjson.EventRunEnd, Status: "success", ExitCode: &code},
+			}}, nil
+		}
+		return run(ctx, binary, args, progress)
+	}
+	result := NewOrchestrateTool(executor).Run(t.Context(), planArgs(planStep("look", "explorer"), planStep("review", "code-review", "look")))
+	for _, want := range []string{"tools used: read_file, grep\nfound it", "tools used: none\nall verified"} {
+		if !strings.Contains(result.Output, want) {
+			t.Errorf("result misses %q: %s", want, result.Output)
+		}
+	}
+}
+
 func TestOrchestratePartialPlanIsAnError(t *testing.T) {
 	executor := orchestrateExecutor(t, nil)
 	run := executor.RunChild

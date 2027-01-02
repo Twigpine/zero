@@ -272,6 +272,14 @@ func planResult(outcomes []planOutcome, tokens int) tools.Result {
 		if outcome.sessionID != "" {
 			fmt.Fprintf(&b, "session_id: %s\n", outcome.sessionID)
 		}
+		// A report can claim a check that never ran. A failed one names its tools itself.
+		if outcome.status == planCompleted {
+			used := "none"
+			if len(outcome.tools) > 0 {
+				used = strings.Join(outcome.tools, ", ")
+			}
+			fmt.Fprintf(&b, "tools used: %s\n", used)
+		}
 		b.WriteString(clipReport(outcome.output, maxPlanReportChars/len(outcomes)))
 	}
 	status := tools.StatusOK

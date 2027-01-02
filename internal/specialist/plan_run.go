@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,8 @@ type planOutcome struct {
 	sessionID string
 	output    string
 	attempts  int
+	// tools names each tool the task called, once, in the order of first use.
+	tools []string
 }
 
 // tokenBudget is one allowance shared by every task of a plan. Once spent it
@@ -163,6 +166,10 @@ func (r *planRunner) attempt(ctx context.Context, task planTask, prompt string) 
 	outcome := planOutcome{task: task, status: planFailed}
 	result, err := r.run(ctx, task, prompt, func(event streamjson.Event) {
 		switch event.Type {
+		case streamjson.EventToolCall:
+			if event.Name != "" && !slices.Contains(outcome.tools, event.Name) {
+				outcome.tools = append(outcome.tools, event.Name)
+			}
 		case streamjson.EventUsage:
 			r.budget.spend(SummarizeStream([]streamjson.Event{event}, 0).Usage.TotalTokens)
 		case streamjson.EventError:
