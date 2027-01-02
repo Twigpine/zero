@@ -217,8 +217,6 @@ func ModelsDevProviderID(provider providercatalog.Descriptor) string {
 		return "openai"
 	case "dashscope":
 		return "alibaba"
-	case "github":
-		return "github-models"
 	case "moonshot":
 		return "moonshotai"
 	case "nvidia-nim":

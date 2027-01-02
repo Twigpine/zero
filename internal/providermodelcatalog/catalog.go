@@ -200,12 +200,6 @@ var curatedModels = map[string][]Model{
 		{ID: "ministral-8b-latest", Description: "small fast model"},
 		{ID: "magistral-medium-latest", Description: "reasoning model"},
 	},
-	"github": {
-		{ID: "openai/gpt-4.1", Description: "catalog default"},
-		{ID: "openai/gpt-4o", Description: "multimodal model"},
-		{ID: "openai/o3-mini", Description: "reasoning model"},
-		{ID: "mistral-ai/codestral-2501", Description: "coding model"},
-	},
 	"xai": {
 		{ID: "grok-4", Description: "catalog default"},
 		{ID: "grok-3", Description: "general model"},

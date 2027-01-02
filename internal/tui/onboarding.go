@@ -141,6 +141,7 @@ func newSetupState(options SetupOptions) setupState {
 		visible:      options.Visible,
 		required:     options.Required,
 		configPath:   strings.TrimSpace(options.ConfigPath),
+		err:          options.Notice,
 		providers:    providers,
 		allProviders: providers,
 		apiKey:       apiKey,

@@ -134,11 +134,6 @@ If you see `403 Forbidden` during update checks, set a GitHub personal access to
 
 Surrounding whitespace is removed from both token values before use.
 
-Note: `GITHUB_TOKEN` is also used by the GitHub Models provider
-(the `github` descriptor in `internal/providercatalog/catalog.go`); both
-recipients are GitHub so no trust boundary is crossed, but a token set for
-the provider will also be sent on update checks.
-
 Tokens are only sent to HTTPS URLs with the hostname `api.github.com`, including
 URLs selected through `--endpoint` or `ZERO_UPDATE_RELEASE_URL`. Other hosts
 and plain HTTP URLs never receive credentials. Redirects that downgrade to

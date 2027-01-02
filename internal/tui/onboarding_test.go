@@ -144,6 +144,14 @@ func TestAimlapiEverythingReadyBackReturnsToProviderList(t *testing.T) {
 	}
 }
 
+func TestSetupShowsWhyItOpenedOnItsFirstScreen(t *testing.T) {
+	m := newModel(context.Background(), Options{Setup: SetupOptions{Visible: true, Notice: "the saved provider is gone"}})
+	assertContains(t, plainRender(t, m.setupView(120)), "the saved provider is gone")
+
+	updated, _ := m.Update(testKey(tea.KeySpace))
+	assertNotContains(t, plainRender(t, updated.(model).setupView(120)), "the saved provider is gone")
+}
+
 func TestSetupAimlapiCtrlCCancelsInFlightCheckout(t *testing.T) {
 	cancelled := false
 	m := newModel(context.Background(), Options{Setup: SetupOptions{Visible: true}})
