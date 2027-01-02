@@ -1092,12 +1092,12 @@ func TestOverloadBlockedWriteServeExits(t *testing.T) {
 	if _, err := inWriter.Write([]byte(`{"jsonrpc":"2.0","id":2,"method":"slow"}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []int{3, 4} {
-		frame := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"slow"}`+"\n", id)
-		if _, err := inWriter.Write([]byte(frame)); err != nil {
-			t.Fatal(err)
+	// Serve can give up at the first of these, and then nobody reads the other one.
+	go func() {
+		for _, id := range []int{3, 4} {
+			_, _ = fmt.Fprintf(inWriter, `{"jsonrpc":"2.0","id":%d,"method":"slow"}`+"\n", id)
 		}
-	}
+	}()
 
 	select {
 	case err := <-done:
@@ -1270,9 +1270,12 @@ func TestOverloadTerminatesHandlerInsideStalledWrite(t *testing.T) {
 		t.Fatal("handler did not enter stalled write")
 	}
 
-	_, _ = inWriter.Write([]byte(`{"jsonrpc":"2.0","id":2,"method":"echo"}` + "\n"))
-	_, _ = inWriter.Write([]byte(`{"jsonrpc":"2.0","id":3,"method":"echo"}` + "\n"))
-	_, _ = inWriter.Write([]byte(`{"jsonrpc":"2.0","id":4,"method":"echo"}` + "\n"))
+	// Serve can give up before the last of these, and then nobody reads the rest.
+	go func() {
+		for _, id := range []int{2, 3, 4} {
+			_, _ = fmt.Fprintf(inWriter, `{"jsonrpc":"2.0","id":%d,"method":"echo"}`+"\n", id)
+		}
+	}()
 
 	select {
 	case err := <-done:
