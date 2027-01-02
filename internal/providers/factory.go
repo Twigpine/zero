@@ -287,14 +287,20 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		if err := validateModelAllowedForProvider(profile, entry.ID); err != nil {
 			return resolvedProfile{}, err
 		}
-		limit, compatible := entry.ContextLimits.MaxOutputTokens, providerKind == config.ProviderKindAnthropicCompat
+		name, limit, compatible := entry.APIModel, entry.ContextLimits.MaxOutputTokens, providerKind == config.ProviderKindAnthropicCompat
 		if compatible {
 			// The limit is the vendor's. The server behind this URL may have a lower one.
 			limit = min(limit, modelregistry.MaxUnknownHostOutput)
+			if name == entry.ID {
+				// The server may know the model only as the user wrote it, for example
+				// with a dot. For an older model, whose ID is a name of Zero, it gets
+				// the vendor's name.
+				name = model
+			}
 		}
 		return resolvedProfile{
 			providerKind:      providerKind,
-			apiModel:          entry.APIModel,
+			apiModel:          name,
 			baseURL:           baseURL,
 			maxOutputTokens:   limit,
 			outputLimitListed: compatible,

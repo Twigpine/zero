@@ -138,6 +138,7 @@ func TestProjectCannotLiftTheLimitOfAReplacedModel(t *testing.T) {
 		{`{"gpt-5": 5, "gpt-6.2-sol": 0}`, `{}`, 0},
 		{`{"gpt-5": 5, "gpt-6.2-sol": 0}`, `{"gpt-6.2-sol": 50}`, 50},
 		{`{"gpt-6.2-sol": 30}`, `{"gpt-5": 5}`, 30},
+		{`{"gpt-5": 15}`, `{"gpt-5": 5, "gpt-6.2-sol": 0}`, 15}, // the project takes back its own limit only
 		{`{}`, `{"gpt-5": 5, "gpt-6.2-sol": 0}`, 0},
 		{`{}`, `{"gpt-5": 5}`, 5},
 	} {

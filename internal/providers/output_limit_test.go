@@ -160,8 +160,7 @@ func (transport *limitedOutputTransport) RoundTrip(request *http.Request) (*http
 	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(reply)), Request: request}, nil
 }
 
-// A gateway that takes OpenAI requests can serve the models of another vendor, and it
-// decides how they are called.
+// A gateway decides how its models are called.
 func TestGatewayGetsTheModelNameAsWritten(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-5", "claude-opus-5.5", "claude-haiku-4.5", "gemini-2.5-pro"} {
 		body := requestBody(t, config.ProviderProfile{
@@ -171,6 +170,15 @@ func TestGatewayGetsTheModelNameAsWritten(t *testing.T) {
 		}, "")
 		if body["model"] != model {
 			t.Errorf("%s is sent as %v", model, body["model"])
+		}
+	}
+	for model, want := range map[string]string{
+		"claude-opus-5-5": "claude-opus-5-5", "claude-opus-5.5": "claude-opus-5.5", "Claude-Haiku-5.5": "Claude-Haiku-5.5", "sonnet-5.6": "sonnet-5.6",
+		"claude-sonnet-4.5": "claude-sonnet-4-5-20250929", // that is how Zero calls it, not the user
+	} {
+		body := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindAnthropicCompat, BaseURL: "https://proxy.example", Model: model}, "")
+		if body["model"] != want {
+			t.Errorf("Messages API: %s is sent as %v", model, body["model"])
 		}
 	}
 	official := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindAnthropic, Model: "claude-opus-5.5"}, "")

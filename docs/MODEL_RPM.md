@@ -17,8 +17,8 @@ count.
 When a vendor has shut down a model that has a limit, the limit counts for the model that
 Zero uses in its place, for example that of `gpt-5` for `gpt-6.2-sol`. If several old
 models have the same replacement, the lowest limit counts. A limit for the new model
-itself goes first. Set it to zero to have none. A project config cannot raise your limit
-for the old model that way. This needs a provider profile for the vendor's own endpoint,
+itself goes first. Set it to zero to have none. A project config can do that for its own
+limits, but yours stay. This needs a provider profile for the vendor's own endpoint,
 otherwise nothing changes.
 
 For `zero exec`, interactive agent turns and editor sessions, admission happens
