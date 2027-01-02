@@ -322,6 +322,9 @@ func mergeConfig(dst *FileConfig, src FileConfig) {
 	if strings.TrimSpace(src.Preferences.Pet) != "" {
 		dst.Preferences.Pet = strings.TrimSpace(src.Preferences.Pet)
 	}
+	if model := strings.TrimSpace(src.Preferences.CompactionModel); model != "" {
+		dst.Preferences.CompactionModel = model
+	}
 	mergeLocalControlConfig(&dst.LocalControl, src.LocalControl)
 	mergeKeyBindings(&dst.KeyBindings, src.KeyBindings)
 	mergeSTTConfig(&dst.STT, src.STT)
