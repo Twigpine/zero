@@ -40,7 +40,7 @@ func anchorShell(candidates []string) (string, error) {
 			return path, nil
 		}
 	}
-	return "", fmt.Errorf("execution: no shell for the process-group anchor among %s", strings.Join(candidates, ", "))
+	return "", fmt.Errorf("%w among %s", ErrNoAnchorShell, strings.Join(candidates, ", "))
 }
 
 func prepareCommandTree(command *exec.Cmd) (*commandTree, error) {

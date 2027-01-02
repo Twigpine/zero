@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/execution"
 	"github.com/Twigpine/zero/internal/sandbox"
 )
 
@@ -148,7 +149,26 @@ func formatOnWriteEnabled() bool {
 	return value != "" && value != "0" && !strings.EqualFold(value, "false")
 }
 
+// runInProcessTree is replaced in tests.
+var runInProcessTree = execution.RunCommand
+
 var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, arguments []string, directory string) error {
+	formatter := formatterCommand(ctx, binaryPath, arguments, directory)
+	// The binary may be a wrapper that runs the formatter as a child (npm's
+	// prettier.cmd does). Killing the wrapper alone leaves the child to rewrite
+	// the file after the caller has restored it and reported its content.
+	err := runInProcessTree(ctx, formatter)
+	if errors.Is(err, execution.ErrNoAnchorShell) {
+		// Without a shell to hold the group, the formatter leads its own, as the
+		// commands of the bash tool do. Its children are stopped with it.
+		formatter = formatterCommand(ctx, binaryPath, arguments, directory)
+		hardenProcessLifetime(formatter)
+		return formatter.Run()
+	}
+	return err
+}
+
+func formatterCommand(ctx context.Context, binaryPath string, arguments []string, directory string) *exec.Cmd {
 	formatter := exec.CommandContext(ctx, binaryPath, arguments...)
 	formatter.Dir = directory
 	formatter.Stdin = strings.NewReader("")
@@ -157,7 +177,7 @@ var runFormatOnWriteCommand = func(ctx context.Context, binaryPath string, argum
 	// sandbox strips from shell commands while preserving PATH, HOME, and the
 	// platform variables a formatter needs to start.
 	formatter.Env = sandbox.ScrubSensitiveEnv(os.Environ())
-	return formatter.Run()
+	return formatter
 }
 
 var readFormattedFile = readRootedFile

@@ -236,8 +236,8 @@ func TestAnchorShellSkipsUnusableCandidates(t *testing.T) {
 	if err != nil || got != shell {
 		t.Fatalf("anchorShell = %q, %v; want %q", got, err, shell)
 	}
-	if got, err := anchorShell([]string{missing, notExecutable}); err == nil {
-		t.Fatalf("anchorShell with no usable candidate = %q, want error", got)
+	if got, err := anchorShell([]string{missing, notExecutable}); !errors.Is(err, ErrNoAnchorShell) {
+		t.Fatalf("anchorShell with no usable candidate = %q, %v, want %v", got, err, ErrNoAnchorShell)
 	}
 }
 
