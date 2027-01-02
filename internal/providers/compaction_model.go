@@ -2,7 +2,6 @@ package providers
 
 import (
 	"context"
-	"os"
 	"strings"
 
 	"github.com/Twigpine/zero/internal/config"
@@ -22,9 +21,6 @@ import (
 // main model). The literal value "main" at any level forces the main model.
 // A wrong choice is never fatal: the agent falls back to the main provider on
 // the first summarizer failure for the rest of the run.
-
-// CompactionModelEnv overrides the compaction summarization model.
-const CompactionModelEnv = "ZERO_COMPACTION_MODEL"
 
 // compactionMainSentinel disables the dedicated summarizer explicitly.
 const compactionMainSentinel = "main"
@@ -46,11 +42,7 @@ const (
 // should use for the given profile, or "" to use the session's main model.
 // preference is the resolved config value (preferences.compactionModel).
 func CompactionModelID(profile config.ProviderProfile, preference string) string {
-	value := strings.TrimSpace(os.Getenv(CompactionModelEnv))
-	if value == "" {
-		value = strings.TrimSpace(preference)
-	}
-	if value != "" {
+	if value := config.CompactionModelSetting(preference); value != "" {
 		if strings.EqualFold(value, compactionMainSentinel) {
 			return ""
 		}

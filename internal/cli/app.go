@@ -737,8 +737,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		// over wiping everything and forcing the user to re-enter credentials they
 		// already saved.
 		if usable, ok := firstUsableProvider(resolved.Providers); errors.Is(err, config.ErrNoActiveProvider) && ok {
-			resolved.Provider = usable
-			resolved.ActiveProvider = usable.Name
+			resolved = resolved.WithProvider(usable)
 		} else {
 			// Fresh-onboarding reset, but the user's notification preference is
 			// NOT config-to-redo: clearing it here would surface as an empty
@@ -776,8 +775,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 		// any time with `zero provider use <name>`. Onboarding only runs when no
 		// configured provider is usable (a genuinely fresh setup).
 		if usable, ok := firstUsableProvider(resolved.Providers); ok {
-			resolved.Provider = usable
-			resolved.ActiveProvider = usable.Name
+			resolved = resolved.WithProvider(usable)
 			needsSetup = false
 		}
 	}
@@ -991,7 +989,7 @@ func runInteractiveTUIWithSetup(stderr io.Writer, deps appDeps, permissionMode a
 	specialistRuntime.emitUnavailable(stderr)
 	// From the engine the session's commands run through, so the notice
 	// describes the sandbox they actually get.
-	startupNotices := []string{sandboxEngine.DegradedNotice(), resolved.ModelNotice}
+	startupNotices := []string{sandboxEngine.DegradedNotice(), resolved.ModelNotice, resolved.CompactionNotice}
 	modelRPM := zeroruntime.NewModelRPMLimiter(resolved.ModelRPM)
 	// PowerShell changes the mode of the console it shares with this process, so
 	// the check has to be over before the UI sets its own.

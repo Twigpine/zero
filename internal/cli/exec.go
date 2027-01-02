@@ -1362,8 +1362,10 @@ func applyProfileTurnBudget(profile execprofile.Profile, pinnedMaxTurns int, res
 
 // emitModelNotice says when a command has another model than the settings name.
 func emitModelNotice(stderr io.Writer, resolved config.ResolvedConfig) {
-	if resolved.ModelNotice != "" {
-		_, _ = fmt.Fprintln(stderr, "[zero] "+resolved.ModelNotice)
+	for _, notice := range []string{resolved.ModelNotice, resolved.CompactionNotice} {
+		if notice != "" {
+			_, _ = fmt.Fprintln(stderr, "[zero] "+notice)
+		}
 	}
 }
 

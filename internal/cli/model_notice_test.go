@@ -80,4 +80,38 @@ func TestSavedModelThatOpenAIShutDown(t *testing.T) {
 			t.Errorf("%s said it %d times, want %d: %q", tc.name, got, want, told)
 		}
 	}
+
+	// The model for compaction has a notice of its own, and a session says both. It takes
+	// the saved profile when the settings name one that does not exist, or one without a key.
+	t.Setenv(config.CompactionModelEnv, "gpt-4.1-nano")
+	for name, start := range map[string]string{
+		"active":              `{"activeProvider":"openai",`,
+		"unknown active one":  `{"activeProvider":"gone",`,
+		"active one, no key":  `{"activeProvider":"keyless",`,
+		"active one, limited": `{"activeProvider":"openai","modelRPM":{"gpt-4-turbo":1},`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			launched = tui.Options{}
+			config.SetActiveProviderEnv("") // the runs above set it
+			writeMCPCommandRawConfig(t, filepath.Join(root, "zero", "config.json"), start+`"providers":[{"name":"openai","catalogID":"openai","apiKey":"k","model":"gpt-5"},{"name":"keyless","catalogID":"anthropic","model":"claude-haiku-4.5"}]}`)
+			var stdout, stderr bytes.Buffer
+			runWithDeps(nil, &stdout, &stderr, deps)
+			told := strings.Join(launched.StartupNotices, "\n")
+			if launched.ModelName != "gpt-6.2-sol" || strings.Count(told, "OpenAI shut down gpt-5 ") != 1 || strings.Count(told, "OpenAI shut down gpt-4.1-nano ") != 1 {
+				t.Errorf("model %q, notices %q: %s", launched.ModelName, told, stderr.String())
+			}
+			// No profile names gpt-4-turbo. It is what /model replaces that counts here.
+			unlimited := struct {
+				zeroruntime.TurnSessionProvider
+			}{}
+			if limited := launched.ModelRPM.Wrap("gpt-6.2-sol", unlimited) != unlimited; limited != strings.Contains(start, "modelRPM") {
+				t.Errorf("limited: %t", limited)
+			}
+		})
+	}
+	var stdout, stderr bytes.Buffer
+	runWithDeps([]string{"exec", "hi"}, &stdout, &stderr, deps)
+	if strings.Count(stderr.String(), "OpenAI shut down gpt-5 ") != 1 || strings.Count(stderr.String(), "OpenAI shut down gpt-4.1-nano ") != 1 {
+		t.Errorf("a run: %s", stderr.String())
+	}
 }

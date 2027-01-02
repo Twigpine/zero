@@ -1,6 +1,7 @@
 package config
 
 import (
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -58,5 +59,119 @@ func TestResolvedProfilesGetACurrentModel(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != saved {
 		t.Errorf("the saved settings changed: %s, %v", data, err)
+	}
+}
+
+// The limit of a model that is gone counts for the one in its place.
+func TestLimitsOfReplacedModels(t *testing.T) {
+	t.Cleanup(func() { now = time.Now })
+	now = func() time.Time { return time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC) }
+	openAI := []ProviderProfile{{Name: "openai", ProviderKind: ProviderKindOpenAI, Model: "gpt-6.2-sol"}}
+	azure := []ProviderProfile{{Name: "azure", ProviderKind: ProviderKindOpenAICompatible, Model: "gpt-5"}}
+	for _, tc := range []struct {
+		name     string
+		profiles []ProviderProfile
+		limits   map[string]int
+		want     map[string]int // of the new models
+	}{
+		// No profile names gpt-5-mini: /model replaces it too, and saves the new name.
+		{"one", openAI, map[string]int{"gpt-5-mini": 5}, map[string]int{"gpt-6.1-terra": 5}},
+		{"the lowest of several", openAI, map[string]int{"gpt-5-mini": 30, "o4-mini": 5, "gpt-3.5-turbo": 9}, map[string]int{"gpt-6.1-terra": 5}},
+		{"one of them is unlimited", openAI, map[string]int{"gpt-5-mini": 0, "o4-mini": 5}, map[string]int{"gpt-6.1-terra": 5}},
+		{"the new one has a limit", openAI, map[string]int{"gpt-5-mini": 5, "gpt-6.1-terra": 50}, map[string]int{"gpt-6.1-terra": 50}},
+		{"the new one is unlimited", openAI, map[string]int{"gpt-5-mini": 5, "gpt-6.1-terra": 0}, map[string]int{}},
+		{"not gone yet", openAI, map[string]int{"gpt-4.1": 5}, map[string]int{}},
+		{"another endpoint", azure, map[string]int{"gpt-5": 5}, map[string]int{}},
+		{"none", openAI, nil, map[string]int{}},
+	} {
+		// The order of a map changes from run to run.
+		for range 20 {
+			before := maps.Clone(tc.limits)
+			got := WithCurrentModels(ResolvedConfig{Providers: tc.profiles, ModelRPM: tc.limits}).ModelRPM
+			for _, model := range []string{"gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"} {
+				if got[model] != tc.want[model] {
+					t.Fatalf("%s: %s has %d, want %d: %v", tc.name, model, got[model], tc.want[model], got)
+				}
+			}
+			for model, limit := range before {
+				if got[model] != limit || tc.limits[model] != limit {
+					t.Fatalf("%s: the limit of %s changed from %d to %d", tc.name, model, limit, got[model])
+				}
+			}
+			if len(tc.limits) != len(before) {
+				t.Fatalf("%s: the settings that came in changed: %v", tc.name, tc.limits)
+			}
+		}
+	}
+	// A provider from the environment is not in the list.
+	if got := WithCurrentModels(ResolvedConfig{Provider: openAI[0], ModelRPM: map[string]int{"gpt-5": 5}}).ModelRPM; got["gpt-6.2-sol"] != 5 {
+		t.Errorf("without saved profiles: %v", got)
+	}
+
+	// The name in the profile can have another spelling than the one in the limits.
+	resolved, err := Resolve(ResolveOptions{UserConfigPath: writeConfig(t, `{"activeProvider": "openai", "modelRPM": {"openai:gpt-4-turbo": 2},
+		"providers": [{"name": "openai", "catalogID": "openai", "apiKey": "k", "model": "GPT-4-Turbo-2024-04-09"}]}`), Env: map[string]string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved = WithCurrentModels(resolved); resolved.Provider.Model != "gpt-6.2-sol" || resolved.ModelRPM["gpt-6.2-sol"] != 2 {
+		t.Errorf("model %s, limits %v", resolved.Provider.Model, resolved.ModelRPM)
+	}
+}
+
+// The day changes while the settings are read.
+func TestAllProfilesGetTheModelsOfOneDay(t *testing.T) {
+	t.Cleanup(func() { now = time.Now })
+	for first := range 2 {
+		reads := first
+		now = func() time.Time {
+			reads++
+			return time.Date(2026, 12, 9+min(reads, 2), 23, 59, 59, 0, time.UTC)
+		}
+		profile := ProviderProfile{Name: "openai", ProviderKind: ProviderKindOpenAI, Model: "gpt-5"}
+		t.Setenv(CompactionModelEnv, "gpt-5-nano")
+		resolved := WithCurrentModels(ResolvedConfig{Provider: profile, Providers: []ProviderProfile{profile, profile}, ModelRPM: map[string]int{"gpt-5": 7}})
+		want := []string{"gpt-5", "gpt-6.2-sol"}[first]
+		changed := first == 1
+		if resolved.Provider.Model != want || resolved.Providers[0].Model != want || resolved.Providers[1].Model != want ||
+			(resolved.ModelRPM["gpt-6.2-sol"] == 7) != changed || (resolved.ModelNotice != "") != changed || (resolved.CompactionNotice != "") != changed {
+			t.Errorf("starting on the %dth: %+v", 10+first, resolved)
+		}
+	}
+}
+
+// Another profile becomes the active one when the settings name none that exists.
+func TestNoticesOfAnotherProfile(t *testing.T) {
+	t.Cleanup(func() { now = time.Now })
+	now = func() time.Time { return time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC) }
+	t.Setenv(CompactionModelEnv, "")
+	resolved := WithCurrentModels(ResolvedConfig{
+		ActiveProvider: "gone",
+		Providers: []ProviderProfile{
+			{Name: "old", ProviderKind: ProviderKindOpenAI, Model: "gpt-5"},
+			{Name: "new", ProviderKind: ProviderKindOpenAI, Model: "gpt-6.2-sol"},
+			{Name: "azure", ProviderKind: ProviderKindOpenAICompatible, Model: "gpt-5"},
+		},
+		Preferences: PreferencesConfig{CompactionModel: "gpt-4.1-nano"},
+	})
+	if resolved.ModelNotice != "" || resolved.CompactionNotice != "" {
+		t.Errorf("without an active one: %q, %q", resolved.ModelNotice, resolved.CompactionNotice)
+	}
+	const model = "OpenAI shut down gpt-5 on 2026-12-11, so Zero uses gpt-6.2-sol instead."
+	const compaction = "OpenAI shut down gpt-4.1-nano on 2026-10-23, so Zero uses gpt-6-luna for compaction. You can choose another one with preferences.compactionModel or ZERO_COMPACTION_MODEL."
+	// One after the other, so that nothing of the one before stays.
+	for index, want := range []struct{ model, compaction string }{{model, compaction}, {"", compaction}, {"", ""}} {
+		resolved = resolved.WithProvider(resolved.Providers[index])
+		if resolved.Provider.Name != resolved.ActiveProvider || resolved.Provider.Name != resolved.Providers[index].Name {
+			t.Errorf("active %s, profile %s", resolved.ActiveProvider, resolved.Provider.Name)
+		}
+		if !strings.HasPrefix(resolved.ModelNotice, want.model) || (want.model == "") != (resolved.ModelNotice == "") || resolved.CompactionNotice != want.compaction {
+			t.Errorf("%s: %q, %q", resolved.ActiveProvider, resolved.ModelNotice, resolved.CompactionNotice)
+		}
+	}
+	// The environment wins over the settings, here with a model that is still there.
+	t.Setenv(CompactionModelEnv, "gpt-6-luna")
+	if resolved = resolved.WithProvider(resolved.Providers[1]); resolved.CompactionNotice != "" {
+		t.Errorf("with a current one in the environment: %q", resolved.CompactionNotice)
 	}
 }

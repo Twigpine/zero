@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -12,35 +13,102 @@ import (
 
 var now = time.Now
 
+// CompactionModelEnv overrides the compaction summarization model.
+const CompactionModelEnv = "ZERO_COMPACTION_MODEL"
+
+// CompactionModelSetting returns the model that the user chose for compaction, "" without
+// a choice. preference is preferences.compactionModel.
+func CompactionModelSetting(preference string) string {
+	if value := strings.TrimSpace(os.Getenv(CompactionModelEnv)); value != "" {
+		return value
+	}
+	return strings.TrimSpace(preference)
+}
+
 // WithCurrentModel replaces the model of the profile when OpenAI has shut it down, and
 // returns a notice for the user then. Only a profile for OpenAI's own endpoint changes.
 func WithCurrentModel(profile ProviderProfile) (ProviderProfile, string) {
-	if profile.ProviderKind != ProviderKindOpenAI {
+	return withCurrentModelAt(profile, now())
+}
+
+func withCurrentModelAt(profile ProviderProfile, at time.Time) (ProviderProfile, string) {
+	current, gone := currentModelAt(profile, at)
+	if gone == "" {
 		return profile, ""
 	}
-	current, ended, ok := modelregistry.CurrentOpenAIModel(profile.Model, now())
-	if !ok {
-		return profile, ""
-	}
-	notice := fmt.Sprintf("OpenAI shut down %s on %s, so Zero uses %s instead. You can choose another one with /model, with --model or in your editor.", strings.TrimSpace(profile.Model), ended, current)
 	profile.Model = current
-	return profile, notice
+	return profile, gone + " instead. You can choose another one with /model, with --model or in your editor."
+}
+
+// currentModelAt returns the start of the notice, which is empty when the model stays.
+func currentModelAt(profile ProviderProfile, at time.Time) (current, gone string) {
+	if profile.ProviderKind != ProviderKindOpenAI {
+		return "", ""
+	}
+	current, ended, ok := modelregistry.CurrentOpenAIModel(profile.Model, at)
+	if !ok {
+		return "", ""
+	}
+	return current, fmt.Sprintf("OpenAI shut down %s on %s, so Zero uses %s", strings.TrimSpace(profile.Model), ended, current)
 }
 
 // WithCurrentModels does the same for all profiles of the resolved settings. The saved
-// files stay as they are. A limit in ModelRPM goes along to the new model, unless that
-// has one of its own.
+// files stay as they are.
 func WithCurrentModels(resolved ResolvedConfig) ResolvedConfig {
+	at := now() // one day for all of them
+	openAI := resolved.Provider.ProviderKind == ProviderKindOpenAI
 	resolved.Providers = slices.Clone(resolved.Providers)
+	resolved.modelNotices = make(map[string]string)
 	for index, profile := range resolved.Providers {
-		current, _ := WithCurrentModel(profile)
-		resolved.Providers[index] = current
-		limit := resolved.ModelRPM[profile.Model]
-		if _, own := resolved.ModelRPM[current.Model]; limit > 0 && !own {
-			resolved.ModelRPM = maps.Clone(resolved.ModelRPM)
-			resolved.ModelRPM[current.Model] = limit
+		openAI = openAI || profile.ProviderKind == ProviderKindOpenAI
+		resolved.Providers[index], resolved.modelNotices[profile.Name] = withCurrentModelAt(profile, at)
+	}
+	if openAI {
+		resolved.ModelRPM = withCurrentLimits(resolved.ModelRPM, at)
+	}
+	resolved.Provider, resolved.ModelNotice = withCurrentModelAt(resolved.Provider, at)
+	resolved.CompactionNotice = compactionNotice(resolved, at)
+	return resolved
+}
+
+// WithProvider makes one of the profiles the active one, with the notice that belongs to it.
+func (resolved ResolvedConfig) WithProvider(profile ProviderProfile) ResolvedConfig {
+	resolved.Provider, resolved.ActiveProvider = profile, profile.Name
+	resolved.ModelNotice = resolved.modelNotices[profile.Name]
+	resolved.CompactionNotice = compactionNotice(resolved, now())
+	return resolved
+}
+
+// compactionNotice is about the model that the user chose for compaction. The
+// replacement itself is in providers.CompactionModelID.
+func compactionNotice(resolved ResolvedConfig, at time.Time) string {
+	profile := resolved.Provider
+	profile.Model = CompactionModelSetting(resolved.Preferences.CompactionModel)
+	_, gone := currentModelAt(profile, at)
+	if gone == "" {
+		return ""
+	}
+	return gone + " for compaction. You can choose another one with preferences.compactionModel or " + CompactionModelEnv + "."
+}
+
+// withCurrentLimits lets the limit of a model that is gone count for the one that Zero uses
+// in its place, unless that has one, and 0 is one too. Several models can have the same
+// replacement, the lowest limit counts then. It does not look at the models in the
+// profiles, because /model can replace one too and saves only the new name.
+func withCurrentLimits(limits map[string]int, at time.Time) map[string]int {
+	moved := make(map[string]int)
+	for model, limit := range limits {
+		current, _, ok := modelregistry.CurrentOpenAIModel(model, at)
+		if !ok || limit == 0 {
+			continue
+		}
+		if lowest := moved[current]; lowest == 0 || limit < lowest {
+			moved[current] = limit
 		}
 	}
-	resolved.Provider, resolved.ModelNotice = WithCurrentModel(resolved.Provider)
-	return resolved
+	if len(moved) == 0 {
+		return limits
+	}
+	maps.Copy(moved, limits) // an entry for the new model itself goes first
+	return moved
 }

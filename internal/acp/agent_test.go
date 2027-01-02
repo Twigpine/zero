@@ -3119,11 +3119,13 @@ func TestACPCancelInterleavedSessionsCancelsBothPrompts(t *testing.T) {
 // A session starts with the model that replaces the one of the settings, so the notice
 // comes with the first answer only.
 func TestACPSaysThatTheModelWasReplaced(t *testing.T) {
-	const notice = "OpenAI shut down gpt-4.1"
+	const notice = "OpenAI shut down gpt-5 on"
+	compaction := ""
 	deps := testDeps(t)
 	deps.ResolveConfig = func(_ string, o config.Overrides) (config.ResolvedConfig, error) {
 		resolved := config.ResolvedConfig{Provider: config.ProviderProfile{Name: "openai", Model: "gpt-6.2-sol"}, MaxTurns: 4}
-		if model := o.Provider.Model; model == "" || model == "gpt-4.1" {
+		resolved.CompactionNotice = compaction
+		if model := o.Provider.Model; model == "" || model == "gpt-5" {
 			resolved.ModelNotice = notice
 		} else {
 			resolved.Provider.Model = model
@@ -3159,7 +3161,7 @@ func TestACPSaysThatTheModelWasReplaced(t *testing.T) {
 
 	// A session of an older version names the old model itself, until the user chooses.
 	// One without a model takes that of the profile.
-	for model, again := range map[string]int{"gpt-4.1": 1, "": 0} {
+	for model, again := range map[string]int{"gpt-5": 1, "": 0} {
 		old, err := deps.Store.Create(sessions.CreateInput{Title: "ACP session", Cwd: cwd, ModelID: model})
 		if err != nil {
 			t.Fatal(err)
@@ -3177,5 +3179,17 @@ func TestACPSaysThatTheModelWasReplaced(t *testing.T) {
 	h.agent.session(created.SessionID).setModel("gpt-6.1-terra")
 	if got := prompt(created.SessionID); strings.Contains(got, notice) {
 		t.Errorf("after a choice of the user: %q", got)
+	}
+
+	// The settings have this one in every turn, a session says it once.
+	compaction = "OpenAI shut down gpt-5-nano"
+	for turn, want := range []int{1, 0, 0} {
+		if got := prompt(created.SessionID); strings.Count(got, compaction) != want {
+			t.Errorf("answer %d about compaction: %q", turn+1, got)
+		}
+	}
+	compaction = "OpenAI shut down gpt-4.1-nano"
+	if got := prompt(created.SessionID); strings.Count(got, compaction) != 1 {
+		t.Errorf("after a change of the settings: %q", got)
 	}
 }

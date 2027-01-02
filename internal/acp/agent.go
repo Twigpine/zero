@@ -120,6 +120,7 @@ type acpSession struct {
 	models         []SessionConfigOptionValue
 	restrictModels bool
 	modelNotice    string // for the first turn, see config.ResolvedConfig.ModelNotice
+	compactionSaid string // the last CompactionNotice that the user got
 	cancel         context.CancelFunc
 	history        []turnRecord
 
@@ -550,7 +551,8 @@ func (a *Agent) runTurn(ctx context.Context, sess *acpSession, userText string, 
 	sandboxEngine := workspace.Sandbox
 	note := &notifier{conn: a.conn, sessionID: sess.id}
 	// The second one is there as long as the session itself names a model that is gone.
-	for _, notice := range append([]string{sess.takeModelNotice(), resolved.ModelNotice}, workspace.Notices...) {
+	notices := []string{sess.takeModelNotice(), resolved.ModelNotice, sess.newCompactionNotice(resolved.CompactionNotice)}
+	for _, notice := range append(notices, workspace.Notices...) {
 		if text := strings.TrimSpace(redaction.RedactString(notice, redaction.Options{})); text != "" {
 			note.text("\n\n[zero warning] " + text + "\n")
 		}
@@ -1504,6 +1506,18 @@ func (s *acpSession) takeModelNotice() string {
 	defer s.mu.Unlock()
 	notice := s.modelNotice
 	s.modelNotice = ""
+	return notice
+}
+
+// newCompactionNotice returns the notice unless the session has shown it: the settings
+// have it in every turn.
+func (s *acpSession) newCompactionNotice(notice string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if notice == s.compactionSaid {
+		return ""
+	}
+	s.compactionSaid = notice
 	return notice
 }
 

@@ -503,7 +503,10 @@ type ResolvedConfig struct {
 	// ModelNotice tells the user that Provider has another model than the settings name,
 	// see WithCurrentModels.
 	ModelNotice string
-	MaxTurns    int
+	// CompactionNotice says the same about the model that the user chose for compaction.
+	CompactionNotice string
+	modelNotices     map[string]string // the ModelNotice of each profile, by its name
+	MaxTurns         int
 	// MaxTurnsSet reports whether MaxTurns came from an explicit source (a
 	// config file, a provider command, ZERO_MAX_TURNS, or CLI overrides) rather
 	// than the built-in default — callers that need a different default can
