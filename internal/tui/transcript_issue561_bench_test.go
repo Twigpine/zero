@@ -36,3 +36,12 @@ func BenchmarkIssue561SettledAltScreen(b *testing.B) {
 		_ = m.transcriptBodyItems(width, "", false)
 	}
 }
+
+func BenchmarkSettledTranscriptView(b *testing.B) {
+	m := benchmarkIssue561Model(5000)
+	_ = m.View() // Warm the layout and render caches.
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = m.View()
+	}
+}
