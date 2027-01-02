@@ -20,7 +20,7 @@ const (
 	// has, or to one that counts the requested output against the rate limit
 	// before the answer starts.
 	minUnknownHostOutput = 4096
-	maxUnknownHostOutput = 32_000
+	MaxUnknownHostOutput = 32_000
 )
 
 // ListedOutputLimit returns the output limit to request for a model without a
@@ -46,7 +46,7 @@ func ListedOutputLimit(providerID, model string) int {
 	if lowest < minUnknownHostOutput {
 		return 0
 	}
-	return min(lowest, maxUnknownHostOutput)
+	return min(lowest, MaxUnknownHostOutput)
 }
 
 func (record modelsDevModel) outputLimit() int {

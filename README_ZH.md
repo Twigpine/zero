@@ -267,7 +267,7 @@ zero
 
 ```bash
 zero exec "解释 internal/agent/loop.go"
-zero exec --model claude-sonnet-4.5 "重构配置加载器"
+zero exec --model claude-sonnet-5-6 "重构配置加载器"
 zero exec --use-spec "为 API 客户端添加速率限制"
 zero exec --worktree "在隔离的工作树中尝试迁移"
 zero exec --resume

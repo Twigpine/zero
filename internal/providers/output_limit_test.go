@@ -19,10 +19,10 @@ import (
 // None of these models is in the curated registry, so the overlay, which stays
 // on for the rest of the process, does not change it for other tests.
 const outputLimitModelList = `{
-  "anthropic": {"models": {"claude-opus-5-5": {"limit": {"context": 1000000, "output": 128000}}}},
+  "anthropic": {"models": {"claude-opus-4-8": {"limit": {"context": 1000000, "output": 128000}}}},
   "minimax": {"models": {"MiniMax-M3": {"limit": {"context": 1000000, "output": 131072}}}},
   "reseller": {"models": {
-    "claude-opus-5-5": {"limit": {"context": 1000000, "output": 64000}},
+    "claude-opus-4-8": {"limit": {"context": 1000000, "output": 64000}},
     "MiniMax-M3": {"limit": {"context": 1000000, "output": 16384}}
   }}
 }`
@@ -55,11 +55,12 @@ func TestOutputLimitOfModelsOutsideTheRegistry(t *testing.T) {
 		want    float64
 		budget  float64
 	}{
-		{name: "listed", profile: official, model: "claude-opus-5-5", want: 128_000},
-		{name: "listed with effort", profile: official, model: "claude-opus-5-5", effort: "high", want: 128_000},
+		{name: "listed", profile: official, model: "claude-opus-4-8", want: 128_000},
+		{name: "listed with effort", profile: official, model: "claude-opus-4-8", effort: "high", want: 128_000},
 		{name: "not listed", profile: official, model: "claude-opus-9", want: 32_000},
-		{name: "in the registry", profile: official, model: "claude-sonnet-4.5", want: 64_000},
-		{name: "listed behind a proxy", profile: proxy, model: "claude-opus-5-5", want: 32_000},
+		{name: "in the registry", profile: official, model: "claude-opus-5-5", want: 128_000},
+		{name: "in the registry behind a proxy", profile: proxy, model: "claude-opus-5-5", want: 32_000},
+		{name: "listed behind a proxy", profile: proxy, model: "claude-opus-4-8", want: 32_000},
 		{name: "not listed behind a proxy", profile: proxy, model: "private-model", want: 4_096},
 		{name: "effort raises an unknown limit", profile: proxy, model: "private-model", effort: "high", want: 28_096, budget: 24_000},
 		{name: "catalog provider", profile: minimax, model: "MiniMax-M3", want: 131_072},
@@ -98,12 +99,13 @@ func TestRefusedOutputLimitIsLowered(t *testing.T) {
 		want    []int
 		wantErr bool
 	}{
-		{name: "listed", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 400, want: []int{32_000, 4_096}},
-		{name: "not enough balance", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 402, want: []int{32_000, 4_096}},
-		{name: "room for thinking", profile: proxy, model: "claude-opus-5-5", effort: "high", allowed: 30_000, status: 400, want: []int{32_000, 28_096}},
+		{name: "in the registry behind a proxy", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 400, want: []int{32_000, 4_096}},
+		{name: "listed", profile: proxy, model: "claude-opus-4-8", allowed: 8_192, status: 400, want: []int{32_000, 4_096}},
+		{name: "not enough balance", profile: proxy, model: "claude-opus-4-8", allowed: 8_192, status: 402, want: []int{32_000, 4_096}},
+		{name: "room for thinking", profile: proxy, model: "claude-opus-4-8", effort: "high", allowed: 30_000, status: 400, want: []int{32_000, 28_096}},
 		{name: "default of the official endpoint", profile: official, model: "claude-opus-9", allowed: 8_192, status: 400, want: []int{32_000, 4_096}},
-		{name: "small limit refused too", profile: proxy, model: "claude-opus-5-5", allowed: 1_024, status: 400, want: []int{32_000, 4_096}, wantErr: true},
-		{name: "refused for another reason", profile: proxy, model: "claude-opus-5-5", allowed: 8_192, status: 403, want: []int{32_000}, wantErr: true},
+		{name: "small limit refused too", profile: proxy, model: "claude-opus-4-8", allowed: 1_024, status: 400, want: []int{32_000, 4_096}, wantErr: true},
+		{name: "refused for another reason", profile: proxy, model: "claude-opus-4-8", allowed: 8_192, status: 403, want: []int{32_000}, wantErr: true},
 		{name: "limit already small", profile: proxy, model: "private-model", allowed: 1_024, status: 400, want: []int{4_096}, wantErr: true},
 		{name: "in the registry", profile: official, model: "claude-sonnet-4.5", allowed: 8_192, status: 400, want: []int{64_000}, wantErr: true},
 	} {
@@ -156,6 +158,33 @@ func (transport *limitedOutputTransport) RoundTrip(request *http.Request) (*http
 		status, reply = transport.status, `{"error":{"message":"too much output requested"}}`
 	}
 	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(reply)), Request: request}, nil
+}
+
+// A gateway decides how its models are called.
+func TestGatewayGetsTheModelNameAsWritten(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-5", "claude-opus-5.5", "claude-haiku-4.5", "gemini-2.5-pro"} {
+		body := requestBody(t, config.ProviderProfile{
+			ProviderKind: config.ProviderKindOpenAICompatible,
+			BaseURL:      "https://proxy.example/v1",
+			Model:        model,
+		}, "")
+		if body["model"] != model {
+			t.Errorf("%s is sent as %v", model, body["model"])
+		}
+	}
+	for model, want := range map[string]string{
+		"claude-opus-5-5": "claude-opus-5-5", "claude-opus-5.5": "claude-opus-5.5", "Claude-Haiku-5.5": "Claude-Haiku-5.5", "sonnet-5.6": "sonnet-5.6",
+		"claude-sonnet-4.5": "claude-sonnet-4-5-20250929", // that is how Zero calls it, not the user
+	} {
+		body := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindAnthropicCompat, BaseURL: "https://proxy.example", Model: model}, "")
+		if body["model"] != want {
+			t.Errorf("Messages API: %s is sent as %v", model, body["model"])
+		}
+	}
+	official := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindAnthropic, Model: "claude-opus-5.5"}, "")
+	if official["model"] != "claude-opus-5-5" {
+		t.Errorf("the vendor's own endpoint gets %v", official["model"])
+	}
 }
 
 // These APIs apply the model's own output limit when the request has none, so a

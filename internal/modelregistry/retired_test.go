@@ -1,6 +1,7 @@
 package modelregistry
 
 import (
+	"maps"
 	"testing"
 	"time"
 )
@@ -56,13 +57,49 @@ func TestCurrentOpenAIModel(t *testing.T) {
 	}
 }
 
+func TestCurrentAnthropicModel(t *testing.T) {
+	now := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	for model, want := range map[string]string{
+		"claude-sonnet-4.5":             "claude-sonnet-5-6 2026-11-30",
+		"claude-sonnet-4-5":             "claude-sonnet-5-6 2026-11-30",
+		"claude-sonnet-4-5-20250929":    "claude-sonnet-5-6 2026-11-30",
+		" Anthropic:Claude-Sonnet-4.5 ": "claude-sonnet-5-6 2026-11-30",
+		"sonnet-4.5":                    "claude-sonnet-5-6 2026-11-30",
+		"claude-sonnet-4-20250514":      "claude-sonnet-5-6 2026-06-15",
+		"claude-opus-4.1":               "claude-opus-5-5 2026-08-05",
+		"claude-3-7-sonnet-latest":      "claude-sonnet-5-6 2026-02-19",
+		"claude-3-5-haiku-20241022":     "claude-haiku-5-5 2026-02-19",
+		"claude-haiku-3.5":              "claude-haiku-5-5 2026-02-19",
+		"claude-opus-4-5-20251101":      " ", // until 2027-01-22
+		"claude-haiku-4.5":              " ",
+		"claude-sonnet-4-6":             " ",
+		"claude-sonnet-5-6":             " ",
+		"anthropic/claude-sonnet-4.5":   " ",
+		"claude-sonnet-4-5-v1:0":        " ",
+		"":                              " ",
+	} {
+		current, ended, ok := CurrentAnthropicModel(model, now)
+		if got := current + " " + ended; got != want || ok != (want != " ") {
+			t.Errorf("%q = %q, %t, want %q", model, got, ok, want)
+		}
+	}
+	if current, ended, _ := CurrentAnthropicModel("claude-opus-4-5-20251101", time.Date(2027, 1, 22, 0, 0, 0, 0, time.UTC)); current != "claude-opus-5-5" || ended != "2027-01-22" {
+		t.Errorf("claude-opus-4-5 on its last day: %q, %q", current, ended)
+	}
+	if current, _, ok := CurrentAnthropicModel("claude-sonnet-4.5", now.Add(-time.Second)); ok {
+		t.Errorf("replaced by %s on the day before", current)
+	}
+}
+
 // What replaces a model must be one that Zero offers, and what is replaced must not be.
-func TestRetiredOpenAIModelsAndTheRegistry(t *testing.T) {
+func TestRetiredModelsAndTheRegistry(t *testing.T) {
 	registry, err := DefaultRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, retired := range retiredOpenAIModels {
+	table := maps.Clone(retiredOpenAIModels)
+	maps.Copy(table, retiredAnthropicModels)
+	for id, retired := range table {
 		if _, err := time.Parse(time.DateOnly, retired.day); err != nil {
 			t.Errorf("%s: %v", id, err)
 		}
@@ -73,9 +110,17 @@ func TestRetiredOpenAIModelsAndTheRegistry(t *testing.T) {
 			t.Errorf("%s is still offered, its status is %q", id, entry.Status)
 		}
 	}
-	for _, entry := range registry.List(ListOptions{Provider: ProviderOpenAI}) {
-		if _, _, ok := CurrentOpenAIModel(entry.ID, time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)); ok {
+	later := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, entry := range registry.List(ListOptions{}) {
+		_, _, openAI := CurrentOpenAIModel(entry.ID, later)
+		_, _, anthropic := CurrentAnthropicModel(entry.ID, later)
+		if openAI || anthropic {
 			t.Errorf("%s is offered and in the table", entry.ID)
+		}
+	}
+	for _, mode := range Modes() {
+		if entry, err := registry.Require(mode.Model); err != nil || entry.Status != ModelStatusActive {
+			t.Errorf("mode %s uses %s: status %q, %v", mode.Name, mode.Model, entry.Status, err)
 		}
 	}
 }

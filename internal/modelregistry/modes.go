@@ -31,20 +31,20 @@ var defaultModes = []Mode{
 	{
 		Name:        "smart",
 		Description: "Balanced daily driver for high-quality agent work.",
-		Model:       "claude-sonnet-4.5",
+		Model:       "claude-sonnet-5-6",
 		Effort:      ReasoningEffortMedium,
 	},
 	{
 		Name:        "deep",
 		Description: "Hardest tasks: deep reasoning with a larger turn budget.",
-		Model:       "claude-opus-4.1",
+		Model:       "claude-opus-5-5",
 		Effort:      ReasoningEffortHigh,
 		MaxTurns:    160,
 	},
 	{
 		Name:        "fast",
 		Description: "Low-latency support for quick edits and summaries.",
-		Model:       "claude-haiku-4.5",
+		Model:       "claude-haiku-5-5",
 		Effort:      ReasoningEffortLow,
 		MaxTurns:    15,
 	},
@@ -57,7 +57,7 @@ var defaultModes = []Mode{
 	{
 		Name:        "precise",
 		Description: "Careful, high-effort reasoning for exacting changes.",
-		Model:       "claude-sonnet-4.5",
+		Model:       "claude-sonnet-5-6",
 		Effort:      ReasoningEffortHigh,
 	},
 }

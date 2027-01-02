@@ -88,6 +88,13 @@ func TestRunReportWarnsForUnknownOpenAICompatibleModel(t *testing.T) {
 }
 
 func TestProviderModelUnknownOpenAICompatibleModelWarnsPassThrough(t *testing.T) {
+	// A gateway can also serve a model that the registry has for another vendor.
+	for _, model := range []string{"vendor/new-dynamic-model", "claude-opus-5-5"} {
+		t.Run(model, func(t *testing.T) { testModelPassThrough(t, model) })
+	}
+}
+
+func testModelPassThrough(t *testing.T, model string) {
 	report := Run(Options{
 		Now:     fixedDoctorClock("2026-06-04T15:45:00Z"),
 		Runtime: "go",
@@ -95,7 +102,7 @@ func TestProviderModelUnknownOpenAICompatibleModelWarnsPassThrough(t *testing.T)
 			Name:         "openrouter",
 			ProviderKind: config.ProviderKindOpenAICompatible,
 			BaseURL:      "https://openrouter.ai/api/v1",
-			Model:        "vendor/new-dynamic-model",
+			Model:        model,
 			APIKey:       "sk-test", // isolate the model pass-through behavior from the credential check
 		},
 	})

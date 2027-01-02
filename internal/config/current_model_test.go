@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Twigpine/zero/internal/providercatalog"
 )
 
 func TestResolvedProfilesGetACurrentModel(t *testing.T) {
@@ -136,6 +138,7 @@ func TestProjectCannotLiftTheLimitOfAReplacedModel(t *testing.T) {
 		{`{"gpt-5": 5, "gpt-6.2-sol": 0}`, `{}`, 0},
 		{`{"gpt-5": 5, "gpt-6.2-sol": 0}`, `{"gpt-6.2-sol": 50}`, 50},
 		{`{"gpt-6.2-sol": 30}`, `{"gpt-5": 5}`, 30},
+		{`{"gpt-5": 15}`, `{"gpt-5": 5, "gpt-6.2-sol": 0}`, 15}, // the project takes back its own limit only
 		{`{}`, `{"gpt-5": 5, "gpt-6.2-sol": 0}`, 0},
 		{`{}`, `{"gpt-5": 5}`, 5},
 	} {
@@ -243,5 +246,47 @@ func TestNoticesOfAnotherProfile(t *testing.T) {
 	t.Setenv(CompactionModelEnv, "gpt-6-luna")
 	if resolved = resolved.WithProvider(resolved.Providers[1]); resolved.CompactionNotice != "" {
 		t.Errorf("with a current one in the environment: %q", resolved.CompactionNotice)
+	}
+}
+
+func TestCurrentModelOfAnAnthropicProfile(t *testing.T) {
+	now = func() time.Time { return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { now = time.Now })
+	project := writeConfig(t, `{"modelRPM": {"claude-sonnet-5-6": 0}}`) // which cannot lift the limit of the user
+	resolved, err := Resolve(ResolveOptions{Env: map[string]string{}, ProjectConfigPath: project, UserConfigPath: writeConfig(t, `{
+		"activeProvider": "own",
+		"modelRPM": {"claude-sonnet-4.5": 15, "gpt-5": 3},
+		"providers": [
+			{"name": "own", "catalogID": "anthropic", "apiKey": "k", "model": "claude-sonnet-4.5"},
+			{"name": "gateway", "catalogID": "custom-anthropic-compatible", "baseURL": "https://proxy.example", "apiKey": "k", "model": "claude-sonnet-4.5"}
+		]
+	}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved = WithCurrentModels(resolved)
+	if own, gateway := resolved.Provider.Model, resolved.Providers[1].Model; own != "claude-sonnet-5-6" || gateway != "claude-sonnet-4.5" {
+		t.Errorf("own endpoint %s, gateway %s", own, gateway)
+	}
+	if limits := resolved.ModelRPM; limits["claude-sonnet-5-6"] != 15 || limits["gpt-6.2-sol"] != 0 {
+		t.Errorf("limits %v", limits)
+	}
+	if want := "Anthropic shut down claude-sonnet-4.5 on 2026-11-30, so Zero uses claude-sonnet-5-6 instead."; !strings.HasPrefix(resolved.ModelNotice, want) {
+		t.Errorf("notice %q, want %q", resolved.ModelNotice, want)
+	}
+}
+
+// New users start with these models.
+func TestDefaultModelsAreStillServed(t *testing.T) {
+	now = func() time.Time { return time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { now = time.Now })
+	for id, kind := range map[string]ProviderKind{"openai": ProviderKindOpenAI, "anthropic": ProviderKindAnthropic} {
+		descriptor, err := providercatalog.Require(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, notice := WithCurrentModel(ProviderProfile{ProviderKind: kind, Model: descriptor.DefaultModel}); notice != "" {
+			t.Errorf("%s starts with %s: %s", id, descriptor.DefaultModel, notice)
+		}
 	}
 }

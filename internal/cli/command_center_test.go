@@ -127,7 +127,7 @@ func TestRunModelsListsRegistryModels(t *testing.T) {
 		t.Fatalf("expected exit code %d, got %d: %s", exitSuccess, exitCode, stderr.String())
 	}
 	output := stdout.String()
-	if !strings.Contains(output, "Models") || !strings.Contains(output, "claude-sonnet-4.5") {
+	if !strings.Contains(output, "Models") || !strings.Contains(output, "claude-sonnet-5-6") {
 		t.Fatalf("expected anthropic models in output, got %q", output)
 	}
 	if strings.Contains(output, "gpt-4.1") {

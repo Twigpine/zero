@@ -13,6 +13,15 @@ import (
 
 var now = time.Now
 
+// modelVendors are the providers whose own endpoint Zero has the end of the models for.
+var modelVendors = map[ProviderKind]struct {
+	name    string
+	current func(model string, at time.Time) (current, ended string, ok bool)
+}{
+	ProviderKindOpenAI:    {"OpenAI", modelregistry.CurrentOpenAIModel},
+	ProviderKindAnthropic: {"Anthropic", modelregistry.CurrentAnthropicModel},
+}
+
 // CompactionModelEnv overrides the compaction summarization model.
 const CompactionModelEnv = "ZERO_COMPACTION_MODEL"
 
@@ -25,8 +34,9 @@ func CompactionModelSetting(preference string) string {
 	return strings.TrimSpace(preference)
 }
 
-// WithCurrentModel replaces the model of the profile when OpenAI has shut it down, and
-// returns a notice for the user then. Only a profile for OpenAI's own endpoint changes.
+// WithCurrentModel replaces the model of the profile when its vendor has shut it down, and
+// returns a notice for the user then. Only a profile for the own endpoint of OpenAI or
+// Anthropic changes.
 func WithCurrentModel(profile ProviderProfile) (ProviderProfile, string) {
 	return withCurrentModelAt(profile, now())
 }
@@ -42,37 +52,40 @@ func withCurrentModelAt(profile ProviderProfile, at time.Time) (ProviderProfile,
 
 // currentModelAt returns the start of the notice, which is empty when the model stays.
 func currentModelAt(profile ProviderProfile, at time.Time) (current, gone string) {
-	if profile.ProviderKind != ProviderKindOpenAI {
-		return "", ""
-	}
-	current, ended, ok := modelregistry.CurrentOpenAIModel(profile.Model, at)
+	vendor, ok := modelVendors[profile.ProviderKind]
 	if !ok {
 		return "", ""
 	}
-	return current, fmt.Sprintf("OpenAI shut down %s on %s, so Zero uses %s", strings.TrimSpace(profile.Model), ended, current)
+	current, ended, ok := vendor.current(profile.Model, at)
+	if !ok {
+		return "", ""
+	}
+	return current, fmt.Sprintf("%s shut down %s on %s, so Zero uses %s", vendor.name, strings.TrimSpace(profile.Model), ended, current)
 }
 
 // WithCurrentModels does the same for all profiles of the resolved settings. The saved
 // files stay as they are.
 func WithCurrentModels(resolved ResolvedConfig) ResolvedConfig {
 	at := now() // one day for all of them
-	openAI := resolved.Provider.ProviderKind == ProviderKindOpenAI
+	kinds := map[ProviderKind]bool{resolved.Provider.ProviderKind: true}
 	resolved.Providers = slices.Clone(resolved.Providers)
 	resolved.modelNotices = make(map[string]string)
 	if resolved.savedModelRPM == nil {
 		resolved.savedModelRPM = resolved.ModelRPM
 	}
 	for index, profile := range resolved.Providers {
-		openAI = openAI || profile.ProviderKind == ProviderKindOpenAI
+		kinds[profile.ProviderKind] = true
 		resolved.Providers[index], resolved.modelNotices[profile.Name] = withCurrentModelAt(profile, at)
 	}
-	if openAI {
-		// A project can lower a limit of the user for the old model. It cannot lift it with
-		// an entry for the new one.
-		limits := maps.Clone(withCurrentLimits(resolved.userModelRPM, at))
-		mergeModelRPM(&limits, withCurrentLimits(resolved.savedModelRPM, at), true)
-		resolved.ModelRPM = limits
+	// A project can lower a limit of the user for the old model. It cannot lift it with an
+	// entry for the new one.
+	limits, all := maps.Clone(resolved.userModelRPM), resolved.savedModelRPM
+	for kind := range kinds {
+		limits = withCurrentLimits(limits, kind, at)
+		all = withCurrentLimits(all, kind, at)
 	}
+	mergeModelRPM(&limits, all, true)
+	resolved.ModelRPM = limits
 	resolved.Provider, resolved.ModelNotice = withCurrentModelAt(resolved.Provider, at)
 	resolved.CompactionNotice = compactionNotice(resolved, at)
 	return resolved
@@ -109,10 +122,14 @@ func compactionNotice(resolved ResolvedConfig, at time.Time) string {
 // in its place, unless that has one, and 0 is one too. Several models can have the same
 // replacement, the lowest limit counts then. It does not look at the models in the
 // profiles, because /model can replace one too and saves only the new name.
-func withCurrentLimits(limits map[string]int, at time.Time) map[string]int {
+func withCurrentLimits(limits map[string]int, kind ProviderKind, at time.Time) map[string]int {
 	moved := make(map[string]int)
+	vendor, ok := modelVendors[kind]
+	if !ok {
+		return limits
+	}
 	for model, limit := range limits {
-		current, _, ok := modelregistry.CurrentOpenAIModel(model, at)
+		current, _, ok := vendor.current(model, at)
 		if !ok || limit == 0 {
 			continue
 		}

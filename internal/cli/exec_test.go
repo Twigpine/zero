@@ -343,8 +343,8 @@ func TestRunExecModeSeedsModelAndTurnOverrides(t *testing.T) {
 	if exitCode != exitProvider {
 		t.Fatalf("expected provider exit %d, got %d", exitProvider, exitCode)
 	}
-	if gotModel != "claude-opus-4.1" {
-		t.Fatalf("overrides.Provider.Model = %q, want claude-opus-4.1", gotModel)
+	if gotModel != "claude-opus-5-5" {
+		t.Fatalf("overrides.Provider.Model = %q, want claude-opus-5-5", gotModel)
 	}
 	if gotMaxTurns != 160 {
 		t.Fatalf("overrides.MaxTurns = %d, want 160 (deep mode)", gotMaxTurns)
@@ -381,7 +381,7 @@ func TestRunExecModeRoutesModelThroughRegistry(t *testing.T) {
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	// "smart" maps to claude-sonnet-4.5; the mode's model must be routed through
+	// "smart" maps to claude-sonnet-5-6; the mode's model must be routed through
 	// the registry (Resolve) so the canonical id reaches the overrides.
 	exitCode := runWithDeps([]string{"exec", "--mode", "smart", "hi"}, &stdout, &stderr, appDeps{
 		getwd: func() (string, error) {
@@ -396,8 +396,8 @@ func TestRunExecModeRoutesModelThroughRegistry(t *testing.T) {
 	if exitCode != exitProvider {
 		t.Fatalf("expected provider exit %d, got %d", exitProvider, exitCode)
 	}
-	if gotModel != "claude-sonnet-4.5" {
-		t.Fatalf("expected mode smart to select claude-sonnet-4.5, got %q", gotModel)
+	if gotModel != "claude-sonnet-5-6" {
+		t.Fatalf("expected mode smart to select claude-sonnet-5-6, got %q", gotModel)
 	}
 }
 
@@ -455,11 +455,15 @@ func TestRunExecModeModelSurfacesDeprecationNoticeViaSharedPath(t *testing.T) {
 		t.Fatalf("DefaultRegistry: %v", err)
 	}
 	resolved, notice := resolveSelectedModel(registry, "claude-haiku-3.5")
-	if resolved != "claude-haiku-4.5" {
-		t.Fatalf("expected deprecated model to redirect to claude-haiku-4.5, got %q", resolved)
+	if resolved != "claude-haiku-5-5" {
+		t.Fatalf("expected deprecated model to redirect to claude-haiku-5-5, got %q", resolved)
 	}
 	if !strings.Contains(notice, "deprecated") {
 		t.Fatalf("expected shared resolver to surface a deprecation notice, got %q", notice)
+	}
+	// A gateway may know the name only with the dot that the user typed.
+	if resolved, _ := resolveSelectedModel(registry, "claude-opus-5.5"); resolved != "claude-opus-5.5" {
+		t.Fatalf("claude-opus-5.5 became %q", resolved)
 	}
 }
 
@@ -851,12 +855,12 @@ func TestRunExecRedirectsDeprecatedModelWithNotice(t *testing.T) {
 	if exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d: %s", exitCode, stderr)
 	}
-	if !strings.Contains(stderr, "deprecated") || !strings.Contains(stderr, "claude-haiku-4.5") {
+	if !strings.Contains(stderr, "deprecated") || !strings.Contains(stderr, "claude-haiku-5-5") {
 		t.Fatalf("expected deprecation notice on stderr, got %q", stderr)
 	}
 	events := decodeJSONLines(t, stdout)
-	if got := events[0]["model"]; got != "claude-haiku-4.5" {
-		t.Fatalf("expected deprecated model to redirect to claude-haiku-4.5, got %v", got)
+	if got := events[0]["model"]; got != "claude-haiku-5-5" {
+		t.Fatalf("expected deprecated model to redirect to claude-haiku-5-5, got %v", got)
 	}
 }
 

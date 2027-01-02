@@ -2496,8 +2496,8 @@ func TestResolveDefaultsAnthropicModelFromCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve() error = %v, want model defaulted from the anthropic catalog", err)
 	}
-	if resolved.Provider.Model != "claude-sonnet-4.5" {
-		t.Fatalf("Model = %q, want the anthropic catalog default claude-sonnet-4.5", resolved.Provider.Model)
+	if resolved.Provider.Model != "claude-sonnet-5-6" {
+		t.Fatalf("Model = %q, want the anthropic catalog default claude-sonnet-5-6", resolved.Provider.Model)
 	}
 }
 

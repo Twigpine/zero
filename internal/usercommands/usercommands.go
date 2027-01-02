@@ -6,7 +6,7 @@
 //
 //	---
 //	description: Open a PR for the current branch
-//	model: claude-sonnet-4.5
+//	model: claude-sonnet-5-6
 //	---
 //	Create a pull request for the current branch. Title: $1. Summarize: $ARGUMENTS
 //
