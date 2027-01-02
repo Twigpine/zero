@@ -461,6 +461,29 @@ func recheckScopedWriteTarget(workspaceRoot string, scope PathScope, requestedPa
 	return firstErr
 }
 
+func rootedPathWithin(roots []string, absolute string) (string, string, error) {
+	for _, candidate := range roots {
+		root, err := filepath.Abs(candidate)
+		if err != nil {
+			continue
+		}
+		root, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		relative, err := filepath.Rel(root, absolute)
+		if err != nil || filepath.IsAbs(relative) || relative == ".." ||
+			strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if relative == "" {
+			relative = "."
+		}
+		return root, relative, nil
+	}
+	return "", "", outsideWorkspaceError(absolute)
+}
+
 // errWriteRootSubstituted reports that the granted root directory changed
 // identity between the pre-open stat and the descriptor open, so the handle may
 // point outside the validated boundary. The operation fails closed.

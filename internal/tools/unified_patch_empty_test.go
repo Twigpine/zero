@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // git writes no ---/+++ lines for an empty file, so its name comes from the
@@ -88,5 +90,25 @@ func TestApplyPatchEmptyFileWithNameThatLooksCut(t *testing.T) {
 		if result.Status != StatusOK || len(entries) != 1 || entries[0].Name() != "x" {
 			t.Errorf("%s: status %s, files left = %v: %s", line, result.Status, entries, result.Output)
 		}
+	}
+}
+
+// The deny list has to see the same name that apply_patch uses.
+func TestDenyWriteSeesEmptyFileWithSpacesInItsName(t *testing.T) {
+	root := t.TempDir()
+	denied := filepath.Join(root, "my notes.txt")
+	if err := os.WriteFile(denied, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := sandbox.DefaultPolicy()
+	policy.DenyWrite = []string{denied}
+	engine := sandbox.NewEngine(sandbox.EngineOptions{WorkspaceRoot: root, Policy: policy})
+	args := map[string]any{"patch": "diff --git a/my notes.txt b/my notes.txt\ndeleted file mode 100644\n"}
+	decision := engine.Evaluate(context.Background(), sandbox.Request{
+		ToolName: "apply_patch", SideEffect: sandbox.SideEffectWrite, Permission: sandbox.PermissionPrompt, PermissionMode: sandbox.PermissionModeAsk,
+		Args: args, PatchPaths: ApplyPatchPaths(args),
+	})
+	if decision.Action != sandbox.ActionDeny {
+		t.Fatalf("decision = %s (%s), want deny", decision.Action, decision.Reason)
 	}
 }

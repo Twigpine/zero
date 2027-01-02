@@ -19,7 +19,14 @@ func TestApplyPatchPathBlockOnlyRejectsRelativeTraversal(t *testing.T) {
 		"no-space marker":           "***Begin Patch\n*** Update File: main.js\n@@\n-a\n+b\n***End Patch",
 		"word like a parent folder": "diff --git a/notes about ../file.txt b/notes about ../file.txt\n--- a/notes about ../file.txt\n+++ b/notes about ../file.txt\n@@ -1 +1 @@\n-a\n+b\n",
 	} {
-		request := Request{ToolName: "apply_patch", WorkspaceRoot: root, SideEffect: SideEffectWrite, Args: map[string]any{"patch": patch}}
+		path := "main.js"
+		switch name {
+		case "absolute inside workspace":
+			path = inside
+		case "word like a parent folder":
+			path = "notes about ../file.txt"
+		}
+		request := Request{ToolName: "apply_patch", WorkspaceRoot: root, SideEffect: SideEffectWrite, Args: map[string]any{"patch": patch}, PatchPaths: []string{path}}
 		if block := applyPatchPathBlock(request); block != nil {
 			t.Fatalf("%s: unexpected block %+v", name, block)
 		}
@@ -30,7 +37,7 @@ func TestApplyPatchPathBlockOnlyRejectsRelativeTraversal(t *testing.T) {
 			"no-space":   "***Begin Patch\n*** Update File: " + path + "\n@@\n-a\n+b\n***End Patch",
 			"empty file": "diff --git a/" + path + " b/" + path + "\nnew file mode 100644\n",
 		} {
-			request := Request{ToolName: "apply_patch", WorkspaceRoot: root, SideEffect: SideEffectWrite, Args: map[string]any{"patch": patch}}
+			request := Request{ToolName: "apply_patch", WorkspaceRoot: root, SideEffect: SideEffectWrite, Args: map[string]any{"patch": patch}, PatchPaths: []string{path}}
 			block := applyPatchPathBlock(request)
 			if block == nil || block.Code != BlockOutsideWorkspace {
 				t.Fatalf("%s %q must be blocked as traversal, got %+v", name, path, block)
@@ -39,17 +46,13 @@ func TestApplyPatchPathBlockOnlyRejectsRelativeTraversal(t *testing.T) {
 	}
 }
 
-// Every marker spelling the tool applies must be classified as structured at
-// the sandbox boundary too; otherwise the boundary scans the patch as a unified
-// diff, extracts no targets, and validates nothing (fail-open).
+// Every marker spelling the tool applies must be classified consistently by
+// the shared marker helper.
 func TestStructuredPatchClassifierMatchesToolSpellings(t *testing.T) {
 	for _, header := range []string{"*** Begin Patch", "*** Begin Patch ***", "***Begin Patch", "  *** Begin Patch  ", "\ufeff*** Begin Patch"} {
 		patch := header + "\n*** Update File: main.js\n@@\n-a\n+b\n*** End Patch"
 		if !IsStructuredPatch(patch) {
 			t.Fatalf("%q must classify as a structured patch", header)
-		}
-		if paths := applyPatchPaths(patch); len(paths) != 1 || paths[0] != "main.js" {
-			t.Fatalf("%q: sandbox must extract the structured target, got %v", header, paths)
 		}
 	}
 	for _, header := range []string{"--- a/x", "Begin Patch", "*** Begin Patchwork", "*** Update File: x"} {
@@ -79,10 +82,8 @@ func TestApplyPatchRequestPathsCarryAbsolutePathsToScopeValidation(t *testing.T)
 		return strings.Join([]string{header, "*** Update File: " + path, "@@", "-a", "+b", footer}, "\n")
 	}
 	for name, spelling := range map[string][2]string{"canonical": {"*** Begin Patch", "*** End Patch"}, "no-space": {"***Begin Patch", "***End Patch"}} {
-		// Failure path: the exact path the boundary parsed must be denied by the
-		// scope. structuredPatchHeaderPaths normalises separators to "/", so the
-		// parsed form is compared in slash form and then validated as-is.
-		paths := applyPatchRequestPaths(map[string]any{"patch": structured(spelling[0], spelling[1], outside)})
+		// Failure path: the exact executor path must be denied by the scope.
+		paths := applyPatchRequestPaths(Request{Args: map[string]any{"patch": structured(spelling[0], spelling[1], outside)}, PatchPaths: []string{filepath.ToSlash(outside)}})
 		if len(paths) != 1 || paths[0] != filepath.ToSlash(outside) {
 			t.Fatalf("%s: absolute patch path must reach scope validation unchanged, got %v", name, paths)
 		}
@@ -90,7 +91,7 @@ func TestApplyPatchRequestPathsCarryAbsolutePathsToScopeValidation(t *testing.T)
 			t.Fatalf("%s: scope must deny the parsed outside path %q, got %+v", name, paths[0], block)
 		}
 		// Success path: the parsed inside path must be accepted by the scope.
-		paths = applyPatchRequestPaths(map[string]any{"patch": structured(spelling[0], spelling[1], inside)})
+		paths = applyPatchRequestPaths(Request{Args: map[string]any{"patch": structured(spelling[0], spelling[1], inside)}, PatchPaths: []string{filepath.ToSlash(inside)}})
 		if len(paths) != 1 || paths[0] != filepath.ToSlash(inside) {
 			t.Fatalf("%s: inside patch path must reach scope validation unchanged, got %v", name, paths)
 		}

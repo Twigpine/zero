@@ -2,7 +2,6 @@ package tools
 
 import (
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 )
@@ -33,14 +32,4 @@ func openFile(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.Open(path)
-}
-
-// readFile is os.ReadFile for paths that a tool was given or found.
-func readFile(path string) ([]byte, error) {
-	file, err := openFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	return io.ReadAll(file)
 }

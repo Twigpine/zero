@@ -1,10 +1,8 @@
 package sandbox
 
 import (
-	"context"
-	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"testing"
 )
 
@@ -21,10 +19,11 @@ func TestDiffGitPathsNewName(t *testing.T) {
 		`diff --git "a/x\q" "b/x\q"`:               "", // not an escape git writes
 		`diff --git a/x "b/x`:                      "", // no closing quote
 		"diff --git a/x  b/x ":                     "x ",
-		"diff --git a/x b/x ":                      "x", // a space after the line, not in the name
-		"diff --git a/my old.txt b/my new.txt":     "",  // cannot tell where the first name ends
+		"diff --git a/x b/x ":                      "x ", // every byte belongs to the name
+		"diff --git a/my old.txt b/my new.txt":     "my new.txt",
+		"diff --git my old.txt my new.txt":         "", // cannot tell where the first name ends
 	} {
-		if _, got := DiffGitPaths(line); got != filepath.ToSlash(want) {
+		if _, got, _ := DiffGitPaths(strings.TrimPrefix(line, "diff --git ")); filepath.ToSlash(got) != filepath.ToSlash(want) {
 			t.Errorf("%s: %q, want %q", line, got, want)
 		}
 	}
@@ -32,32 +31,13 @@ func TestDiffGitPathsNewName(t *testing.T) {
 
 // A word of a name is not a path of its own: "../x" is not a parent directory here.
 func TestDiffGitLineWithSpacesNamesOnlyRealPaths(t *testing.T) {
-	for line, want := range map[string][]string{
-		"diff --git a/foo ../x b/foo ../x": {"foo ../x", "foo ../x"},
-		"diff --git a/old.txt b/new.txt":   {"old.txt", "new.txt"},
-		"diff --git a/my old b/my new":     {"my", "old"}, // unreadable: every word is checked as before
+	for operands, want := range map[string][2]string{
+		"a/foo ../x b/foo ../x": {"foo ../x", "foo ../x"},
+		"a/old.txt b/new.txt":   {"old.txt", "new.txt"},
 	} {
-		if got := PatchHeaderPaths(line + "\n"); !slices.Equal(got, want) {
-			t.Errorf("%s: %q, want %q", line, got, want)
+		oldPath, newPath, ok := DiffGitPaths(operands)
+		if !ok || oldPath != want[0] || newPath != want[1] {
+			t.Errorf("%s: %q, %q, %v, want %q", operands, oldPath, newPath, ok, want)
 		}
-	}
-}
-
-// The deny list has to see the same name that apply_patch uses.
-func TestDenyWriteSeesEmptyFileWithSpacesInItsName(t *testing.T) {
-	root := t.TempDir()
-	denied := filepath.Join(root, "my notes.txt")
-	if err := os.WriteFile(denied, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	policy := DefaultPolicy()
-	policy.DenyWrite = []string{denied}
-	engine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: policy})
-	decision := engine.Evaluate(context.Background(), Request{
-		ToolName: "apply_patch", SideEffect: SideEffectWrite, Permission: PermissionPrompt, PermissionMode: PermissionModeAsk,
-		Args: map[string]any{"patch": "diff --git a/my notes.txt b/my notes.txt\ndeleted file mode 100644\n"},
-	})
-	if decision.Action != ActionDeny {
-		t.Fatalf("decision = %s (%s), want deny", decision.Action, decision.Reason)
 	}
 }

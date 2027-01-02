@@ -5,10 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+
+	"github.com/Twigpine/zero/internal/sandbox"
 )
 
 // CheckpointsDir is the per-session subdirectory holding content-addressed blobs.
@@ -120,7 +123,13 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 	if resolved, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolved
 	}
+	folder, err := os.OpenRoot(root)
+	if err != nil {
+		return CheckpointPayload{}, false
+	}
+	defer folder.Close()
 	capBytes := int64(maxCheckpointBytes())
+	exclusions := sandbox.ProtectedCredentialExclusions(workspaceRoot)
 	files := make([]CheckpointFile, 0, len(paths))
 	for _, rel := range paths {
 		entry := CheckpointFile{Path: rel}
@@ -134,12 +143,24 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 			files = append(files, entry)
 			continue
 		}
-		if resolved, err := filepath.Rel(root, abs); err == nil {
-			entry.Resolved = resolved
+		resolved, err := filepath.Rel(root, abs)
+		if err != nil {
+			entry.Skipped = true
+			files = append(files, entry)
+			continue
 		}
-		info, statErr := os.Stat(abs)
-		if statErr != nil {
-			if os.IsNotExist(statErr) {
+		entry.Resolved = resolved
+		// Opening a named pipe would wait until something writes to it.
+		if info, err := os.Stat(abs); err == nil && info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice) != 0 {
+			entry.Skipped = true
+			files = append(files, entry)
+			continue
+		}
+		// By its resolved path, because the root refuses absolute links, also those
+		// that stay inside the workspace.
+		file, openErr := folder.Open(resolved)
+		if openErr != nil {
+			if os.IsNotExist(openErr) {
 				// Genuinely new file — restore deletes it.
 				entry.Absent = true
 			} else {
@@ -150,18 +171,21 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 			files = append(files, entry)
 			continue
 		}
-		if info.IsDir() {
-			continue
-		}
-		// Reading a named pipe would wait until something writes to it.
-		if info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice|os.ModeCharDevice) != 0 {
+		info, statErr := file.Stat()
+		if statErr != nil || exclusions.FileHandleExcluded(abs, file, info) {
+			file.Close()
 			entry.Skipped = true
 			files = append(files, entry)
+			continue
+		}
+		if info.IsDir() {
+			file.Close()
 			continue
 		}
 		// Compare sizes as int64 so a file larger than the cap is never silently
 		// truncated past the cap via an int overflow on a 32-bit platform.
 		if info.Size() > capBytes {
+			file.Close()
 			entry.Skipped = true
 			if info.Size() <= int64(^uint(0)>>1) {
 				entry.Bytes = int(info.Size())
@@ -172,8 +196,9 @@ func (store *Store) SnapshotForCheckpoint(sessionID, workspaceRoot, tool string,
 		// Record the prior permission bits so a restore can put them back (an
 		// executable script must not return as 0o644).
 		entry.Mode = uint32(info.Mode().Perm())
-		content, readErr := os.ReadFile(abs)
-		if readErr != nil {
+		content, readErr := io.ReadAll(file)
+		closeErr := file.Close()
+		if readErr != nil || closeErr != nil {
 			entry.Skipped = true
 			files = append(files, entry)
 			continue

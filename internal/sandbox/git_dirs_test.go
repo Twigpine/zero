@@ -247,7 +247,11 @@ func TestLinuxBwrapPlanStaysBelowTheArgumentLimit(t *testing.T) {
 		}
 	}
 	arguments := func() []string {
-		args := buildLinuxBwrapFilesystemPlan(PermissionProfile{FileSystem: writeRoots(root)}).Args
+		plan, err := buildLinuxBwrapFilesystemPlan(PermissionProfile{FileSystem: writeRoots(root)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := plan.Args
 		if len(args) > 8000 {
 			t.Errorf("%d arguments", len(args))
 		}
@@ -279,7 +283,10 @@ func TestRealGitDirIsAFolder(t *testing.T) {
 
 func TestLinuxBwrapPlanProtectsGitDirectories(t *testing.T) {
 	root := gitProject(t)
-	plan := buildLinuxBwrapFilesystemPlan(PermissionProfile{FileSystem: writeRoots(root)})
+	plan, err := buildLinuxBwrapFilesystemPlan(PermissionProfile{FileSystem: writeRoots(root)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
 	last := func(option, path string) int {
 		for i := len(plan.Args) - 3; i >= 0; i-- {
