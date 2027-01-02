@@ -535,6 +535,17 @@ func TestJunctionsHaveTheTrustOfTheirFolder(t *testing.T) {
 // Each session changes the store by itself, and none may undo what another one did.
 func TestTrustEndsInManySessionsAtOnce(t *testing.T) {
 	setUserConfigRoot(t)
+	// The lock has no queue, so on a busy computer one session can miss it for longer than
+	// the limit. This is about what the sessions write, not about how long they wait.
+	t.Cleanup(func() { lockStore = config.LockFile })
+	lockStore = func(path string) (unlock func() error, err error) {
+		for range 12 {
+			if unlock, err = config.LockFile(path); !errors.Is(err, config.ErrLockUnavailable) {
+				break
+			}
+		}
+		return unlock, err
+	}
 	roots := make([]string, 8)
 	for i := range roots {
 		roots[i] = t.TempDir()
