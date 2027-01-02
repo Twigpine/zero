@@ -145,7 +145,7 @@ go run ./cmd/zero eval bench \
   --suite internal/agenteval/testdata/sample_suite.json \
   --task document-stream-json-verify-events \
   --work-root /tmp/zero-evals \
-  --model gpt-5 \
+  --model gpt-6.2-sol \
   --agent-command zero exec --model {model} --cwd {workspace} {prompt}
 ```
 

@@ -17,23 +17,23 @@ func TestModelsAreProviderScoped(t *testing.T) {
 	}{
 		{
 			provider: "ollama-cloud",
-			want:     []string{"qwen3-coder:480b", "gpt-oss:120b"},
+			want:     []string{"deepseek-v4.1-flash", "gpt-oss:120b"},
 			notWant:  []string{"llama3.1", "gpt-4.1", "openai/gpt-4.1"},
 		},
 		{
 			provider: "ollama",
 			want:     []string{"llama3.1", "qwen2.5-coder:32b"},
-			notWant:  []string{"qwen3-coder:480b", "gpt-4.1", "gpt-5", "openai/gpt-4.1"},
+			notWant:  []string{"deepseek-v4.1-flash", "gpt-4.1", "gpt-5", "openai/gpt-4.1"},
 		},
 		{
 			provider: "groq",
-			want:     []string{"llama-3.3-70b-versatile", "openai/gpt-oss-120b"},
+			want:     []string{"openai/gpt-oss-120b", "openai/gpt-oss-20b"},
 			notWant:  []string{"gpt-4.1", "claude-sonnet-4.5"},
 		},
 		{
 			provider: "fireworks",
-			want:     []string{"accounts/fireworks/models/kimi-k2p7-code", "accounts/fireworks/models/deepseek-v4-flash"},
-			notWant:  []string{"gpt-4.1", "llama-3.3-70b-versatile"},
+			want:     []string{"accounts/fireworks/models/glm-5p4", "accounts/fireworks/models/deepseek-v4p1-flash-1214"},
+			notWant:  []string{"gpt-4.1", "openai/gpt-oss-120b"},
 		},
 		{
 			provider: "chatgpt",
@@ -112,6 +112,53 @@ func TestModelsAreProviderScoped(t *testing.T) {
 			for _, notWant := range tt.notWant {
 				if got[notWant] {
 					t.Fatalf("%s models should not include %q; got %#v", tt.provider, notWant, modelIDs(models))
+				}
+			}
+		})
+	}
+}
+
+// A new setup starts with the default, and the offline list is all there is to choose
+// from when the provider's own list cannot be loaded. Both must name served models.
+func TestPresetsOfferServedModelsDefaultFirst(t *testing.T) {
+	tests := map[string][]string{
+		"ollama-cloud":  {"deepseek-v4.1-flash", "glm-5.4", "kimi-k3.1-pro", "minimax-m3.1-flash", "gpt-oss:120b"},
+		"openrouter":    {"openai/gpt-6.2-sol", "anthropic/claude-sonnet-5.6", "google/gemini-3.8-flash", "z-ai/glm-5.4", "deepseek/deepseek-v4.1-flash-1214"},
+		"groq":          {"openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"},
+		"deepseek":      {"deepseek-flash", "deepseek-v4-pro"},
+		"together":      {"deepseek-ai/DeepSeek-V4.1-Flash-1214", "zai-org/GLM-5.3", "moonshotai/Kimi-K3.1-Pro", "MiniMaxAI/MiniMax-M3.1-Flash"},
+		"fireworks":     {"accounts/fireworks/models/glm-5p4", "accounts/fireworks/models/deepseek-v4p1-flash-1214", "accounts/fireworks/models/kimi-k3p2-flash", "accounts/fireworks/models/kimi-k3p1-pro"},
+		"dashscope":     {"qwen3.7-plus", "qwen4-max", "qwen3.8-flash"},
+		"moonshot":      {"kimi-k3.2-flash", "kimi-k3.1-pro"},
+		"nvidia-nim":    {"nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning-30b-a3b", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash", "minimaxai/minimax-m3.1-flash"},
+		"xai":           {"grok-4.7", "grok-4.3"},
+		"venice":        {"z-ai-glm-5-4", "qwen-4-max", "kimi-k3-1-pro", "deepseek-v4-1-flash-1214"},
+		"xiaomi-mimo":   {"mimo-v2.6-pro", "mimo-v2.6-flash"},
+		"opencode":      {"deepseek-v4.1-flash"},
+		"chatgpt-proxy": {"gpt-6.1-sol"},
+	}
+	for provider, want := range tests {
+		t.Run(provider, func(t *testing.T) {
+			descriptor, ok := providercatalog.Get(provider)
+			if !ok {
+				t.Fatalf("provider %q missing from catalog", provider)
+			}
+			if descriptor.DefaultModel != want[0] {
+				t.Errorf("default model = %q, want %q", descriptor.DefaultModel, want[0])
+			}
+			if got := modelIDs(Models(descriptor)); !reflect.DeepEqual(got, want) {
+				t.Errorf("models = %#v, want %#v", got, want)
+			}
+			// Models moves the default to the front and drops duplicates, which would
+			// hide a mistake in the list itself.
+			if curated, ok := curatedModels[provider]; ok {
+				if got := modelIDs(curated); !reflect.DeepEqual(got, want) || curated[0].Description != "catalog default" {
+					t.Errorf("curated list = %#v, want %#v with the catalog default first", curated, want)
+				}
+			}
+			for _, id := range want {
+				if !LooksLikeCodingModelID(id) {
+					t.Errorf("%q does not pass the coding model filter", id)
 				}
 			}
 		})

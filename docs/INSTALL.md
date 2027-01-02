@@ -310,7 +310,7 @@ example, to use OpenCode Zen's free tier:
 ```bash
 zero providers add opencode \
   --name opencode \
-  --model deepseek-v4-flash-free \
+  --model deepseek-v4.1-flash-free \
   --base-url https://opencode.ai/zen/v1 \
   --set-active
 ```

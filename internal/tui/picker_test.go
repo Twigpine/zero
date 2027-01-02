@@ -48,7 +48,7 @@ func TestModelPickerDetectsOllamaCloudFromBaseURL(t *testing.T) {
 		t.Fatalf("picker groups = %#v, want Ollama Cloud", groups)
 	}
 	got := pickerValues(picker.items)
-	if !contains(got, "qwen3-coder:480b") {
+	if !contains(got, "deepseek-v4.1-flash") {
 		t.Fatalf("picker values = %#v, want Ollama Cloud models", got)
 	}
 	if contains(got, "custom-model") {
@@ -389,14 +389,14 @@ func TestModelPickerSearchFiltersModels(t *testing.T) {
 	})
 	m.picker = m.newModelPicker()
 
-	updated, _ := m.Update(testKeyText("qwen"))
+	updated, _ := m.Update(testKeyText("kimi"))
 	next := updated.(model)
-	if next.picker.query != "qwen" {
-		t.Fatalf("picker query = %q, want qwen", next.picker.query)
+	if next.picker.query != "kimi" {
+		t.Fatalf("picker query = %q, want kimi", next.picker.query)
 	}
 	view := plainRender(t, next.pickerOverlay(100))
-	assertContains(t, view, "search > qwen")
-	assertContains(t, view, "Qwen")
+	assertContains(t, view, "search > kimi")
+	assertContains(t, view, "Kimi")
 	assertNotContains(t, view, "Minimax M3")
 }
 
@@ -419,29 +419,29 @@ func TestModelPickerFavoriteShortcutTogglesSelectedModel(t *testing.T) {
 	if m.picker == nil {
 		t.Fatal("expected model picker")
 	}
-	target := pickerIndex(m.picker.items, "qwen3-coder:480b")
+	target := pickerIndex(m.picker.items, "deepseek-v4.1-flash")
 	if target < 0 {
-		t.Fatalf("expected qwen3-coder:480b in picker, got %#v", pickerValues(m.picker.items))
+		t.Fatalf("expected deepseek-v4.1-flash in picker, got %#v", pickerValues(m.picker.items))
 	}
 	m.picker.selected = target
 
 	updated, _ := m.Update(testKeyCtrl('f'))
 	next := updated.(model)
-	if !next.favoriteModels["qwen3-coder:480b"] {
-		t.Fatalf("favorite map = %#v, want qwen3-coder:480b favorited", next.favoriteModels)
+	if !next.favoriteModels["deepseek-v4.1-flash"] {
+		t.Fatalf("favorite map = %#v, want deepseek-v4.1-flash favorited", next.favoriteModels)
 	}
-	if next.picker.items[0].Group != "Favorites" || next.picker.items[0].Value != "qwen3-coder:480b" {
+	if next.picker.items[0].Group != "Favorites" || next.picker.items[0].Value != "deepseek-v4.1-flash" {
 		t.Fatalf("first picker item = %#v, want favorite group row", next.picker.items[0])
 	}
 	persisted := readTUIConfigFixture(t, configPath)
-	if len(persisted.Preferences.FavoriteModels) != 1 || persisted.Preferences.FavoriteModels[0] != "qwen3-coder:480b" {
-		t.Fatalf("persisted FavoriteModels = %#v, want qwen3-coder:480b", persisted.Preferences.FavoriteModels)
+	if len(persisted.Preferences.FavoriteModels) != 1 || persisted.Preferences.FavoriteModels[0] != "deepseek-v4.1-flash" {
+		t.Fatalf("persisted FavoriteModels = %#v, want deepseek-v4.1-flash", persisted.Preferences.FavoriteModels)
 	}
 
 	updated, _ = next.Update(testKeyCtrl('f'))
 	next = updated.(model)
-	if next.favoriteModels["qwen3-coder:480b"] {
-		t.Fatalf("favorite map = %#v, want qwen3-coder:480b unfavorited", next.favoriteModels)
+	if next.favoriteModels["deepseek-v4.1-flash"] {
+		t.Fatalf("favorite map = %#v, want deepseek-v4.1-flash unfavorited", next.favoriteModels)
 	}
 	if len(next.picker.items) > 0 && next.picker.items[0].Group == "Favorites" {
 		t.Fatalf("favorites group should be gone after unfavorite, got first item %#v", next.picker.items[0])
@@ -456,14 +456,14 @@ func TestModelPickerLoadsFavoriteModelsFromOptions(t *testing.T) {
 	m := newModel(context.Background(), Options{
 		ProviderName:    "ollama-cloud",
 		ModelName:       "minimax-m3",
-		FavoriteModels:  []string{"qwen3-coder:480b"},
+		FavoriteModels:  []string{"deepseek-v4.1-flash"},
 		ProviderProfile: config.ProviderProfile{Name: "ollama-cloud", CatalogID: "ollama-cloud", Model: "minimax-m3"},
 	})
 	picker := m.newModelPicker()
 	if picker == nil {
 		t.Fatal("expected model picker")
 	}
-	if picker.items[0].Group != "Favorites" || picker.items[0].Value != "qwen3-coder:480b" {
+	if picker.items[0].Group != "Favorites" || picker.items[0].Value != "deepseek-v4.1-flash" {
 		t.Fatalf("first picker item = %#v, want persisted favorite first", picker.items[0])
 	}
 }
@@ -497,7 +497,7 @@ func TestModelPickerShowsRecentThenActiveProviderCatalog(t *testing.T) {
 		t.Fatalf("second picker group = %q, want OpenRouter", picker.items[1].Group)
 	}
 	got := pickerValues(picker.items)
-	if !contains(got, "anthropic/claude-sonnet-4.5") || !contains(got, "minimax/minimax-m2.1") {
+	if !contains(got, "anthropic/claude-sonnet-5.6") || !contains(got, "z-ai/glm-5.4") {
 		t.Fatalf("active provider catalog missing expected OpenRouter models: %#v", got)
 	}
 	if contains(got, "claude-haiku-4.5") {
@@ -525,20 +525,20 @@ func TestModelPickerAppliesActiveProviderCatalogModelID(t *testing.T) {
 			return &fakeProvider{}, nil
 		},
 	})
-	m.input.SetValue("/model openai/gpt-4.1")
+	m.input.SetValue("/model openai/gpt-6.2-sol")
 
 	updated, _ := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
 	if next.pending {
 		t.Fatal("expected /model to be handled without starting a run")
 	}
-	if captured.Model != "openai/gpt-4.1" {
+	if captured.Model != "openai/gpt-6.2-sol" {
 		t.Fatalf("captured model = %q, want raw OpenRouter model ID", captured.Model)
 	}
-	if next.modelName != "openai/gpt-4.1" {
+	if next.modelName != "openai/gpt-6.2-sol" {
 		t.Fatalf("active model = %q, want raw OpenRouter model ID", next.modelName)
 	}
-	if !strings.Contains(next.transientNotice.text, "openai/gpt-4.1") {
+	if !strings.Contains(next.transientNotice.text, "openai/gpt-6.2-sol") {
 		t.Fatalf("model switch notice = %q", next.transientNotice.text)
 	}
 }
@@ -751,12 +751,12 @@ func TestModelCommandRecordsAndPersistsRecentHistory(t *testing.T) {
 	m := newModel(context.Background(), Options{
 		UserConfigPath: configPath,
 		ProviderName:   "openrouter",
-		ModelName:      "google/gemini-2.5-pro",
+		ModelName:      "google/gemini-3.8-flash",
 		Provider:       &fakeProvider{},
 		ProviderProfile: config.ProviderProfile{
 			Name:      "openrouter",
 			CatalogID: "openrouter",
-			Model:     "google/gemini-2.5-pro",
+			Model:     "google/gemini-3.8-flash",
 			APIKeyEnv: "OPENROUTER_API_KEY",
 			Provider:  string(config.ProviderKindOpenAICompatible),
 			BaseURL:   "https://openrouter.ai/api/v1",
@@ -767,21 +767,21 @@ func TestModelCommandRecordsAndPersistsRecentHistory(t *testing.T) {
 		},
 	})
 
-	m.input.SetValue("/model anthropic/claude-sonnet-4.5")
+	m.input.SetValue("/model anthropic/claude-sonnet-5.6")
 	updated, _ := m.Update(testKey(tea.KeyEnter))
 	m = updated.(model)
-	if m.modelName != "anthropic/claude-sonnet-4.5" {
+	if m.modelName != "anthropic/claude-sonnet-5.6" {
 		t.Fatalf("modelName = %q, want the switch to apply", m.modelName)
 	}
 
-	m.input.SetValue("/model minimax/minimax-m2.1")
+	m.input.SetValue("/model z-ai/glm-5.4")
 	updated, _ = m.Update(testKey(tea.KeyEnter))
 	m = updated.(model)
 
 	want := []config.RecentModelEntry{
-		{Provider: "openrouter", Model: "minimax/minimax-m2.1"},
-		{Provider: "openrouter", Model: "anthropic/claude-sonnet-4.5"},
-		{Provider: "openrouter", Model: "google/gemini-2.5-pro"},
+		{Provider: "openrouter", Model: "z-ai/glm-5.4"},
+		{Provider: "openrouter", Model: "anthropic/claude-sonnet-5.6"},
+		{Provider: "openrouter", Model: "google/gemini-3.8-flash"},
 	}
 	if !reflect.DeepEqual(m.recentModels, want) {
 		t.Fatalf("recentModels = %#v, want %#v", m.recentModels, want)
@@ -793,13 +793,13 @@ func TestModelCommandRecordsAndPersistsRecentHistory(t *testing.T) {
 
 	// Re-selecting the oldest pair moves it to the front instead of leaving a
 	// stale duplicate further down the list.
-	m.input.SetValue("/model google/gemini-2.5-pro")
+	m.input.SetValue("/model google/gemini-3.8-flash")
 	updated, _ = m.Update(testKey(tea.KeyEnter))
 	m = updated.(model)
 	want = []config.RecentModelEntry{
-		{Provider: "openrouter", Model: "google/gemini-2.5-pro"},
-		{Provider: "openrouter", Model: "minimax/minimax-m2.1"},
-		{Provider: "openrouter", Model: "anthropic/claude-sonnet-4.5"},
+		{Provider: "openrouter", Model: "google/gemini-3.8-flash"},
+		{Provider: "openrouter", Model: "z-ai/glm-5.4"},
+		{Provider: "openrouter", Model: "anthropic/claude-sonnet-5.6"},
 	}
 	if !reflect.DeepEqual(m.recentModels, want) {
 		t.Fatalf("recentModels after re-selecting = %#v, want %#v", m.recentModels, want)
@@ -1092,7 +1092,7 @@ func TestActiveProviderPickerShowsPersistenceFailure(t *testing.T) {
 	// which is the branch that reaches handleModelCommand.
 	m.picker = &commandPicker{
 		kind:  pickerModel,
-		items: []pickerItem{{Value: "anthropic/claude-sonnet-4.5"}},
+		items: []pickerItem{{Value: "anthropic/claude-sonnet-5.6"}},
 	}
 
 	started := time.Now()
@@ -1100,7 +1100,7 @@ func TestActiveProviderPickerShowsPersistenceFailure(t *testing.T) {
 	elapsed := time.Since(started)
 	next := updated.(model)
 
-	if next.modelName != "anthropic/claude-sonnet-4.5" {
+	if next.modelName != "anthropic/claude-sonnet-5.6" {
 		t.Fatalf("in-session picker selection was lost: model=%q", next.modelName)
 	}
 	if !strings.Contains(next.transientNotice.text, "not saved (") ||
@@ -1151,12 +1151,12 @@ func TestTypedModelCommandShowsPersistenceFailure(t *testing.T) {
 			return &fakeProvider{}, nil
 		},
 	})
-	m.input.SetValue("/model anthropic/claude-sonnet-4.5")
+	m.input.SetValue("/model anthropic/claude-sonnet-5.6")
 
 	updated, _ := m.Update(testKey(tea.KeyEnter))
 	next := updated.(model)
 
-	if next.modelName != "anthropic/claude-sonnet-4.5" {
+	if next.modelName != "anthropic/claude-sonnet-5.6" {
 		t.Fatalf("in-session switch was lost: model=%q", next.modelName)
 	}
 	if !strings.Contains(next.transientNotice.text, "not saved (") {
@@ -1438,7 +1438,7 @@ func TestModelPickerListsAllSavedProviders(t *testing.T) {
 // selection falls back to the active provider; the label must follow it rather
 // than show the stale name.
 func TestModelPickerOwnerLabelMatchesSelectedProvider(t *testing.T) {
-	const staleModel = "anthropic/claude-sonnet-4.5"
+	const staleModel = "anthropic/claude-sonnet-5.6"
 	for _, group := range []string{"Recent", "Favorites"} {
 		t.Run(group, func(t *testing.T) {
 			active := config.ProviderProfile{
