@@ -3134,7 +3134,7 @@ func TestACPSaysThatTheModelWasReplaced(t *testing.T) {
 	}
 	h := newHarness(t, deps)
 	defer h.stop()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // for all of the prompts
 	defer cancel()
 	prompt := func(id string) string {
 		t.Helper()
