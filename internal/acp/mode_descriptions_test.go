@@ -19,8 +19,8 @@ func TestModeDescriptionsMatchActualPermissionBehavior(t *testing.T) {
 	}
 
 	want := map[string]string{
-		string(agent.PermissionModeAuto): "Changes via exec_command in the sandboxed workspace; ask before network, destructive or outside changes, or shell commands without a sandbox.",
-		string(agent.PermissionModeAsk):  "File-editing and shell tools in the sandboxed workspace (same prompts as auto); ask before network, destructive or outside changes, or shell commands without a sandbox.",
+		string(agent.PermissionModeAuto): "Changes files only through exec_command in the workspace; asks before destructive commands, commands without a sandbox, writes outside the workspace, or network access not already allowed in settings.",
+		string(agent.PermissionModeAsk):  "Edits files and runs commands in the workspace; asks before destructive commands, commands without a sandbox, writes outside the workspace, or network access not already allowed in settings.",
 		string(agent.PermissionModePlan): "Read-only planning; write and shell tools are hidden.",
 	}
 	if !maps.Equal(byID, want) {
