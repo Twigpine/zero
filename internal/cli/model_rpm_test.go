@@ -66,7 +66,7 @@ func TestOpenSessionKeepsTheLimitOfAModelThatEnds(t *testing.T) {
 	deps := rpmTestDeps(t, p)
 	deps.resolveConfig = func(string, config.Overrides) (config.ResolvedConfig, error) {
 		c := execResolvedConfig()
-		c.Provider.ProviderKind, c.Provider.Model = config.ProviderKindOpenAI, "gpt-4.1-mini"
+		c.Provider.ProviderKind = config.ProviderKindOpenAICompatible // OpenAI itself is added later
 		c.ModelRPM = map[string]int{"gpt-4.1-mini": 1}
 		return c, nil
 	}
@@ -74,8 +74,7 @@ func TestOpenSessionKeepsTheLimitOfAModelThatEnds(t *testing.T) {
 	deps.runTUI = func(ctx context.Context, o tui.Options) int {
 		launched = true
 		synctest.Test(t, func(t *testing.T) { // starts in the year 2000
-			next := o.ProviderProfile
-			next.Model = "gpt-6-luna"
+			next := config.ProviderProfile{Name: "added", ProviderKind: config.ProviderKindOpenAI, Model: "gpt-6-luna"}
 			for _, tc := range []struct {
 				at      time.Time
 				limited bool
@@ -87,7 +86,7 @@ func TestOpenSessionKeepsTheLimitOfAModelThatEnds(t *testing.T) {
 				plain := struct {
 					zeroruntime.TurnSessionProvider
 				}{}
-				if limited := o.ModelRPM().Wrap(next.Model, plain) != plain; limited != tc.limited {
+				if limited := o.ModelRPM(next).Wrap(next.Model, plain) != plain; limited != tc.limited {
 					t.Errorf("%s: limited after a change of the model in a turn: %t", tc.at, limited)
 				}
 				var last error
@@ -118,7 +117,7 @@ func TestInteractiveRPMFactorySharesWindow(t *testing.T) {
 	launched := false
 	deps.runTUI = func(ctx context.Context, o tui.Options) int {
 		launched = true
-		if o.ModelRPM() == nil {
+		if o.ModelRPM(o.ProviderProfile) == nil {
 			t.Fatal("TUI escalation lacks limiter")
 		}
 		for i := range 2 {

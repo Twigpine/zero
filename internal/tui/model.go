@@ -94,7 +94,7 @@ type model struct {
 	// allowEscalation mirrors Options.AllowEscalation: it gates the per-run model
 	// switchers, and the caller gates the escalate_model tool on the same flag.
 	allowEscalation             bool
-	modelRPM                    func() *zeroruntime.ModelRPMLimiter
+	modelRPM                    func(config.ProviderProfile) *zeroruntime.ModelRPMLimiter
 	newProvider                 func(config.ProviderProfile) (zeroruntime.Provider, error)
 	newTurnSessionProvider      func(config.ProviderProfile, zeroruntime.Provider) zeroruntime.TurnSessionProvider
 	probeProviderHealth         func(context.Context, providerhealth.Options) providerhealth.Result
@@ -6252,7 +6252,7 @@ func (m model) runAgentWithOptions(runID int, runCtx context.Context, prompt str
 		if m.allowEscalation {
 			var limiter *zeroruntime.ModelRPMLimiter
 			if m.modelRPM != nil {
-				limiter = m.modelRPM()
+				limiter = m.modelRPM(m.providerProfile)
 			}
 			options.ModelSwitcher, options.ModelSessionSwitcher = providers.EscalationSwitchers(
 				m.providerProfile, m.provider, m.newProvider,

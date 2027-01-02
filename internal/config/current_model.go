@@ -59,6 +59,9 @@ func WithCurrentModels(resolved ResolvedConfig) ResolvedConfig {
 	openAI := resolved.Provider.ProviderKind == ProviderKindOpenAI
 	resolved.Providers = slices.Clone(resolved.Providers)
 	resolved.modelNotices = make(map[string]string)
+	if resolved.savedModelRPM == nil {
+		resolved.savedModelRPM = resolved.ModelRPM
+	}
 	for index, profile := range resolved.Providers {
 		openAI = openAI || profile.ProviderKind == ProviderKindOpenAI
 		resolved.Providers[index], resolved.modelNotices[profile.Name] = withCurrentModelAt(profile, at)
@@ -67,12 +70,19 @@ func WithCurrentModels(resolved ResolvedConfig) ResolvedConfig {
 		// A project can lower a limit of the user for the old model. It cannot lift it with
 		// an entry for the new one.
 		limits := maps.Clone(withCurrentLimits(resolved.userModelRPM, at))
-		mergeModelRPM(&limits, withCurrentLimits(resolved.ModelRPM, at), true)
+		mergeModelRPM(&limits, withCurrentLimits(resolved.savedModelRPM, at), true)
 		resolved.ModelRPM = limits
 	}
 	resolved.Provider, resolved.ModelNotice = withCurrentModelAt(resolved.Provider, at)
 	resolved.CompactionNotice = compactionNotice(resolved, at)
 	return resolved
+}
+
+// CurrentModelRPM returns the limits of today for a session that uses the profile now. It
+// can have been added after the settings were read, and another model can have ended.
+func (resolved ResolvedConfig) CurrentModelRPM(profile ProviderProfile) map[string]int {
+	resolved.Providers = append(slices.Clone(resolved.Providers), profile)
+	return WithCurrentModels(resolved).ModelRPM
 }
 
 // WithProvider makes one of the profiles the active one, with the notice that belongs to it.

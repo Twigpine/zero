@@ -133,7 +133,7 @@ func TestSavedModelThatOpenAIShutDown(t *testing.T) {
 			unlimited := struct {
 				zeroruntime.TurnSessionProvider
 			}{}
-			if limited := launched.ModelRPM().Wrap("gpt-6.2-sol", unlimited) != unlimited; limited != strings.Contains(start, "modelRPM") {
+			if limited := launched.ModelRPM(launched.ProviderProfile).Wrap("gpt-6.2-sol", unlimited) != unlimited; limited != strings.Contains(start, "modelRPM") {
 				t.Errorf("limited: %t", limited)
 			}
 		})

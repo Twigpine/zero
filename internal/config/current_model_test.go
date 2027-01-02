@@ -157,6 +157,38 @@ func TestProjectCannotLiftTheLimitOfAReplacedModel(t *testing.T) {
 	}
 }
 
+// A session reads the settings once, and then another model ends or another profile is used.
+func TestLimitsOfAnOpenSession(t *testing.T) {
+	t.Cleanup(func() { now = time.Now })
+	openAI := ProviderProfile{Name: "openai", ProviderKind: ProviderKindOpenAI, Model: "gpt-6.2-sol"}
+	azure := ProviderProfile{Name: "azure", ProviderKind: ProviderKindOpenAICompatible, Model: "gpt-5"}
+	for _, tc := range []struct {
+		name          string
+		start, use    ProviderProfile
+		limits        map[string]int
+		before, after int // of gpt-6.2-sol, around the end of gpt-4.1
+	}{
+		{"a lower limit comes later", openAI, openAI, map[string]int{"gpt-5": 7, "gpt-4.1": 3}, 7, 3},
+		{"a higher one does too", openAI, openAI, map[string]int{"gpt-5": 7, "gpt-4.1": 30}, 7, 7},
+		{"the new model has its own", openAI, openAI, map[string]int{"gpt-5": 7, "gpt-4.1": 3, "gpt-6.2-sol": 50}, 50, 50},
+		{"OpenAI was added", azure, openAI, map[string]int{"gpt-5": 7, "gpt-4.1": 3}, 7, 3},
+		{"another endpoint was added", azure, azure, map[string]int{"gpt-5": 7, "gpt-4.1": 3}, 0, 0},
+		{"none", azure, openAI, nil, 0, 0},
+	} {
+		now = func() time.Time { return time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC) }
+		session := WithCurrentModels(ResolvedConfig{Provider: tc.start, Providers: []ProviderProfile{tc.start}, ModelRPM: tc.limits})
+		for index, want := range []int{tc.before, tc.after} {
+			now = func() time.Time { return time.Date(2027, 1, 13+index, 12, 0, 0, 0, time.UTC) }
+			if got := session.CurrentModelRPM(tc.use)["gpt-6.2-sol"]; got != want {
+				t.Errorf("%s: limit %d on the %dth, want %d", tc.name, got, 13+index, want)
+			}
+		}
+		if len(session.Providers) != 1 {
+			t.Errorf("%s: %d profiles", tc.name, len(session.Providers))
+		}
+	}
+}
+
 // The day changes while the settings are read.
 func TestAllProfilesGetTheModelsOfOneDay(t *testing.T) {
 	t.Cleanup(func() { now = time.Now })

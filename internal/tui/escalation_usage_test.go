@@ -329,7 +329,10 @@ func TestEscalatedRunKeepsTheLimitOfTheNewModel(t *testing.T) {
 		Provider: &scriptedProvider{scripts: [][]zeroruntime.StreamEvent{call("escalate_model", `{"reason":"hard"}`)}},
 		Registry: registry, SessionStore: testSessionStore(t), AllowEscalation: true,
 		NewProvider: func(config.ProviderProfile) (zeroruntime.Provider, error) { return larger, nil },
-		ModelRPM: func() *zeroruntime.ModelRPMLimiter {
+		ModelRPM: func(profile config.ProviderProfile) *zeroruntime.ModelRPMLimiter {
+			if profile.Model != "gpt-6-luna" {
+				t.Errorf("limits for %+v", profile)
+			}
 			return zeroruntime.NewModelRPMLimiter(map[string]int{target.ID: 1})
 		},
 	})

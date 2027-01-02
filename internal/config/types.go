@@ -498,7 +498,8 @@ type Overrides struct {
 
 type ResolvedConfig struct {
 	ModelRPM       map[string]int
-	userModelRPM   map[string]int // without the entries of a project or a provider command
+	savedModelRPM  map[string]int // ModelRPM before WithCurrentModels
+	userModelRPM   map[string]int // the same without the entries of a project or a provider command
 	ActiveProvider string
 	Providers      []ProviderProfile
 	Provider       ProviderProfile
