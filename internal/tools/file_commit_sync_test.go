@@ -248,7 +248,7 @@ func TestPatchCopyFallbackSyncsTheCopy(t *testing.T) {
 				return syncErr
 			}, fileWriteSyncDirectory)
 
-			published, err := copyStructuredPatchNoReplace(root, "staged.tmp", "file.txt", 0o644)
+			published, err := copyStructuredPatchNoReplace(root, "staged.tmp", "file.txt", 0o644, nil, nil)
 			if !errors.Is(err, syncErr) || published != (syncErr == nil) {
 				t.Fatalf("published = %v, err = %v", published, err)
 			}

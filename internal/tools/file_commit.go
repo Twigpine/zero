@@ -192,7 +192,7 @@ func commitRootedFileContents(root *os.Root, absolutePath, relativePath string, 
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return commitRootedFileOverwrite(root, absolutePath, relativePath, publishPath, openedInfo, mode, security, content)
+	return commitRootedFileOverwrite(root, absolutePath, relativePath, publishPath, flags, openedInfo, mode, security, content)
 }
 
 // commitRootedFileCreate publishes a brand-new file whose absence the caller
@@ -276,7 +276,8 @@ func renameNoReplaceUnsupported(err error) bool {
 // Refused renames fail without mutating the observed inode. Writing in place
 // here would expose partial content and rewrite hard-link siblings, defeating
 // the guarantees that staging provides.
-func commitRootedFileOverwrite(root *os.Root, absolutePath, relativePath, publishPath string, openedInfo os.FileInfo, mode os.FileMode, security *fileSecurity, content string) error {
+func commitRootedFileOverwrite(root *os.Root, absolutePath, relativePath, publishPath string, flags int, openedInfo os.FileInfo, mode os.FileMode, security *fileSecurity, content string) error {
+	observed := security.clone()
 	tempName, err := writeRootedSideFile(root, publishPath, mode, false, security, carriedFileAttributes(openedInfo), content)
 	if err != nil {
 		return err
@@ -284,7 +285,11 @@ func commitRootedFileOverwrite(root *os.Root, absolutePath, relativePath, publis
 	if fileWriteBeforePublish != nil {
 		fileWriteBeforePublish(absolutePath)
 	}
-	if err := verifyRootedPublishTarget(root, publishPath, openedInfo); err != nil {
+	err = verifyCarriedMetadata(root, publishPath, flags, openedInfo, observed)
+	if err == nil {
+		err = verifyRootedPublishTarget(root, publishPath, openedInfo)
+	}
+	if err != nil {
 		return errors.Join(err, removeWriteSideFile(root, tempName))
 	}
 	if err := fileWriteRename(root, tempName, publishPath); err != nil {
@@ -292,6 +297,40 @@ func commitRootedFileOverwrite(root *os.Root, absolutePath, relativePath, publis
 		return errors.Join(renameErr, removeWriteSideFile(root, tempName))
 	}
 	_ = fileWriteSyncDirectory(root, filepath.Dir(publishPath))
+	return nil
+}
+
+// verifyCarriedMetadata refuses to publish when the permissions, the owner or
+// anything else the staged file was given has changed on the observed file since
+// it was read. Publishing then would undo that change, such as access that was
+// taken away from someone. As with the identity below, a change between this
+// check and the rename is still missed. A macOS ACL is not compared, because
+// the new file does not get it in any case.
+//
+// The name may hold something else by now. Opening a FIFO would wait for its
+// other end, so the open does not block.
+func verifyCarriedMetadata(root *os.Root, path string, flags int, observedInfo os.FileInfo, observed *fileSecurity) error {
+	file, err := root.OpenFile(path, flags|openWithoutWaiting, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errFileChangedDuringWrite, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(observedInfo, info) {
+		return fmt.Errorf("%w: path identity changed", errFileChangedDuringWrite)
+	}
+	security, err := fileWriteCaptureSecurity(file)
+	if err != nil {
+		return err
+	}
+	before, now := carriedFileAttributes(observedInfo), carriedFileAttributes(info)
+	sameAttributes := before == nil || now == nil || *before == *now
+	if observedInfo.Mode() != info.Mode() || !sameAttributes || !observed.equal(security) {
+		return fmt.Errorf("%w: its permissions or attributes changed", errFileChangedDuringWrite)
+	}
 	return nil
 }
 
@@ -403,7 +442,7 @@ func writeRootedSideFile(root *os.Root, relativePath string, mode os.FileMode, u
 		if err := fileWriteApplyAttributes(temp, attributes); err != nil {
 			return err
 		}
-		if err := temp.Chmod(granted.Perm()); err != nil {
+		if err := temp.Chmod(carriedPermissions(granted.Perm(), security)); err != nil {
 			return err
 		}
 		return fileWriteSync(temp)

@@ -16,6 +16,9 @@ import (
 	"github.com/Twigpine/zero/internal/pathjail"
 )
 
+// openWithoutWaiting has nothing to add here: a folder cannot hold a FIFO.
+const openWithoutWaiting = 0
+
 // fileSecurity is the access control an overwrite carries from the file it
 // replaces to the file that takes its name.
 //
@@ -77,6 +80,17 @@ func captureFileSecurity(file *os.File) (*fileSecurity, error) {
 		dacl:       dacl,
 		protected:  control&windows.SE_DACL_PROTECTED != 0,
 	}, nil
+}
+
+// clone is the capture itself: applyFileSecurity does not change it here.
+func (security *fileSecurity) clone() *fileSecurity { return security }
+
+// equal compares two captures of one file.
+func (security *fileSecurity) equal(other *fileSecurity) bool {
+	if security == nil || other == nil {
+		return security == other
+	}
+	return security.descriptor.String() == other.descriptor.String()
 }
 
 // applyFileSecurity stamps the captured access control list on the staged
@@ -236,3 +250,7 @@ func reopenFileForSecurity(file *os.File, access uint32) (windows.Handle, error)
 	}
 	return handle, nil
 }
+
+// carriedPermissions returns the permission bits to publish with. The owner and
+// group are part of the list here, so the bits need no adjustment.
+func carriedPermissions(mode os.FileMode, _ *fileSecurity) os.FileMode { return mode }

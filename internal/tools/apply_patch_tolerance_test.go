@@ -758,9 +758,9 @@ func TestApplyPatchOperationsReportsWorkspaceRelativeCommittedPrefixUnderCwd(t *
 func TestApplyPatchSeparatesVerifiedAndUnverifiedPartialPublications(t *testing.T) {
 	root := t.TempDir()
 	priorPublish := structuredPatchPublishNoReplace
-	structuredPatchPublishNoReplace = func(workspace *os.Root, source, target string, mode os.FileMode) (bool, error) {
+	structuredPatchPublishNoReplace = func(workspace *os.Root, source, target string, mode os.FileMode, security *fileSecurity, attributes *uint32) (bool, error) {
 		if target != "uncertain.txt" {
-			return priorPublish(workspace, source, target, mode)
+			return priorPublish(workspace, source, target, mode, security, attributes)
 		}
 		file, err := workspace.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode.Perm())
 		if err != nil {
