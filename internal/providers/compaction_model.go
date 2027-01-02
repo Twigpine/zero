@@ -31,7 +31,7 @@ const compactionMainSentinel = "main"
 // failed call per run is worse than main-model prices.
 const (
 	defaultAnthropicCompactionModel = "claude-haiku-5-5"
-	defaultGoogleCompactionModel    = "gemini-2.5-flash-lite"
+	defaultGoogleCompactionModel    = "gemini-3.5-flash-lite"
 
 	// OpenAI shuts gpt-4.1-mini down on 2027-01-14 and names gpt-6-luna as its
 	// replacement.

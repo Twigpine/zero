@@ -2479,8 +2479,8 @@ func TestResolveDefaultsGoogleModelFromCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve() error = %v, want model defaulted from the google catalog", err)
 	}
-	if resolved.Provider.Model != "gemini-2.5-pro" {
-		t.Fatalf("Model = %q, want the google catalog default gemini-2.5-pro", resolved.Provider.Model)
+	if resolved.Provider.Model != "gemini-3.8-flash" {
+		t.Fatalf("Model = %q, want the google catalog default gemini-3.8-flash", resolved.Provider.Model)
 	}
 	if resolved.Provider.BaseURL != GoogleBaseURL {
 		t.Fatalf("BaseURL = %q, want %q", resolved.Provider.BaseURL, GoogleBaseURL)

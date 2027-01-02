@@ -62,6 +62,7 @@ func TestOutputLimitOfModelsOutsideTheRegistry(t *testing.T) {
 		{name: "in the registry behind a proxy", profile: proxy, model: "claude-opus-5-5", want: 32_000},
 		{name: "listed behind a proxy", profile: proxy, model: "claude-opus-4-8", want: 32_000},
 		{name: "not listed behind a proxy", profile: proxy, model: "private-model", want: 4_096},
+		{name: "of another vendor behind a proxy", profile: proxy, model: "gemini-3.8-flash", want: 4_096},
 		{name: "effort raises an unknown limit", profile: proxy, model: "private-model", effort: "high", want: 28_096, budget: 24_000},
 		{name: "catalog provider", profile: minimax, model: "MiniMax-M3", want: 131_072},
 		{name: "catalog provider behind a proxy", profile: minimaxProxy, model: "MiniMax-M3", want: 16_384},
@@ -162,7 +163,7 @@ func (transport *limitedOutputTransport) RoundTrip(request *http.Request) (*http
 
 // A gateway decides how its models are called.
 func TestGatewayGetsTheModelNameAsWritten(t *testing.T) {
-	for _, model := range []string{"claude-opus-5-5", "claude-opus-5.5", "claude-haiku-4.5", "gemini-2.5-pro"} {
+	for _, model := range []string{"claude-opus-5-5", "claude-opus-5.5", "claude-haiku-4.5", "gemini-2.5-pro", "gemini-3.8-flash"} {
 		body := requestBody(t, config.ProviderProfile{
 			ProviderKind: config.ProviderKindOpenAICompatible,
 			BaseURL:      "https://proxy.example/v1",
@@ -175,6 +176,7 @@ func TestGatewayGetsTheModelNameAsWritten(t *testing.T) {
 	for model, want := range map[string]string{
 		"claude-opus-5-5": "claude-opus-5-5", "claude-opus-5.5": "claude-opus-5.5", "Claude-Haiku-5.5": "Claude-Haiku-5.5", "sonnet-5.6": "sonnet-5.6",
 		"claude-sonnet-4.5": "claude-sonnet-4-5-20250929", // that is how Zero calls it, not the user
+		"gemini-3.8-flash":  "gemini-3.8-flash", "gemini-pro": "gemini-pro", "gpt-6.2-sol": "gpt-6.2-sol",
 	} {
 		body := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindAnthropicCompat, BaseURL: "https://proxy.example", Model: model}, "")
 		if body["model"] != want {
@@ -190,13 +192,13 @@ func TestGatewayGetsTheModelNameAsWritten(t *testing.T) {
 // These APIs apply the model's own output limit when the request has none, so a
 // model whose limit is not known must not get a guess.
 func TestUnknownOutputLimitIsLeftOutWhereTheAPIAllowsIt(t *testing.T) {
-	gemini := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindGoogle, Model: "gemini-3.8-flash"}, "high")
+	gemini := requestBody(t, config.ProviderProfile{ProviderKind: config.ProviderKindGoogle, Model: "gemini-3.6-flash"}, "high")
 	generation, _ := gemini["generationConfig"].(map[string]any)
 	if limit, ok := generation["maxOutputTokens"]; ok {
 		t.Errorf("maxOutputTokens = %v, want it left out", limit)
 	}
 	if generation["thinkingConfig"] == nil {
-		t.Errorf("generationConfig = %v, want the thinking budget kept", generation)
+		t.Errorf("generationConfig = %v, want the thinking level kept", generation)
 	}
 
 	compatible := requestBody(t, config.ProviderProfile{

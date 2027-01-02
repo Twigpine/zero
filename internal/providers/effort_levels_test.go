@@ -16,12 +16,13 @@ import (
 )
 
 // Every level that Zero offers for a listed model has to make a difference in the
-// request. The models of Google and MiniMax are asked with a token budget, which
-// ends at high, so a higher level would ask for no thinking at all.
+// request. Gemini 2 and the models of MiniMax are asked with a token budget, which
+// ends at high, and newer Gemini models with a level, which ends at xhigh. A higher one
+// would ask for no thinking at all.
 func TestListedEffortsReachTheRequest(t *testing.T) {
 	const listed = `{"reasoning":true,"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}]}`
 	if !testutil.RunWithModelList(t, `{
-		"google":{"models":{"next":`+listed+`}},
+		"google":{"models":{"gemini-2-next":`+listed+`,"next":`+listed+`}},
 		"minimax":{"models":{"MiniMax-M4":`+listed+`,"MiniMax-M3.1-Flash":`+listed+`}},
 		"openrouter":{"models":{"next":`+listed+`}}}`) {
 		return
@@ -47,7 +48,8 @@ func TestListedEffortsReachTheRequest(t *testing.T) {
 		model     string
 		want      []modelregistry.ReasoningEffort
 	}{
-		{"google", config.ProviderKindGoogle, "next", toHigh},
+		{"google", config.ProviderKindGoogle, "gemini-2-next", toHigh},
+		{"google", config.ProviderKindGoogle, "next", toMax[:4]},
 		{"minimax", config.ProviderKindAnthropicCompat, "MiniMax-M4", toHigh},
 		{"minimaxi-cn", config.ProviderKindAnthropicCompat, "MiniMax-M4", toHigh},
 		{"minimax", config.ProviderKindAnthropicCompat, "MiniMax-M3.1-Flash", toMax},

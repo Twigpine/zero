@@ -83,9 +83,33 @@ var retiredAnthropicModels = map[string]retiredModel{
 	"claude-opus-4-5":   {"2027-01-22", "claude-opus-5-5"},
 }
 
+// retiredGoogleModels follows https://ai.google.dev/gemini-api/docs/deprecations as of
+// 2027-01-02, with the current model of the same size where the page names an older one.
+// Google answers for some of them with the replacement. They are here too, because limits,
+// prices and the way to ask for thinking are those of the replacement then.
+var retiredGoogleModels = map[string]retiredModel{
+	"gemini-2.5-flash-preview-05-20":        {"2025-11-18", "gemini-3.5-flash-lite"},
+	"gemini-2.5-pro-preview-03-25":          {"2025-12-02", "gemini-3.8-flash"},
+	"gemini-2.5-pro-preview-05-06":          {"2025-12-02", "gemini-3.8-flash"},
+	"gemini-2.5-pro-preview-06-05":          {"2025-12-02", "gemini-3.8-flash"},
+	"gemini-2.5-flash-preview-09-2025":      {"2026-02-17", "gemini-3.5-flash-lite"},
+	"gemini-3-pro-preview":                  {"2026-03-09", "gemini-3.8-flash"},
+	"gemini-2.5-flash-lite-preview-09-2025": {"2026-03-31", "gemini-3.5-flash-lite"},
+	"gemini-3.1-flash-lite-preview":         {"2026-05-25", "gemini-3.5-flash-lite"},
+	"gemini-2.0-flash":                      {"2026-06-01", "gemini-3.5-flash-lite"},
+	"gemini-2.0-flash-lite":                 {"2026-06-01", "gemini-3.5-flash-lite"},
+	"gemini-2.5-pro":                        {"2026-12-01", "gemini-3.8-flash"},
+	"gemini-pro":                            {"2026-12-01", "gemini-3.8-flash"}, // how Zero also names it
+	"gemini-2.5-flash":                      {"2026-12-01", "gemini-3.5-flash-lite"},
+	"gemini-flash":                          {"2026-12-01", "gemini-3.5-flash-lite"}, // the same
+	"gemini-4-argon":                        {"2026-12-15", "gemini-4-carbon"},
+	"gemini-3.1-flash-lite":                 {"2027-05-07", "gemini-3.5-flash-lite"},
+}
+
 var (
 	openAISnapshot    = regexp.MustCompile(`-20\d\d-\d\d-\d\d$`)
 	anthropicSnapshot = regexp.MustCompile(`-(?:20\d{6}|latest)$`)
+	googleSnapshot    = regexp.MustCompile(`-00\d$`)
 )
 
 // CurrentOpenAIModel returns the model to use in place of one that OpenAI's own API no
@@ -102,6 +126,12 @@ func CurrentAnthropicModel(model string, now time.Time) (current, ended string, 
 	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "anthropic:")
 	name = "claude-" + strings.TrimPrefix(strings.ReplaceAll(name, ".", "-"), "claude-")
 	return currentModel(retiredAnthropicModels, name, anthropicSnapshot, now)
+}
+
+// CurrentGoogleModel does the same for the Gemini API.
+func CurrentGoogleModel(model string, now time.Time) (current, ended string, ok bool) {
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "google:")
+	return currentModel(retiredGoogleModels, strings.TrimPrefix(name, "models/"), googleSnapshot, now)
 }
 
 func currentModel(table map[string]retiredModel, name string, snapshot *regexp.Regexp, now time.Time) (current, ended string, ok bool) {

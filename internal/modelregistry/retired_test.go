@@ -91,6 +91,41 @@ func TestCurrentAnthropicModel(t *testing.T) {
 	}
 }
 
+func TestCurrentGoogleModel(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for model, want := range map[string]string{
+		"gemini-2.5-pro":                  "gemini-3.8-flash 2026-12-01",
+		" Google:Gemini-2.5-Pro ":         "gemini-3.8-flash 2026-12-01",
+		"models/gemini-2.5-pro":           "gemini-3.8-flash 2026-12-01",
+		"gemini-pro":                      "gemini-3.8-flash 2026-12-01",
+		"gemini-2.5-flash":                "gemini-3.5-flash-lite 2026-12-01",
+		"gemini-flash":                    "gemini-3.5-flash-lite 2026-12-01",
+		"gemini-2.5-pro-preview-05-06":    "gemini-3.8-flash 2025-12-02",
+		"gemini-2.0-flash-001":            "gemini-3.5-flash-lite 2026-06-01",
+		"gemini-2.0-flash-lite":           "gemini-3.5-flash-lite 2026-06-01",
+		"gemini-4-argon":                  " ", // until 2026-12-15
+		"gemini-3.1-flash-lite":           " ", // until 2027-05-07
+		"gemini-2.5-flash-lite":           " ", // still served to those who use it
+		"gemini-3.1-pro-preview":          " ",
+		"gemini-3.5-flash":                " ",
+		"gemini-3.8-flash":                " ",
+		"google/gemini-2.5-pro":           " ",
+		"gemini-2.5-flash-native-audio-1": " ",
+		"":                                " ",
+	} {
+		current, ended, ok := CurrentGoogleModel(model, now)
+		if got := current + " " + ended; got != want || ok != (want != " ") {
+			t.Errorf("%q = %q, %t, want %q", model, got, ok, want)
+		}
+	}
+	if current, _, ok := CurrentGoogleModel("gemini-2.5-pro", now.Add(-time.Second)); ok {
+		t.Errorf("replaced by %s on the day before", current)
+	}
+	if current, _, _ := CurrentGoogleModel("gemini-4-argon", now.AddDate(0, 0, 14)); current != "gemini-4-carbon" {
+		t.Errorf("gemini-4-argon becomes %q", current)
+	}
+}
+
 // What replaces a model must be one that Zero offers, and what is replaced must not be.
 func TestRetiredModelsAndTheRegistry(t *testing.T) {
 	registry, err := DefaultRegistry()
@@ -99,6 +134,7 @@ func TestRetiredModelsAndTheRegistry(t *testing.T) {
 	}
 	table := maps.Clone(retiredOpenAIModels)
 	maps.Copy(table, retiredAnthropicModels)
+	maps.Copy(table, retiredGoogleModels)
 	for id, retired := range table {
 		if _, err := time.Parse(time.DateOnly, retired.day); err != nil {
 			t.Errorf("%s: %v", id, err)
@@ -114,7 +150,8 @@ func TestRetiredModelsAndTheRegistry(t *testing.T) {
 	for _, entry := range registry.List(ListOptions{}) {
 		_, _, openAI := CurrentOpenAIModel(entry.ID, later)
 		_, _, anthropic := CurrentAnthropicModel(entry.ID, later)
-		if openAI || anthropic {
+		_, _, google := CurrentGoogleModel(entry.ID, later)
+		if openAI || anthropic || google {
 			t.Errorf("%s is offered and in the table", entry.ID)
 		}
 	}

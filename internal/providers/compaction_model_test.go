@@ -50,8 +50,10 @@ func TestCompactionModelIDCuratedDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entry, _ := registry.Get(defaultAnthropicCompactionModel); entry.Status != modelregistry.ModelStatusActive {
-		t.Errorf("%s has status %q", defaultAnthropicCompactionModel, entry.Status)
+	for _, model := range []string{defaultAnthropicCompactionModel, defaultGoogleCompactionModel} {
+		if entry, _ := registry.Get(model); entry.Status != modelregistry.ModelStatusActive {
+			t.Errorf("%s has status %q", model, entry.Status)
+		}
 	}
 
 	google := config.ProviderProfile{Name: "google", ProviderKind: config.ProviderKindGoogle, Model: "gemini-2.5-pro"}

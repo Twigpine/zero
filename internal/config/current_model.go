@@ -20,6 +20,7 @@ var modelVendors = map[ProviderKind]struct {
 }{
 	ProviderKindOpenAI:    {"OpenAI", modelregistry.CurrentOpenAIModel},
 	ProviderKindAnthropic: {"Anthropic", modelregistry.CurrentAnthropicModel},
+	ProviderKindGoogle:    {"Google", modelregistry.CurrentGoogleModel},
 }
 
 // CompactionModelEnv overrides the compaction summarization model.
@@ -35,8 +36,8 @@ func CompactionModelSetting(preference string) string {
 }
 
 // WithCurrentModel replaces the model of the profile when its vendor has shut it down, and
-// returns a notice for the user then. Only a profile for the own endpoint of OpenAI or
-// Anthropic changes.
+// returns a notice for the user then. Only a profile for the own endpoint of one of
+// modelVendors changes.
 func WithCurrentModel(profile ProviderProfile) (ProviderProfile, string) {
 	return withCurrentModelAt(profile, now())
 }

@@ -17,7 +17,7 @@ func TestReasoningEffortsSources(t *testing.T) {
 		"openrouter":{"models":{"openai/gpt-5.5":`+levels+`,"deepseek/deepseek-chat":{"reasoning":false}}},
 		"openai":{"models":{"gpt-5.5":`+levels+`,"gpt-4.1":`+levels+`}},
 		"anthropic":{"models":{"next":`+levels+`}},
-		"google":{"models":{"next":`+levels+`}}}`) {
+		"google":{"models":{"gemini-2-next":`+levels+`}}}`) {
 		return
 	}
 	modelregistry.EnableModelsDevOverlay()
@@ -53,7 +53,7 @@ func TestReasoningEffortsSources(t *testing.T) {
 		{"listed without reasoning", openRouter, "deepseek/deepseek-chat", nil, nil, true},
 		{"provider found by its address", config.ProviderProfile{CatalogID: "custom-openai-compatible", BaseURL: "https://openrouter.ai/api/v1/"}, "openai/gpt-5.5", nil, fromList, true},
 		{"provider found by its kind", config.ProviderProfile{ProviderKind: config.ProviderKindAnthropic, BaseURL: "https://proxy.example"}, "next", nil, fromList, true},
-		{"the same for another vendor", config.ProviderProfile{ProviderKind: config.ProviderKindGoogle, BaseURL: "https://proxy.example"}, "next", nil, fromList[:3], true},
+		{"the same for another vendor", config.ProviderProfile{ProviderKind: config.ProviderKindGoogle, BaseURL: "https://proxy.example"}, "gemini-2-next", nil, fromList[:3], true},
 		{"subscription has more than the public list", config.ProviderProfile{CatalogID: "chatgpt"}, "gpt-5.5", nil, fromList, false},
 		{"subscription before the registry", config.ProviderProfile{CatalogID: "chatgpt"}, "gpt-6.2-sol", []Model{{ID: "gpt-6.2-sol", ReasoningEfforts: []string{"low", "ultra"}}}, []modelregistry.ReasoningEffort{"low", "ultra"}, true},
 		{"custom endpoint", custom, "gpt-5.5", nil, guess, false},

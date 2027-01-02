@@ -240,7 +240,7 @@ func providerModelCheck(profile config.ProviderProfile) Check {
 		return check("provider.model", "Provider model", StatusFail, "Provider model is invalid: "+err.Error(), map[string]any{"model": profile.Model})
 	}
 	if !model.AllowsProvider(toModelProvider(profile)) {
-		if profile.ProviderKind == config.ProviderKindOpenAICompatible {
+		if profile.ProviderKind == config.ProviderKindOpenAICompatible || profile.ProviderKind == config.ProviderKindAnthropicCompat {
 			return check("provider.model", "Provider model", StatusWarn, fmt.Sprintf("Model %s is one of %s; runtime will pass it through to the configured provider. Run `zero doctor --connectivity` to validate the endpoint and auth.", profile.Model, model.Provider), map[string]any{"model": profile.Model, "provider": providerName(profile)})
 		}
 		return check("provider.model", "Provider model", StatusFail, fmt.Sprintf("Model %s is not available for provider %s.", model.ID, providerName(profile)), map[string]any{"model": model.ID, "provider": providerName(profile)})

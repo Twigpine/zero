@@ -51,7 +51,7 @@ var defaultModes = []Mode{
 	{
 		Name:        "large",
 		Description: "Long-context work over large inputs.",
-		Model:       "gemini-2.5-pro",
+		Model:       "gemini-3.8-flash",
 		Effort:      ReasoningEffortMedium,
 	},
 	{
