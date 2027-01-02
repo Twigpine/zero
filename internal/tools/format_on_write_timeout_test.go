@@ -368,8 +368,19 @@ func TestFormatOnWriteStopsAChildWithoutAnAnchorShell(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the process tree needs no shell on Windows")
 	}
-	installFakeFormatter(t, ".latefmt", "latefmt", "#!/bin/sh\n(sleep 1; echo late > \"$1\") &\nwait\n")
-	setFormatOnWriteTimeout(t, 300*time.Millisecond)
+	installFakeFormatter(t, ".latefmt", "latefmt", `#!/bin/sh
+(
+  echo started > "$1.started"
+  i=0
+  while [ $i -lt 300 ]; do
+    if [ -e "$1.go" ]; then echo late > "$1"; exit 0; fi
+    sleep 0.1
+    i=$((i+1))
+  done
+) &
+wait
+`)
+	setFormatOnWriteTimeout(t, 2*time.Second)
 	t.Setenv("ZERO_FORMAT_ON_WRITE", "1")
 	prior := runInProcessTree
 	runInProcessTree = func(context.Context, *exec.Cmd) error { return execution.ErrNoAnchorShell }
@@ -383,7 +394,15 @@ func TestFormatOnWriteStopsAChildWithoutAnAnchorShell(t *testing.T) {
 	if formatting := maybeFormatWrittenFile(context.Background(), target, written); !formatting.TimedOut {
 		t.Fatalf("result = %+v, want a timeout", formatting)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(target + ".started"); err != nil {
+		t.Fatalf("SETUP INVALID: the child never started, so stopping it is not under test: %v", err)
+	}
+
+	// Only now is a surviving child allowed to write.
+	if err := os.WriteFile(target+".go", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
 	if got, err := os.ReadFile(target); err != nil || string(got) != written {
 		t.Errorf("the file has %q (%v) later, want %q", got, err, written)
 	}
