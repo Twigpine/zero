@@ -2,6 +2,7 @@ package modelregistry
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -61,23 +62,42 @@ func ListedReasoningEfforts(provider, model string) (levels []ReasoningEffort, k
 			return named, true
 		}
 		if option.Type == "budget_tokens" && (provider == "anthropic" || provider == "google") {
-			// Zero turns a level into a budget for these two, as it does for their
-			// models in the registry.
+			// Zero turns a level into a budget for the older models of these two, as it
+			// does for those in the registry.
 			levels = standardReasoningEfforts()
 		}
 	}
 	return levels, len(levels) > 0 || string(record.Reasoning) == "false"
 }
 
-// sentEfforts leaves out the levels for which Zero would send nothing. It asks the
-// models of Google and MiniMax with a token budget, and there is none above high.
-// Only MiniMax-M3.1-Flash is asked with the level itself.
+// sentEfforts leaves out the levels for which Zero would send nothing. It asks Gemini 2
+// and the models of MiniMax with a token budget, and there is none above high. Only
+// MiniMax-M3.1-Flash and newer Gemini models are asked with the level itself, and for
+// those of Google xhigh is the last one.
 func sentEfforts(provider, model string, levels []ReasoningEffort) []ReasoningEffort {
-	asLevel := strings.EqualFold(strings.TrimSpace(model), "MiniMax-M3.1-Flash")
-	if (provider != "google" && provider != "minimax") || asLevel {
+	highest := ReasoningEffortHigh
+	switch provider {
+	case "google":
+		if GeminiTakesLevel(model) {
+			highest = ReasoningEffortXHigh
+		}
+	case "minimax":
+		if strings.EqualFold(strings.TrimSpace(model), "MiniMax-M3.1-Flash") {
+			return levels
+		}
+	default:
 		return levels
 	}
 	return slices.DeleteFunc(levels, func(level ReasoningEffort) bool {
-		return slices.Index(effortOrder, level) > slices.Index(effortOrder, ReasoningEffortHigh)
+		return slices.Index(effortOrder, level) > slices.Index(effortOrder, highest)
 	})
+}
+
+var geminiWithBudget = regexp.MustCompile(`^(?:models/)?gemini-[12]\b`)
+
+// GeminiTakesLevel reports whether the Gemini API takes a level for the thinking of the
+// model. Gemini 2 takes a number of tokens, and refuses a level. Some names have no
+// version, those are newer models.
+func GeminiTakesLevel(model string) bool {
+	return !geminiWithBudget.MatchString(strings.ToLower(strings.TrimSpace(model)))
 }

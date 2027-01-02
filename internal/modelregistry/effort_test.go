@@ -23,6 +23,10 @@ func TestListedReasoningEfforts(t *testing.T) {
 		"anthropic": {"models": {
 			"budget": {"reasoning": true, "reasoning_options": [{"type": "toggle"}, {"type": "budget_tokens", "min": 1024}]},
 			"both": {"reasoning": true, "reasoning_options": [{"type": "budget_tokens"}, {"type": "effort", "values": ["low", "max"]}]}
+		}},
+		"google": {"models": {
+			"gemini-2.5-next": {"reasoning": true, "reasoning_options": [{"type": "effort", "values": ["low", "high", "xhigh"]}]},
+			"gemini-4-next": {"reasoning": true, "reasoning_options": [{"type": "effort", "values": ["low", "high", "xhigh", "max"]}]}
 		}}
 	}`
 	cachePath := filepath.Join(t.TempDir(), "modelsdev.json")
@@ -53,10 +57,23 @@ func TestListedReasoningEfforts(t *testing.T) {
 		{"missing", "levels", nil, false},
 		{"anthropic", "budget", []ReasoningEffort{"low", "medium", "high"}, true},
 		{"anthropic", "both", []ReasoningEffort{"low", "max"}, true},
+		{"google", "gemini-2.5-next", []ReasoningEffort{"low", "high"}, true}, // a budget, there is none for xhigh
+		{"google", "gemini-4-next", []ReasoningEffort{"low", "high", "xhigh"}, true},
 	} {
 		got, known := ListedReasoningEfforts(tc.provider, tc.model)
 		if !slices.Equal(got, tc.want) || known != tc.known {
 			t.Errorf("%s/%s has %v, known %t, want %v, known %t", tc.provider, tc.model, got, known, tc.want, tc.known)
+		}
+	}
+}
+
+func TestGeminiTakesLevel(t *testing.T) {
+	for model, want := range map[string]bool{
+		"gemini-2.5-pro": false, "models/gemini-2.5-flash-lite": false, " Gemini-2.0-Flash ": false, "gemini-1.5-pro": false,
+		"gemini-3-flash-preview": true, "gemini-3.8-flash": true, "models/gemini-4-carbon": true, "gemini-helium": true, "gemini-flash-latest": true, "gemini-20-flash": true,
+	} {
+		if got := GeminiTakesLevel(model); got != want {
+			t.Errorf("%s: %t", model, got)
 		}
 	}
 }

@@ -152,6 +152,38 @@ func TestStreamCompletionEnablesThinkingWhenEffortRequested(t *testing.T) {
 	}
 }
 
+// Google refuses a level for Gemini 2, and recommends it for all later models.
+func TestThinkingIsAskedForInTheWayOfTheModel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ model, effort, want string }{
+		{"gemini-2.5-flash-lite", "minimal", `{"thinkingBudget":1024}`},
+		{"models/gemini-2.5-flash-lite", "high", `{"thinkingBudget":24576}`},
+		{"gemini-2.5-flash-lite", "xhigh", `null`},
+		{"gemini-3.5-flash-lite", "minimal", `{"thinkingLevel":"MINIMAL"}`},
+		{"gemini-3.8-flash", "low", `{"thinkingLevel":"LOW"}`},
+		{"models/gemini-3.8-flash", " Medium ", `{"thinkingLevel":"MEDIUM"}`},
+		{"gemini-4-carbon", "high", `{"thinkingLevel":"HIGH"}`},
+		{"gemini-helium", "xhigh", `{"thinkingLevel":"XHIGH"}`},
+		{"gemini-4-carbon", "max", `null`},
+		{"gemini-4-carbon", "", `null`},
+	} {
+		provider, err := New(Options{APIKey: "k", Model: tc.model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := provider.geminiRequest(zeroruntime.CompletionRequest{
+			Messages:        []zeroruntime.Message{{Role: zeroruntime.MessageRoleUser, Content: "hi"}},
+			ReasoningEffort: tc.effort,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := json.Marshal(request.GenerationConfig.ThinkingConfig); string(got) != tc.want {
+			t.Errorf("%s with %q: %s, want %s", tc.model, tc.effort, got, tc.want)
+		}
+	}
+}
+
 func TestStreamCompletionOmitsThinkingWithoutEffort(t *testing.T) {
 	t.Parallel()
 	var gotBody map[string]any

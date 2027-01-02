@@ -13,14 +13,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Twigpine/zero/internal/modelregistry"
 	"github.com/Twigpine/zero/internal/providers/providerio"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
 const defaultBaseURL = "https://generativelanguage.googleapis.com"
 
-// thinkingBudgetForEffort maps a requested reasoning effort to a Gemini thinking
-// token budget, capped at 24576 (the lowest per-model ceiling among 2.5 models).
+// thinkingForEffort returns how to ask the model for a reasoning effort, or nil to leave
+// that to the model. Gemini 2 takes a budget, all later models take the level itself.
+func thinkingForEffort(model, effort string) *thinkingConfig {
+	if modelregistry.GeminiTakesLevel(model) {
+		switch level := strings.ToUpper(strings.TrimSpace(effort)); level {
+		case "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH":
+			return &thinkingConfig{ThinkingLevel: level}
+		}
+		return nil
+	}
+	if budget := thinkingBudgetForEffort(effort); budget > 0 {
+		return &thinkingConfig{ThinkingBudget: budget}
+	}
+	return nil
+}
+
+// thinkingBudgetForEffort maps a requested reasoning effort to a thinking token budget
+// for Gemini 2, capped at 24576 (the lowest per-model ceiling among 2.5 models).
 // 0 means "no thinking config" (leave the request unchanged).
 func thinkingBudgetForEffort(effort string) int {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
@@ -358,11 +375,9 @@ func (provider *Provider) geminiRequest(request zeroruntime.CompletionRequest) (
 		Contents:          contents,
 		GenerationConfig:  generationConfig{MaxOutputTokens: provider.maxTokens},
 	}
-	// Thinking: enable a budget when a reasoning effort was requested. Omitted
+	// Thinking: ask for it when a reasoning effort was requested. Omitted
 	// otherwise so default requests are unchanged.
-	if budget := thinkingBudgetForEffort(request.ReasoningEffort); budget > 0 {
-		mapped.GenerationConfig.ThinkingConfig = &thinkingConfig{ThinkingBudget: budget}
-	}
+	mapped.GenerationConfig.ThinkingConfig = thinkingForEffort(provider.model, request.ReasoningEffort)
 	if len(request.Tools) > 0 {
 		declarations := make([]geminiFunctionDeclaration, 0, len(request.Tools))
 		for _, tool := range request.Tools {

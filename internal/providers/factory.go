@@ -265,9 +265,16 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 	}
 
 	entry, registered := registry.Get(model)
+	var gateway modelregistry.ProviderKind // whose models the registry has for this kind of gateway
+	switch providerKind {
+	case config.ProviderKindOpenAICompatible:
+		gateway = modelregistry.ProviderOpenAICompatible
+	case config.ProviderKindAnthropicCompat:
+		gateway = modelregistry.ProviderAnthropic
+	}
 	// A gateway can serve the model of another vendor. What Zero knows about the model
 	// does not count there, and the name goes out as it is.
-	foreign := registered && providerKind == config.ProviderKindOpenAICompatible && !entry.AllowsProvider(modelregistry.ProviderOpenAICompatible)
+	foreign := registered && gateway != "" && !entry.AllowsProvider(gateway)
 	if registered && !foreign {
 		modelProvider := configKind(entry.Provider)
 		// Adopt the registry entry's provider only when the caller did not pin one.
@@ -277,11 +284,7 @@ func resolveProfile(profile config.ProviderProfile, options Options) (resolvedPr
 		if !explicitProvider {
 			providerKind = modelProvider
 		}
-		if providerKind == config.ProviderKindAnthropicCompat {
-			if !entry.AllowsProvider(modelregistry.ProviderAnthropic) {
-				return resolvedProfile{}, fmt.Errorf("zero model %s belongs to %s, not %s", entry.ID, entry.Provider, providerKind)
-			}
-		} else if providerKind != modelProvider && providerKind != config.ProviderKindOpenAICompatible {
+		if providerKind != modelProvider && gateway == "" {
 			return resolvedProfile{}, fmt.Errorf("zero model %s belongs to %s, not %s", entry.ID, entry.Provider, providerKind)
 		}
 		if err := validateModelAllowedForProvider(profile, entry.ID); err != nil {

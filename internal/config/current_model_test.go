@@ -276,11 +276,39 @@ func TestCurrentModelOfAnAnthropicProfile(t *testing.T) {
 	}
 }
 
+// Google answers for these with the replacement. The profile has to name that one too, or
+// Zero asks for the thinking in a way that the replacement does not take.
+func TestCurrentModelOfAGoogleProfile(t *testing.T) {
+	now = func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { now = time.Now })
+	resolved, err := Resolve(ResolveOptions{Env: map[string]string{}, UserConfigPath: writeConfig(t, `{
+		"activeProvider": "own",
+		"modelRPM": {"gemini-2.5-pro": 15, "gpt-5": 3},
+		"providers": [
+			{"name": "own", "catalogID": "google", "apiKey": "k", "model": "gemini-2.5-pro"},
+			{"name": "gateway", "provider_kind": "openai-compatible", "baseURL": "https://proxy.example/v1", "apiKey": "k", "model": "gemini-2.5-pro"}
+		]
+	}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved = WithCurrentModels(resolved)
+	if own, gateway := resolved.Provider.Model, resolved.Providers[1].Model; own != "gemini-3.8-flash" || gateway != "gemini-2.5-pro" {
+		t.Errorf("own endpoint %s, gateway %s", own, gateway)
+	}
+	if limits := resolved.ModelRPM; limits["gemini-3.8-flash"] != 15 || limits["gpt-6.2-sol"] != 0 {
+		t.Errorf("limits %v", limits)
+	}
+	if want := "Google shut down gemini-2.5-pro on 2026-12-01, so Zero uses gemini-3.8-flash instead."; !strings.HasPrefix(resolved.ModelNotice, want) {
+		t.Errorf("notice %q, want %q", resolved.ModelNotice, want)
+	}
+}
+
 // New users start with these models.
 func TestDefaultModelsAreStillServed(t *testing.T) {
 	now = func() time.Time { return time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC) }
 	t.Cleanup(func() { now = time.Now })
-	for id, kind := range map[string]ProviderKind{"openai": ProviderKindOpenAI, "anthropic": ProviderKindAnthropic} {
+	for id, kind := range map[string]ProviderKind{"openai": ProviderKindOpenAI, "anthropic": ProviderKindAnthropic, "google": ProviderKindGoogle} {
 		descriptor, err := providercatalog.Require(id)
 		if err != nil {
 			t.Fatal(err)

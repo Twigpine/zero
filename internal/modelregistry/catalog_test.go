@@ -111,6 +111,39 @@ func TestDefaultRegistryResolvesAliasesAndStableFilters(t *testing.T) {
 	}
 }
 
+func TestCurrentGoogleModels(t *testing.T) {
+	registry, err := DefaultRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]struct {
+		efforts               []ReasoningEffort
+		effort                ReasoningEffort
+		input, cached, output float64
+	}{
+		"gemini-3.8-flash":      {[]ReasoningEffort{"low", "medium", "high"}, "medium", 1.5, 0.15, 7.5},
+		"gemini-4-carbon":       {[]ReasoningEffort{"low", "medium", "high"}, "medium", 4, 0.2, 20},
+		"gemini-3.5-flash-lite": {[]ReasoningEffort{"minimal", "low", "medium", "high"}, "minimal", 0.3, 0.03, 2.5},
+	} {
+		entry, err := registry.Require("google:" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(entry.ReasoningEfforts, want.efforts) || entry.DefaultReasoningEffort != want.effort {
+			t.Errorf("%s: efforts %v, default %q", id, entry.ReasoningEfforts, entry.DefaultReasoningEffort)
+		}
+		if cost := entry.Cost; cost.InputPerMillion != want.input || cost.CachedInputPerMillion != want.cached || cost.OutputPerMillion != want.output {
+			t.Errorf("%s costs %+v", id, cost)
+		}
+		if entry.APIModel != id || entry.ContextLimits.ContextWindow != 1_048_576 || entry.ContextLimits.MaxOutputTokens != 65_536 {
+			t.Errorf("%s: API name %q, limits %+v", id, entry.APIModel, entry.ContextLimits)
+		}
+		if !entry.Supports(ModelCapabilityVision) || !entry.Supports(ModelCapabilityToolCalling) {
+			t.Errorf("%s: capabilities %v", id, entry.Capabilities)
+		}
+	}
+}
+
 func TestDefaultRegistryReasoningAndProviderAssertions(t *testing.T) {
 	registry, err := DefaultRegistry()
 	if err != nil {
@@ -200,7 +233,7 @@ func TestDefaultRegistryReasoningModelsHaveDefaultEffort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultRegistry returned error: %v", err)
 	}
-	for _, id := range []string{"claude-sonnet-4.5", "claude-opus-4.1", "gemini-2.5-pro"} {
+	for _, id := range []string{"claude-sonnet-4.5", "claude-opus-4.1", "gemini-2.5-pro", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-carbon"} {
 		model, err := registry.Require(id)
 		if err != nil {
 			t.Fatalf("Require(%q) returned error: %v", id, err)
@@ -237,8 +270,10 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 		"claude-sonnet-4.5":     "claude-opus-5-5",
 		"gpt-6-luna":            "gpt-6.1-terra",
 		"gpt-6.1-terra":         "gpt-6.2-sol",
-		"gemini-2.5-flash-lite": "gemini-2.5-flash",
-		"gemini-2.5-flash":      "gemini-2.5-pro",
+		"gemini-2.5-flash-lite": "gemini-3.8-flash",
+		"gemini-2.5-flash":      "gemini-3.8-flash",
+		"gemini-3.5-flash-lite": "gemini-3.8-flash",
+		"gemini-3.8-flash":      "gemini-4-carbon",
 	}
 	for source, want := range chains {
 		target, ok := registry.UpgradeTarget(source)
@@ -251,7 +286,7 @@ func TestDefaultRegistryUpgradeTargets(t *testing.T) {
 	}
 
 	// Top-tier models declare no escalation target.
-	for _, topTier := range []string{"claude-opus-5-6", "claude-opus-5-5", "gpt-6.2-sol", "gemini-2.5-pro"} {
+	for _, topTier := range []string{"claude-opus-5-6", "claude-opus-5-5", "gpt-6.2-sol", "gemini-4-carbon"} {
 		if target, ok := registry.UpgradeTarget(topTier); ok {
 			t.Fatalf("top-tier model %q should have no upgrade target, got %q", topTier, target.ID)
 		}
