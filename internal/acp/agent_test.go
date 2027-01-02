@@ -113,8 +113,9 @@ type clientHarness struct {
 	// tools carries replayed and live tool-call notifications. They are a
 	// different wire shape from a message chunk, so decoding them into
 	// ContentChunk would silently blank every field the assertions need.
-	tools chan ToolCallUpdate
-	stop  func()
+	tools       chan ToolCallUpdate
+	specReviews chan SpecReviewUpdate
+	stop        func()
 }
 
 // newHarness calls beforeServe, if given, before the agent starts to read: a
@@ -127,7 +128,7 @@ func newHarness(t *testing.T, deps Deps, beforeServe ...func(*Agent)) *clientHar
 	client := NewConn(br, bw)
 	a := NewAgent(agentConn, deps)
 
-	h := &clientHarness{agent: a, agentConn: agentConn, client: client, updates: make(chan string, 128), notifications: make(chan ContentChunk, 128), thoughts: make(chan string, 128), tools: make(chan ToolCallUpdate, 128)}
+	h := &clientHarness{agent: a, agentConn: agentConn, client: client, updates: make(chan string, 128), notifications: make(chan ContentChunk, 128), thoughts: make(chan string, 128), tools: make(chan ToolCallUpdate, 128), specReviews: make(chan SpecReviewUpdate, 128)}
 	client.HandleNotify(MethodSessionUpdate, func(_ context.Context, params json.RawMessage) {
 		// Decode the discriminator ALONE first. ContentChunk and ToolCallUpdate
 		// disagree on the shape of "content" (a block vs an array of them), so
@@ -148,6 +149,15 @@ func newHarness(t *testing.T, deps Deps, beforeServe ...func(*Agent)) *clientHar
 			}
 			if json.Unmarshal(params, &toolProbe) == nil {
 				h.tools <- toolProbe.Update
+			}
+			return
+		}
+		if kind.Update.SessionUpdate == UpdateZeroSpecReviewRequired {
+			var specProbe struct {
+				Update SpecReviewUpdate `json:"update"`
+			}
+			if json.Unmarshal(params, &specProbe) == nil {
+				h.specReviews <- specProbe.Update
 			}
 			return
 		}

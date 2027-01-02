@@ -129,7 +129,8 @@ func buildACPWorkspace(ctx context.Context, workspaceRoot string, resolved confi
 		Notices: append(acpTrustNotices("providers and limits", providerSkip(workspaceRoot, workspaceRoot)),
 			acpTrustNotices("hooks", hookSkip)...),
 	}
-	if mode != agent.PermissionModePlan {
+	// Plan and spec-draft offer the model no MCP tool, so no server is started.
+	if mode != agent.PermissionModePlan && mode != agent.PermissionModeSpecDraft {
 		// MCP stdio servers are subprocesses. Passing the engine to their runner
 		// keeps them inside the exact sandbox / lifecycle path used by zero exec.
 		runtime, trustSkip, err := registerMCPToolsForWorkspaceWithOptions(

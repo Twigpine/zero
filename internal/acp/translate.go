@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Twigpine/zero/internal/agent"
+	"github.com/Twigpine/zero/internal/specmode"
 	"github.com/Twigpine/zero/internal/tools"
 )
 
@@ -316,6 +317,21 @@ func planUpdate(items []tools.PlanItem) PlanUpdate {
 		})
 	}
 	return PlanUpdate{SessionUpdate: UpdatePlan, Entries: entries}
+}
+
+// specReviewUpdate reports whether a tool result is a saved spec, and maps it to
+// the update that tells the client to review it.
+func specReviewUpdate(result agent.ToolResult) (SpecReviewUpdate, bool) {
+	if result.Name != specmode.SubmitToolName || result.Meta["control"] != specmode.ControlSpecReviewRequired {
+		return SpecReviewUpdate{}, false
+	}
+	return SpecReviewUpdate{
+		SessionUpdate: UpdateZeroSpecReviewRequired,
+		SpecID:        result.Meta["specId"],
+		SpecTitle:     result.Meta["specTitle"],
+		SpecFilePath:  result.Meta["specFilePath"],
+		RelativePath:  result.Meta["relativePath"],
+	}, true
 }
 
 // planStatusToACP maps ZERO's plan status (pending/in_progress/completed/failed)

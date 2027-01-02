@@ -247,7 +247,7 @@ func TestBuildACPWorkspacePreservesRedactedMCPSetupNotices(t *testing.T) {
 	}
 }
 
-func TestBuildACPWorkspaceSkipsMCPInPlanMode(t *testing.T) {
+func TestBuildACPWorkspaceSkipsMCPInReadOnlyModes(t *testing.T) {
 	grantStore, err := sandbox.NewGrantStore(sandbox.StoreOptions{FilePath: t.TempDir() + "/grants.json"})
 	if err != nil {
 		t.Fatalf("new grant store: %v", err)
@@ -265,15 +265,17 @@ func TestBuildACPWorkspaceSkipsMCPInPlanMode(t *testing.T) {
 		},
 	})
 
-	workspace, err := buildACPWorkspace(context.Background(), t.TempDir(), config.ResolvedConfig{}, agent.PermissionModePlan, deps)
-	if err != nil {
-		t.Fatalf("buildACPWorkspace: %v", err)
-	}
-	if called {
-		t.Fatal("plan-mode ACP workspace must not resolve or start MCP servers")
-	}
-	if err := workspace.Close(); err != nil {
-		t.Fatalf("close plan workspace: %v", err)
+	for _, mode := range []agent.PermissionMode{agent.PermissionModePlan, agent.PermissionModeSpecDraft} {
+		workspace, err := buildACPWorkspace(context.Background(), t.TempDir(), config.ResolvedConfig{}, mode, deps)
+		if err != nil {
+			t.Fatalf("buildACPWorkspace in %s mode: %v", mode, err)
+		}
+		if called {
+			t.Fatalf("%s-mode ACP workspace must not resolve or start MCP servers", mode)
+		}
+		if err := workspace.Close(); err != nil {
+			t.Fatalf("close %s workspace: %v", mode, err)
+		}
 	}
 }
 
