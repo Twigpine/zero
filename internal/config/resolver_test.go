@@ -205,6 +205,29 @@ func TestResolveLoadsPetFromUserConfigOnly(t *testing.T) {
 	}
 }
 
+// The model is the user's choice, a project cannot set it.
+func TestResolveKeepsTheUsersCompactionModel(t *testing.T) {
+	user := writeConfig(t, `{"preferences": {"compactionModel": " my-small-model "}}`)
+	project := writeConfig(t, `{"preferences": {"compactionModel": "model-of-the-project"}}`)
+	for name, tc := range map[string]struct {
+		options ResolveOptions
+		want    string
+	}{
+		"user":             {ResolveOptions{UserConfigPath: user}, "my-small-model"},
+		"user and project": {ResolveOptions{UserConfigPath: user, ProjectConfigPath: project, TrustProjectProviders: true}, "my-small-model"},
+		"project only":     {ResolveOptions{ProjectConfigPath: project, TrustProjectProviders: true}, ""},
+	} {
+		tc.options.Env = map[string]string{"OPENAI_API_KEY": "k"}
+		resolved, err := Resolve(tc.options)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := resolved.Preferences.CompactionModel; got != tc.want {
+			t.Errorf("%s: compaction model %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
 // recentModels must never be merged from project config (same posture as
 // favoriteModels): a project setting it with no corresponding user setting
 // should leave the resolved value empty, not pick up the project's list.
