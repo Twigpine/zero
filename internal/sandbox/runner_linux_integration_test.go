@@ -132,10 +132,12 @@ func TestLinuxHelperRealSandboxSmoke(t *testing.T) {
 	// directory first, and the token written by this test WHILE the sandboxed
 	// command is already running must stay invisible to it.
 	t.Run("credential store created during the session stays hidden", func(t *testing.T) {
-		raceHome := t.TempDir()
+		raceHome := tempDirOutsideDefaultTemp(t)
 		raceConfig := filepath.Join(raceHome, "config")
 		raceStore := filepath.Join(raceConfig, "zero")
 		tokenPath := filepath.Join(raceStore, "oauth-tokens.json")
+		t.Setenv("HOME", raceHome)
+		t.Setenv("XDG_CONFIG_HOME", raceConfig)
 		raceRoot := t.TempDir()
 		started := filepath.Join(raceRoot, "started")
 		ready := filepath.Join(raceRoot, "ready")
@@ -166,7 +168,6 @@ func TestLinuxHelperRealSandboxSmoke(t *testing.T) {
 				"if cat " + shellQuote(tokenPath) + " 2>/dev/null | grep -q racyleak; then echo MIDSESSION_CREDENTIAL_READ_SUCCEEDED; fi",
 			}, "\n")},
 			Dir: raceRoot,
-			Env: []string{"HOME=" + raceHome, "XDG_CONFIG_HOME=" + raceConfig},
 		})
 		<-done
 		if strings.Contains(string(output), "MIDSESSION_CREDENTIAL_READ_SUCCEEDED") {
@@ -180,8 +181,10 @@ func TestLinuxHelperRealSandboxSmoke(t *testing.T) {
 	// The user plugin root shares the denied credential directory, and its
 	// commands are executed through this sandbox, so it must stay readable.
 	t.Run("user plugin root inside the denied config dir stays readable", func(t *testing.T) {
-		pluginHome := t.TempDir()
+		pluginHome := tempDirOutsideDefaultTemp(t)
 		pluginConfig := filepath.Join(pluginHome, "config")
+		t.Setenv("HOME", pluginHome)
+		t.Setenv("XDG_CONFIG_HOME", pluginConfig)
 		pluginRoot := filepath.Join(pluginConfig, "zero", "plugins", "demo")
 		if err := os.MkdirAll(pluginRoot, 0o700); err != nil {
 			t.Fatalf("MkdirAll plugin root: %v", err)
@@ -203,7 +206,6 @@ func TestLinuxHelperRealSandboxSmoke(t *testing.T) {
 				"if cat " + shellQuote(secret) + " 2>/dev/null | grep -q leaked; then echo CARVEOUT_LEAKED_SIBLING; exit 42; fi",
 			}, "\n")},
 			Dir: root,
-			Env: []string{"HOME=" + pluginHome, "XDG_CONFIG_HOME=" + pluginConfig},
 		})
 		if runErr != nil {
 			t.Fatalf("plugin root inside the denied config dir was not readable: %v\n%s", runErr, output)
@@ -214,13 +216,15 @@ func TestLinuxHelperRealSandboxSmoke(t *testing.T) {
 	})
 
 	t.Run("credential store created after launch stays hidden on the next run", func(t *testing.T) {
-		lateHome := t.TempDir()
+		lateHome := tempDirOutsideDefaultTemp(t)
 		lateConfig := filepath.Join(lateHome, "config")
 		lateStore := filepath.Join(lateConfig, "zero")
+		t.Setenv("HOME", lateHome)
+		t.Setenv("XDG_CONFIG_HOME", lateConfig)
 		if err := os.MkdirAll(lateStore, 0o700); err != nil {
 			t.Fatalf("MkdirAll late credential store: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(lateStore, "oauth-tokens.json"), []byte("token\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(lateStore, "oauth-tokens.json"), []byte("lateleak\n"), 0o600); err != nil {
 			t.Fatalf("WriteFile late token: %v", err)
 		}
 		lateEngine := NewEngine(EngineOptions{WorkspaceRoot: root, Policy: DefaultPolicy(), Backend: backend})
@@ -228,9 +232,8 @@ func TestLinuxHelperRealSandboxSmoke(t *testing.T) {
 			Name: "/bin/sh",
 			Args: []string{"-c", "cat " + shellQuote(filepath.Join(lateStore, "oauth-tokens.json"))},
 			Dir:  root,
-			Env:  []string{"HOME=" + lateHome, "XDG_CONFIG_HOME=" + lateConfig},
 		})
-		if runErr == nil || strings.Contains(string(output), "token") {
+		if runErr == nil || strings.Contains(string(output), "lateleak") {
 			t.Fatalf("credential store created before this run stayed readable: err=%v output=%s", runErr, output)
 		}
 	})
