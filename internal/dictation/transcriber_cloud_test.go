@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -102,6 +103,51 @@ func TestCloudTranscribeM4AFilename(t *testing.T) {
 	}
 	if gotFilename != "audio.m4a" {
 		t.Errorf("filename = %q, want audio.m4a", gotFilename)
+	}
+}
+
+func TestCloudTranscribeLanguageField(t *testing.T) {
+	for _, tc := range []struct {
+		provider, model, language string
+		want                      map[string][]string
+	}{
+		{ProviderOpenAI, "gpt-transcribe", "de", map[string][]string{"languages[]": {"de"}}},
+		{ProviderOpenAI, "gpt-transcribe-2026-10-01", "de", map[string][]string{"languages[]": {"de"}}},
+		{ProviderOpenAI, "gpt-transcribe", "", map[string][]string{}},
+		{ProviderOpenAI, "whisper-1", "de", map[string][]string{"language": {"de"}}},
+		{ProviderOpenAI, "gpt-4o-transcribe", "de", map[string][]string{"language": {"de"}}},
+		{ProviderGroq, DefaultGroqModel, "de", map[string][]string{"language": {"de"}}},
+	} {
+		t.Run(tc.provider+" "+tc.model+" "+tc.language, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Error(err)
+					return
+				}
+				got := r.MultipartForm.Value
+				if want := []string{tc.model}; !reflect.DeepEqual(got["model"], want) {
+					t.Errorf("model = %q, want %q", got["model"], want)
+				}
+				if want := []string{"json"}; !reflect.DeepEqual(got["response_format"], want) {
+					t.Errorf("response_format = %q, want %q", got["response_format"], want)
+				}
+				delete(got, "model")
+				delete(got, "response_format")
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("other fields = %q, want %q", got, tc.want)
+				}
+				io.WriteString(w, `{"text":"ok"}`)
+			}))
+			defer srv.Close()
+
+			tr, err := NewCloudTranscriber(CloudConfig{Provider: tc.provider, BaseURL: srv.URL, APIKey: "k", Model: tc.model, Language: tc.language})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tr.Transcribe(context.Background(), wavFixture()); err != nil {
+				t.Fatalf("Transcribe: %v", err)
+			}
+		})
 	}
 }
 
