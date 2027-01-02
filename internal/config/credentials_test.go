@@ -6,24 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
-
-func setCredentialTestUserConfigRoot(t *testing.T) {
-	t.Helper()
-
-	root := t.TempDir()
-	switch runtime.GOOS {
-	case "windows":
-		t.Setenv("APPDATA", root)
-	case "darwin":
-		t.Setenv("XDG_CONFIG_HOME", root)
-	default:
-		t.Setenv("XDG_CONFIG_HOME", root)
-	}
-}
 
 type fakeKeyGetter struct {
 	keys map[string]string
@@ -165,6 +150,30 @@ func TestMigratePlaintextProviderKeysValidatesBeforeStoreWrites(t *testing.T) {
 	}
 }
 
+func TestTransactionalMigrationReportsStoreFailureWithoutExposingKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	const secret = "sk-KEEP-TRANSACTIONAL"
+	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"openai","apiKey":"`+secret+`"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZERO_CRED_STORAGE", "not-a-backend")
+
+	migrated, err := MigratePlaintextProviderKeysTransactional(path)
+	if err == nil || migrated != 0 {
+		t.Fatalf("migration = %d, %v; want a reported store failure", migrated, err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("migration error exposed the API key: %v", err)
+	}
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(raw), secret) {
+		t.Fatalf("failed migration removed the only key copy: %s", raw)
+	}
+}
 func TestClearProviderKeyStored(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
@@ -407,7 +416,6 @@ func TestClearProviderKeyStoredCaseVariantsPreservesDistinctUnicodeIdentity(t *t
 // never reaches marker publication or rollback.
 func TestPublishProviderCredentialPreflightPreservesPreviousKey(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCredentialTestUserConfigRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	// Legacy duplicate rows are rejected before credential capture.
@@ -415,7 +423,7 @@ func TestPublishProviderCredentialPreflightPreservesPreviousKey(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store, err := ProviderKeyStore()
+	store, err := ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +454,6 @@ func TestPublishProviderCredentialPreflightPreservesPreviousKey(t *testing.T) {
 // Preflight rejection must not create a credential when no entry exists.
 func TestPublishProviderCredentialPreflightDoesNotCreateEntry(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCredentialTestUserConfigRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"work"},{"name":"WORK"}]}`), 0o600); err != nil {
@@ -455,7 +462,7 @@ func TestPublishProviderCredentialPreflightDoesNotCreateEntry(t *testing.T) {
 	if err := PublishProviderCredential(path, "work", "sk-new"); err == nil {
 		t.Fatal("publication must be rejected for an ambiguous persisted config")
 	}
-	store, err := ProviderKeyStore()
+	store, err := ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +475,6 @@ func TestPublishProviderCredentialPreflightDoesNotCreateEntry(t *testing.T) {
 
 func TestPublishProviderCredentialStoresAndMarks(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
-	setCredentialTestUserConfigRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"openrouter","apiKeyEnv":"OPENROUTER_API_KEY"}]}`), 0o600); err != nil {
@@ -477,7 +483,7 @@ func TestPublishProviderCredentialStoresAndMarks(t *testing.T) {
 	if err := PublishProviderCredential(path, "openrouter", "sk-new"); err != nil {
 		t.Fatal(err)
 	}
-	store, err := ProviderKeyStore()
+	store, err := ProviderKeyStoreAt(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,6 +501,98 @@ func TestPublishProviderCredentialStoresAndMarks(t *testing.T) {
 	}
 	if !cfg.Providers[0].APIKeyStored || strings.TrimSpace(cfg.Providers[0].APIKeyEnv) != "" {
 		t.Fatalf("marker not published: apiKeyStored=%v apiKeyEnv=%q", cfg.Providers[0].APIKeyStored, cfg.Providers[0].APIKeyEnv)
+	}
+}
+
+func TestPublishProviderCredentialRollbackDoesNotResurrectConcurrentDeletion(t *testing.T) {
+	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"work","apiKeyStored":true}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := ProviderKeyStoreAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("work", "sk-previous"); err != nil {
+		t.Fatal(err)
+	}
+
+	originalPublish := publishProviderConfig
+	publishing := make(chan struct{})
+	continuePublish := make(chan struct{})
+	publishProviderConfig = func(string, FileConfig) error {
+		close(publishing)
+		<-continuePublish
+		return errors.New("injected publication failure")
+	}
+	t.Cleanup(func() { publishProviderConfig = originalPublish })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- PublishProviderCredential(path, "work", "sk-new")
+	}()
+	<-publishing
+	if _, err := store.Delete("work"); err != nil {
+		t.Fatal(err)
+	}
+	close(continuePublish)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "injected publication failure") {
+		t.Fatalf("PublishProviderCredential error = %v, want publication failure", err)
+	}
+	if _, ok, err := store.Get("work"); err != nil || ok {
+		t.Fatalf("rollback resurrected concurrently deleted key: ok=%v err=%v", ok, err)
+	}
+}
+
+// A directory sync that fails after the rename has already published the new
+// config must keep the credential that config now refers to; rolling it back
+// would leave apiKeyStored pointing at nothing.
+func TestPublishProviderCredentialKeepsKeyWhenSyncFailsAfterPublish(t *testing.T) {
+	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"providers":[{"name":"work"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("injected directory sync failure after rename")
+	dirSync := syncConfigDirFn
+	t.Cleanup(func() { syncConfigDirFn = dirSync })
+	injected := false
+	syncConfigDirFn = func(got string) error {
+		if data, err := os.ReadFile(path); err == nil && strings.Contains(string(data), `"apiKeyStored": true`) {
+			injected = true
+			return failure
+		}
+		return dirSync(got)
+	}
+
+	err := PublishProviderCredential(path, "work", "sk-new")
+	if !injected {
+		t.Fatal("the directory sync after the rename was never reached")
+	}
+	if !errors.Is(err, failure) {
+		t.Fatalf("PublishProviderCredential error = %v, want the post-publish sync failure", err)
+	}
+	var cfg FileConfig
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Providers[0].APIKeyStored {
+		t.Fatal("published config should mark the key as stored")
+	}
+	store, err := ProviderKeyStoreAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, ok, err := store.Get("work")
+	if err != nil || !ok || key != "sk-new" {
+		t.Fatalf("published config marks apiKeyStored but the store lost the key (present=%v, len=%d, err=%v)", ok, len(key), err)
 	}
 }
 

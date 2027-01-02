@@ -116,7 +116,7 @@ func (m model) reloadProviderManagerRows() (model, tea.Cmd) {
 		owner, err := config.ProviderRowOwnershipAt(m.userConfigPath, resolvedNames, profile.Name)
 		if err != nil {
 			// An unreadable config is not a licence to write to it.
-			owner = config.ProviderRowOwnership{Reason: "config.json could not be read: " + err.Error()}
+			owner = config.ProviderRowOwnership{Reason: "config.json could not be read: " + redaction.ErrorMessage(err, redaction.Options{})}
 		}
 		row.owner = owner
 		if descriptor, ok := m.descriptorForProfile(profile); ok {
@@ -363,11 +363,11 @@ func (m model) activateManagerSelection() (model, tea.Cmd) {
 	return next, cmd
 }
 
-// deleteManagerSelection removes the confirmed provider: the config write runs
-// synchronously (the list must reflect the config the instant the confirm
-// resolves), while the stored-key delete and the OAuth-login lookup — a
-// keychain subprocess and a token-store read — run in a follow-up tea.Cmd so
-// the confirm keypress never stalls the render loop. The OAuth token is
+// deleteManagerSelection removes the confirmed provider and its exclusively
+// owned stored key in one synchronous transaction, so the list reflects the
+// committed config when confirmation resolves. The OAuth-login lookup runs in
+// a follow-up tea.Cmd so its token-store read does not stall the render loop.
+// The OAuth token is
 // deliberately kept — logins outlive profiles so re-adding the provider
 // doesn't force a browser round-trip; zero auth logout removes it.
 func (m model) deleteManagerSelection() (model, tea.Cmd) {
@@ -392,19 +392,25 @@ func (m model) deleteManagerSelection() (model, tea.Cmd) {
 	// removed that user row while the in-memory removal took the project one.
 	if row.owner.UserBacked {
 		exactName := row.owner.PersistedName
-		cfg, err := config.RemoveProvider(m.userConfigPath, exactName)
+		cfg, removedName, keyRemoved, err := config.RemoveProviderAndKey(m.userConfigPath, exactName)
 		if err != nil {
-			wizard.manageStatus = "Delete failed: " + err.Error()
+			wizard.manageStatus = "Delete failed: " + redaction.ErrorMessage(err, redaction.Options{})
 			return m, nil
 		}
+		exactName = removedName
 		activeAfter = cfg.ActiveProvider
-		deleteStoredKey := !config.CredentialKeyRetained(cfg.Providers, exactName)
-		if deleteStoredKey {
+		if keyRemoved {
+			m = m.applyProviderKeyRemovalToSession(exactName)
 			notes = []string{"Deleted " + name + ". Its stored API key will also be deleted."}
-		} else {
+		} else if row.profile.APIKeyStored {
 			notes = []string{"Deleted " + name + ". Kept its stored API key because another saved provider still uses that credential."}
+		} else {
+			notes = []string{"Deleted " + name + "."}
 		}
-		cleanup = providerManagerCleanupCmd(m.userConfigPath, row.profile, deleteStoredKey)
+		resolvedProfile := row.profile
+		resolvedProfile.Name = exactName
+		resolvedProfile.APIKeyStored = false
+		cleanup = providerManagerCleanupCmd(resolvedProfile)
 	} else {
 		// Project- and environment-derived rows have no user-config row and no
 		// credential of their own to delete. Removing them from the session is
@@ -529,48 +535,27 @@ func sessionRefersToPersistedRow(live string, row string, providers []config.Pro
 	return resolved != "" && resolved == strings.TrimSpace(row)
 }
 
-// providerManagerCleanupMsg reports the off-thread half of a delete: the
-// stored-key removal outcome and the OAuth-login hint.
+// providerManagerCleanupMsg reports the off-thread OAuth-login hint after a
+// provider and any exclusively owned stored key were removed transactionally.
 type providerManagerCleanupMsg struct {
-	notes          []string
-	removedKeyName string
+	notes []string
 }
 
-// providerManagerCleanupCmd finishes a delete off the UI goroutine: the
-// keychain delete shells out to `security` on macOS and the OAuth-login lookup
-// reads the token store — blocking work the confirm keypress must not wait on.
-// A failed key delete is surfaced rather than letting a lingering secret read
-// as a clean removal.
-func providerManagerCleanupCmd(configPath string, profile config.ProviderProfile, deleteStoredKey bool) tea.Cmd {
+// providerManagerCleanupCmd checks for a retained OAuth login off the UI
+// goroutine. API-key deletion already completed inside the provider transaction.
+func providerManagerCleanupCmd(profile config.ProviderProfile) tea.Cmd {
 	name := profile.Name
 	catalogID := profile.CatalogID
 	return func() tea.Msg {
 		notes := []string{}
-		removedKeyName := ""
-		if deleteStoredKey {
-			keyStore, storeErr := providerKeyStoreForPath(configPath)
-			if storeErr == nil {
-				var removed bool
-				removed, storeErr = keyStore.Delete(name)
-				if storeErr == nil && removed {
-					removedKeyName = name
-				}
-			}
-			if storeErr != nil {
-				notes = append(notes, "Warning: its stored API key could not be deleted ("+redaction.ErrorMessage(storeErr, redaction.Options{})+").")
-			}
-		}
 		if login, ok := oauthLoginName(config.ProviderProfile{Name: name, CatalogID: catalogID}); ok {
 			notes = append(notes, "OAuth login kept — remove with `zero auth logout "+login+"`.")
 		}
-		return providerManagerCleanupMsg{notes: notes, removedKeyName: removedKeyName}
+		return providerManagerCleanupMsg{notes: notes}
 	}
 }
 
 func (m model) applyProviderManagerCleanup(msg providerManagerCleanupMsg) (model, tea.Cmd) {
-	if msg.removedKeyName != "" {
-		m = m.applyProviderKeyRemovalToSession(msg.removedKeyName)
-	}
 	if len(msg.notes) == 0 {
 		return m, nil
 	}
@@ -750,21 +735,10 @@ func (m model) saveManagerEdit() (model, tea.Cmd) {
 		Description: wizard.editDraft.Description,
 	}
 	if key := strings.TrimSpace(wizard.editDraft.APIKey); key != "" {
-		if err := config.PreflightUserConfig(m.userConfigPath); err != nil {
-			wizard.err = err.Error()
-			return m, nil
-		}
-		captured := config.SecureProviderProfile(config.ProviderProfile{Name: exactName, APIKey: key}, m.userConfigPath)
-		// On a store failure SecureProviderProfile keeps the inline key, which
-		// EditProvider then persists (the startup migration re-captures later) —
-		// the same fail-soft posture as every other capture path. A failed
-		// EditProvider below does not roll the capture back either; atomic
-		// capture+publish for this path is #894, not this PR.
-		edit.APIKey = captured.APIKey
-		edit.APIKeyStored = captured.APIKeyStored
+		edit.APIKey = key
 	}
 	if _, err := config.EditProvider(m.userConfigPath, edit); err != nil {
-		wizard.err = err.Error()
+		wizard.err = redaction.ErrorMessage(err, redaction.Options{})
 		return m, nil
 	}
 	// Decide whether the edited row is the live one BEFORE the list is rewritten:
@@ -818,9 +792,7 @@ func providerEditRestartNote(liveName string, editedName string, providers []con
 // reloadProviderManagerRows) and renders each row's model from that list, as do
 // the picker's saved-provider model sections. A switch that updates the live
 // client and config.json but not this list leaves those surfaces showing the
-// previous model until the TUI restarts and re-resolves providers from config
-// — the same "disk says X, session says Y" drift the wizard's key removal
-// fixed with applyProviderKeyRemovalToSession.
+// previous model until the TUI restarts and re-resolves providers from config.
 //
 // exactName must be the PERSISTED row's spelling — the one SetProviderModel was
 // handed, not the session's — because savedProviders carries row spellings.

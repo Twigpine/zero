@@ -1942,6 +1942,23 @@ func TestSwitchProviderModelStillRejectsProviderWithNoCredential(t *testing.T) {
 	}
 }
 
+func TestSavedProviderByNamePrefersExactLiveProfileBeforeIdentityFallbacks(t *testing.T) {
+	saved := config.ProviderProfile{Name: "OpenAI", Model: "saved-model"}
+	live := config.ProviderProfile{Name: "openai", Model: "live-model"}
+	m := model{
+		savedProviders:  []config.ProviderProfile{saved},
+		providerProfile: live,
+	}
+
+	got, ok := m.savedProviderByName("openai")
+	if !ok {
+		t.Fatal("savedProviderByName() did not find openai")
+	}
+	if got.Model != live.Model {
+		t.Fatalf("savedProviderByName() = %+v, want exact live profile %+v", got, live)
+	}
+}
+
 func TestProviderDescriptorByBaseURLMapsLegacyOpenGatewayHost(t *testing.T) {
 	// A catalog-less profile saved against the gateway's earlier default host
 	// still maps to the Twigpine OpenGateway catalog entry, as does the new host.
