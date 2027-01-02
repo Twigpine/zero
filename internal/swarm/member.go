@@ -22,6 +22,7 @@ type MemberSpec struct {
 	Cwd            string
 	Model          string // resolved (never the "inherit" sentinel)
 	PermissionMode string
+	DisabledTools  []string
 	SystemPrompt   string
 }
 
