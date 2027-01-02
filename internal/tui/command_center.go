@@ -699,14 +699,14 @@ func (m model) switchProviderModel(providerName, modelID string) (model, string,
 			persistErr = err
 			persistNote = "\nNote: the switch applies to this session, but config.json could not be read."
 		case owner.UserBacked:
-			if cfg, err := config.SetActiveProviderModel(m.userConfigPath, owner.PersistedName, target.Model); err != nil {
+			if _, err := config.SetActiveProviderModel(m.userConfigPath, owner.PersistedName, target.Model); err != nil {
 				persistErr = err
 				persistNote = "\nNote: the switch applies to this session, but config.json was not updated."
 			} else {
 				persisted = true
 				// Reconcile the in-memory list the manager and picker read from,
 				// or those surfaces keep showing the previous model until restart.
-				m.savedProviders = syncSavedProviderModel(m.savedProviders, cfg.ActiveProvider, target.Model)
+				m.savedProviders = syncSavedProviderModel(m.savedProviders, target.Name, target.Model)
 			}
 		case owner.Lookup == config.ProviderNameNotFound:
 			// The ordinary case: an environment-derived provider has no

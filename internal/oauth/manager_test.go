@@ -166,6 +166,59 @@ func TestManagerPrepareAndCompleteDeviceLogin(t *testing.T) {
 	}
 }
 
+func TestManagerCommitTokenFailureLeavesStoreUnchanged(t *testing.T) {
+	commitTokenErr := errors.New("config changed before save")
+	for _, test := range []struct {
+		name string
+		run  func(context.Context, *Manager) error
+	}{
+		{
+			name: "Login",
+			run: func(ctx context.Context, manager *Manager) error {
+				_, err := manager.Login(ctx, LoginOptions{Provider: "demo", Device: true})
+				return err
+			},
+		},
+		{
+			name: "CompleteDeviceLogin",
+			run: func(ctx context.Context, manager *Manager) error {
+				auth, cfg, err := manager.PrepareDeviceLogin(ctx, LoginOptions{Provider: "demo"})
+				if err != nil {
+					return err
+				}
+				_, err = manager.CompleteDeviceLogin(ctx, "demo", cfg, auth)
+				return err
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fp := newFakeProvider(t, `{"access_token":"must-not-be-saved","token_type":"Bearer","expires_in":3600}`)
+			env := map[string]string{
+				"ZERO_OAUTH_DEMO_CLIENT_ID":  "client",
+				"ZERO_OAUTH_DEMO_TOKEN_URL":  fp.server.URL + "/token",
+				"ZERO_OAUTH_DEMO_DEVICE_URL": fp.server.URL + "/device",
+			}
+			store, err := NewStore(StoreOptions{FilePath: filepath.Join(t.TempDir(), "tok.json")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Save(ProviderKey("demo"), Token{AccessToken: "keep"}); err != nil {
+				t.Fatal(err)
+			}
+			manager, err := NewManager(ManagerOptions{Store: store, Env: env, CommitToken: func(string, Token) error { return commitTokenErr }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := test.run(context.Background(), manager); !errors.Is(err, commitTokenErr) {
+				t.Fatalf("error = %v, want exact CommitToken error", err)
+			}
+			if token, ok, err := store.Load(ProviderKey("demo")); err != nil || !ok || token.AccessToken != "keep" {
+				t.Fatalf("existing provider token was replaced: token=%+v ok=%v err=%v", token, ok, err)
+			}
+		})
+	}
+}
+
 // A provider configured with only an issuer URL (no TOKEN_URL) must still be
 // refreshable: GetFresh resolves the token endpoint via discovery before
 // refreshing. Guards resolveConfigForKey calling resolveEndpoints.
@@ -247,6 +300,67 @@ func TestManagerGetFreshRefreshesExpired(t *testing.T) {
 	}
 }
 
+func TestManagerRefreshPersistenceUsesCommitToken(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(context.Context, *Manager, string) error
+	}{
+		{
+			name: "GetFresh",
+			run: func(ctx context.Context, manager *Manager, key string) error {
+				_, err := manager.GetFresh(ctx, key)
+				return err
+			},
+		},
+		{
+			name: "Handle401",
+			run: func(ctx context.Context, manager *Manager, key string) error {
+				_, err := manager.Handle401(ctx, key)
+				return err
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fp := newFakeProvider(t, `{"access_token":"must-not-be-saved","expires_in":3600}`)
+			store, err := NewStore(StoreOptions{FilePath: filepath.Join(t.TempDir(), "oauth.json")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := ProviderKey("demo")
+			previous := Token{AccessToken: "previous", RefreshToken: "refresh", ExpiresAt: time.Now().Add(-time.Hour)}
+			if err := store.Save(key, previous); err != nil {
+				t.Fatal(err)
+			}
+			commitErr := errors.New("ownership changed before refresh save")
+			commitCalls := 0
+			manager, err := NewManager(ManagerOptions{
+				Store: store,
+				Env: map[string]string{
+					"ZERO_OAUTH_DEMO_CLIENT_ID": "client",
+					"ZERO_OAUTH_DEMO_TOKEN_URL": fp.server.URL + "/token",
+				},
+				CommitToken: func(string, Token) error {
+					commitCalls++
+					return commitErr
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := test.run(context.Background(), manager, key); !errors.Is(err, commitErr) {
+				t.Fatalf("refresh error = %v, want CommitToken rejection", err)
+			}
+			if commitCalls != 1 {
+				t.Fatalf("CommitToken calls = %d, want 1", commitCalls)
+			}
+			stored, ok, err := store.Load(key)
+			if err != nil || !ok || stored.AccessToken != previous.AccessToken {
+				t.Fatalf("rejected refresh changed token: token=%+v ok=%v err=%v", stored, ok, err)
+			}
+		})
+	}
+}
+
 func TestManagerGetFreshSkipsValidToken(t *testing.T) {
 	fp := newFakeProvider(t, `{"access_token":"should-not-be-used"}`)
 	env := map[string]string{
@@ -307,9 +421,9 @@ func TestCompleteDeviceLoginBeforeSaveFailurePreservesPreviousToken(t *testing.T
 	}
 	wantErr := errors.New("config changed during login")
 	manager, err := NewManager(ManagerOptions{
-		Store:      store,
-		HTTPClient: fp.server.Client(),
-		BeforeSave: func() error { return wantErr },
+		Store:       store,
+		HTTPClient:  fp.server.Client(),
+		CommitToken: func(string, Token) error { return wantErr },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -356,7 +470,7 @@ func TestLoginLoopbackBeforeSaveFailurePreservesPreviousToken(t *testing.T) {
 			"ZERO_OAUTH_DEMO_TOKEN_URL":     fp.server.URL + "/token",
 		},
 		OpenBrowser: openBrowser,
-		BeforeSave:  func() error { return wantErr },
+		CommitToken: func(string, Token) error { return wantErr },
 	})
 	if err != nil {
 		t.Fatal(err)

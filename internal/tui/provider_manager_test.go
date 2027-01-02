@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 
 	"github.com/Twigpine/zero/internal/config"
 	"github.com/Twigpine/zero/internal/oauth"
+	"github.com/Twigpine/zero/internal/redaction"
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
@@ -323,12 +326,10 @@ func TestProviderManagerEditKeyPersistsStoredMarker(t *testing.T) {
 	if backup.APIKey != "" {
 		t.Fatalf("cleartext key must never land in config.json: %+v", backup)
 	}
-	// The env reference is deliberately preserved as an explicit override: the
-	// resolver fills APIKey from a SET env var first, and the stored key applies
-	// only when the env var is absent — locked in here so a future merge change
-	// can't silently flip the precedence.
-	if backup.APIKeyEnv != "BACKUP_API_KEY" {
-		t.Fatalf("APIKeyEnv must survive a key edit as an explicit override, got %q", backup.APIKeyEnv)
+	// A freshly stored key becomes authoritative. Keeping the old env reference
+	// would let a stale environment value overwrite it during Resolve.
+	if backup.APIKeyEnv != "" {
+		t.Fatalf("APIKeyEnv must be cleared after a key edit, got %q", backup.APIKeyEnv)
 	}
 	store, err := config.ProviderKeyStoreAt(filepath.Dir(next.userConfigPath))
 	if err != nil {
@@ -649,6 +650,8 @@ func TestProviderManagerCredStateFallsThroughStaleMarker(t *testing.T) {
 func TestProviderManagerRemoveKeepsSharedCredentialForCaseVariantSurvivor(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
 	dir := t.TempDir()
+	t.Setenv("ZERO_OAUTH_STORAGE", "file")
+	t.Setenv("ZERO_OAUTH_TOKENS_PATH", filepath.Join(dir, "oauth-tokens.json"))
 	configPath := filepath.Join(dir, "config.json")
 	profiles := []config.ProviderProfile{
 		{Name: "work", APIKeyStored: true},
@@ -863,14 +866,20 @@ func TestProviderManagerAmbiguousCaseVariantSessionDoesNotGuessLiveRow(t *testin
 	}
 }
 
-func TestProviderManagerCleanupRedactsCredentialStoreError(t *testing.T) {
+func TestProviderManagerCleanupDoesNotDeleteCredentialsAgain(t *testing.T) {
+	setTUIUserConfigRoot(t)
 	t.Setenv("ZERO_CRED_STORAGE", "file")
+	t.Setenv("ZERO_OAUTH_STORAGE", "file")
+	t.Setenv("ZERO_OAUTH_TOKENS_PATH", filepath.Join(t.TempDir(), "oauth-tokens.json"))
 	secret := "sk-proj-12345678901234567890"
-	dir := filepath.Join(t.TempDir(), secret)
-	if err := os.MkdirAll(filepath.Join(dir, "credentials.json.lock"), 0o700); err != nil {
+	store, err := config.ProviderKeyStore()
+	if err != nil {
 		t.Fatal(err)
 	}
-	msg, ok := providerManagerCleanupCmd(filepath.Join(dir, "config.json"), config.ProviderProfile{Name: "work"}, true)().(providerManagerCleanupMsg)
+	if err := store.Set("work", secret); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := providerManagerCleanupCmd(config.ProviderProfile{Name: "work"})().(providerManagerCleanupMsg)
 	if !ok {
 		t.Fatal("cleanup command returned the wrong message type")
 	}
@@ -878,8 +887,11 @@ func TestProviderManagerCleanupRedactsCredentialStoreError(t *testing.T) {
 	if strings.Contains(text, secret) {
 		t.Fatalf("cleanup warning leaked credential-like text: %q", text)
 	}
-	if !strings.Contains(text, "could not be deleted") {
-		t.Fatalf("cleanup warning missing failure context: %q", text)
+	if strings.Contains(text, "could not be deleted") {
+		t.Fatalf("OAuth-only cleanup attempted a second API-key deletion: %q", text)
+	}
+	if key, present, err := store.Get("work"); err != nil || !present || key != secret {
+		t.Fatalf("cleanup changed a credential written after the transaction: present=%v err=%v", present, err)
 	}
 }
 
@@ -948,6 +960,8 @@ func TestProviderManagerDeleteConfirmMatchesKeyRetentionPolicy(t *testing.T) {
 func TestProviderManagerRemoveDeletesKeyWhenSurvivorNeverClaimedIt(t *testing.T) {
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
 	dir := t.TempDir()
+	t.Setenv("ZERO_OAUTH_STORAGE", "file")
+	t.Setenv("ZERO_OAUTH_TOKENS_PATH", filepath.Join(dir, "oauth-tokens.json"))
 	configPath := filepath.Join(dir, "config.json")
 	profiles := []config.ProviderProfile{
 		{Name: "work", APIKeyStored: true},
@@ -997,6 +1011,7 @@ func TestProviderManagerDeleteReconcilesStoredKeyMarkers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
 			dir := t.TempDir()
+			t.Setenv("ZERO_OAUTH_STORAGE", "file")
 			t.Setenv("ZERO_OAUTH_TOKENS_PATH", filepath.Join(dir, "oauth.json"))
 			configPath := filepath.Join(dir, "config.json")
 			profiles := []config.ProviderProfile{
@@ -1162,4 +1177,125 @@ func managerRowOwnership(t *testing.T, m model, name string) config.ProviderRowO
 		t.Fatalf("resolve ownership for %q: %v", name, err)
 	}
 	return owner
+}
+
+func TestProviderManagerOwnershipErrorRedactsConfigPath(t *testing.T) {
+	m := managerTestModel(t)
+	secret := "sk-proj-123456789012345678901234"
+	m.userConfigPath = filepath.Join(t.TempDir(), secret+".json")
+	invalidConfig := []byte(`{"providers":`)
+	if err := os.WriteFile(m.userConfigPath, invalidConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := append([]config.ProviderProfile(nil), m.savedProviders...)
+
+	m, _ = m.reloadProviderManagerRows()
+	owner := m.providerWizard.manageRows[0].owner
+	if owner.UserBacked {
+		t.Fatal("unreadable config must not permit editing a persisted row")
+	}
+	m = managerKey(t, m, testKeyText("e"))
+	if m.providerWizard.step != providerWizardStepManage {
+		t.Fatal("ownership failure must keep the manager out of the editor")
+	}
+	for _, text := range []string{
+		owner.Reason,
+		m.providerWizard.manageStatus,
+		strings.Join(m.providerWizard.renderManageStep(1000), "\n"),
+	} {
+		if strings.Contains(text, secret) || !strings.Contains(text, redaction.RedactedSecret) {
+			t.Fatalf("ownership error must display a redacted credential: %q", text)
+		}
+	}
+	if !reflect.DeepEqual(m.savedProviders, before) {
+		t.Fatal("ownership failure changed the saved provider list")
+	}
+	after, err := os.ReadFile(m.userConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, invalidConfig) {
+		t.Fatal("ownership failure changed the unreadable config")
+	}
+}
+
+func TestProviderManagerMutationErrorsRedactConfigPathAndPreserveState(t *testing.T) {
+	for _, operation := range []string{"delete", "rename"} {
+		t.Run(operation, func(t *testing.T) {
+			m := managerTestModel(t)
+			t.Setenv(config.ActiveProviderEnv, m.providerName)
+			secret := "sk-proj-123456789012345678901234"
+			dir := filepath.Join(t.TempDir(), secret)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			beforeConfig, err := os.ReadFile(m.userConfigPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.userConfigPath = filepath.Join(dir, "config.json")
+			if err := os.WriteFile(m.userConfigPath, beforeConfig, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m, _ = m.reloadProviderManagerRows()
+			store, err := config.ProviderKeyStoreAt(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const storedKey = "sk-proj-existing12345678901234567890"
+			if err := store.Set(m.providerName, storedKey); err != nil {
+				t.Fatal(err)
+			}
+			// A directory at the lock path prevents persistence on every OS,
+			// without relying on permissions that administrators may bypass.
+			if err := os.Mkdir(filepath.Join(dir, ".zero-provider-write.lock"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			beforeProviders := append([]config.ProviderProfile(nil), m.savedProviders...)
+			beforeProfile := m.providerProfile
+			beforeName := m.providerName
+
+			var next model
+			var message string
+			if operation == "delete" {
+				m = managerKey(t, m, testKeyText("d"))
+				next = managerKey(t, m, testKeyText("y"))
+				if next.providerWizard == nil || next.providerWizard.step != providerWizardStepManage {
+					t.Fatal("failed deletion must keep the manager open")
+				}
+				message = next.providerWizard.manageStatus
+			} else {
+				m = managerKey(t, m, testKeyText("e"))
+				m.providerWizard.editDraft.Name = "renamed-gateway"
+				m.providerWizard.editDraft.APIKey = "sk-proj-replacement12345678901234567890"
+				next, _ = m.saveManagerEdit()
+				if next.providerWizard == nil || next.providerWizard.step != providerWizardStepEditMenu {
+					t.Fatal("failed rename must keep the editor open")
+				}
+				message = next.providerWizard.err
+			}
+			if strings.Contains(message, secret) || !strings.Contains(message, redaction.RedactedSecret) {
+				t.Fatalf("mutation error must display a redacted credential: %q", message)
+			}
+			if !reflect.DeepEqual(next.savedProviders, beforeProviders) ||
+				!reflect.DeepEqual(next.providerProfile, beforeProfile) ||
+				next.providerName != beforeName || next.removedLiveRow != m.removedLiveRow ||
+				os.Getenv(config.ActiveProviderEnv) != beforeName {
+				t.Fatal("failed mutation changed the saved providers or live session")
+			}
+			afterConfig, err := os.ReadFile(m.userConfigPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(afterConfig, beforeConfig) {
+				t.Fatal("failed mutation changed the persisted config")
+			}
+			if key, present, err := store.Get(beforeName); err != nil || !present || key != storedKey {
+				t.Fatalf("failed mutation changed the stored credential: present=%v err=%v", present, err)
+			}
+			if _, present, err := store.Get("renamed-gateway"); err != nil || present {
+				t.Fatalf("failed mutation created a renamed credential: present=%v err=%v", present, err)
+			}
+		})
+	}
 }

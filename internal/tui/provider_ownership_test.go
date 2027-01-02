@@ -13,6 +13,21 @@ import (
 	"github.com/Twigpine/zero/internal/zeroruntime"
 )
 
+func setTUIUserConfigRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("APPDATA", root)
+	t.Setenv("LOCALAPPDATA", root)
+	t.Setenv("XDG_CACHE_HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", root)
+	configRoot, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("UserConfigDir() error = %v", err)
+	}
+	return configRoot
+}
+
 // caseSiblingModel builds the shape the resolver validly produces and the
 // identity comparisons could not tell apart: user config holds "work", and the
 // session ALSO resolved a project-config "WORK" with its own endpoint and model.
@@ -25,12 +40,9 @@ import (
 // status line nor a config row can show.
 func caseSiblingModel(t *testing.T, activeName string, builtProfiles *[]config.ProviderProfile) model {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("APPDATA", home)
-	t.Setenv("LOCALAPPDATA", home)
-	t.Setenv("XDG_CACHE_HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", home)
+	home := setTUIUserConfigRoot(t)
+	// Pin the backend as well as its path: keyring ignores the file path.
+	t.Setenv("ZERO_OAUTH_STORAGE", "file")
 	t.Setenv("ZERO_OAUTH_TOKENS_PATH", filepath.Join(home, "oauth-tokens.json"))
 	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
 

@@ -294,8 +294,14 @@ func TestCrossProcessMutationExcludesAndPreserves(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	if _, err := upsertProviderLocked(path, ProviderProfile{Name: "parent", Model: "parent-model"}, false); err != nil {
+	// The parent already holds the config lock, so use the in-memory mutation
+	// and publication directly rather than re-entering the transaction boundary.
+	parentConfig := readTestConfig(t, path)
+	if err := upsertProviderConfig(&parentConfig, ProviderProfile{Name: "parent", Model: "parent-model"}, false); err != nil {
 		t.Fatalf("parent mutation: %v", err)
+	}
+	if err := writeConfigFile(path, parentConfig); err != nil {
+		t.Fatalf("parent publication: %v", err)
 	}
 	release()
 
@@ -408,6 +414,7 @@ func TestMutationErrorSurvivesUnlockFailure(t *testing.T) {
 }
 
 func TestProviderIdentityMutationsHonorConfigLock(t *testing.T) {
+	t.Setenv("ZERO_CRED_STORAGE", "encrypted-file")
 	for _, operation := range []struct {
 		name string
 		seed string
@@ -423,6 +430,14 @@ func TestProviderIdentityMutationsHonorConfigLock(t *testing.T) {
 		}},
 		{"clear identity marker", `{"providers":[{"name":"work","apiKeyStored":true}]}`, func(path string) error {
 			_, err := ClearProviderKeyStoredCaseVariants(path, "WORK")
+			return err
+		}},
+		{"commit credential", `{"providers":[{"name":"work"}]}`, func(path string) error {
+			_, err := CommitProviderProfile(path, ProviderCommit{Profile: ProviderProfile{Name: "work", APIKey: "fixture-key"}})
+			return err
+		}},
+		{"revoke credential", `{"providers":[{"name":"work","apiKeyStored":true}]}`, func(path string) error {
+			_, err := RevokeProviderCredentials(path, "work", func(string) (bool, error) { return true, nil })
 			return err
 		}},
 	} {
