@@ -1,12 +1,14 @@
 package memory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -575,17 +577,19 @@ func TestAStoreBehindAReparsePointIsRefusedOnEveryPlatform(t *testing.T) {
 
 // runStoreGit runs one git command in dir and fails the test if it does not
 // succeed. Identity comes from the environment rather than repository config so
-// nothing here depends on a git new enough for GIT_CONFIG_GLOBAL. The inherited
-// environment goes through gitDiscoveryEnv, as the production query's does, so
-// a repository or index redirect exported by a hook cannot point the fixture at
-// a different repository from dir.
+// nothing here depends on a git new enough for GIT_CONFIG_GLOBAL. Repository
+// redirects are dropped from the inherited environment, so one exported by a
+// hook cannot point the fixture at a different repository from dir.
 func runStoreGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(gitDiscoveryEnv(os.Environ()),
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		name, _, _ := strings.Cut(strings.ToUpper(entry), "=")
+		return slices.Contains([]string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_LITERAL_PATHSPECS"}, name)
+	}),
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid",
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
 	)
@@ -980,28 +984,23 @@ func TestACorruptRepositoryStillRefusesLocalWrites(t *testing.T) {
 	}
 }
 
-// A REPOSITORY THAT DEFINES FILTER OR DIFF COMMANDS IS NOT ASKED, so the local
-// write stays refused — but the refusal has to say that, not that git failed:
-// git was never run, and "git could not say" sends the reader looking for a
-// broken repository instead of at the config that made Zero decline to ask.
-func TestALocalWriteInAFilterRepositoryNamesTheConfigRefusal(t *testing.T) {
+// The fixed cached-index query can establish privacy without reading worktree
+// contents. General status/diff commands still refuse repository-defined drivers.
+func TestLocalPrivacyQueryDoesNotWeakenGeneralFilterRefusal(t *testing.T) {
 	root := t.TempDir()
 	paths := DefaultPaths(root)
 	seedStoreRepo(t, root)
 	runStoreGit(t, root, "config", "filter.crypt.clean", "cat")
 
-	_, err := Write(paths, ScopeLocal, "private", "d", "machine-local secret")
-	if !errors.Is(err, ErrNotPrivate) {
-		t.Fatalf("Write in a repository defining a filter command = %v, want ErrNotPrivate", err)
-	}
+	_, err := gitsafe.Command(context.Background(), root, "status", "--porcelain")
 	if !errors.Is(err, gitsafe.ErrRepositoryDefinesCommands) {
-		t.Errorf("the refusal does not carry the config cause: %v", err)
+		t.Fatalf("general Git commands no longer refuse filter definitions: %v", err)
 	}
-	if strings.Contains(err.Error(), "git could not say") {
-		t.Errorf("the refusal blames git, which was never run: %v", err)
+	if _, err := Write(paths, ScopeLocal, "private", "d", "machine-local secret"); err != nil {
+		t.Fatalf("fixed index-only privacy query refused the local write: %v", err)
 	}
-	if _, statErr := os.Lstat(filepath.Join(paths.LocalDir, "private.md")); !os.IsNotExist(statErr) {
-		t.Errorf("the refused note was written anyway: %v", statErr)
+	if _, err := os.Lstat(filepath.Join(paths.LocalDir, "private.md")); err != nil {
+		t.Fatalf("private note was not saved: %v", err)
 	}
 }
 

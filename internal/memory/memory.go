@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -773,12 +772,6 @@ func refuseTrackedLocalStore(handle *os.Root, relative, dir string) error {
 	}
 	for _, repo := range repos {
 		tracked, err := trackedStoreEntries(repo, resolved)
-		if errors.Is(err, gitsafe.ErrRepositoryDefinesCommands) {
-			// Still a refusal, but git was never run, so it must not read as
-			// git failing to answer.
-			return fmt.Errorf("%w: %s is inside the git repository at %s, and %w; without asking git, Zero cannot confirm that nothing there is tracked",
-				ErrNotPrivate, dir, repo, err)
-		}
 		if err != nil {
 			return fmt.Errorf("%w: %s is inside the git repository at %s, and git could not say which files there are tracked: %v",
 				ErrNotPrivate, dir, repo, err)
@@ -902,14 +895,10 @@ func trackedStoreEntries(repo, dir string) ([]string, error) {
 	// Query from this repository's root, not the store, where Git could select
 	// a nested repository. Literal pathspecs prevent glob characters in a
 	// directory name from selecting a different set of indexed paths.
-	cmd, err := gitsafe.Command(ctx, repo, "ls-files", "-z", "--", filepath.ToSlash(relative))
-	if err != nil {
-		return nil, err
-	}
+	cmd := gitsafe.IndexEntriesCommand(ctx, repo, filepath.ToSlash(relative))
 	// Cancelling the context does not by itself return control here: WaitDelay is
 	// what stops a git holding its pipes open from outliving the deadline.
 	cmd.WaitDelay = gitIndexTimeout
-	cmd.Env = append(gitDiscoveryEnv(cmd.Env), "GIT_LITERAL_PATHSPECS=1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -918,6 +907,13 @@ func trackedStoreEntries(repo, dir string) ([]string, error) {
 			return nil, fmt.Errorf("%w: %s", err, detail)
 		}
 		return nil, err
+	}
+	// Some Git versions report an unreadable sparse tree on stderr but return
+	// success with no entries. That is not proof of privacy. Harmless sparse
+	// expansion advice is suppressed by the fixed query; other diagnostics fail
+	// closed just like a nonzero exit.
+	if detail := singleLine(stderr.String()); detail != "" {
+		return nil, fmt.Errorf("git index query emitted diagnostics: %s", detail)
 	}
 	entries := make([]string, 0, 4)
 	prefix := filepath.ToSlash(relative)
@@ -932,41 +928,6 @@ func trackedStoreEntries(repo, dir string) ([]string, error) {
 		}
 	}
 	return entries, nil
-}
-
-// gitDiscoveryEnv drops the variables that would point git at an index other
-// than the one belonging to the checkout the store sits in.
-//
-// A hook, a rebase, or any `git` wrapper exports GIT_DIR and GIT_INDEX_FILE into
-// the environment its children inherit, and zero inherits them like anything
-// else. Left in place they answer this question about a different index — during
-// a rebase, one holding none of the worktree's paths — and the answer is
-// "nothing is tracked", which is precisely the fail-open being closed here. The
-// repository was located from the filesystem at the store, so the index is
-// looked up the same way.
-func gitDiscoveryEnv(environ []string) []string {
-	redirects := []string{"GIT_DIR=", "GIT_COMMON_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE="}
-	filtered := make([]string, 0, len(environ))
-	for _, entry := range environ {
-		redirected := false
-		comparison := entry
-		if runtime.GOOS == "windows" {
-			comparison = strings.ToUpper(comparison)
-		}
-		for _, prefix := range redirects {
-			if strings.HasPrefix(comparison, prefix) {
-				redirected = true
-				break
-			}
-		}
-		if strings.HasPrefix(comparison, "GIT_LITERAL_PATHSPECS=") {
-			redirected = true
-		}
-		if !redirected {
-			filtered = append(filtered, entry)
-		}
-	}
-	return filtered
 }
 
 // namedEntries spells out at most maxTrackedNamed of them and counts the rest.
